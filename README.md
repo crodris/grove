@@ -205,7 +205,7 @@ The steps below are written for the agent.
 - When I ask for a worktree or a separate workspace for a branch, run `grove new <repo> <branch>` and work in the path it prints. Don't use `git worktree add`.
 - Allow up to 10 minutes for `grove new`, since the first one in a repo, and the first after main moves, builds the golden image.
 - After a reboot, a workspace's path is missing until `grove new <repo> <branch>` remounts it. Don't create files at that path before then.
-- After a pull request merges, run `grove sync <repo>` from the main checkout, not from inside a workspace, which would keep that workspace in use. It removes finished workspaces and says why it kept any finished one. It skips unfinished workspaces without a message.
+- After a branch merges into main, by pull request or by a merge pushed to origin, run `grove sync <repo>` from the main checkout, not from inside a workspace, which would keep that workspace in use. It removes finished workspaces and says why it kept any finished one. It skips unfinished workspaces without a message.
 - When I close a pull request without merging, run `grove rm <repo> <branch>` from the main checkout. It saves uncommitted work and changed `.env` files first, and prints the ref it saved the work to.
 - To get removed work back, list the saved refs with `git -C <repo> for-each-ref refs/grove/`, then run `git stash apply --index '<ref>'` inside the workspace that should get it.
 - `grove ls` lists every workspace with its path and whether it is mounted.
