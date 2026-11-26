@@ -19,6 +19,11 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
+      # A pinned shellcheck, since each version flags different things.
+      - name: Install shellcheck 0.11.0
+        run: |
+          curl -fsSL "https://github.com/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.linux.$(uname -m).tar.xz" | tar -xJ -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/shellcheck-v0.11.0" >>"$GITHUB_PATH"
       - name: shellcheck and grove's pipe rules
         run: ./lint.sh
 
@@ -32,5 +37,10 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      # The tests commit, and a fresh runner may have no usable git identity.
+      - name: Set a git identity
+        run: |
+          git config --global user.name "grove CI"
+          git config --global user.email "ci@example.invalid"
       - name: grove-test.sh (npm, sync, remove, and stop sections)
         run: GROVE_TEST_PMS=npm ./grove-test.sh "$RUNNER_TEMP/grove-test"
