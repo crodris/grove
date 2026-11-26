@@ -142,7 +142,7 @@ To list every saved ref in a repo:
 git -C ~/code/app for-each-ref refs/grove/
 ```
 
-To restore one, run this inside the workspace that should get the work, which can be on any branch:
+To restore one, run this inside the workspace that should get the work, which can be on any branch. For a new branch, create its workspace with `grove new` first:
 
 ```sh
 git stash apply --index 'refs/grove/feat%2Flogin/<time>'
@@ -202,12 +202,13 @@ The steps below are written for the agent.
 ```md
 ## Worktrees with grove
 
-- When I ask for a worktree or a separate workspace for a branch, run `grove new <repo> <branch>` and work in the path it prints. Don't use `git worktree add`.
+- When I ask for a worktree or a separate workspace for a branch, run `grove new <repo> <branch>` and work in the path it prints. `<repo>` is the path to the repo's main checkout. Don't use `git worktree add`.
+- If your shell can't find `grove`, run it as `~/.local/bin/grove`.
 - Allow up to 10 minutes for `grove new`, since the first one in a repo, and the first after main moves, builds the golden image.
 - After a reboot, a workspace's path is missing until `grove new <repo> <branch>` remounts it. Don't create files at that path before then.
 - After a branch merges into main, by pull request or by a merge pushed to origin, run `grove sync <repo>` from the main checkout, not from inside a workspace, which would keep that workspace in use. It removes finished workspaces and says why it kept any finished one. It skips unfinished workspaces without a message.
-- When I close a pull request without merging, run `grove rm <repo> <branch>` from the main checkout. It saves uncommitted work and changed `.env` files first, and prints the ref it saved the work to.
-- To get removed work back, list the saved refs with `git -C <repo> for-each-ref refs/grove/`, then run `git stash apply --index '<ref>'` inside the workspace that should get it.
+- When I close a pull request without merging or drop a branch, run `grove rm <repo> <branch>` from the main checkout. It saves uncommitted work and changed `.env` files first, and prints the ref it saved the work to.
+- To get removed work back, list the saved refs with `git -C <repo> for-each-ref refs/grove/`, then run `git stash apply --index '<ref>'` inside the workspace that should get it. To restore into a new branch, run `grove new` for that branch first.
 - `grove ls` lists every workspace with its path and whether it is mounted.
 - Don't stop a running grove command. A `grove new` stopped during an attach leaves its workspace unusable until a reboot.
 - Edit files only inside the workspace path `grove new` printed. Never delete, move, or edit anything else under `~/.grove`, and remove a workspace only with `grove rm`.
