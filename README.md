@@ -1,0 +1,211 @@
+# grove
+
+`grove` gives each coding agent its own checkout of a repo on macOS, with dependencies installed, in about a second.
+On a pnpm monorepo with 2.6 GB of `node_modules`, 10 checkouts created at the same time took:
+
+| 10 checkouts at once | Time | Extra disk |
+| --- | --- | --- |
+| `git worktree add` + `pnpm install` | 153 s | 1.1 GB |
+| `grove new` | 12 to 17 s | 19 to 63 MB |
+
+grove also keeps one golden image per repo, 2.8 GB for this monorepo, built in 20 to 30 seconds and rebuilt when main moves.
+
+A grove is a group of trees, and grove runs many worktrees off one repo.
+
+## Why I built it
+
+I run 10 or more agents on the same repo, and git worktrees cost me disk space and setup time.
+A worktree shares `.git`, but each one is a full copy of the files, `node_modules`, and build output.
+The worktrees folder for one of my apps reached 10 GB.
+Every new worktree needed an install and the right env files before an agent could run anything.
+The ones that never merged stayed on disk and fell further behind main.
+
+## How it works
+
+APFS can clone a file with `cp -c`, and the clone shares blocks with the original until one side writes.
+Cloning `node_modules` file by file still took 56 seconds, because that's about 194,000 files.
+A disk image is one file, so cloning it takes a few milliseconds.
+
+1. The first `grove new` in a repo builds a golden image from origin's default branch. It's a sparse APFS disk image (`.asif`) with the files at one commit, installed dependencies, and your untracked dev files: `.env*` files, anything listed in `.worktreeinclude`, and untracked git hooks such as Husky's. grove never copies `.env.prod*`, `.env.sentry-build-plugin`, or backup files such as `.env.bak`.
+2. `grove new` clones the golden image, mounts the clone, and registers it as a regular git worktree of your main checkout on the branch you name.
+3. The agent works in the mount like any checkout. It can edit, commit, push, install packages, and run the app. Only the blocks it changes take disk space.
+4. `grove rm` saves uncommitted changes to a ref under `refs/grove/`, unmounts the image, and deletes it. The branch and its commits stay in your repo.
+
+Every workspace is a worktree of the same repo, so its branches and commits show up in your main checkout right away.
+
+## Requirements
+
+- macOS 26 or later, for ASIF disk images
+- git 2.38 or later, for `git merge-tree --write-tree`
+- Optional: the GitHub CLI (`gh`), logged in, so `grove sync` also removes workspaces whose pull request was closed without merging
+- pnpm, bun, or npm. grove runs the frozen install for whichever lockfile it finds.
+- For pnpm, a fixed store directory:
+
+```sh
+pnpm config set store-dir "$HOME/Library/pnpm/store" --global
+```
+
+pnpm saves the store's full path in `node_modules`.
+Inside a mounted image, pnpm's default store would sit on the image itself, at a different path in every workspace, and pnpm would reinstall from scratch.
+The command above pins the store at pnpm's default path on macOS, so repos on your main disk work the same as before.
+
+A pnpm repo on another drive would then copy packages from the store, because clones and hard links can't cross drives.
+To keep installs fast there, give that repo its own store with `store-dir=/Volumes/<drive>/.pnpm-store` in its `.npmrc`.
+
+## Install
+
+```sh
+mkdir -p ~/.local/bin
+curl -fsSL https://raw.githubusercontent.com/crodris/grove/main/grove -o ~/.local/bin/grove
+chmod +x ~/.local/bin/grove
+```
+
+`~/.local/bin` is in your home folder, so the install needs no `sudo` and changes nothing outside your account.
+To uninstall, see the last item under Limits.
+macOS doesn't put `~/.local/bin` on your `PATH` by default.
+If `command -v grove` prints nothing, add it in `~/.zprofile`, which zsh reads at login, then open a new terminal:
+
+```sh
+grep -qs 'HOME/.local/bin' ~/.zprofile || echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zprofile
+```
+
+## Usage
+
+```sh
+cd "$(grove new ~/code/app feat/login)"   # builds the golden image on first use
+grove ls
+grove sync ~/code/app                     # remove finished workspaces
+grove rm ~/code/app feat/login            # remove one by hand
+```
+
+Running `grove new` on an existing workspace reopens it.
+You'll need that after a reboot, since a reboot unmounts every image.
+
+## Keeping up with main
+
+Before creating a workspace, `grove new` fetches origin's default branch.
+If it moved, grove rebuilds the golden image first, so every new branch starts from current main.
+The fetch takes about half a second, and the rebuild runs only when main moved.
+Offline, grove uses the last fetched main.
+
+The rebuild happens next to the old image, and the new image replaces it in one step, so a failed rebuild keeps the old one.
+Existing workspaces keep the image they started from, and you update them the way you'd update any branch, by merging or rebasing main.
+When a branch's lockfile differs from the golden image's, `grove new` runs the install for you.
+
+`grove golden <repo> [ref]` builds the golden image at any commit by hand.
+The next `grove new` or `grove sync` rebuilds it at origin's default branch again.
+
+## Cleaning up finished workspaces
+
+`grove sync <repo>` fetches main, rebuilds the golden image if main moved, and removes each finished workspace.
+Each `grove new` that creates a workspace also starts `grove sync` in the background, so finished workspaces go away without anyone running it.
+The background run skips workspaces with writes in the last 30 minutes, because an agent may still be working in them.
+It writes what it removed and kept to `sync.log` in the repo's folder under `~/.grove`.
+Set `GROVE_AUTO_SYNC=0` to turn it off.
+`grove sync` holds no lock while it fetches and asks `gh`, so `grove new` waits for it only while it rebuilds the golden image, which `grove new` would need too, or removes a workspace.
+
+A workspace is finished when its branch has commits since the workspace was created, and either of these is true:
+
+- Merging the branch into main would change nothing. That covers merge commits, squash merges, and rebases.
+- `gh` reports a merged or closed pull request at the branch's current commit, and no open one.
+
+A workspace reopened on a branch that was already merged is not finished until the agent commits to it again.
+
+grove still keeps a finished workspace, and says why, when any of these is true:
+
+- It's checked out on another branch.
+- It has uncommitted changes.
+- Its `.env` files or `.worktreeinclude` files changed. git doesn't track them, so removing the workspace would lose the edits.
+- A process has files open in it.
+- Another checkout inside it, such as a submodule, a nested repository, or another worktree, has uncommitted changes, or another worktree has commits on a detached HEAD that no branch holds.
+- It holds a `.git` that git can't open as a checkout, such as a moved submodule or a worktree whose registration was pruned. grove names it.
+- A file flagged `assume-unchanged` or `skip-worktree` has edits, which git hides from its status.
+
+Like `grove rm`, sync deletes a workspace's other ignored files, such as build output and local databases, with its image.
+List a file in `.worktreeinclude` to have grove copy it in and protect it.
+
+A removed workspace keeps its branch and commits in your repo.
+`grove new` on the same branch brings it back in about a second.
+
+`grove ls` shows `idle 9d` for a workspace with no writes for 7 days or more.
+Without `gh`, a pull request closed without merging looks the same to git as one still in review, so check idle workspaces and remove the dead ones with `grove rm`.
+
+## Getting work back after rm
+
+`grove rm` saves uncommitted work before it deletes anything.
+It writes the work to a ref shaped like a git stash, and the next `grove new` for that branch prints the refs it finds.
+To restore one:
+
+```sh
+git stash apply --index refs/grove/<id>/<time>
+```
+
+git ignores `.env` files, so `grove rm` copies the ones that changed, and changed `.worktreeinclude` files, to `saved/<id>/<time>/` in the repo's folder under `~/.grove`.
+It deletes other ignored files, such as build output and local databases, with the image.
+It refuses, and says why, when the workspace holds git data it can't save, the last two cases listed under Cleaning up finished workspaces.
+Submodule repositories live in the workspace's git folder, which removal deletes, so grove moves them to `saved/<id>/<time>.modules/`, including commits that were never pushed.
+Repositories cloned inside a workspace keep their git data on the image too, so grove copies each one, with its submodules and worktrees, to `saved/<id>/<time>.repos/`.
+Open one with `git --git-dir=<path> log --all`.
+
+## Keeping macOS responsive
+
+macOS's disk image service hangs, and `diskutil` with it, when an image file is deleted, moved, or overwritten while the image is still attached.
+Only a reboot or an admin password clears that.
+grove guards against it in 5 ways:
+
+- The folders that hold workspace and staging images stay locked, so nothing can delete or move an image in them, `rm -rf` and the Finder included. The files inside stay writable. grove unlocks a folder only for its own create, move, or delete, while it holds that folder's lock.
+- grove deletes or replaces an image only after macOS confirms it isn't attached. If macOS doesn't answer, grove keeps the file and says to retry, and to reboot if that keeps failing. After every attach, grove checks that macOS lists the image, so a macOS change can't turn this check off silently.
+- grove never attaches an image that's already attached.
+- grove gives up on any `diskutil` call after 60 seconds and says so. An attach or an image create that times out, fails, or is stopped may still finish later. So grove marks the image before each request, in a file in its `pending/` folder, and removes the mark only once macOS confirms the result. No grove run attaches, uses, or deletes a marked image until macOS confirms the attach or the Mac reboots.
+- The background sync runs in its own session, so a tool that stops the agent's command can't stop grove partway through an attach or a delete.
+
+## Limits
+
+- macOS only.
+- Branch names have to be ASCII. APFS ignores letter case and Unicode normalization in file names, so grove refuses a branch name that would map to the same file name as an existing one.
+- grove doesn't assign ports or databases per workspace yet, so two agents running the app at the same time need different ports.
+- I've tested pnpm, bun, and npm. Bundler support is in the script but untested. grove doesn't install for Yarn, CocoaPods, or Gradle.
+- Images live in `~/.grove`. Set `GROVE_HOME` to put them somewhere else.
+- If a workspace image still can't be attached after a reboot, remove it by hand right after the next reboot, before any grove command runs for it: `chflags nouchg ~/.grove/<repo>-<hash>/workspaces`, delete its `.asif` file, and run `chflags uchg` on the folder again. The next `grove new` in that repo forgets its worktree entry, and moves the entry's git folder, with any submodule repositories, to `saved/lost/`.
+- `grove rm` and sync check a workspace, then eject it. An editor that saves a file in the second between them loses that edit. The background sync first waits for 30 minutes without writes.
+- Every workspace reports the image's 200 GB maximum as free space, but its writes go to your main disk. When that disk fills, writes fail in every mounted workspace at once.
+- grove finds a repo's images by the main checkout's path. Remove its workspaces with `grove rm` before you move or rename the main checkout.
+- Each golden image takes about the size of the repo's files and `node_modules`, 2.8 GB for the monorepo above.
+- grove never deletes the `saved/` folders. Delete what you no longer need from them by hand.
+- grove saves a workspace's own checkout, its submodule repositories, and the git data of repositories cloned inside it. It doesn't look for bare repositories inside a workspace. It refuses to remove a workspace when a submodule or a repository cloned inside it has uncommitted changes, since only the workspace's own checkout gets a snapshot.
+- To uninstall, run `grove rm` for each workspace that `grove ls` lists, so git forgets their worktrees. Copy any `saved/` folders you want to keep out of `~/.grove`. Then reboot, so nothing is attached, run `chflags -R nouchg ~/.grove && rm -rf ~/.grove`, and delete `~/.local/bin/grove`.
+- grove marks `~/.grove` so Time Machine skips it. The mark is an attribute on the folder, so it changes no Time Machine setting and goes away when you delete the folder.
+
+## For agents
+
+Point your agent at this README and ask it to set up grove.
+The steps below are written for the agent.
+
+1. Check the requirements: `sw_vers -productVersion` prints 26 or later, and `git --version` prints 2.38 or later. Stop and tell the user if either is older.
+2. Install grove with the commands under Install, including the `PATH` step. Check that `~/.local/bin/grove ls` exits 0. The `PATH` change applies only to new shells, so use `~/.local/bin/grove` for the rest of this setup.
+3. Ask the user which repos they'll use grove in. If they name a folder of projects, list its repos with `find <folder> -maxdepth 3 -name .git -type d`, and confirm the list with them.
+4. For each of those repos that has a `pnpm-lock.yaml`, run `pnpm config get store-dir` inside the repo. If it prints `undefined` or nothing, ask the user before running the `store-dir` command under Requirements, because it changes their global pnpm config.
+5. Ask the user before editing, then add the block below to the instructions file your harness loads in every session, such as `~/.claude/CLAUDE.md` for Claude Code or `~/.codex/AGENTS.md` for Codex.
+6. Tell the user grove is set up, and that the first `grove new` in each repo builds its golden image, which took 20 to 30 seconds for a 2.6 GB monorepo.
+
+```md
+## Worktrees with grove
+
+- When I ask for a worktree or a separate workspace for a branch, run `grove new <repo> <branch>` and work in the path it prints. Don't use `git worktree add`.
+- Allow up to 10 minutes for `grove new`, since the first one in a repo, and the first after main moves, builds the golden image.
+- After a reboot, a workspace's path is missing until `grove new <repo> <branch>` remounts it. Don't create files at that path before then.
+- After a pull request merges, run `grove sync <repo>` from the main checkout, not from inside a workspace, which would keep that workspace in use. It removes finished workspaces and says why it kept the others.
+- When I close a pull request without merging, run `grove rm <repo> <branch>` from the main checkout. It saves uncommitted work and changed `.env` files first.
+- Don't stop a running grove command. A `grove new` stopped during an attach leaves its workspace unusable until a reboot.
+- Edit files only inside the workspace path `grove new` printed. Never delete, move, or edit anything else under `~/.grove`, and remove a workspace only with `grove rm`.
+```
+
+## Tests
+
+`grove-test.sh <scratch-dir>` builds pnpm, bun, and npm test repos and runs every check against real disk images, then the sync checks.
+Pass a second path to also run it against a real checkout.
+Set `GROVE_TEST_PMS=` (empty) to skip the package manager sections and run only the shared and sync checks, in about a minute.
+
+## License
+
+MIT

@@ -1,0 +1,1114 @@
+#!/usr/bin/env bash
+# grove: agent workspaces as cloned APFS disk images (macOS).
+#
+# A golden image is one .asif file per repo. It holds the files of one commit
+# with dependencies installed and dev env files copied in. A workspace is a
+# copy-on-write clone of that file (cp -c), mounted at its own path, so it
+# costs only the blocks its agent changes. Each workspace is a git worktree of
+# the main checkout, so commits and branches live in the one shared repo and
+# survive deleting the image.
+#
+# Layout, per repo (key = folder name + hash of its git common dir):
+#   $GROVE_HOME/<key>/golden.asif               published golden image
+#   $GROVE_HOME/<key>/workspaces/<id>.asif      one image per workspace
+#   $GROVE_HOME/<key>/staging/golden.next.<pid>.<time>.asif   a golden image being built
+#   $GROVE_HOME/<key>/mnt/<id>/<repo>           where a workspace is mounted
+#   $GROVE_HOME/<key>/mnt/.golden.<pid>.<time>  where a golden image being built is mounted
+#   $GROVE_HOME/<key>/saved/<id>/<time>/        local files grove rm saved
+#   $GROVE_HOME/<key>/pending/<boot>/<sha1 of path>   an attach or create that may still be pending
+# Deleting, moving, or overwriting an image file while macOS has it attached
+# hangs the macOS disk image service until a reboot. So the workspaces and
+# staging folders stay locked (chflags uchg): nothing, rm -rf included, can
+# delete or move the images in them, while the files stay writable. grove
+# unlocks a folder only for its own create, move, or delete, and deletes or
+# replaces an image only after macOS confirms it is not attached.
+# Inside the golden volume: /<repo> (files), /.grove-commit, /.grove-index, and
+# /.grove-local (checksums of the copied local files).
+# Extended attributes, which grove reads without mounting: golden.asif has
+# grove.commit (its commit). A workspace image has grove.start (the commit its
+# branch was at when the workspace was created), written before its first
+# attach; grove writes nothing to an image that may be attached.
+# `grove new` and `grove sync` keep the golden image at origin's default branch.
+# <id> is the branch name with every byte outside A-Z a-z 0-9 . _ - percent-
+# encoded, so ids never collide. The disk ignores letter case and Unicode
+# normalization, and so do git's loose ref files, so grove accepts only ASCII
+# branch names and refuses one that differs from an existing branch or
+# workspace only in case.
+# A workspace's worktree is locked once its setup has finished; until then,
+# `grove new` repeats the unfinished setup steps.
+set -euo pipefail
+
+usage() {
+  cat >&2 <<'EOF'
+usage:
+  grove golden <repo> [ref]   build or refresh the golden image at ref (default HEAD)
+  grove new <repo> <branch>   create a workspace for an ASCII branch name, or reopen it (such as
+                              after a reboot); prints its path on stdout. Rebuilds the golden
+                              image first when origin's default branch moved, and then runs
+                              grove sync in the background (GROVE_AUTO_SYNC=0 turns that off)
+  grove rm <repo> <branch>    save uncommitted or detached work to refs/grove/<id>/*, and
+                              changed .env or .worktreeinclude files to the repo's saved/
+                              folder under GROVE_HOME, then delete the image; the branch is kept
+  grove sync <repo>           rebuild the golden image if origin's default branch moved, and
+                              remove workspaces that are merged, or whose pull request gh
+                              reports closed, when that loses nothing; says what it kept and why
+  grove ls                    list workspaces; "idle <days>d" means no writes for 7+ days
+EOF
+  exit 1
+}
+
+die() { echo "grove: $*" >&2; exit 1; }
+
+# A hook or a parent tool may export repo-local git variables (GIT_DIR and
+# others); they would point git, and the paths grove deletes, at another repo.
+# shellcheck disable=SC2046 # one variable name per word
+unset $(git rev-parse --local-env-vars)
+
+mkdir -p "${GROVE_HOME:-$HOME/.grove}"
+# Resolve symlinks (/tmp -> /private/tmp) so paths match what mount(8) prints.
+GROVE_HOME="$(cd "${GROVE_HOME:-$HOME/.grove}" && pwd -P)"
+# Backups would copy each clone in full. tmutil takes seconds, so check the
+# sticky exclusion's xattr first.
+if ! xattr -p com.apple.metadata:com_apple_backup_excludeItem "$GROVE_HOME" >/dev/null 2>&1; then
+  tmutil addexclusion "$GROVE_HOME" 2>/dev/null || true
+fi
+IMAGE_SIZE="${GROVE_IMAGE_SIZE:-200g}" # sparse maximum; blocks are allocated on write
+DISKUTIL_TIMEOUT="${GROVE_DISKUTIL_TIMEOUT:-60}" # seconds
+LOCKFILES=(pnpm-lock.yaml bun.lock bun.lockb package-lock.json Gemfile.lock)
+REFRESH_FAILED="" # set by refresh_golden_to_main
+# The boot session's ID. A pending mark from this boot (see mark_pending)
+# means nothing after a reboot, which detaches every image. Unlike
+# kern.boottime, it does not depend on TZ or clock changes.
+BOOT=$(sysctl -n kern.bootsessionuuid)
+[[ -n $BOOT ]] || die "cannot read kern.bootsessionuuid"
+
+# Set REPO (main checkout), COMMON (its git common dir), NAME, and DIR.
+resolve_repo() {
+  COMMON=$(git -C "$1" rev-parse --path-format=absolute --git-common-dir) || die "not a git repo: $1"
+  REPO=$(git -C "$COMMON/.." rev-parse --show-toplevel)
+  NAME=$(basename "$REPO")
+  DIR="$GROVE_HOME/$NAME-$(printf %s "$COMMON" | shasum | cut -c1-8)"
+  mkdir -p "$DIR/workspaces" "$DIR/staging" "$DIR/mnt" "$DIR/pending"
+}
+
+# Run a command with the locked folder <dir> unlocked, then lock it again.
+with_unlocked() {
+  local dir=$1 rc=0
+  shift
+  chflags nouchg "$dir"
+  "$@" || rc=$?
+  chflags uchg "$dir"
+  return "$rc"
+}
+
+encode() {
+  local LC_ALL=C s=$1 out="" c i
+  for ((i = 0; i < ${#s}; i++)); do
+    c=${s:i:1}
+    case $c in
+      [A-Za-z0-9._-]) out+=$c ;;
+      *) printf -v c '%%%02X' "'$c"; out+=$c ;;
+    esac
+  done
+  printf '%s\n' "$out"
+}
+decode() { printf '%b\n' "${1//%/\\x}"; }
+
+# Run a command, killed after <seconds> (SIGALRM, exit 142).
+with_timeout() { perl -e 'alarm shift; exec @ARGV or exit 127' "$@"; }
+
+# A hung macOS disk image service makes diskutil wait forever. Give up after
+# DISKUTIL_TIMEOUT seconds instead and say how to recover.
+# The function shadows the command, so every diskutil call in this file gets it.
+diskutil() {
+  local rc=0
+  with_timeout "$DISKUTIL_TIMEOUT" diskutil "$@" || rc=$?
+  if ((rc == 142)); then
+    echo "grove: diskutil did not answer in ${DISKUTIL_TIMEOUT}s; the macOS disk image service may be stuck. Reboot to recover." >&2
+  fi
+  return "$rc"
+}
+
+is_mounted() { [[ $(mount) == *" on $1 ("* ]]; }
+
+# Succeed only when macOS answers and none of the images it has attached is
+# the file <img>. Files are matched by device and inode, so a renamed path or
+# a new file at the old path cannot fool it. hdiutil answered while diskutil
+# was stuck, so it is the one asked. Exit 1: listed. Exit 2: no answer.
+confirm_detached() {
+  local id info path
+  id=$(stat -f %d:%i "$1") || return 2
+  info=$(with_timeout 30 hdiutil info 2>/dev/null) || return 2
+  while IFS= read -r path; do
+    [[ $(stat -f %d:%i "$path" 2>/dev/null) == "$id" ]] && return 1
+  done < <(sed -n 's/^image-path *: //p' <<<"$info")
+  return 0
+}
+
+# Wait up to 20 s, while macOS answers, for confirm_detached on <img> to exit
+# <want> (0, not listed; 1, listed), and succeed only if it does: hdiutil info
+# keeps listing an image for a moment after its detach returns, and may not
+# list it yet right after an attach.
+await_listing() {
+  local img=$1 want=$2 tries=20 i rc
+  for ((i = 1; ; i++)); do
+    rc=0; confirm_detached "$img" || rc=$?
+    ((rc == want)) && return 0
+    ((rc != 2 && i < tries)) || return 1
+    sleep 1
+  done
+}
+
+# An attach or create that fails, times out, or is stopped may still finish
+# later. So a pending mark, a file under pending/ holding the boot ID, is
+# written before each request and removed only once the result is confirmed.
+# Every grove run sees it, and a reboot ends it. It is a separate file, so
+# grove never writes to an image that may be attached.
+# Marks live in pending/<boot ID>/, named by a hash of the image's path under
+# DIR (which fits any file name length). Removing an earlier boot's folder
+# can never touch a mark this boot is writing.
+pending_file() { echo "$DIR/pending/$BOOT/$(printf %s "${1#"$DIR"/}" | shasum | cut -d' ' -f1)"; }
+mark_pending() { mkdir -p "$DIR/pending/$BOOT" && : >"$(pending_file "$1")"; }
+clear_pending() { rm -f "$(pending_file "$1")"; }
+uncertain() { [[ -e $(pending_file "$1") ]]; }
+# An attach that timed out but then finished is mounted at <mnt> and listed;
+# it is no longer pending.
+settle_pending() {
+  if uncertain "$1" && is_mounted "$2" && await_listing "$1" 1; then clear_pending "$1"; fi
+}
+
+# Attach <img> at mount point <mnt>. Refuses an image that is already
+# attached, or may still be attaching: one file attached twice was part of a
+# stuck disk image service. With a third argument, first counts the attach as
+# use of the workspace (its mtime), while the image is still detached.
+# Callers test this with if or ||, which turns off set -e here, so each step
+# checks itself.
+attach() {
+  if uncertain "$1"; then
+    echo "grove: an earlier attach of $1 is not confirmed, so macOS may still attach it; retry, and reboot if this persists" >&2
+    return 1
+  fi
+  if ! await_listing "$1" 0; then
+    echo "grove: $1 is already attached, or macOS did not answer; retry, and reboot if this persists" >&2
+    return 1
+  fi
+  mkdir -p "$2" || return 1
+  # Files here were written while the image was unmounted, and the mount
+  # would hide them.
+  if [[ -n $(ls -A "$2") ]]; then
+    echo "grove: $2 is not empty; move its files out (they were written while the workspace was unmounted), then retry" >&2
+    return 1
+  fi
+  if [[ -n ${3:-} ]]; then touch "$1" || return 1; fi
+  mark_pending "$1" || return 1
+  diskutil image attach --nobrowse --mountPoint "$2" "$1" >/dev/null || return 1
+  # Every delete relies on confirm_detached. Unless macOS now lists this image,
+  # that check cannot be trusted, so the image stays marked. It also stays
+  # mounted: once macOS lists it, settle_pending in the next run clears the mark.
+  if ! await_listing "$1" 1; then
+    echo "grove: macOS attached $1, but hdiutil info does not list it or did not answer, so grove cannot check attachments; retry, and reboot if this persists" >&2
+    return 1
+  fi
+  clear_pending "$1"
+}
+
+# Eject <mnt> without force, so a volume in use stays mounted and this fails.
+# diskutil once reported success and left the volume mounted while hdiutil
+# still worked, so hdiutil detach is the fallback.
+eject() {
+  diskutil eject "$1" >/dev/null && ! is_mounted "$1" && return 0
+  with_timeout "$DISKUTIL_TIMEOUT" hdiutil detach "$1" >/dev/null 2>&1 && ! is_mounted "$1"
+}
+
+# For images that are being discarded: a busy volume must not block cleanup.
+discard_mount() {
+  is_mounted "$1" || return 0
+  eject "$1" 2>/dev/null || diskutil eject force "$1" >/dev/null 2>&1 ||
+    with_timeout "$DISKUTIL_TIMEOUT" hdiutil detach -force "$1" >/dev/null 2>&1 || true
+}
+
+# Delete the image <img> from its locked folder, only once macOS confirms it
+# is not attached. Otherwise keep it and say so.
+delete_image() {
+  if uncertain "$1"; then
+    echo "grove: kept $1: an attach of it is not confirmed, so macOS may still attach it; retry, and reboot if this persists" >&2
+    return 1
+  fi
+  await_listing "$1" 0 || {
+    echo "grove: kept $1: macOS still lists it as attached, or did not answer; retry, and reboot if this persists" >&2
+    return 1
+  }
+  # Callers test this with ||, which turns off set -e here.
+  with_unlocked "$(dirname "$1")" rm -f "$1" || return 1
+}
+
+# pnpm records its store path in node_modules/.modules.yaml. On a volume that
+# is not the store's, pnpm defaults to <volume root>/.pnpm-store, and that
+# path differs in every workspace mount, so the next `pnpm install` in a
+# workspace would wipe node_modules. A fixed store-dir (global config, or
+# npm_config_store_dir for pnpm 10 and pnpm_config_store_dir for pnpm 11+)
+# keeps the recorded path the same everywhere.
+require_pnpm_store_dir() {
+  [[ -f $1/pnpm-lock.yaml ]] || return 0
+  local dir
+  command -v pnpm >/dev/null || die "$1 has a pnpm-lock.yaml, but pnpm is not on PATH"
+  dir=$(cd "$1" && pnpm config get store-dir 2>/dev/null)
+  [[ -n $dir && $dir != undefined ]] && return
+  die "set a fixed pnpm store first (this is the default store on the main disk):
+  pnpm config set store-dir \"$HOME/Library/pnpm/store\" --global"
+}
+
+# Install output goes to stderr, because `grove new` prints only the path on stdout.
+install_deps() {
+  local d=$1
+  {
+    if [[ -f $d/pnpm-lock.yaml ]]; then (cd "$d" && pnpm install --frozen-lockfile)
+    elif [[ -f $d/bun.lock || -f $d/bun.lockb ]]; then (cd "$d" && bun install --frozen-lockfile)
+    elif [[ -f $d/package-lock.json ]]; then (cd "$d" && npm ci)
+    fi
+    if [[ -f $d/Gemfile.lock ]]; then (cd "$d" && BUNDLE_FROZEN=true bundle install); fi
+  } >&2
+}
+
+# Copy untracked dev files from the main checkout into the golden tree:
+# .env* files, any pattern listed in .worktreeinclude (such as
+# config/master.key), and an untracked core.hooksPath dir (husky's .husky/_),
+# since the golden tree has no .git for hook installers to find. Production
+# env files, the Sentry build token, backups, and paths the golden commit
+# tracks (in any letter case) are never copied, and nothing is written through
+# a symlink. <index> is the golden index, which lists the tracked paths.
+copy_local_files() {
+  local src=$1 dst=$2 index=$3 f hooks d p
+  # Use core.hooksPath only if it resolves inside the repo, as a repo-relative path.
+  hooks=$(git -C "$src" config core.hooksPath || true)
+  if [[ -n $hooks && $hooks != /* ]]; then
+    hooks=$(cd "$src/$hooks" 2>/dev/null && pwd -P) || hooks=""
+    [[ $hooks == "$src/"* ]] && hooks=${hooks#"$src/"} || hooks=""
+  else
+    hooks=""
+  fi
+  {
+    git -C "$src" ls-files -z --others --ignored --exclude-standard -- \
+      ':(glob)**/.env*' ':(exclude,glob)**/node_modules/**'
+    if [[ -f $src/.worktreeinclude ]]; then
+      git -C "$src" ls-files -z --others --ignored --exclude-from="$src/.worktreeinclude" -- \
+        ':(exclude,glob)**/node_modules/**'
+    fi
+    if [[ -n $hooks ]]; then
+      git -C "$src" ls-files -z --others -- ":(literal)$hooks" # no exclude rules, so ignored files too
+    fi
+  } | LC_ALL=C sort -zu | while IFS= read -r -d '' f; do
+    case $(basename "$f") in .env.prod* | .env.sentry-build-plugin | *.bak*) continue ;; esac
+    if [[ -n $(GIT_INDEX_FILE=$index git --git-dir="$COMMON" --work-tree="$dst" ls-files -- ":(icase,literal)$f") ]]; then
+      continue
+    fi
+    # The nearest existing parent must be its own real path: no component of
+    # it is a symlink. Check before mkdir, which would follow one.
+    d=$(dirname "$f"); [[ $d == . ]] && d=$dst || d=$dst/$d
+    p=$d
+    while [[ ! -e $p && ! -L $p ]]; do p=$(dirname "$p"); done
+    [[ $(cd "$p" 2>/dev/null && pwd -P) == "$p" ]] || continue
+    mkdir -p "$d"
+    [[ -L $dst/$f ]] && continue
+    cp -p "$src/$f" "$dst/$f"
+  done
+}
+
+# The stage is a clone of the last golden image, so it still holds the local
+# files copied last time (listed in /.grove-local). Delete the ones the main
+# checkout no longer has, unless the new commit tracks them, and never
+# through a symlink.
+remove_gone_local_files() {
+  local mnt=$1 dst=$1/$NAME f d
+  [[ -f $mnt/.grove-local ]] || return 0
+  while IFS= read -r f; do
+    [[ -n $f && ! -e $REPO/$f && ! -L $REPO/$f ]] || continue
+    [[ -z $(GIT_INDEX_FILE="$mnt/.grove-index" git --git-dir="$COMMON" --work-tree="$dst" \
+      ls-files -- ":(icase,literal)$f") ]] || continue # the disk ignores case
+    d=$(dirname "$dst/$f")
+    [[ $(cd "$d" 2>/dev/null && pwd -P) == "$d" ]] || continue
+    rm -f "$dst/$f"
+  done < <(cut -c67- "$mnt/.grove-local") # sha256 (64), two spaces, path
+}
+
+# Print a checksum line for each local file under <tree>: the .env* files and
+# .worktreeinclude matches that git ignores, which grove copies into the golden
+# image and which removing a workspace would lose. The other arguments select
+# the repo for git, when <tree> has no .git of its own.
+local_files_sums() {
+  local tree=$1; shift
+  # Callers test this with || and if, which turn off set -e, so each step checks itself.
+  (
+    cd "$tree" || exit 1
+    {
+      git "$@" ls-files -z --others --ignored --exclude-standard -- \
+        ':(glob)**/.env*' ':(exclude,glob)**/node_modules/**' || exit 1
+      if [[ -f .worktreeinclude ]]; then
+        git "$@" ls-files -z --others --ignored --exclude-from=.worktreeinclude -- \
+          ':(exclude,glob)**/node_modules/**' || exit 1
+      fi
+    } | LC_ALL=C sort -zu | xargs -0 shasum -a 256 -- # one order in every locale, as keep_reason compares text
+  )
+}
+
+# Set MAIN to the commit of origin's default branch after fetching it. Fail
+# when there is no origin or it has no default branch. Offline, MAIN is the
+# last fetched commit.
+# Callers test this with ||, which turns off set -e here, so each step checks itself.
+fetch_main() {
+  local head fetched=1
+  # No password prompt, and a time limit: a fetch that waits would hold up grove new.
+  head=$(git -C "$REPO" symbolic-ref -q --short refs/remotes/origin/HEAD) ||
+    { GIT_TERMINAL_PROMPT=0 with_timeout 30 git -C "$REPO" remote set-head origin --auto >/dev/null 2>&1 &&
+      head=$(git -C "$REPO" symbolic-ref -q --short refs/remotes/origin/HEAD); } || return 1
+  GIT_TERMINAL_PROMPT=0 with_timeout 60 git -C "$REPO" fetch -q origin "${head#origin/}" 2>/dev/null || fetched=0
+  MAIN=$(git -C "$REPO" rev-parse -q --verify "$head^{commit}") || return 1
+  ((fetched)) || echo "grove: cannot fetch origin; using the last fetched ${head#origin/}" >&2
+}
+
+# Rebuild the golden image when it is missing or not at origin's default
+# branch, so new workspaces start from current main. Without an origin
+# default branch, the golden image stays as `grove golden` left it. A failed
+# rebuild keeps the previous image and sets REFRESH_FAILED.
+refresh_golden_to_main() {
+  [[ -n ${MAIN:-} ]] || fetch_main || return 0
+  [[ $(xattr -p grove.commit "$DIR/golden.asif" 2>/dev/null || true) == "$MAIN" ]] && return 0
+  # golden takes its own lock; its output goes to stderr, since new prints only a path.
+  # GROVE_GOLDEN_IF_STALE: skip the build if another run published MAIN meanwhile.
+  if ! GROVE_GOLDEN_IF_STALE=1 "$0" golden "$REPO" "$MAIN" >&2; then
+    echo "grove: golden refresh failed; using the previous golden image" >&2
+    REFRESH_FAILED=1
+  fi
+}
+
+cmd_golden() {
+  local ref=${1:-HEAD} commit stage mnt old tag if_stale=${GROVE_GOLDEN_IF_STALE:-}
+  unset GROVE_GOLDEN_IF_STALE
+  commit=$(git -C "$REPO" rev-parse --verify "$ref^{commit}")
+  if [[ -n $if_stale && $(xattr -p grove.commit "$DIR/golden.asif" 2>/dev/null || true) == "$commit" ]]; then
+    return 0
+  fi
+  require_pnpm_store_dir "$REPO"
+  # golden runs one at a time per repo (.golden.lock), so any staging image
+  # here is left by a run that crashed or was stopped. Remove each once macOS
+  # confirms it is detached. Its mount starts with a dot, which no branch
+  # name can, so it is never a workspace's mount.
+  for old in "$DIR"/staging/golden.next.*.asif; do
+    [[ -e $old ]] || continue
+    tag=${old##*/golden.next.}; tag=${tag%.asif}
+    settle_pending "$old" "$DIR/mnt/.golden.$tag"
+    uncertain "$old" && continue # its attach is not confirmed yet; a later run retries
+    discard_mount "$DIR/mnt/.golden.$tag"
+    rmdir "$DIR/mnt/.golden.$tag" 2>/dev/null || true
+    delete_image "$old" || true
+  done
+  # Marks from an earlier boot mean nothing, including one whose create
+  # failed before its file appeared.
+  for old in "$DIR"/pending/*; do
+    [[ $old == "$DIR/pending/$BOOT" ]] || rm -rf "$old"
+  done
+  # Refresh a private clone, then rename it over the published image, so a
+  # failed refresh never changes golden.asif and `grove new` never sees a
+  # half-written one.
+  # pid and time, since a kept stage from this boot may carry a reused pid,
+  # and cp onto it would replace a file that may be attached.
+  tag="$$.$(date +%s)"
+  stage="$DIR/staging/golden.next.$tag.asif"; mnt="$DIR/mnt/.golden.$tag"
+  [[ ! -e $stage ]] || die "$stage already exists; retry"
+  # shellcheck disable=SC2064 # expand now: these are locals, gone when EXIT runs
+  # A stage whose attach is not confirmed stays mounted and marked, so the
+  # next run's stale cleanup can clear the mark once macOS lists it.
+  trap "settle_pending $(printf %q "$stage") $(printf %q "$mnt")
+    if ! uncertain $(printf %q "$stage"); then discard_mount $(printf %q "$mnt"); rmdir $(printf %q "$mnt") 2>/dev/null || true; fi
+    [[ ! -e $(printf %q "$stage") ]] || delete_image $(printf %q "$stage") || true" EXIT
+  if [[ -f $DIR/golden.asif ]]; then
+    with_unlocked "$DIR/staging" cp -c "$DIR/golden.asif" "$stage"
+  else
+    # diskutil attaches a new image to format it, so a create is marked
+    # pending like an attach.
+    mark_pending "$stage"
+    with_unlocked "$DIR/staging" diskutil image create blank --format ASIF --size "$IMAGE_SIZE" \
+      --fs APFS --volumeName "$NAME" "$stage" >/dev/null || die "cannot create $stage"
+    await_listing "$stage" 0 || die "macOS still lists $stage after creating it; retry, and reboot if this persists"
+    clear_pending "$stage"
+  fi
+  attach "$stage" "$mnt"
+  mkdir -p "$mnt/$NAME"
+  touch "$mnt/.metadata_never_index" # keep Spotlight out of every clone
+  # Update the files with a private index, so the golden needs no worktree
+  # registration. --reset overwrites untracked files that are now tracked.
+  GIT_INDEX_FILE="$mnt/.grove-index" git --git-dir="$COMMON" --work-tree="$mnt/$NAME" \
+    read-tree --reset -u "$commit"
+  remove_gone_local_files "$mnt"
+  copy_local_files "$REPO" "$mnt/$NAME" "$mnt/.grove-index"
+  install_deps "$mnt/$NAME"
+  GIT_INDEX_FILE="$mnt/.grove-index" local_files_sums "$mnt/$NAME" \
+    --git-dir="$COMMON" --work-tree="$mnt/$NAME" >"$mnt/.grove-local"
+  echo "$commit" >"$mnt/.grove-commit" # inside the image, so image and commit never disagree
+  eject "$mnt" || die "cannot eject $mnt; stop processes using it (lsof +D $mnt), then retry"
+  rmdir "$mnt"
+  await_listing "$stage" 0 || die "macOS still has $stage attached after eject; retry, and reboot if this persists"
+  # golden.asif is never attached itself (workspaces attach clones), but the
+  # rename replaces it, so check anyway.
+  if [[ -e $DIR/golden.asif ]] && ! confirm_detached "$DIR/golden.asif"; then
+    die "macOS has $DIR/golden.asif attached; retry, and reboot if this persists"
+  fi
+  xattr -w grove.commit "$commit" "$stage"
+  with_unlocked "$DIR/staging" mv -f "$stage" "$DIR/golden.asif"
+  trap - EXIT
+  echo "grove: golden image for $NAME at ${commit:0:12}" >&2
+}
+
+# Print the admin dir of the worktree at <tree>, or fail if it is not one of
+# this repo's linked worktrees. Guards every git command that changes state.
+admin_dir() {
+  local admin
+  [[ -f $1/.git ]] || die "no git registration at $1"
+  admin=$(git -C "$1" rev-parse --absolute-git-dir) || die "git cannot read $1"
+  [[ $admin == "$COMMON/worktrees/"* ]] || die "unexpected git dir $admin for $1"
+  echo "$admin"
+}
+
+# Make the files at <tree> a linked worktree of the main repo without
+# rewriting them. git refuses to add a worktree at a non-empty path, so it
+# registers an empty path, then moves its .git file in and repairs the link.
+# Safe to rerun after a crash at any step.
+ensure_registered() {
+  local tree=$1 commit=$2 tmp admin
+  tmp="$(dirname "$tree")/.grove-adopt"
+  if [[ ! -f $tree/.git ]]; then
+    if [[ -e $tmp ]]; then git -C "$REPO" worktree remove -f -f "$tmp" 2>/dev/null || rm -rf "$tmp"; fi
+    git -C "$REPO" -c worktree.useRelativePaths=false worktree add -q --no-checkout --detach "$tmp" "$commit"
+    mv "$tmp/.git" "$tree/.git"
+    rmdir "$tmp"
+  fi
+  admin=$(admin_dir "$tree")
+  # repair checks every worktree of the repo; an unrelated broken one makes it
+  # fail, and admin_dir has already checked this one.
+  git -C "$tree" -c worktree.useRelativePaths=false worktree repair >/dev/null 2>&1 || true
+  [[ -f $admin/index ]] || git -C "$tree" reset -q # build the index from HEAD
+}
+
+# Forget registrations under this repo's mount dir whose image file is gone
+# (deleted by hand, or a crash after the image was deleted). They would keep
+# the branch counted as checked out.
+forget_lost() {
+  local admin path id
+  for admin in "$COMMON"/worktrees/*/; do
+    path=$(cat "$admin/gitdir" 2>/dev/null) || continue
+    # `git worktree repair` with worktree.useRelativePaths writes it relative to
+    # the admin dir, whose target may be gone, so resolve it by text.
+    path=$(abs_path "$path" "$admin")
+    [[ $path == "$DIR/mnt/"* ]] || continue
+    id=${path#"$DIR/mnt/"}; id=${id%%/*}
+    [[ -e $DIR/workspaces/$id.asif ]] && continue
+    # Its admin dir may hold submodule repositories, so keep it under saved/.
+    mkdir -p "$DIR/saved/lost"
+    mv "$admin" "$DIR/saved/lost/$(basename "$admin").$(date -u +%Y%m%dT%H%M%SZ).$$"
+  done
+}
+
+# Succeed if <branch>, or one of its folder prefixes, names a different
+# existing branch or workspace on this disk (letter case, Unicode forms, or
+# folds like the long s). The disk decides: every existing name is created as
+# an empty file in a scratch folder, and each component of <branch> is looked
+# up there. A folder cannot hold two entries the disk treats as one, so a
+# component that exists without an entry of exactly that name is an alias.
+disk_twin() {
+  local probe name path part found f ok=1
+  probe=$(mktemp -d "$DIR/probe.XXXXXX") || die "cannot create a scratch folder in $DIR"
+  {
+    git -C "$REPO" for-each-ref --format='%(refname:lstrip=2)' refs/heads
+    for f in "$DIR"/workspaces/*.asif; do
+      if [[ -e $f ]]; then decode "$(basename "$f" .asif)"; fi
+    done
+  } >"$probe.names"
+  while IFS= read -r name; do
+    [[ $name == "$1" ]] && continue
+    mkdir -p "$probe/$(dirname "$name")" 2>/dev/null && : >"$probe/$name" 2>/dev/null || true
+  done <"$probe.names"
+  path=$probe
+  while IFS= read -r -d / part; do
+    [[ -e $path/$part ]] || break
+    found=""
+    for f in "$path"/*; do [[ ${f##*/} == "$part" ]] && found=1; done
+    if [[ -z $found ]]; then ok=0; break; fi
+    path=$path/$part
+  done <<<"$1/"
+  rm -rf "$probe" "$probe.names"
+  ((ok == 0))
+}
+
+# True if the workspace image exists under exactly this name. The disk ignores
+# case, so `-f` alone would also match another branch's image.
+has_image() {
+  local img
+  for img in "$DIR"/workspaces/*.asif; do
+    [[ $(basename "$img") == "$1.asif" ]] && return 0 # ids encode *, so an unmatched glob never matches
+  done
+  return 1
+}
+
+cmd_new() {
+  local branch=$1 id img mnt tree gcommit admin worktrees snaps norm start created=0
+  # check-ref-format --branch also expands @{-N}; require the name unchanged.
+  norm=$(git check-ref-format --branch "$branch" 2>/dev/null) && [[ -n $norm && $norm == "$branch" ]] ||
+    die "invalid branch name: $branch"
+  [[ $(LC_ALL=C tr -d '\000-\177' <<<"$branch") == "" ]] || die "branch names must be ASCII: $branch"
+  id=$(encode "$branch"); img="$DIR/workspaces/$id.asif"
+  mnt="$DIR/mnt/$id"; tree="$mnt/$NAME"
+  forget_lost
+  if has_image "$id"; then
+    settle_pending "$img" "$mnt"
+    if uncertain "$img"; then
+      die "macOS has not confirmed the attach of $img, so grove cannot check it; retry, and reboot if this persists"
+    fi
+    # Reopen, such as after a reboot. It counts as use, so the background
+    # sync's idle window covers it.
+    is_mounted "$mnt" || attach "$img" "$mnt" use
+  else
+    ((${#id} <= 240)) || die "branch name too long for a workspace file name: $branch"
+    if disk_twin "$branch"; then
+      die "$branch differs from an existing branch or workspace only in letter case or Unicode form"
+    fi
+    refresh_golden_to_main
+    [[ -f $DIR/golden.asif ]] || die "no golden image for $NAME; run: grove golden $REPO"
+    worktrees=$(git -C "$REPO" worktree list --porcelain)
+    if [[ $'\n'$worktrees$'\n' == *$'\n'"branch refs/heads/$branch"$'\n'* ]]; then
+      die "branch $branch is checked out in another worktree"
+    fi
+    # Backstop: disk_twin should make this unreachable, but a case or Unicode
+    # alias here would let cp overwrite another workspace's mounted image.
+    [[ ! -e $img ]] || die "$branch would overwrite an existing workspace image"
+    # The commit setup below checks out. sync counts the workspace as finished
+    # only after its branch moves past it, so reopening a merged branch is safe.
+    # The golden commit comes from the clone, which a concurrent golden
+    # publish cannot change.
+    with_unlocked "$DIR/workspaces" cp -c "$DIR/golden.asif" "$img"
+    start=$(git -C "$REPO" rev-parse -q --verify "refs/heads/$branch^{commit}" ||
+      git -C "$REPO" rev-parse -q --verify "refs/remotes/origin/$branch^{commit}" ||
+      xattr -p grove.commit "$img")
+    xattr -w grove.start "$start" "$img" # before the attach, so no attached file is changed
+    attach "$img" "$mnt"
+    created=1
+  fi
+  gcommit=$(cat "$mnt/.grove-commit")
+  ensure_registered "$tree" "$gcommit"
+  admin=$(admin_dir "$tree")
+  # Setup runs until it succeeds once. A finished workspace is never switched,
+  # so reopening keeps whatever the agent checked out.
+  if [[ ! -f $admin/locked ]]; then
+    if [[ $(git -C "$tree" symbolic-ref -q --short HEAD || true) != "$branch" ]]; then
+      if git -C "$REPO" show-ref -q --verify "refs/heads/$branch"; then
+        git -C "$tree" switch -q "$branch" # resume
+      elif git -C "$REPO" show-ref -q --verify "refs/remotes/origin/$branch"; then
+        git -C "$tree" switch -q -c "$branch" --track "refs/remotes/origin/$branch"
+      else
+        git -C "$tree" switch -q -c "$branch"
+      fi
+    fi
+    if ! git -C "$tree" diff --quiet "$gcommit" HEAD -- "${LOCKFILES[@]}"; then
+      require_pnpm_store_dir "$tree"
+      install_deps "$tree"
+    fi
+    snaps=$(git -C "$REPO" for-each-ref --format='  %(refname)  %(contents:subject)' "refs/grove/$id/")
+    if [[ -n $snaps ]]; then
+      echo "grove: saved work from earlier removals of $branch (inspect with git show <ref>):" >&2
+      echo "$snaps" >&2
+      echo "  restore uncommitted work: git stash apply --index <ref>; keep detached commits: git branch <name> <ref>" >&2
+    fi
+    if [[ -d $DIR/saved/$id ]]; then
+      echo "grove: earlier removals of $branch also saved files and repositories in $DIR/saved/$id/" >&2
+    fi
+    # A locked worktree survives `git worktree prune` while its image is ejected.
+    git -C "$REPO" worktree lock --reason "grove image $img" "$tree"
+  fi
+  echo "$tree"
+  # Each new workspace also cleans up finished ones, so no one has to remember
+  # grove sync. It runs in the background and writes what it removed and kept
+  # to sync.log. While one such sync runs, it holds .sync.lock, and the others
+  # skip (lockf -t 0). It keeps workspaces used in the last 30 minutes, which
+  # an agent may still be working in. setsid gives it its own session, so a
+  # tool that stops the caller's process group cannot stop it mid-attach.
+  if ((created)) && [[ ${GROVE_AUTO_SYNC:-1} == 1 ]]; then
+    # shellcheck disable=SC2016 # sh expands $0, $1, and $2 itself
+    GROVE_SYNC_MIN_IDLE=30 perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' \
+      lockf -k -s -t 0 "$DIR/.sync.lock" /bin/sh -c 'exec "$0" sync "$1" >"$2" 2>&1' \
+      "$0" "$REPO" "$DIR/sync.log" </dev/null >/dev/null 2>&1 &
+  fi
+}
+
+# Print a commit that holds everything not on a branch: for a dirty tree, the
+# working files with the staged index as second parent, the shape git stash
+# uses, so `git stash apply --index <ref>` restores both; for a
+# clean detached HEAD, HEAD itself. Print nothing when the tree is clean on a
+# branch. Fails, without touching the agent's index, if git cannot read it.
+# Every step checks its own status: the caller tests this function with ||,
+# and bash ignores set -e inside anything tested that way.
+snapshot() {
+  local tree=$1 admin=$2 st idx staged t
+  st=$(git -C "$tree" status --porcelain --untracked-files=all) || return 1
+  if [[ -n $st ]]; then
+    idx=$(mktemp "$DIR/index.XXXXXX") || return 1
+    # shellcheck disable=SC2064 # expand now: $idx is local, gone when EXIT runs
+    trap "rm -f $(printf %q "$idx")" EXIT
+    if [[ -f $admin/index ]]; then
+      cp "$admin/index" "$idx" || return 1
+    else # start from HEAD, so tracked files that now match an ignore rule are kept
+      rm -f "$idx"; GIT_INDEX_FILE=$idx git -C "$tree" read-tree HEAD || return 1
+    fi
+    # An index with merge conflicts has no tree. Reset only the conflicted
+    # paths to HEAD and keep every other staged entry; the working files
+    # commit below keeps their conflict markers.
+    # Paths are literal (a conflicted [id].tsx must not also match i.tsx), and
+    # an empty list would reset everything, so it aborts instead.
+    if ! t=$(GIT_INDEX_FILE=$idx git -C "$tree" write-tree 2>/dev/null); then
+      [[ -n $(GIT_INDEX_FILE=$idx git -C "$tree" ls-files -u) ]] || return 1
+      GIT_INDEX_FILE=$idx git -C "$tree" diff --name-only -z --diff-filter=U |
+        GIT_INDEX_FILE=$idx git --literal-pathspecs -C "$tree" reset -q \
+          --pathspec-from-file=- --pathspec-file-nul HEAD || return 1
+      t=$(GIT_INDEX_FILE=$idx git -C "$tree" write-tree) || return 1
+    fi
+    staged=$(git -C "$tree" commit-tree "$t" -p HEAD -m "grove index of $tree") || return 1
+    GIT_INDEX_FILE=$idx git -C "$tree" add -A || return 1
+    t=$(GIT_INDEX_FILE=$idx git -C "$tree" write-tree) || return 1
+    git -C "$tree" commit-tree "$t" -p HEAD -p "$staged" -m "grove snapshot: uncommitted work"
+  elif ! git -C "$tree" symbolic-ref -q HEAD >/dev/null; then
+    git -C "$tree" rev-parse HEAD # commits on a detached HEAD have no other ref
+  fi
+}
+
+# Copy the local files (see local_files_sums) under <mnt> that differ from
+# the golden image's into saved/<id>/<time>/, since git keeps no copy of them.
+save_local_files() {
+  local mnt=$1 id=$2 tree=$1/$NAME sums dest f n=0
+  sums=$(local_files_sums "$tree") || die "cannot read the .env and .worktreeinclude files in $tree; kept it"
+  # Also the files the golden image copied in, which a later .worktreeinclude
+  # edit can drop from the scan above.
+  sums+=$'\n'$(cd "$tree" && while IFS= read -r f; do
+    if [[ -f $f ]]; then shasum -a 256 -- "$f" || exit 1; fi
+  done < <(cut -c67- "$mnt/.grove-local" 2>/dev/null)) ||
+    die "cannot read a .env or .worktreeinclude file in $tree; kept it"
+  dest="$DIR/saved/$id/$(date -u +%Y%m%dT%H%M%SZ).$$"
+  while IFS= read -r f; do
+    [[ -n $f ]] || continue
+    mkdir -p "$dest/$(dirname "$f")"
+    cp -p "$tree/$f" "$dest/$f"
+    n=$((n + 1))
+  done < <(LC_ALL=C comm -13 <(LC_ALL=C sort "$mnt/.grove-local" 2>/dev/null) <(LC_ALL=C sort -u <<<"$sums") | cut -c67-)
+  ((n == 0)) || echo "grove: saved $n changed .env or .worktreeinclude files to $dest" >&2
+}
+
+# True when the mounted workspace <tree> has its .git file; admin_dir then
+# checks that it belongs to this repo. grove new moves the file in as one step
+# after attaching, so a crash before that leaves none, and no work. A missing
+# file that git still has a registration for was deleted, perhaps with work
+# beside it, so this stops instead.
+registered() {
+  [[ -f $1/.git ]] && return 0
+  local list
+  list=$(git -C "$REPO" worktree list --porcelain) || die "git cannot list the worktrees of $REPO"
+  if [[ $'\n'$list$'\n' == *$'\n'"worktree $1"$'\n'* ]]; then
+    die "$1 has lost its .git file, but git still has its worktree; restore the file (gitdir: <the repo's .git/worktrees/...>), then retry"
+  fi
+  return 1
+}
+
+# Print a sync removal's "kept" line; branch and reason are cmd_rm's.
+kept() { echo "grove: kept $branch ($reason): $1" >&2; }
+
+# Remove a workspace. With GROVE_SYNC_REASON, GROVE_SYNC_TIP, and
+# GROVE_SYNC_IMAGE (the image's inode) set, this is grove sync removing a
+# workspace it found finished: under the repo lock, it checks again, and keeps
+# the workspace (exit 0) unless removing it loses nothing.
+# GROVE_SYNC_MIN_IDLE also keeps one written in that many minutes.
+cmd_rm() {
+  local branch=$1 id img mnt tree admin snap ref tip attached=0 keep reg=0 mtime
+  local reason=${GROVE_SYNC_REASON:-} want=${GROVE_SYNC_TIP:-} idle=${GROVE_SYNC_MIN_IDLE:-}
+  local inode=${GROVE_SYNC_IMAGE:-}
+  unset GROVE_SYNC_REASON GROVE_SYNC_TIP GROVE_SYNC_MIN_IDLE GROVE_SYNC_IMAGE
+  id=$(encode "$branch"); img="$DIR/workspaces/$id.asif"
+  mnt="$DIR/mnt/$id"; tree="$mnt/$NAME"
+  if ! has_image "$id"; then
+    [[ -z $reason ]] || return 0 # another sync removed it first
+    die "no workspace $branch"
+  fi
+  settle_pending "$img" "$mnt"
+  if uncertain "$img"; then
+    [[ -z $reason ]] || { kept "macOS has not confirmed its attach"; return 0; }
+    die "macOS has not confirmed the attach of $img, so grove cannot check it; retry, and reboot if this persists"
+  fi
+  if [[ -n $reason ]]; then
+    # The same image sync judged, not one removed and created again since.
+    if [[ $(stat -f %i "$img") != "$inode" ]]; then kept "it was created again since sync checked it"; return 0; fi
+    tip=$(git -C "$REPO" rev-parse -q --verify "refs/heads/$branch^{commit}" || true)
+    if [[ $tip != "$want" ]]; then kept "its branch has new commits"; return 0; fi
+    if [[ $tip == "$(xattr -p grove.start "$img" 2>/dev/null || true)" ]]; then
+      kept "its branch has no commits since the workspace was created"; return 0
+    fi
+    if [[ -n $idle ]] && (($(date +%s) - $(stat -f %m "$img") < idle * 60)); then
+      kept "it was used in the last $idle minutes"; return 0
+    fi
+  fi
+  if ! is_mounted "$mnt"; then
+    mtime=$(stat -f %m "$img")
+    if ! attach "$img" "$mnt"; then
+      [[ -z $reason ]] || { kept "cannot mount it"; return 0; }
+      exit 1
+    fi
+    attached=1
+  fi
+  snap=""
+  if registered "$tree"; then
+    reg=1
+    if [[ -n $reason ]] && keep=$(keep_reason "$branch" "$mnt"); then
+      kept "$keep"
+      # Eject what sync mounted to check, and give the image back its time,
+      # so grove ls still shows how long it has been idle.
+      if ((attached)) && eject "$mnt" 2>/dev/null && await_listing "$img" 0; then
+        perl -e '$t = shift; utime $t, $t, @ARGV' "$mtime" "$img"
+      fi
+      return 0
+    fi
+    admin=$(admin_dir "$tree")
+    keep=$(hidden_work "$mnt" "$tree" "$admin") || die "grove cannot check the git data in $tree; kept it"
+    [[ -z $keep ]] || die "$keep, which grove rm cannot save; kept $tree"
+    snap=$(snapshot "$tree" "$admin") || die "cannot save uncommitted work; kept $img"
+    save_local_files "$mnt" "$id"
+    save_nested_repos "$mnt" "$tree" "$id"
+  fi
+  if [[ -n $snap ]]; then
+    # A new ref per removal, created only if absent, so no snapshot is replaced.
+    ref="refs/grove/$id/$(date -u +%Y%m%dT%H%M%SZ).$$"
+    git -C "$REPO" update-ref "$ref" "$snap" ""
+    echo "grove: saved work to $ref" >&2
+  fi
+  # A workspace kept because it is busy still holds its repositories, so the
+  # copy goes; each retry would otherwise add another.
+  if [[ -n $reason ]]; then
+    # One line instead of macOS's unmount error.
+    if ! eject "$mnt" 2>/dev/null; then
+      [[ -z $SAVED_REPOS ]] || rm -rf "$SAVED_REPOS"
+      kept "it is in use; lsof +D $mnt lists the processes"; return 0
+    fi
+  elif ! eject "$mnt"; then
+    [[ -z $SAVED_REPOS ]] || rm -rf "$SAVED_REPOS"
+    die "cannot eject $mnt; stop processes using it (lsof +D $mnt), then retry"
+  fi
+  rmdir "$mnt" 2>/dev/null || true
+  delete_image "$img" || die "kept $img and its worktree entry; retry grove rm, and reboot if this persists"
+  if ((reg)); then
+    # Submodule repositories live in the admin dir, which the removal below
+    # deletes, so they move to saved/ with any commits git cannot prove pushed.
+    if [[ -d $admin/modules ]]; then
+      mkdir -p "$DIR/saved/$id"
+      ref="$DIR/saved/$id/$(date -u +%Y%m%dT%H%M%SZ).$$.modules"
+      mv "$admin/modules" "$ref"
+      # Their core.worktree points into the deleted workspace; without it, git
+      # opens each one as a plain repository.
+      find "$ref" -type f -name config -exec git config --file {} --unset core.worktree \; 2>/dev/null || true
+      echo "grove: saved its submodule repositories to $ref (open one with git --git-dir=<path>)" >&2
+    fi
+    # The path is gone now, so this removes only the admin dir.
+    git -C "$REPO" worktree unlock "$tree" 2>/dev/null || true
+    git -C "$REPO" worktree remove -f -f "$tree"
+  fi
+  echo "grove: removed $branch; branch kept" >&2
+}
+
+# Print "merged" or "closed" when gh finds a merged or closed pull request
+# from this repo with head <branch> at commit <tip>, and no open one there.
+# Fails without gh, without a gh login, or for a repo that is not on GitHub.
+pr_state() {
+  local lines line state=""
+  lines=$(cd "$REPO" && with_timeout 30 gh pr list --head "$1" --state all \
+    --json headRefOid,state,isCrossRepository \
+    --jq '.[] | select(.isCrossRepository | not) | "\(.state) \(.headRefOid)"' 2>/dev/null) || return 1
+  while read -r line; do
+    [[ $line == *" $2" ]] || continue # a pull request at another commit says nothing about this one
+    case $line in
+      OPEN\ *) return 1 ;;
+      MERGED\ *) state=merged ;;
+      CLOSED\ *) [[ -n $state ]] || state=closed ;;
+    esac
+  done <<<"$lines"
+  [[ -n $state ]] && echo "$state"
+}
+
+# Print why the workspace of <branch>, at commit <tip>, image <img>, is
+# finished, or fail. The branch must have moved past the commit the workspace
+# started at (grove.start); then either merging it into MAIN changes nothing
+# (merged, squashed, or rebased), or gh reports a merged or closed pull
+# request at <tip>.
+finished() {
+  local branch=$1 tip=$2 start t pr
+  start=$(xattr -p grove.start "$3" 2>/dev/null) || return 1
+  [[ $tip != "$start" ]] || return 1 # no commits yet, so nothing to ask gh about
+  if t=$(git -C "$REPO" merge-tree --write-tree --no-messages "$MAIN" "$tip" 2>/dev/null) &&
+    [[ ${t%%$'\n'*} == $(git -C "$REPO" rev-parse "$MAIN^{tree}") ]]; then
+    echo merged; return 0
+  fi
+  pr=$(pr_state "$branch" "$tip") || return 1
+  echo "pull request $pr"
+}
+
+# Print the absolute form of <path>, relative to <base> unless it is absolute,
+# resolved by text, since its target may no longer exist.
+abs_path() {
+  [[ $1 == /* ]] && { echo "$1"; return; }
+  perl -e 'my @o; for (split m{/}, "$ARGV[1]/$ARGV[0]") {
+    next if $_ eq "" || $_ eq "."; if ($_ eq "..") { pop @o } else { push @o, $_ } } print "/", join "/", @o' "$1" "$2"
+}
+
+# Print what in the workspace mounted at <mnt> (checkout <tree>, worktree
+# admin dir <admin>) holds work that removing it would delete and grove
+# cannot save, or nothing. Fails when git cannot read it. Git data needs no
+# check: rm moves submodule repositories to saved/, and copies every other
+# repository on the image there whole (save_nested_repos).
+#  - Any checkout below the mount other than <tree> (a submodule, a nested
+#    repository, another worktree) with uncommitted changes or edits hidden
+#    by flags, or another worktree with commits only its detached HEAD holds.
+#  - In <tree>, edited files whose flags hide them from git status.
+hidden_work() {
+  local mnt=$1 tree=$2 admin=$3 dir list out dirs=()
+  list=$(mktemp "$DIR/scan.XXXXXX") || return 1
+  if ! list_checkouts "$mnt" "$tree" "$list"; then rm -f "$list"; return 1; fi
+  while IFS= read -r -d '' dir; do dirs+=("$dir"); done <"$list"
+  rm -f "$list"
+  for dir in ${dirs[@]+"${dirs[@]}"}; do # bash 3.2 calls an empty array unset
+    out=$(nested_work "$dir" "$mnt" "$admin" "$tree") || return 1
+    if [[ -n $out ]]; then echo "$out"; return 0; fi
+  done
+  flagged_edits "$tree"
+}
+
+# Write to <file>, NUL-separated, every checkout inside the mount <mnt> other
+# than <tree>: the folders holding a .git, in <tree> and in the volume root's
+# other entries. macOS's own folders at the root are skipped, since some
+# cannot be read (.Trashes after a file is trashed); node_modules is skipped.
+# Fails when find cannot read a folder, which might hide a repository.
+list_checkouts() {
+  local mnt=$1 tree=$2 file=$3 e f starts=()
+  for e in "$mnt"/* "$mnt"/.[!.]* "$mnt"/..?*; do
+    [[ -e $e || -L $e ]] || continue
+    case ${e##*/} in
+      .Trashes | .DocumentRevisions-V100 | .fseventsd | .Spotlight-V100 | .TemporaryItems | .DS_Store | \
+        .metadata_never_index | .grove-commit | .grove-index | .grove-local | .grove-adopt) continue ;;
+    esac
+    starts+=("$e")
+  done
+  [[ ${#starts[@]} -gt 0 ]] || { : >"$file"; return 0; }
+  find "${starts[@]}" -name node_modules -prune -o -name .git -prune -print0 >"$file.raw" ||
+    { rm -f "$file.raw"; return 1; }
+  : >"$file"
+  while IFS= read -r -d '' f; do
+    [[ $f == "$tree/.git" ]] || printf '%s\0' "$(dirname "$f")" >>"$file"
+  done <"$file.raw"
+  rm -f "$file.raw"
+}
+
+# Print what the checkout at <dir>, inside the mount <mnt>, holds that removing
+# the workspace (admin dir <admin>) would delete, or nothing. Fails when git
+# cannot read it.
+nested_work() {
+  local dir=$1 mnt=$2 admin=$3 tree=$4 st out gd common target
+  if [[ $(git -C "$dir" rev-parse --show-toplevel 2>/dev/null) != "$dir" ]]; then
+    # git does not treat dir as a checkout. Inside <tree>, an empty .git
+    # folder or a .git file whose target is gone leaves dir's files to the
+    # outer checkout, which its status and snapshot cover. Anything else may
+    # hide work, such as a moved submodule or a worktree whose registration
+    # was pruned, so stop and name it.
+    if [[ $dir == "$tree/"* ]]; then
+      if [[ -d $dir/.git && -r $dir/.git && -x $dir/.git && -z $(ls -A "$dir/.git") ]]; then return 0; fi
+      if [[ -f $dir/.git && -r $dir/.git ]]; then
+        target=$(sed -n 's/^gitdir: //p' "$dir/.git")
+        [[ -n $target && ! -e $(abs_path "$target" "$dir") ]] && return 0
+      fi
+    fi
+    echo "grove: git cannot open $dir/.git as a checkout of $dir" >&2
+    return 1
+  fi
+  st=$(git -C "$dir" status --porcelain --untracked-files=all) || return 1
+  if [[ -n $st ]]; then echo "the checkout at $dir has uncommitted changes"; return 0; fi
+  out=$(flagged_edits "$dir") || return 1
+  if [[ -n $out ]]; then echo "$out"; return 0; fi
+  gd=$(git -C "$dir" rev-parse --absolute-git-dir) || return 1
+  common=$(git -C "$dir" rev-parse --path-format=absolute --git-common-dir) || return 1
+  if [[ $gd == "$admin/modules/"* ]]; then
+    return 0 # a submodule of the workspace: rm moves its repository to saved/
+  elif [[ $common == "$mnt/"* ]]; then
+    return 0 # its repository is on the image: rm copies it to saved/ whole
+  else
+    # Another worktree of a repository outside the image: its branches are
+    # kept there, but commits on a detached HEAD would lose their only ref.
+    git -C "$dir" rev-parse -q --verify HEAD >/dev/null || return 0 # unborn: no commits
+    out=$(git -C "$dir" rev-list -n 1 HEAD --not --branches --remotes --tags) || return 1
+    if [[ -n $out ]]; then echo "the worktree at $dir has commits on a detached HEAD that no branch holds"; fi
+  fi
+}
+
+# Copy to saved/<id>/<time>.repos/ every repository whose git data is on the
+# image under <mnt> (a nested clone, its submodules and worktrees), whole and
+# once: the common git dir, skipping one inside a dir already copied. Their
+# objects live on the image, so they would go with it, and no check can tell
+# which ones hold work. Sets SAVED_REPOS to the copy, or empty.
+SAVED_REPOS=""
+save_nested_repos() {
+  local mnt=$1 tree=$2 id=$3 dir common c list n=0 dirs=() commons=() copied=()
+  SAVED_REPOS=""
+  list=$(mktemp "$DIR/scan.XXXXXX") || die "cannot create a scratch file in $DIR"
+  list_checkouts "$mnt" "$tree" "$list" || { rm -f "$list"; die "cannot scan $mnt; kept it"; }
+  while IFS= read -r -d '' dir; do dirs+=("$dir"); done <"$list"
+  for dir in ${dirs[@]+"${dirs[@]}"}; do
+    [[ $(git -C "$dir" rev-parse --show-toplevel 2>/dev/null) == "$dir" ]] || continue # hidden_work checked it
+    common=$(git -C "$dir" rev-parse --path-format=absolute --git-common-dir) || die "git cannot read $dir; kept it"
+    [[ $common == "$mnt/"* ]] && commons+=("$common")
+  done
+  # Shortest first, so a repository inside one already copied is skipped.
+  printf '%s\n' ${commons[@]+"${commons[@]}"} | LC_ALL=C sort -u | while IFS= read -r c; do
+    printf '%d %s\n' "${#c}" "$c"
+  done | LC_ALL=C sort -n | cut -d' ' -f2- >"$list"
+  commons=()
+  while IFS= read -r c; do [[ -z $c ]] || commons+=("$c"); done <"$list"
+  rm -f "$list"
+  for c in ${commons[@]+"${commons[@]}"}; do
+    for common in ${copied[@]+"${copied[@]}"}; do [[ $c == "$common/"* ]] && continue 2; done
+    copied+=("$c")
+    [[ -n $SAVED_REPOS ]] || SAVED_REPOS="$DIR/saved/$id/$(date -u +%Y%m%dT%H%M%SZ).$$.repos"
+    mkdir -p "$(dirname "$SAVED_REPOS/${c#"$mnt"/}")"
+    cp -Rp "$c" "$SAVED_REPOS/${c#"$mnt"/}" || die "cannot copy $c; kept it"
+    n=$((n + 1))
+  done
+  if [[ -n $SAVED_REPOS ]]; then
+    # Their core.worktree points into the deleted workspace; without it, git
+    # opens each one as a plain repository.
+    find "$SAVED_REPOS" -type f -name config -exec git config --file {} --unset core.worktree \; 2>/dev/null || true
+    echo "grove: saved $n repositories from inside the workspace to $SAVED_REPOS (open one with git --git-dir=<path>)" >&2
+  fi
+}
+
+# Print the first file in the checkout <dir> that git's assume-unchanged or
+# skip-worktree flag hides and that differs from the index (content or mode),
+# or an assume-unchanged file that is gone, or nothing. Fails when git cannot
+# read it.
+flagged_edits() {
+  local dir=$1 entry tag path idx mode blob have lines filemode
+  # Only flagged entries: lowercase tags (assume-unchanged) and S (skip-worktree),
+  # spelled out, since a range like [a-z] also matches S in some locales.
+  lines=$(git -C "$dir" -c core.quotePath=false ls-files -v -z | tr '\0' '\n' |
+    { grep -E '^[abcdefghijklmnopqrstuvwxyzS] ' || true; }) || return 1
+  filemode=$(git -C "$dir" config --bool core.fileMode || echo true)
+  while IFS= read -r entry; do
+    [[ -n $entry ]] || continue
+    tag=${entry:0:1}; path=${entry:2}
+    if [[ ! -e $dir/$path && ! -L $dir/$path ]]; then
+      # Absent: expected for skip-worktree (S, or s for both flags), such as
+      # outside a sparse checkout; a deleted assume-unchanged file is an edit.
+      [[ $tag == S || $tag == s ]] && continue
+      echo "$dir/$path is flagged assume-unchanged and was deleted, which git hides"; return 0
+    fi
+    idx=$(git -C "$dir" ls-files -s -- ":(literal)$path") || return 1
+    mode=${idx%% *}; blob=${idx#* }; blob=${blob%% *}
+    [[ $mode != 160000 ]] || continue # a submodule: nested_work checks it as a checkout
+    if [[ -L $dir/$path ]]; then
+      have="120000 $(readlink -n "$dir/$path" | git -C "$dir" hash-object --stdin)" || return 1
+    elif [[ -x $dir/$path ]]; then
+      have="100755 $(git -C "$dir" hash-object -- "$path")" || return 1
+    else
+      have="100644 $(git -C "$dir" hash-object -- "$path")" || return 1
+    fi
+    [[ $filemode != false || $mode == 120000 || ${have%% *} == 120000 ]] || have="$mode ${have#* }" # mode bits are not tracked
+    if [[ $have != "$mode $blob" ]]; then
+      echo "$dir/$path is flagged assume-unchanged or skip-worktree, so git hides its edits"; return 0
+    fi
+  done <<<"$lines"
+}
+
+
+# Print why a finished workspace must stay, or fail when removing it loses
+# nothing: it is on its branch, has no uncommitted changes, and its local
+# files match the golden image's checksums.
+keep_reason() {
+  local branch=$1 mnt=$2 tree=$2/$NAME st sums hidden admin
+  if [[ $(git -C "$tree" symbolic-ref -q HEAD || true) != "refs/heads/$branch" ]]; then
+    echo "it is on another branch"; return 0
+  fi
+  if ! st=$(git -C "$tree" status --porcelain --untracked-files=all); then
+    echo "git cannot read it"; return 0
+  fi
+  if [[ -n $st ]]; then echo "it has uncommitted changes"; return 0; fi
+  if ! admin=$(admin_dir "$tree" 2>/dev/null) || ! hidden=$(hidden_work "$mnt" "$tree" "$admin"); then
+    echo "git cannot read it"; return 0
+  fi
+  if [[ -n $hidden ]]; then echo "$hidden"; return 0; fi
+  if [[ ! -f $mnt/.grove-local ]] || ! sums=$(local_files_sums "$tree"); then
+    echo "grove cannot check its .env or .worktreeinclude files"; return 0
+  fi
+  if [[ $sums != "$(cat "$mnt/.grove-local")" ]]; then
+    echo "its .env or .worktreeinclude files changed"; return 0
+  fi
+  return 1
+}
+
+# Bring the golden image to origin's default branch, then remove each finished
+# workspace that loses nothing by going (see finished and cmd_rm). This runs
+# without the repo lock, so grove new never waits on its fetch, golden
+# refresh, or gh lookups. Each removal is a grove rm, which takes the lock and
+# checks the workspace again.
+cmd_sync() {
+  local img id branch tip reason inode
+  fetch_main || { echo "grove: origin has no default branch; nothing to sync" >&2; return 0; }
+  refresh_golden_to_main
+  for img in "$DIR"/workspaces/*.asif; do
+    [[ -e $img ]] || continue
+    id=$(basename "$img" .asif); branch=$(decode "$id")
+    tip=$(git -C "$REPO" rev-parse -q --verify "refs/heads/$branch^{commit}") || continue
+    inode=$(stat -f %i "$img") || continue # before finished, which may wait on gh
+    reason=$(finished "$branch" "$tip" "$img") || continue
+    # A separate process, because bash turns off set -e in a tested command,
+    # and rm must stop at its first failure. rm prints what it did.
+    GROVE_SYNC_REASON=$reason GROVE_SYNC_TIP=$tip GROVE_SYNC_IMAGE=$inode "$0" rm "$REPO" "$branch" || true
+  done
+  [[ -z $REFRESH_FAILED ]] # a failed golden refresh is a failed sync
+}
+
+# Columns: repo, branch, mounted or ejected, active or "idle <days>d" (no
+# writes to its image for 7 days or more), path.
+cmd_ls() {
+  local img key repo id mnt state days activity
+  for img in "$GROVE_HOME"/*/workspaces/*.asif; do
+    [[ -e $img ]] || continue
+    key=$(basename "$(dirname "$(dirname "$img")")"); repo=${key%-*}
+    id=$(basename "$img" .asif); mnt="$GROVE_HOME/$key/mnt/$id"
+    if is_mounted "$mnt"; then state=mounted; else state=ejected; fi
+    days=$((($(date +%s) - $(stat -f %m "$img")) / 86400))
+    activity=active; if ((days >= 7)); then activity="idle ${days}d"; fi
+    printf '%s\t%s\t%s\t%s\t%s\n' "$repo" "$(decode "$id")" "$state" "$activity" "$mnt/$repo"
+  done
+}
+
+cmd=${1:-}
+case $cmd in
+  golden) [[ $# -ge 2 && $# -le 3 ]] || usage ;;
+  new | rm) [[ $# -eq 3 ]] || usage ;;
+  sync) [[ $# -eq 2 ]] || usage ;;
+  ls) [[ $# -eq 1 ]] || usage; cmd_ls; exit ;;
+  *) usage ;;
+esac
+resolve_repo "$2"
+# sync takes no repo lock: its fetch, golden refresh, and gh lookups would
+# make grove new wait. Each removal is a grove rm, which takes the lock.
+case $cmd in sync) cmd_sync; exit ;; esac
+# new, rm, and sync change the repo's shared worktree list, so they run one at
+# a time per repo. golden takes its own lock, so two refreshes cannot publish out of
+# order, and it never blocks new or rm.
+lock="$DIR/.lock"; [[ $cmd == golden ]] && lock="$DIR/.golden.lock"
+if [[ ${GROVE_LOCKED:-} != "$lock" ]]; then
+  GROVE_LOCKED=$lock exec lockf -k "$lock" "$0" "$@"
+fi
+unset GROVE_LOCKED # child installs and hooks may run grove for another repo
+# Lock the folder this run's lock guards, in case a killed grove left it
+# unlocked. Only the holder of that lock unlocks it, so this cannot lock it
+# under another run's create, move, or delete.
+if [[ $cmd == golden ]]; then chflags uchg "$DIR/staging"; else chflags uchg "$DIR/workspaces"; fi
+"cmd_$cmd" "${@:3}"
