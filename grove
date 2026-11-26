@@ -16,6 +16,7 @@
 #   $GROVE_HOME/<key>/mnt/.golden.<pid>.<time>  where a golden image being built is mounted
 #   $GROVE_HOME/<key>/saved/<id>/<time>/        local files grove rm saved
 #   $GROVE_HOME/<key>/pending/<boot>/<sha1 of path>   an attach or create that may still be pending
+#   $GROVE_HOME/<key>/repo                      the main checkout's path, for grove ls
 # Deleting, moving, or overwriting an image file while macOS has it attached
 # hangs the macOS disk image service until a reboot. So the workspaces and
 # staging folders stay locked (chflags uchg): nothing, rm -rf included, can
@@ -52,7 +53,11 @@ usage:
   grove sync <repo>           rebuild the golden image if origin's default branch moved, and
                               remove workspaces that are merged, or whose pull request gh
                               reports closed, when that loses nothing; says what it kept and why
-  grove ls                    list workspaces; "idle <days>d" means no writes for 7+ days
+  grove remove <repo>         remove every workspace (as grove rm does) and the golden image, and
+                              delete the repo's folder under GROVE_HOME except saved work; <repo>
+                              can also be a folder name grove ls lists, for a repo that is gone
+  grove ls                    list each repo's golden image and workspaces; "idle <days>d" means
+                              no writes for 7+ days
 EOF
   exit 1
 }
@@ -89,6 +94,9 @@ resolve_repo() {
   NAME=$(basename "$REPO")
   DIR="$GROVE_HOME/$NAME-$(printf %s "$COMMON" | shasum | cut -c1-8)"
   mkdir -p "$DIR/workspaces" "$DIR/staging" "$DIR/mnt" "$DIR/pending"
+  if [[ $(cat "$DIR/repo" 2>/dev/null || true) != "$REPO" ]]; then
+    printf '%s\n' "$REPO" >"$DIR/repo.$$" && mv -f "$DIR/repo.$$" "$DIR/repo"
+  fi
 }
 
 # Run a command with the locked folder <dir> unlocked, then lock it again.
@@ -381,18 +389,12 @@ refresh_golden_to_main() {
   fi
 }
 
-cmd_golden() {
-  local ref=${1:-HEAD} commit stage mnt old tag if_stale=${GROVE_GOLDEN_IF_STALE:-}
-  unset GROVE_GOLDEN_IF_STALE
-  commit=$(git -C "$REPO" rev-parse --verify "$ref^{commit}")
-  if [[ -n $if_stale && $(xattr -p grove.commit "$DIR/golden.asif" 2>/dev/null || true) == "$commit" ]]; then
-    return 0
-  fi
-  require_pnpm_store_dir "$REPO"
-  # golden runs one at a time per repo (.golden.lock), so any staging image
-  # here is left by a run that crashed or was stopped. Remove each once macOS
-  # confirms it is detached. Its mount starts with a dot, which no branch
-  # name can, so it is never a workspace's mount.
+# Delete the staging images left by golden runs that crashed or were stopped,
+# each once macOS confirms it is detached. Callers hold .golden.lock, so no
+# staging image here belongs to a running build. A stage's mount starts with a
+# dot, which no branch name can, so it is never a workspace's mount.
+discard_stages() {
+  local old tag
   for old in "$DIR"/staging/golden.next.*.asif; do
     [[ -e $old ]] || continue
     tag=${old##*/golden.next.}; tag=${tag%.asif}
@@ -402,6 +404,17 @@ cmd_golden() {
     rmdir "$DIR/mnt/.golden.$tag" 2>/dev/null || true
     delete_image "$old" || true
   done
+}
+
+cmd_golden() {
+  local ref=${1:-HEAD} commit stage mnt old tag if_stale=${GROVE_GOLDEN_IF_STALE:-}
+  unset GROVE_GOLDEN_IF_STALE
+  commit=$(git -C "$REPO" rev-parse --verify "$ref^{commit}")
+  if [[ -n $if_stale && $(xattr -p grove.commit "$DIR/golden.asif" 2>/dev/null || true) == "$commit" ]]; then
+    return 0
+  fi
+  require_pnpm_store_dir "$REPO"
+  discard_stages
   # Marks from an earlier boot mean nothing, including one whose create
   # failed before its file appeared.
   for old in "$DIR"/pending/*; do
@@ -1075,18 +1088,109 @@ cmd_sync() {
   [[ -z $REFRESH_FAILED ]] # a failed golden refresh is a failed sync
 }
 
-# Columns: repo, branch, mounted or ejected, active or "idle <days>d" (no
-# writes to its image for 7 days or more), path.
+# Delete what grove keeps for this repo. Each workspace goes through grove rm,
+# which saves its work first and stops at anything it cannot save. Then the
+# golden image, and staging images left by crashed builds, go once macOS
+# confirms nothing in the folder is attached or may still attach, so no
+# reboot is needed. saved/ stays: it may hold the only copy of rescued work.
+# With no REPO (a folder name from grove ls), there is no repo to save work
+# to, so any workspace stops the removal. Runs under .lock and .golden.lock,
+# so no new, rm, or golden build runs meanwhile.
+cmd_remove() {
+  local img left=() repo kb=0 n=0 refs e
+  for img in "$DIR"/workspaces/*.asif; do
+    [[ -e $img ]] && left+=("$(decode "$(basename "$img" .asif)")")
+  done
+  if [[ -n $REPO ]]; then
+    forget_lost
+    for e in ${left[@]+"${left[@]}"}; do
+      (cmd_rm "$e") # a subshell, so rm's die stops here too
+      n=$((n + 1))
+    done
+  elif ((${#left[@]})); then
+    repo=$(cat "$DIR/repo" 2>/dev/null || true)
+    if [[ -n $repo && $(repo_key "$repo" || true) == "${DIR##*/}" ]]; then
+      die "the repo is at $repo; run grove remove $repo, which saves its workspaces' work first"
+    fi
+    die "workspaces ${left[*]} belong to a repo that is gone${repo:+ from $repo}, so grove cannot save their uncommitted work; kept $DIR. To delete them anyway, reboot, then run: chflags -R nouchg $DIR && rm -rf $DIR"
+  fi
+  discard_stages
+  if compgen -G "$DIR/pending/$BOOT/*" >/dev/null; then
+    die "an attach in $DIR is not confirmed, so macOS may still attach one of its images; kept it. Reboot, then run grove remove again"
+  fi
+  if compgen -G "$DIR/staging/*" >/dev/null || compgen -G "$DIR/workspaces/*" >/dev/null; then
+    die "macOS still lists an image in $DIR as attached; kept it. Reboot, then run grove remove again"
+  fi
+  [[ $(mount) != *" on $DIR/mnt/"* ]] || die "a volume is still mounted under $DIR/mnt; kept $DIR"
+  # Mount points are empty folders when nothing is mounted; anything else in
+  # them was written there by hand, so it stays.
+  find "${DIR:?}/mnt" -mindepth 1 -depth -type d -empty -delete 2>/dev/null || true
+  rmdir "${DIR:?}/mnt" 2>/dev/null || [[ ! -e $DIR/mnt ]] ||
+    die "$DIR/mnt holds files written while a workspace was unmounted; move them out, then run grove remove again"
+  if [[ -e $DIR/golden.asif ]]; then
+    # Workspaces attach clones, never golden.asif, but check anyway.
+    await_listing "$DIR/golden.asif" 0 ||
+      die "macOS lists $DIR/golden.asif as attached, or did not answer; kept it. Reboot, then run grove remove again"
+    kb=$(du -k "$DIR/golden.asif" | cut -f1)
+    rm -f "${DIR:?}/golden.asif"
+  fi
+  chflags nouchg "$DIR/workspaces" "$DIR/staging" 2>/dev/null || true
+  for e in "${DIR:?}"/* "${DIR:?}"/.[!.]* "${DIR:?}"/..?*; do
+    [[ -e $e || -L $e ]] || continue
+    [[ $e == "$DIR/saved" ]] || rm -rf "$e"
+  done
+  rmdir "${DIR:?}/saved" 2>/dev/null || true
+  echo "grove: removed $n workspaces and the golden image ($(human_size "$kb")) for $NAME" >&2
+  if [[ -e $DIR/saved ]]; then
+    echo "grove: kept $DIR/saved, which holds files and repositories grove rm saved; delete it when you no longer need them" >&2
+  else
+    rmdir "${DIR:?}"
+  fi
+  if [[ -n $REPO ]]; then
+    refs=$(git -C "$REPO" for-each-ref --format=x refs/grove/ | wc -l | tr -d ' ')
+    if ((refs > 0)); then
+      echo "grove: $REPO still has $refs saved refs under refs/grove/; list them with git -C $REPO for-each-ref refs/grove/, and delete each with git update-ref -d <ref>" >&2
+    fi
+  fi
+}
+
+# Print the folder name grove uses under GROVE_HOME for the repo at <path>,
+# or fail when no repo is there.
+repo_key() {
+  local common top
+  common=$(git -C "$1" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || return 1
+  top=$(git -C "$common/.." rev-parse --show-toplevel 2>/dev/null) || return 1
+  echo "$(basename "$top")-$(printf %s "$common" | shasum | cut -c1-8)"
+}
+
+human_size() { # KB
+  if (($1 >= 1048576)); then printf '%d.%d GB' $(($1 / 1048576)) $(($1 % 1048576 * 10 / 1048576))
+  else printf '%d MB' $((($1 + 1023) / 1024)); fi
+}
+
+# One line per repo folder: its name, which grove remove also takes, the
+# golden image's size, and the repo's path, marked when no repo is there now.
+# Under it, one indented line per workspace: branch, mounted or ejected,
+# active or "idle <days>d" (no writes to its image for 7 days or more), path.
 cmd_ls() {
-  local img key repo id mnt state days activity
-  for img in "$GROVE_HOME"/*/workspaces/*.asif; do
-    [[ -e $img ]] || continue
-    key=$(basename "$(dirname "$(dirname "$img")")"); repo=${key%-*}
-    id=$(basename "$img" .asif); mnt="$GROVE_HOME/$key/mnt/$id"
-    if is_mounted "$mnt"; then state=mounted; else state=ejected; fi
-    days=$((($(date +%s) - $(stat -f %m "$img")) / 86400))
-    activity=active; if ((days >= 7)); then activity="idle ${days}d"; fi
-    printf '%s\t%s\t%s\t%s\t%s\n' "$repo" "$(decode "$id")" "$state" "$activity" "$mnt/$repo"
+  local dir key repo size img id mnt state days activity
+  for dir in "$GROVE_HOME"/*/; do
+    dir=${dir%/}; key=${dir##*/}
+    [[ $key =~ -[0-9a-f]{8}$ ]] || continue
+    size="no golden image"
+    [[ ! -e $dir/golden.asif ]] || size="golden $(human_size "$(du -k "$dir/golden.asif" | cut -f1)")"
+    repo=$(cat "$dir/repo" 2>/dev/null || true)
+    if [[ -z $repo ]]; then repo="(repo path unknown)"
+    elif [[ $(repo_key "$repo" || true) != "$key" ]]; then repo="$repo (repo missing)"; fi
+    printf '%s\t%s\t%s\n' "$key" "$size" "$repo"
+    for img in "$dir"/workspaces/*.asif; do
+      [[ -e $img ]] || continue
+      id=$(basename "$img" .asif); mnt="$dir/mnt/$id"
+      if is_mounted "$mnt"; then state=mounted; else state=ejected; fi
+      days=$((($(date +%s) - $(stat -f %m "$img")) / 86400))
+      activity=active; if ((days >= 7)); then activity="idle ${days}d"; fi
+      printf '  %s\t%s\t%s\t%s\n' "$(decode "$id")" "$state" "$activity" "$mnt/${key%-*}"
+    done
   done
 }
 
@@ -1094,24 +1198,34 @@ cmd=${1:-}
 case $cmd in
   golden) [[ $# -ge 2 && $# -le 3 ]] || usage ;;
   new | rm) [[ $# -eq 3 ]] || usage ;;
-  sync) [[ $# -eq 2 ]] || usage ;;
+  sync | remove) [[ $# -eq 2 ]] || usage ;;
   ls) [[ $# -eq 1 ]] || usage; cmd_ls; exit ;;
   *) usage ;;
 esac
-resolve_repo "$2"
+if [[ $cmd == remove && $2 =~ ^[^/]+-[0-9a-f]{8}$ && -d $GROVE_HOME/$2 ]]; then
+  DIR="$GROVE_HOME/$2"; NAME=${2%-*}; REPO="" # a folder grove ls lists; its repo may be gone
+else
+  resolve_repo "$2"
+fi
 # sync takes no repo lock: its fetch, golden refresh, and gh lookups would
 # make grove new wait. Each removal is a grove rm, which takes the lock.
 case $cmd in sync) cmd_sync; exit ;; esac
 # new, rm, and sync change the repo's shared worktree list, so they run one at
 # a time per repo. golden takes its own lock, so two refreshes cannot publish out of
-# order, and it never blocks new or rm.
-lock="$DIR/.lock"; [[ $cmd == golden ]] && lock="$DIR/.golden.lock"
-if [[ ${GROVE_LOCKED:-} != "$lock" ]]; then
-  GROVE_LOCKED=$lock exec lockf -k "$lock" "$0" "$@"
-fi
+# order, and it never blocks new or rm. remove takes both, in the order new
+# does when it runs golden, so the two cannot deadlock.
+locks=("$DIR/.lock")
+case $cmd in golden) locks=("$DIR/.golden.lock") ;; remove) locks+=("$DIR/.golden.lock") ;; esac
+for lock in "${locks[@]}"; do
+  if [[ ${GROVE_LOCKED:-} != *"[$lock]"* ]]; then
+    GROVE_LOCKED="${GROVE_LOCKED:-}[$lock]" exec lockf -k "$lock" "$0" "$@"
+  fi
+done
 unset GROVE_LOCKED # child installs and hooks may run grove for another repo
-# Lock the folder this run's lock guards, in case a killed grove left it
-# unlocked. Only the holder of that lock unlocks it, so this cannot lock it
-# under another run's create, move, or delete.
-if [[ $cmd == golden ]]; then chflags uchg "$DIR/staging"; else chflags uchg "$DIR/workspaces"; fi
+# Lock the folders this run's locks guard, in case a killed grove left them
+# unlocked. Only the holder of a lock unlocks its folder, so this cannot lock
+# one under another run's create, move, or delete.
+for lock in "${locks[@]}"; do
+  if [[ $lock == */.golden.lock ]]; then chflags uchg "$DIR/staging"; else chflags uchg "$DIR/workspaces"; fi
+done
 "cmd_$cmd" "${@:3}"

@@ -76,6 +76,7 @@ cd "$(grove new ~/code/app feat/login)"   # builds the golden image on first use
 grove ls
 grove sync ~/code/app                     # remove finished workspaces
 grove rm ~/code/app feat/login            # remove one by hand
+grove remove ~/code/app                   # done with the project: remove all of grove's data for it
 ```
 
 Running `grove new` on an existing workspace reopens it.
@@ -158,6 +159,18 @@ Submodule repositories live in the workspace's git folder, which removal deletes
 Repositories cloned inside a workspace keep their git data on the image too, so grove copies each one, with its submodules and worktrees, to `saved/<id>/<time>.repos/`.
 Open one with `git --git-dir=<path> log --all`.
 
+## When a project is done
+
+Run `grove remove <repo>` before you delete or archive a repo.
+It runs `grove rm` on each of the repo's workspaces, so their work is saved first, and stops at any workspace `grove rm` refuses.
+Then it deletes the golden image and the repo's folder under `~/.grove`, with no reboot.
+It keeps the folder's `saved/` folder, if there is one, and prints its path, since that folder may hold the only copy of work grove rescued.
+
+`grove ls` lists one line per repo with the golden image's size and the repo's path, followed by its workspaces.
+A repo deleted without `grove remove` shows as `(repo missing)`.
+Pass the folder name that line starts with, such as `grove remove app-1a2b3c4d`, to delete that repo's golden image.
+If the repo left workspaces behind, `grove remove` keeps them, since without the repo grove cannot save their uncommitted work, and prints the command that deletes them after a reboot.
+
 ## Keeping macOS responsive
 
 macOS's disk image service hangs, and `diskutil` with it, when an image file is deleted, moved, or overwritten while the image is still attached.
@@ -180,11 +193,11 @@ grove guards against it in 5 ways:
 - If a workspace image still can't be attached after a reboot, remove it by hand right after the next reboot, before any grove command runs for it: `chflags nouchg ~/.grove/<repo>-<hash>/workspaces`, delete its `.asif` file, and run `chflags uchg` on the folder again. The next `grove new` in that repo forgets its worktree entry, and moves the entry's git folder, with any submodule repositories, to `saved/lost/`.
 - `grove rm` and sync check a workspace, then eject it. An editor that saves a file in the second between them loses that edit. The background sync first waits for 30 minutes without writes.
 - Every workspace reports the image's 200 GB maximum as free space, but its writes go to your main disk. When that disk fills, writes fail in every mounted workspace at once.
-- grove finds a repo's images by the main checkout's path. Remove its workspaces with `grove rm` before you move or rename the main checkout.
+- grove finds a repo's images by the main checkout's path. Run `grove remove` on the repo before you move or rename its main checkout.
 - Each golden image takes about the size of the repo's files and `node_modules`, 2.8 GB for the monorepo above.
 - grove never deletes the `saved/` folders. Delete what you no longer need from them by hand.
 - grove saves a workspace's own checkout, its submodule repositories, and the git data of repositories cloned inside it. It doesn't look for bare repositories inside a workspace. It refuses to remove a workspace when a submodule or a repository cloned inside it has uncommitted changes, since only the workspace's own checkout gets a snapshot.
-- To uninstall, run `grove rm` for each workspace that `grove ls` lists, so git forgets their worktrees. Copy any `saved/` folders you want to keep out of `~/.grove`, and delete `~/.local/bin/grove`, the `PATH` line in `~/.zprofile`, and the grove block in your agent's instructions file. Then reboot, so nothing is attached, and run `chflags -R nouchg ~/.grove && rm -rf ~/.grove`. To remove one repo only, run `grove rm` for its workspaces, reboot, and delete its folder the same way: `~/.grove/<repo folder name>-<8 characters>`. Saved refs stay in each repo until you delete them with `git update-ref -d`.
+- To uninstall, run `grove remove` for each repo that `grove ls` lists. Copy out any `saved/` folders it kept that you want, then delete `~/.grove`, `~/.local/bin/grove`, the `PATH` line in `~/.zprofile`, and the grove block in your agent's instructions file. Saved refs stay in each repo until you delete them with `git update-ref -d`.
 - grove marks `~/.grove` so Time Machine skips it. The mark is an attribute on the folder, so it changes no Time Machine setting and goes away when you delete the folder.
 
 ## For agents
@@ -209,7 +222,8 @@ The steps below are written for the agent.
 - After a branch merges into main, by pull request or by a merge pushed to origin, run `grove sync <repo>` from the main checkout, not from inside a workspace, which would keep that workspace in use. It removes finished workspaces and says why it kept any finished one. It skips unfinished workspaces without a message.
 - When I close a pull request without merging or drop a branch, run `grove rm <repo> <branch>` from the main checkout. It saves uncommitted work and changed `.env` files first, and prints the ref it saved the work to.
 - To get removed work back, list the saved refs with `git -C <repo> for-each-ref refs/grove/`, then run `git stash apply --index '<ref>'` inside the workspace that should get it. To restore into a new branch, run `grove new` for that branch first.
-- `grove ls` lists every workspace with its path and whether it is mounted.
+- `grove ls` lists each repo's golden image, then every workspace with its path and whether it is mounted.
+- When I'm done with a project, or before I delete, move, or rename a repo, run `grove remove <repo>` from outside its workspaces. It removes the workspaces as `grove rm` does, then the golden image. For a repo `grove ls` marks `(repo missing)`, pass the folder name that line starts with.
 - Don't stop a running grove command. A `grove new` stopped during an attach leaves its workspace unusable until a reboot.
 - Edit files only inside the workspace path `grove new` printed. Never delete, move, or edit anything else under `~/.grove`, and remove a workspace only with `grove rm`.
 ```

@@ -694,6 +694,67 @@ sync_case() {
 }
 sync_case
 
+# --- grove remove: one repo's workspaces, golden image, and folder ---
+remove_case() {
+  local repo="$T/src/rmv-app" g="$T/src/gone-app" d gd k a b c w boot held t0 i
+  make_js_repo npm rmv-app
+  "$GROVE" golden "$repo" >/dev/null 2>&1
+  d=$(dir_of rmv-app)
+  a=$("$GROVE" new "$repo" r-a 2>/dev/null); b=$("$GROVE" new "$repo" r-b 2>/dev/null)
+  check "remove: ls lists the repo folder with its golden image and path" \
+    bash -c "'$GROVE' ls | grep -F '${d##*/}' | grep -F 'golden ' | grep -qF '$repo'"
+  check "remove: ls lists a workspace under its repo" bash -c "'$GROVE' ls | grep -q '^  r-a'"
+  echo wip >"$a/wip.txt"                 # uncommitted work: saved to a ref
+  echo "SECRET=changed" >"$b/.env.local" # a changed env file: saved to saved/
+  diskutil eject "$d/mnt/r-b" >/dev/null # an ejected workspace is removed too
+  # A workspace with work rm cannot save stops the removal.
+  c=$("$GROVE" new "$repo" r-c 2>/dev/null); git init -q "$c/inner"; echo x >"$c/inner/f"
+  refuses "remove: stops at a workspace grove rm cannot save" "inner has uncommitted changes" "$GROVE" remove "$repo"
+  check "remove: keeps the golden image when a workspace stops it" test -e "$d/golden.asif"
+  rm -rf "$c/inner"
+  # An attach from this boot that macOS has not confirmed may still attach an image.
+  boot=$(sysctl -n kern.bootsessionuuid); mkdir -p "$d/pending/$boot"; : >"$d/pending/$boot/x"
+  refuses "remove: refuses while an attach is not confirmed" "may still attach one of its images" "$GROVE" remove "$repo"
+  check "remove: keeps the golden image while an attach is not confirmed" test -e "$d/golden.asif"
+  rm "$d/pending/$boot/x"
+  # Files written into a mount point while nothing was mounted there are kept.
+  mkdir -p "$d/mnt/r-z"; echo x >"$d/mnt/r-z/stray"
+  refuses "remove: keeps files written into a mount point" "holds files written" "$GROVE" remove "$repo"
+  rm -rf "$d/mnt/r-z"
+  # A running golden build holds .golden.lock; remove waits for it.
+  lockf -k "$d/.golden.lock" sleep 4 & held=$!
+  sleep 1; t0=$(date +%s)
+  check "remove: removes the workspaces, golden image, and folder" "$GROVE" remove "$repo"
+  check "remove: waits for a running golden build" test $(($(date +%s) - t0)) -ge 2
+  wait "$held"
+  check "remove: saved the uncommitted work to a ref" test "$(snapshots "$repo" r-a)" = 1
+  check "remove: kept the changed env file" bash -c "grep -rq changed '$d/saved/r-b'"
+  check "remove: deletes everything but saved/" test "$(ls -A "$d")" = saved
+  check "remove: no worktree entries left" test "$(git -C "$repo" worktree list | wc -l | tr -d ' ')" = 1
+  check "remove: ls shows a folder that holds only saved work" \
+    bash -c "'$GROVE' ls | grep -F '${d##*/}' | grep -q 'no golden image'"
+
+  # A repo deleted with a workspace still on disk.
+  make_js_repo npm gone-app
+  "$GROVE" golden "$g" >/dev/null 2>&1
+  gd=$(dir_of gone-app); k=${gd##*/}
+  w=$("$GROVE" new "$g" g-a 2>/dev/null)
+  refuses "remove: sends a folder name back to its repo's path" "run grove remove $g" "$GROVE" remove "$k"
+  cd "$T"; rm -rf "$g" # make_js_repo left the shell inside it
+  check "remove: ls marks a repo that is gone" bash -c "'$GROVE' ls | grep -F '$k' | grep -q 'repo missing'"
+  refuses "remove: refuses workspaces of a repo that is gone" "cannot save their uncommitted work" "$GROVE" remove "$k"
+  check "remove: keeps a gone repo's workspace when it refuses" test -e "$gd/workspaces/g-a.asif"
+  # Stands in for the reboot the message asks for: eject, wait until macOS
+  # no longer lists the image, then delete it by hand.
+  diskutil eject "$gd/mnt/g-a" >/dev/null
+  for i in $(seq 20); do [[ $(hdiutil info) == *"$gd/workspaces/g-a.asif"* ]] || break; sleep 1; done
+  chflags nouchg "$gd/workspaces"; rm "$gd/workspaces/g-a.asif"; chflags uchg "$gd/workspaces"
+  check "remove: deletes the folder of a repo that is gone" "$GROVE" remove "$k"
+  check "remove: nothing is left of a repo that is gone" test ! -e "$gd"
+  : "$w"
+}
+remove_case
+
 # --- a real pnpm monorepo: Storkie, 10 agents at once, during a refresh ---
 if [[ -n $STORKIE_SRC ]]; then
   repo="$T/src/Storkie"
@@ -724,7 +785,7 @@ if [[ -n $STORKIE_SRC ]]; then
   pids=()
   for i in $(seq 1 10); do "$GROVE" rm "$repo" "swarm-$i" >/dev/null 2>&1 & pids+=($!); done
   for p in "${pids[@]}"; do wait "$p" || fail "Storkie: a parallel grove rm failed"; done
-  check "Storkie: all workspaces removed" test -z "$("$GROVE" ls)"
+  check "Storkie: all workspaces removed" test "$("$GROVE" ls | grep -c '^  ' || true)" = 0
   check "Storkie: no worktree entries left" test "$(git -C "$repo" worktree list | wc -l | tr -d ' ')" = 1
 fi
 echo "ALL PASS"
