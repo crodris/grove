@@ -220,6 +220,17 @@ The steps below are written for the agent.
 Pass a second path to also run it against a real checkout.
 Set `GROVE_TEST_PMS=` (empty) to skip the package manager sections and run only the shared and sync checks, in about a minute.
 
+Agents were also tested against this README on 2026-11-25.
+Each one got only this README and a small npm repo, with no other help.
+Each one then had to set grove up, run two workspaces at once, merge one branch and sync, remove a workspace with uncommitted work and restore that work into a new branch, reopen a workspace after an eject, and uninstall.
+
+| Agent | Result |
+| :-- | :-- |
+| Claude Sonnet 5.5 | Passed every step in 2 runs, without reading grove's source |
+| Claude Haiku 5.5 | Passed every step in 1 run, without reading grove's source |
+
+The README gaps each run reported were fixed after it.
+
 ## License
 
 MIT
