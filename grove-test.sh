@@ -5,6 +5,10 @@
 # empty to run only the sections shared by all of them.
 # Works only on copies inside <scratch-dir>; the source checkout is cloned, never changed.
 set -euo pipefail
+# bash reads a script as it runs it; the braces make it read the whole file
+# first, so editing this file mid-run cannot shift what runs next.
+# shellcheck disable=SC2329 # calls by name (cmd_$cmd, traps) that shellcheck cannot see
+{
 GROVE="$(cd "$(dirname "$0")" && pwd)/grove"
 T=$1; STORKIE_SRC=${2:-}
 mkdir -p "$T"; T=$(cd "$T" && pwd -P)
@@ -38,12 +42,7 @@ check() { local msg=$1; shift; if "$@"; then pass "$msg"; else fail "$msg"; fi; 
 refuses() { local msg=$1 want=$2; shift 2; local out; if out=$("$@" 2>&1); then fail "$msg"; fi
   if grep -qF -- "$want" <<<"$out"; then pass "$msg"; else fail "$msg (got: $out)"; fi; }
 
-# Under pipefail, a reader that stops early (grep -q, head, awk exit) kills
-# the writer with SIGPIPE and fails the pipeline. grove must never do that.
-check "grove: no pipe into an early-exit reader" bash -c \
-  "! grep -nE '\\|[[:space:]]*(grep[^|]*(-[a-zA-Z]*q|--quiet|-m)|head|sed[^|]*[0-9]q|sed[^|]*-n[^|]*[0-9]p)' '$GROVE'"
-check "grove: no awk or exit inside a pipeline stage" bash -c \
-  "! grep -v '^die()' '$GROVE' | grep -nE 'awk|exit[[:space:]]*[0-9]*;?[[:space:]]*\\}'"
+check "lint: shellcheck and grove's pipe rules" "$(dirname "$GROVE")/lint.sh"
 dir_of() { local found=("$GROVE_HOME/$1"-*); echo "${found[0]}"; } # $GROVE_HOME/<repo>-<hash>
 # The /dev/diskN that macOS attached for the image file <img>.
 image_dev() {
@@ -751,11 +750,55 @@ remove_case() {
   diskutil eject "$gd/mnt/g-a" >/dev/null
   for i in $(seq 20); do [[ $(hdiutil info) == *"$gd/workspaces/g-a.asif"* ]] || break; sleep 1; done
   chflags nouchg "$gd/workspaces"; rm "$gd/workspaces/g-a.asif"; chflags uchg "$gd/workspaces"
-  check "remove: deletes the folder of a repo that is gone" "$GROVE" remove "$k"
+  check "remove: deletes the folder of a repo that is gone, and says so" \
+    bash -c "'$GROVE' remove '$k' 2>&1 | grep -q 'removed 0 workspaces and the golden image'"
   check "remove: nothing is left of a repo that is gone" test ! -e "$gd"
   : "$w"
 }
 remove_case
+
+# --- grove stopped the way an agent tool stops a command ---
+# Each run starts in its own session, so a kill of its process group reaches
+# grove and lockf and nothing else, as when a tool stops a command it started.
+stop_case() {
+  local repo="$T/src/stop-app" d pid out i real t0 sig
+  make_js_repo npm stop-app
+  git -C "$repo" push -q origin main
+  real=$(command -v npm)
+  mkdir -p "$T/slow-npm" "$T/slow-du"
+  printf '#!/bin/sh\nsleep 8\nexec %s "$@"\n' "$real" >"$T/slow-npm/npm"
+  # shellcheck disable=SC2016 # sh expands these when the shim runs
+  printf '#!/bin/sh\nif [ "$1 $2" = "image attach" ]; then sleep 4; fi\nexec /usr/sbin/diskutil "$@"\n' >"$T/slow-du/diskutil"
+  chmod +x "$T/slow-npm/npm" "$T/slow-du/diskutil"
+
+  # kill -9 of grove new while it waits for the first golden build.
+  PATH="$T/slow-npm:$PATH" perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' "$GROVE" new "$repo" st-a >/dev/null 2>&1 &
+  pid=$!
+  sleep 3; kill -KILL -- "-$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true
+  d=$(dir_of stop-app)
+  out=$("$GROVE" new "$repo" st-a 2>&1 >/dev/null)
+  check "stop: grove new succeeds after a kill -9 during its golden build" test -e "$d/mnt/st-a/stop-app/.git"
+  check "stop: the retry waits for the killed run's golden build instead of building again" \
+    bash -c "! grep -q 'golden image for' <<<'$out'"
+
+  # TERM, and then INT, to grove new's process group while diskutil attaches.
+  for sig in TERM INT; do
+    # A script's & starts a command with INT ignored; a terminal does not.
+    PATH="$T/slow-du:$PATH" perl -MPOSIX -e '$SIG{INT} = "DEFAULT"; POSIX::setsid(); exec @ARGV' \
+      "$GROVE" new "$repo" "st-$sig" >/dev/null 2>&1 &
+    pid=$!
+    for i in $(seq 40); do [[ -n $(ls -A "$d/pending/"*/ 2>/dev/null) ]] && break; sleep 0.25; done
+    t0=$(date +%s); kill "-$sig" -- "-$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true
+    check "stop: the stopped command returns at once after a $sig" test $(($(date +%s) - t0)) -lt 2
+    check "stop: the repo lock is still held after a $sig" bash -c "! lockf -k -t 0 '$d/.lock' true"
+    for i in $(seq 60); do [[ -e $d/mnt/st-$sig/stop-app/.git && -z $(ls -A "$d/pending/"*/ 2>/dev/null) ]] && break; sleep 0.5; done
+    check "stop: grove new finishes an attach it got a $sig during" test -e "$d/mnt/st-$sig/stop-app/.git"
+    check "stop: no attach is left unconfirmed after a $sig" bash -c "test -z \"\$(ls -A '$d'/pending/*/ 2>/dev/null)\""
+    check "stop: the next grove new reopens it after a $sig" bash -c "test \"\$('$GROVE' new '$repo' st-$sig 2>/dev/null)\" = '$d/mnt/st-$sig/stop-app'"
+  done
+  "$GROVE" remove "$repo" >/dev/null 2>&1
+}
+stop_case
 
 # --- a real pnpm monorepo: Storkie, 10 agents at once, during a refresh ---
 if [[ -n $STORKIE_SRC ]]; then
@@ -791,3 +834,5 @@ if [[ -n $STORKIE_SRC ]]; then
   check "Storkie: no worktree entries left" test "$(git -C "$repo" worktree list | wc -l | tr -d ' ')" = 1
 fi
 echo "ALL PASS"
+exit
+}

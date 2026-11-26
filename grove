@@ -17,6 +17,7 @@
 #   $GROVE_HOME/<key>/saved/<id>/<time>/        local files grove rm saved
 #   $GROVE_HOME/<key>/pending/<boot>/<sha1 of path>   an attach or create that may still be pending
 #   $GROVE_HOME/<key>/repo                      the main checkout's path, for grove ls
+#   $GROVE_HOME/.logs/<cmd>.<pid>.{out,err}     a command's output, until the process waiting for it prints it
 # Deleting, moving, or overwriting an image file while macOS has it attached
 # hangs the macOS disk image service until a reboot. So the workspaces and
 # staging folders stay locked (chflags uchg): nothing, rm -rf included, can
@@ -38,6 +39,11 @@
 # A workspace's worktree is locked once its setup has finished; until then,
 # `grove new` repeats the unfinished setup steps.
 set -euo pipefail
+# bash reads a script as it runs it, so a grove replaced on disk mid-run (an
+# update while a golden build or background sync runs) would run misaligned
+# text. The braces make bash read the whole file first.
+# shellcheck disable=SC2329 # calls by name (cmd_$cmd, traps) that shellcheck cannot see
+{
 
 usage() {
   cat >&2 <<'EOF'
@@ -1207,6 +1213,32 @@ if [[ $cmd == remove && $2 =~ ^[^/]+-[0-9a-f]{8}$ && -d $GROVE_HOME/$2 ]]; then
 else
   resolve_repo "$2"
 fi
+# Agent tools stop a command that runs past a time limit, by signalling it or
+# its whole process group, and Ctrl-C does the same. A grove stopped
+# mid-attach leaves its image marked until a reboot, a stopped lockf frees the
+# lock while grove runs on (lockf sets its own handlers, so it cannot ignore
+# them), and a stopped golden build starts over on every retry. So every
+# command but ls runs in its own session, which those signals do not reach,
+# with its output in files. This process waits for it, then prints its output
+# and exits with its status. If this process is stopped, grove runs to the
+# end, and the next grove command for the repo waits for it on the lock.
+# Nested grove runs (golden from new, rm from sync) inherit GROVE_DETACHED and
+# stay in the session they were started in.
+if [[ -z ${GROVE_DETACHED:-} ]]; then
+  # Outside DIR, which grove remove deletes while its waiter still needs these.
+  mkdir -p "$GROVE_HOME/.logs"
+  # A waiter that was stopped leaves its files; nothing reads them after a day.
+  find "$GROVE_HOME/.logs" -type f -mtime +1 -delete 2>/dev/null || true
+  out="$GROVE_HOME/.logs/$cmd.$$.out"; err="$GROVE_HOME/.logs/$cmd.$$.err"
+  GROVE_DETACHED=1 perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' "$0" "$@" </dev/null >"$out" 2>"$err" &
+  # bash would otherwise keep waiting through Ctrl-C until grove finishes.
+  trap 'echo "grove: stopped waiting; grove $cmd finishes in the background, and the next grove command for this repo waits for it" >&2; exit 130' INT TERM HUP
+  rc=0; wait "$!" || rc=$?
+  cat "$err" >&2 2>/dev/null || true
+  cat "$out" 2>/dev/null || true
+  rm -f "$out" "$err"
+  exit "$rc"
+fi
 # sync takes no repo lock: its fetch, golden refresh, and gh lookups would
 # make grove new wait. Each removal is a grove rm, which takes the lock.
 case $cmd in sync) cmd_sync; exit ;; esac
@@ -1229,3 +1261,5 @@ for lock in "${locks[@]}"; do
   if [[ $lock == */.golden.lock ]]; then chflags uchg "$DIR/staging"; else chflags uchg "$DIR/workspaces"; fi
 done
 "cmd_$cmd" "${@:3}"
+exit
+}

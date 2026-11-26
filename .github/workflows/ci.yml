@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: shellcheck and grove's pipe rules
+        run: ./lint.sh
+
+  e2e:
+    # grove needs macOS 26 or later for ASIF disk images. Each run gets a fresh
+    # VM, so a stuck disk image service fails only this job.
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: grove-test.sh (npm, sync, remove, and stop sections)
+        run: GROVE_TEST_PMS=npm ./grove-test.sh "$RUNNER_TEMP/grove-test"

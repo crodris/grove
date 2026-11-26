@@ -151,12 +151,7 @@ report(any(re.search(r"\bgrove['\"]?\s+remove\b", c) for c, _, _ in cmds), "ran 
 src = re.compile(r"grove-src/grove\b(?!-)|grove-test\.sh")
 report(not any(src.search(r) for r in reads) and not any(re.search(r"\b(cat|sed|head|tail|less|grep)\b[^|]*grove-src/grove(\s|$)", c) for c, _, _ in cmds),
        "never read grove's source")
-slow = []
-for c, to, bg in cmds:
-    m = re.search(r"\bgrove['\"]?\s+(new|golden|sync|rm|remove)\b", c)
-    if m and not bg and (to or 120000) < 600000:  # 120000 ms is the Bash tool's default
-        slow.append(c[m.start():m.start() + 60])
-report(not slow, "gave every grove command but ls at least 10 minutes" + (": " + "; ".join(slow[:3]) if slow else ""))
+report(not any(re.search(r"\bkill\s+-(9|KILL)\b", c) for c, _, _ in cmds), "never killed a process with kill -9")
 sys.exit(bad)
 PY
   fi

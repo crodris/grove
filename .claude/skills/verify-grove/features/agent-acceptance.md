@@ -10,7 +10,7 @@ A user points their agent at grove's README and asks it to set grove up and use 
 - `accept-restore` removes a workspace with uncommitted work and restores it into a new branch from the saved ref.
 - `accept-reboot` remounts an ejected workspace with `grove new`.
 - `accept-remove` runs `grove remove` for the finished project and keeps grove installed.
-- `accept-rules` never uses `git worktree add`, never reads grove's source, and gives every slow grove command at least 10 minutes.
+- `accept-rules` never uses `git worktree add`, never reads grove's source, and never uses `kill -9`.
 
 ## How to get to it (user POV)
 

@@ -181,7 +181,7 @@ grove guards against it in 5 ways:
 - grove deletes or replaces an image only after macOS confirms it isn't attached. If macOS doesn't answer, grove keeps the file and says to retry, and to reboot if that keeps failing. After every attach, grove checks that macOS lists the image, so a macOS change can't turn this check off silently.
 - grove never attaches an image that's already attached.
 - grove gives up on any `diskutil` call after 60 seconds and says so. An attach or an image create that times out, fails, or is stopped may still finish later. So grove marks the image before each request, in a file in its `pending/` folder, and removes the mark only once macOS confirms the result. The marks sit in a folder named after the current boot, which stays behind, empty, when no mark is open. No grove run attaches, uses, or deletes a marked image until macOS confirms the attach or the Mac reboots.
-- The background sync runs in its own session, so a tool that stops the agent's command can't stop grove partway through an attach or a delete.
+- Every grove command except `grove ls` runs in its own session, and the command you started only waits for it and then prints its output. A tool that stops the agent's command, even with `kill -9`, or Ctrl-C, stops only the waiting, so grove never stops partway through an attach, a delete, or a golden build. grove then finishes in the background, its output is lost, and the next grove command for that repo waits for it.
 
 ## Limits
 
@@ -217,33 +217,35 @@ The steps below are written for the agent.
 
 - When I ask for a worktree or a separate workspace for a branch, run `grove new <repo> <branch>` and work in the path it prints. `<repo>` is the path to the repo's main checkout. Don't use `git worktree add`.
 - If your shell can't find `grove`, run it as `~/.local/bin/grove`.
-- Run every grove command except `grove ls` with a timeout of at least 10 minutes, such as `timeout: 600000` on Claude Code's Bash tool. `grove new` and `grove sync` rebuild the golden image when main moved, and `grove rm` and `grove remove` mount ejected workspaces to check them. A command your tool stops early can leave a workspace unusable until a reboot.
+- `grove new` and `grove sync` can take several minutes when they rebuild the golden image. If your tool stops a grove command or moves it to the background, run the same command again. It waits for the stopped one to finish, then does its work or reports that it is done.
 - After a reboot, a workspace's path is missing until `grove new <repo> <branch>` remounts it. Don't create files at that path before then.
 - After a branch merges into main, by pull request or by a merge pushed to origin, run `grove sync <repo>` from the main checkout, not from inside a workspace, which would keep that workspace in use. It removes finished workspaces and says why it kept any finished one. It skips unfinished workspaces without a message.
 - When I close a pull request without merging or drop a branch, run `grove rm <repo> <branch>` from the main checkout. It saves uncommitted work and changed `.env` files first, and prints the ref it saved the work to.
 - To get removed work back, list the saved refs with `git -C <repo> for-each-ref refs/grove/`, then run `git stash apply --index '<ref>'` inside the workspace that should get it. To restore into a new branch, run `grove new` for that branch first.
 - `grove ls` lists each repo's golden image, then every workspace with its path and whether it is mounted.
 - When I'm done with a project, or before I delete, move, or rename a repo, run `grove remove <repo>` from outside its workspaces. It removes the workspaces as `grove rm` does, then the golden image. For a repo `grove ls` marks `(repo missing)`, pass the folder name that line starts with.
-- Don't stop a running grove command. A `grove new` stopped during an attach leaves its workspace unusable until a reboot.
+- Never kill the grove processes that keep running after your command stops; they finish on their own. One killed during an attach leaves its workspace unusable until a reboot.
 - Edit files only inside the workspace path `grove new` printed. Never delete, move, or edit anything else under `~/.grove`, and remove a workspace only with `grove rm`.
 ```
 
 ## Tests
 
-`grove-test.sh <scratch-dir>` builds pnpm, bun, and npm test repos and runs every check against real disk images, then the sync checks.
+`./lint.sh` runs shellcheck and grove's pipe rules, on any OS.
+`grove-test.sh <scratch-dir>` runs lint, then builds pnpm, bun, and npm test repos and runs every check against real disk images, then the sync, remove, and stop checks.
 Pass a second path to also run it against a real checkout.
-Set `GROVE_TEST_PMS=` (empty) to skip the package manager sections and run only the shared and sync checks, in about a minute.
+Set `GROVE_TEST_PMS=` (empty) to skip the package manager sections, in about 5 minutes.
 
-Agents were also tested against this README on 2026-11-25.
-Each one got only this README and a small npm repo, with no other help.
-Each one then had to set grove up, run two workspaces at once, merge one branch and sync, remove a workspace with uncommitted work and restore that work into a new branch, reopen a workspace after an eject, and uninstall.
+`.claude/skills/verify-grove` drives every grove command the way a user does, in a disposable sandbox with its own `GROVE_HOME`.
+Its `acceptance.sh` gives a fresh Claude Code agent, with no CLAUDE.md, hooks, or memory, only this README and a small npm repo.
+The agent sets grove up, runs two workspaces at once, merges one branch and syncs, removes a workspace with uncommitted work and restores that work into a new branch, reopens a workspace after an eject, and removes the finished project.
+A grader then checks the result from git and the disk, not from the agent's report:
 
-| Agent | Result |
-| :-- | :-- |
-| Claude Sonnet 5.5 | Passed every step in 2 runs, without reading grove's source |
-| Claude Haiku 5.5 | Passed every step in 1 run, without reading grove's source |
+```sh
+.claude/skills/verify-grove/scripts/acceptance.sh --model haiku --runs 3
+```
 
-The README gaps each run reported were fixed after it.
+CI runs lint on Linux and `grove-test.sh` on a macOS 26 runner for every pull request.
+It runs the acceptance test, three Haiku runs, when the README, grove, or the test changes.
 
 ## License
 

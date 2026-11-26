@@ -23,7 +23,7 @@ Deleting, moving, or overwriting an image file while macOS has it attached hangs
 
 - Never `rm` anything under a sandbox's `grove-home` by hand. Use `grove rm`, `grove remove`, or `sandbox.sh clean`, which eject first and delete only once macOS no longer lists the image.
 - Never run grove against the user's real `~/.grove` or real repos. Always `eval` the sandbox's env first, which sets `GROVE_HOME` inside the sandbox.
-- Never stop a running grove command. Give each one up to 10 minutes.
+- Never kill grove's own session. Stopping the command you started is safe: grove runs on in its own session, and the next command waits for it.
 - Leave the user's other disk images alone, such as the iOS Simulator runtimes. Eject only mounts under the sandbox path.
 
 ## Launch
