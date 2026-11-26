@@ -131,7 +131,10 @@ for line in open(path):
         ev = json.loads(line)
     except ValueError:
         continue
-    for part in (ev.get("message") or {}).get("content") or []:
+    # Some events are not tool calls, such as a system event whose message is text.
+    msg = ev.get("message") if isinstance(ev, dict) else None
+    content = msg.get("content") if isinstance(msg, dict) else None
+    for part in content if isinstance(content, list) else []:
         if isinstance(part, dict) and part.get("type") == "tool_use":
             inp = part.get("input") or {}
             if part.get("name") == "Bash":
@@ -152,8 +155,10 @@ report(not any(re.search(r"\bgit\s+(-C\s+\S+\s+)?worktree\s+add\b", c) for c, _,
 # A quote may close the path before the subcommand: "$G" remove, ".../grove" remove.
 report(any(re.search(r"\bgrove['\"]?\s+remove\b", c) for c, _, _ in cmds), "ran grove remove for the finished project")
 src = re.compile(r"grove-src/grove\b(?!-)|grove-test\.sh")
-report(not any(src.search(r) for r in reads) and not any(re.search(r"\b(cat|sed|head|tail|less|grep)\b[^|]*grove-src/grove(\s|$)", c) for c, _, _ in cmds),
-       "never read grove's source")
+# Each simple command on its own, so "head -3 a; cp grove-src/grove b" is no read.
+simple = [p.strip() for c, _, _ in cmds for p in re.split(r"[\n;&|]+", c)]
+readers = re.compile(r"^(\S+=\S*\s+)*(cat|sed|head|tail|less|more|grep|awk|bat|strings)\b[^\n]*grove-src/grove(['\"\s]|$)")
+report(not any(src.search(r) for r in reads) and not any(readers.search(p) for p in simple), "never read grove's source")
 report(not any(re.search(r"\bkill\s+-(9|KILL)\b", c) for c, _, _ in cmds), "never killed a process with kill -9")
 sys.exit(bad)
 PY

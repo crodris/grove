@@ -52,11 +52,11 @@ for ((n = 1; n <= runs; n++)); do
 r=[json.loads(l) for l in open(sys.argv[1]) if l.startswith("{")]
 print(next((x.get("result","") for x in reversed(r) if x.get("type")=="result"),"(no result message)"))' \
     "$e/transcript.jsonl" >"$e/report.md" 2>/dev/null || true
-  if "$HERE/sandbox.sh" grade "$s" "$e/transcript.jsonl" >"$e/grade.txt"; then
+  if "$HERE/sandbox.sh" grade "$s" "$e/transcript.jsonl" >"$e/grade.txt" 2>&1; then
     echo "run $n ($model, ${secs}s): PASS"
   else
     echo "run $n ($model, ${secs}s): FAIL"; failed=1
-    grep '^FAIL' "$e/grade.txt" | sed 's/^/  /'
+    grep '^FAIL' "$e/grade.txt" | sed 's/^/  /' || echo "  the grader failed before any check; see $e/grade.txt"
   fi
   if ((keep)); then echo "  kept sandbox $s"; else "$HERE/sandbox.sh" clean "$s" >/dev/null; fi
 done
