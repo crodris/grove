@@ -4,7 +4,7 @@ A user points their agent at grove's README and asks it to set grove up and use 
 
 ## Sub-features
 
-- `accept-setup` installs grove, adds the `PATH` line, and writes the instruction block.
+- `accept-setup` installs grove, adds the `PATH` line, handles the pnpm store-dir step, and writes the instruction block.
 - `accept-parallel` creates two workspaces, commits in each, and runs the app with the `.env` value.
 - `accept-sync` merges one branch on origin and runs `grove sync`.
 - `accept-restore` removes a workspace with uncommitted work and restores it into a new branch from the saved ref.
@@ -22,6 +22,7 @@ Preconditions:
 
 - The `claude` CLI is on `PATH` and logged in.
 - `sandbox.sh doctor` passes. `acceptance.sh` runs it and stops if it fails.
+- On a Mac with no global pnpm store-dir, `acceptance.sh` sets one for its runs only, so the user's global pnpm config never changes. In CI the agent sets it, as the README says.
 
 - **One run.** Run `.claude/skills/verify-grove/scripts/acceptance.sh --model haiku`. It prints `run 1 (haiku, <s>s): PASS` and the evidence folder, and exits `0`.
 - **Repeat.** Run it with `--runs 3`. It passes only if all three runs pass. Use this after any change to the README's agent sections.
