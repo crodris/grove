@@ -711,6 +711,8 @@ remove_case() {
   c=$("$GROVE" new "$repo" r-c 2>/dev/null); git init -q "$c/inner"; echo x >"$c/inner/f"
   refuses "remove: stops at a workspace grove rm cannot save" "inner has uncommitted changes" "$GROVE" remove "$repo"
   check "remove: keeps the golden image when a workspace stops it" test -e "$d/golden.asif"
+  check "remove: stops at that workspace, before checking attachments" \
+    bash -c "! '$GROVE' remove '$repo' 2>&1 | grep -q 'still lists'"
   rm -rf "$c/inner"
   # An attach from this boot that macOS has not confirmed may still attach an image.
   boot=$(sysctl -n kern.bootsessionuuid); mkdir -p "$d/pending/$boot"; : >"$d/pending/$boot/x"
