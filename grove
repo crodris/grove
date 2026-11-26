@@ -593,6 +593,9 @@ cmd_new() {
     created=1
   fi
   gcommit=$(cat "$mnt/.grove-commit")
+  # The file is on the volume, which anything in the workspace can change; git
+  # would read a value such as --output=<file> as an option.
+  [[ $gcommit =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] || die "$mnt/.grove-commit does not hold a commit ID"
   ensure_registered "$tree" "$gcommit"
   admin=$(admin_dir "$tree")
   # Setup runs until it succeeds once. A finished workspace is never switched,

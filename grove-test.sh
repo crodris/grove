@@ -139,6 +139,12 @@ js_case() { # pm
   diskutil eject "$d/mnt/agent-a" >/dev/null; "$GROVE" new "$repo" agent-a >/dev/null 2>&1
   check "$pm: reopen keeps a detached HEAD" test "$(git -C "$a" rev-parse HEAD)" = "$y"
 
+  # A golden commit file changed inside the workspace is refused, not passed to git.
+  y=$(cat "$d/mnt/agent-a/.grove-commit"); echo "--output=$T/injected" >"$d/mnt/agent-a/.grove-commit"
+  refuses "$pm: new refuses a golden commit file that holds no commit ID" "does not hold a commit ID" "$GROVE" new "$repo" agent-a
+  check "$pm: the refused value never reaches git" test ! -e "$T/injected"
+  echo "$y" >"$d/mnt/agent-a/.grove-commit"
+
   # The disk folds the long s into s; an existing feature/<long s>tart blocks feature/start.
   git -C "$repo" branch -q feature/$'\xc5\xbf'tart main
   refuses "$pm: new refuses a name the disk folds into an existing branch" "only in letter case or Unicode form" \
