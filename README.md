@@ -149,7 +149,7 @@ git stash apply --index 'refs/grove/feat%2Flogin/<time>'
 ```
 
 Files that were untracked come back staged.
-Once the work is back, delete the ref with `git update-ref -d <ref>`.
+Once you've committed the restored work, delete the ref with `git update-ref -d <ref>`.
 
 git ignores `.env` files, so `grove rm` copies the ones that changed, and changed `.worktreeinclude` files, to `saved/<id>/<time>/` in the repo's folder under `~/.grove`.
 It deletes other ignored files, such as build output and local databases, with the image.
@@ -167,7 +167,7 @@ grove guards against it in 5 ways:
 - The folders that hold workspace and staging images stay locked, so nothing can delete or move an image in them, `rm -rf` and the Finder included. The files inside stay writable. grove unlocks a folder only for its own create, move, or delete, while it holds that folder's lock.
 - grove deletes or replaces an image only after macOS confirms it isn't attached. If macOS doesn't answer, grove keeps the file and says to retry, and to reboot if that keeps failing. After every attach, grove checks that macOS lists the image, so a macOS change can't turn this check off silently.
 - grove never attaches an image that's already attached.
-- grove gives up on any `diskutil` call after 60 seconds and says so. An attach or an image create that times out, fails, or is stopped may still finish later. So grove marks the image before each request, in a file in its `pending/` folder, and removes the mark only once macOS confirms the result. No grove run attaches, uses, or deletes a marked image until macOS confirms the attach or the Mac reboots.
+- grove gives up on any `diskutil` call after 60 seconds and says so. An attach or an image create that times out, fails, or is stopped may still finish later. So grove marks the image before each request, in a file in its `pending/` folder, and removes the mark only once macOS confirms the result. The marks sit in a folder named after the current boot, which stays behind, empty, when no mark is open. No grove run attaches, uses, or deletes a marked image until macOS confirms the attach or the Mac reboots.
 - The background sync runs in its own session, so a tool that stops the agent's command can't stop grove partway through an attach or a delete.
 
 ## Limits
@@ -184,7 +184,7 @@ grove guards against it in 5 ways:
 - Each golden image takes about the size of the repo's files and `node_modules`, 2.8 GB for the monorepo above.
 - grove never deletes the `saved/` folders. Delete what you no longer need from them by hand.
 - grove saves a workspace's own checkout, its submodule repositories, and the git data of repositories cloned inside it. It doesn't look for bare repositories inside a workspace. It refuses to remove a workspace when a submodule or a repository cloned inside it has uncommitted changes, since only the workspace's own checkout gets a snapshot.
-- To uninstall, run `grove rm` for each workspace that `grove ls` lists, so git forgets their worktrees. Copy any `saved/` folders you want to keep out of `~/.grove`, and delete `~/.local/bin/grove`, the `PATH` line in `~/.zprofile`, and the grove block in your agent's instructions file. Then reboot, so nothing is attached, and run `chflags -R nouchg ~/.grove && rm -rf ~/.grove`. Saved refs stay in each repo until you delete them with `git update-ref -d`.
+- To uninstall, run `grove rm` for each workspace that `grove ls` lists, so git forgets their worktrees. Copy any `saved/` folders you want to keep out of `~/.grove`, and delete `~/.local/bin/grove`, the `PATH` line in `~/.zprofile`, and the grove block in your agent's instructions file. Then reboot, so nothing is attached, and run `chflags -R nouchg ~/.grove && rm -rf ~/.grove`. To remove one repo only, run `grove rm` for its workspaces, reboot, and delete its folder the same way: `~/.grove/<repo folder name>-<8 characters>`. Saved refs stay in each repo until you delete them with `git update-ref -d`.
 - grove marks `~/.grove` so Time Machine skips it. The mark is an attribute on the folder, so it changes no Time Machine setting and goes away when you delete the folder.
 
 ## For agents
