@@ -636,7 +636,7 @@ sync_case() {
   check "sync: removes a merged workspace, even an ejected one" gone s-merge
   check "sync: removes a squash-merged workspace" gone s-squash
   check "sync: removes a workspace whose pull request gh reports closed" gone s-closed
-  check "sync: removed workspaces keep their branches" git -C "$repo" rev-parse -q --verify refs/heads/s-merge
+  check "sync: removed workspaces keep their branches" git -C "$repo" show-ref -q --verify refs/heads/s-merge
   check "sync: keeps a workspace with no commits yet" kept s-fresh
   check "sync: keeps an unmerged workspace, even with a closed pull request beside an open one" kept s-open
   check "sync: keeps a merged workspace with uncommitted changes" kept s-dirty
