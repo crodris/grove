@@ -43,4 +43,5 @@ jobs:
           git config --global user.name "grove CI"
           git config --global user.email "ci@example.invalid"
       - name: grove-test.sh (npm, sync, remove, and stop sections)
-        run: GROVE_TEST_PMS=npm ./grove-test.sh "$RUNNER_TEMP/grove-test"
+        # The lint job runs lint with a pinned shellcheck; this runner has none.
+        run: GROVE_TEST_LINT=0 GROVE_TEST_PMS=npm ./grove-test.sh "$RUNNER_TEMP/grove-test"

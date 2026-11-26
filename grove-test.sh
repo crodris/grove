@@ -42,7 +42,8 @@ check() { local msg=$1; shift; if "$@"; then pass "$msg"; else fail "$msg"; fi; 
 refuses() { local msg=$1 want=$2; shift 2; local out; if out=$("$@" 2>&1); then fail "$msg"; fi
   if grep -qF -- "$want" <<<"$out"; then pass "$msg"; else fail "$msg (got: $out)"; fi; }
 
-check "lint: shellcheck and grove's pipe rules" "$(dirname "$GROVE")/lint.sh"
+# GROVE_TEST_LINT=0 skips lint where another job runs it, such as CI's e2e job.
+if [[ ${GROVE_TEST_LINT:-1} == 1 ]]; then check "lint: shellcheck and grove's pipe rules" "$(dirname "$GROVE")/lint.sh"; fi
 dir_of() { local found=("$GROVE_HOME/$1"-*); echo "${found[0]}"; } # $GROVE_HOME/<repo>-<hash>
 # The /dev/diskN that macOS attached for the image file <img>.
 image_dev() {
