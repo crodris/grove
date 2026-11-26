@@ -79,6 +79,7 @@ grove rm ~/code/app feat/login            # remove one by hand
 grove remove ~/code/app                   # done with the project: remove all of grove's data for it
 ```
 
+`grove new` prints only the workspace path on stdout, and everything else, such as install output, on stderr.
 Running `grove new` on an existing workspace reopens it.
 You'll need that after a reboot, since a reboot unmounts every image.
 
@@ -181,7 +182,7 @@ grove guards against it in 5 ways:
 - grove deletes or replaces an image only after macOS confirms it isn't attached. If macOS doesn't answer, grove keeps the file and says to retry, and to reboot if that keeps failing. After every attach, grove checks that macOS lists the image, so a macOS change can't turn this check off silently.
 - grove never attaches an image that's already attached.
 - grove gives up on any `diskutil` call after 60 seconds and says so. An attach or an image create that times out, fails, or is stopped may still finish later. So grove marks the image before each request, in a file in its `pending/` folder, and removes the mark only once macOS confirms the result. The marks sit in a folder named after the current boot, which stays behind, empty, when no mark is open. No grove run attaches, uses, or deletes a marked image until macOS confirms the attach or the Mac reboots.
-- Every grove command except `grove ls` runs in its own session, and the command you started only waits for it and then prints its output. A tool that stops the agent's command, even with `kill -9`, or Ctrl-C, stops only the waiting, so grove never stops partway through an attach, a delete, or a golden build. grove then finishes in the background, its output is lost, and the next grove command for that repo waits for it.
+- Every grove command except `grove ls` runs in its own session, and the command you started only waits for it and then prints its output. A tool that stops the agent's command, even with `kill -9`, or Ctrl-C, stops only the waiting, so grove never stops partway through an attach, a delete, or a golden build. grove then finishes in the background, its output is lost, and the next grove command for that repo waits for it. A command's output waits in `~/.grove/.logs/` until it prints, and grove deletes leftovers there after a day.
 
 ## Limits
 
@@ -219,6 +220,7 @@ The steps below are written for the agent.
 - If your shell can't find `grove`, run it as `~/.local/bin/grove`.
 - `grove new` and `grove sync` can take several minutes when they rebuild the golden image. If your tool stops a grove command or moves it to the background, run the same command again. It waits for the stopped one to finish, then does its work or reports that it is done.
 - After a reboot, a workspace's path is missing until `grove new <repo> <branch>` remounts it. Don't create files at that path before then.
+- Run `grove rm`, `grove sync`, and `grove remove` from outside every workspace, and `cd` out of a workspace before you eject it by hand. macOS refuses to eject a workspace while a shell's current folder is inside it.
 - After a branch merges into main, by pull request or by a merge pushed to origin, run `grove sync <repo>` from the main checkout, not from inside a workspace, which would keep that workspace in use. It removes finished workspaces and says why it kept any finished one. It skips unfinished workspaces without a message.
 - When I close a pull request without merging or drop a branch, run `grove rm <repo> <branch>` from the main checkout. It saves uncommitted work and changed `.env` files first, and prints the ref it saved the work to.
 - To get removed work back, list the saved refs with `git -C <repo> for-each-ref refs/grove/`, then run `git stash apply --index '<ref>'` inside the workspace that should get it. To restore into a new branch, run `grove new` for that branch first.
@@ -246,6 +248,14 @@ A grader then checks the result from git and the disk, not from the agent's repo
 
 CI runs lint on Linux and `grove-test.sh` on a macOS 26 runner for every pull request.
 It runs the acceptance test, three Haiku runs, when the README, grove, or the test changes.
+
+The last acceptance runs, on 2026-11-26:
+
+| Agent | Result |
+| :-- | :-- |
+| Claude Haiku 5.5 | Passed every check in 3 of 3 runs, without reading grove's source |
+
+The README gaps those runs reported were fixed after them.
 
 ## License
 
