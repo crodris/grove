@@ -133,12 +133,23 @@ Without `gh`, a pull request closed without merging looks the same to git as one
 ## Getting work back after rm
 
 `grove rm` saves uncommitted work before it deletes anything.
-It writes the work to a ref shaped like a git stash, and the next `grove new` for that branch prints the refs it finds.
-To restore one:
+It writes the work to a ref shaped like a git stash and prints the ref's name.
+The next `grove new` for that branch also prints the refs it finds.
+`<id>` is the branch name with `/` written as `%2F`, so `feat/login` saves to `refs/grove/feat%2Flogin/<time>`.
+To list every saved ref in a repo:
 
 ```sh
-git stash apply --index refs/grove/<id>/<time>
+git -C ~/code/app for-each-ref refs/grove/
 ```
+
+To restore one, run this inside the workspace that should get the work, which can be on any branch:
+
+```sh
+git stash apply --index 'refs/grove/feat%2Flogin/<time>'
+```
+
+Files that were untracked come back staged.
+Once the work is back, delete the ref with `git update-ref -d <ref>`.
 
 git ignores `.env` files, so `grove rm` copies the ones that changed, and changed `.worktreeinclude` files, to `saved/<id>/<time>/` in the repo's folder under `~/.grove`.
 It deletes other ignored files, such as build output and local databases, with the image.
@@ -173,7 +184,7 @@ grove guards against it in 5 ways:
 - Each golden image takes about the size of the repo's files and `node_modules`, 2.8 GB for the monorepo above.
 - grove never deletes the `saved/` folders. Delete what you no longer need from them by hand.
 - grove saves a workspace's own checkout, its submodule repositories, and the git data of repositories cloned inside it. It doesn't look for bare repositories inside a workspace. It refuses to remove a workspace when a submodule or a repository cloned inside it has uncommitted changes, since only the workspace's own checkout gets a snapshot.
-- To uninstall, run `grove rm` for each workspace that `grove ls` lists, so git forgets their worktrees. Copy any `saved/` folders you want to keep out of `~/.grove`. Then reboot, so nothing is attached, run `chflags -R nouchg ~/.grove && rm -rf ~/.grove`, and delete `~/.local/bin/grove`.
+- To uninstall, run `grove rm` for each workspace that `grove ls` lists, so git forgets their worktrees. Copy any `saved/` folders you want to keep out of `~/.grove`, and delete `~/.local/bin/grove`, the `PATH` line in `~/.zprofile`, and the grove block in your agent's instructions file. Then reboot, so nothing is attached, and run `chflags -R nouchg ~/.grove && rm -rf ~/.grove`. Saved refs stay in each repo until you delete them with `git update-ref -d`.
 - grove marks `~/.grove` so Time Machine skips it. The mark is an attribute on the folder, so it changes no Time Machine setting and goes away when you delete the folder.
 
 ## For agents
@@ -185,7 +196,7 @@ The steps below are written for the agent.
 2. Install grove with the commands under Install, including the `PATH` step. Check that `~/.local/bin/grove ls` exits 0. The `PATH` change applies only to new shells, so use `~/.local/bin/grove` for the rest of this setup.
 3. Ask the user which repos they'll use grove in. If they name a folder of projects, list its repos with `find <folder> -maxdepth 3 -name .git -type d`, and confirm the list with them.
 4. For each of those repos that has a `pnpm-lock.yaml`, run `pnpm config get store-dir` inside the repo. If it prints `undefined` or nothing, ask the user before running the `store-dir` command under Requirements, because it changes their global pnpm config.
-5. Ask the user before editing, then add the block below to the instructions file your harness loads in every session, such as `~/.claude/CLAUDE.md` for Claude Code or `~/.codex/AGENTS.md` for Codex.
+5. Ask the user before editing, then add the block below to the instructions file your harness loads in every session, such as `~/.claude/CLAUDE.md` for Claude Code or `~/.codex/AGENTS.md` for Codex. Create the file and its folder if they don't exist.
 6. Tell the user grove is set up, and that the first `grove new` in each repo builds its golden image, which took 20 to 30 seconds for a 2.6 GB monorepo.
 
 ```md
@@ -194,8 +205,10 @@ The steps below are written for the agent.
 - When I ask for a worktree or a separate workspace for a branch, run `grove new <repo> <branch>` and work in the path it prints. Don't use `git worktree add`.
 - Allow up to 10 minutes for `grove new`, since the first one in a repo, and the first after main moves, builds the golden image.
 - After a reboot, a workspace's path is missing until `grove new <repo> <branch>` remounts it. Don't create files at that path before then.
-- After a pull request merges, run `grove sync <repo>` from the main checkout, not from inside a workspace, which would keep that workspace in use. It removes finished workspaces and says why it kept the others.
-- When I close a pull request without merging, run `grove rm <repo> <branch>` from the main checkout. It saves uncommitted work and changed `.env` files first.
+- After a pull request merges, run `grove sync <repo>` from the main checkout, not from inside a workspace, which would keep that workspace in use. It removes finished workspaces and says why it kept any finished one. It skips unfinished workspaces without a message.
+- When I close a pull request without merging, run `grove rm <repo> <branch>` from the main checkout. It saves uncommitted work and changed `.env` files first, and prints the ref it saved the work to.
+- To get removed work back, list the saved refs with `git -C <repo> for-each-ref refs/grove/`, then run `git stash apply --index '<ref>'` inside the workspace that should get it.
+- `grove ls` lists every workspace with its path and whether it is mounted.
 - Don't stop a running grove command. A `grove new` stopped during an attach leaves its workspace unusable until a reboot.
 - Edit files only inside the workspace path `grove new` printed. Never delete, move, or edit anything else under `~/.grove`, and remove a workspace only with `grove rm`.
 ```
