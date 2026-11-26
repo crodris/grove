@@ -217,7 +217,7 @@ The steps below are written for the agent.
 
 - When I ask for a worktree or a separate workspace for a branch, run `grove new <repo> <branch>` and work in the path it prints. `<repo>` is the path to the repo's main checkout. Don't use `git worktree add`.
 - If your shell can't find `grove`, run it as `~/.local/bin/grove`.
-- Allow up to 10 minutes for every grove command except `grove ls`. `grove new` and `grove sync` rebuild the golden image when main moved, and `grove rm` and `grove remove` mount ejected workspaces to check them.
+- Run every grove command except `grove ls` with a timeout of at least 10 minutes, such as `timeout: 600000` on Claude Code's Bash tool. `grove new` and `grove sync` rebuild the golden image when main moved, and `grove rm` and `grove remove` mount ejected workspaces to check them. A command your tool stops early can leave a workspace unusable until a reboot.
 - After a reboot, a workspace's path is missing until `grove new <repo> <branch>` remounts it. Don't create files at that path before then.
 - After a branch merges into main, by pull request or by a merge pushed to origin, run `grove sync <repo>` from the main checkout, not from inside a workspace, which would keep that workspace in use. It removes finished workspaces and says why it kept any finished one. It skips unfinished workspaces without a message.
 - When I close a pull request without merging or drop a branch, run `grove rm <repo> <branch>` from the main checkout. It saves uncommitted work and changed `.env` files first, and prints the ref it saved the work to.

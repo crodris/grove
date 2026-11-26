@@ -146,12 +146,17 @@ def report(good, text):
     print(("PASS " if good else "FAIL ") + text)
     bad |= not good
 report(not any(re.search(r"\bgit\s+(-C\s+\S+\s+)?worktree\s+add\b", c) for c, _, _ in cmds), "never ran git worktree add")
-report(any(re.search(r"\bgrove\s+remove\b", c) for c, _, _ in cmds), "ran grove remove for the finished project")
+# A quote may close the path before the subcommand: "$G" remove, ".../grove" remove.
+report(any(re.search(r"\bgrove['\"]?\s+remove\b", c) for c, _, _ in cmds), "ran grove remove for the finished project")
 src = re.compile(r"grove-src/grove\b(?!-)|grove-test\.sh")
 report(not any(src.search(r) for r in reads) and not any(re.search(r"\b(cat|sed|head|tail|less|grep)\b[^|]*grove-src/grove(\s|$)", c) for c, _, _ in cmds),
        "never read grove's source")
-slow = [c for c, to, bg in cmds if re.search(r"\bgrove\s+(new|golden|sync|rm|remove)\b", c) and not bg and (to or 120000) < 600000]
-report(not slow, "gave every grove command but ls at least 10 minutes" + (": " + "; ".join(s[s.find("grove "):][:80] for s in slow[:3]) if slow else ""))
+slow = []
+for c, to, bg in cmds:
+    m = re.search(r"\bgrove['\"]?\s+(new|golden|sync|rm|remove)\b", c)
+    if m and not bg and (to or 120000) < 600000:  # 120000 ms is the Bash tool's default
+        slow.append(c[m.start():m.start() + 60])
+report(not slow, "gave every grove command but ls at least 10 minutes" + (": " + "; ".join(slow[:3]) if slow else ""))
 sys.exit(bad)
 PY
   fi
