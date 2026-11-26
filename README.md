@@ -27,11 +27,11 @@ Cloning `node_modules` file by file still took 56 seconds, because that's about 
 A disk image is one file, so cloning it takes a few milliseconds.
 
 1. The first `grove new` in a repo builds a golden image from origin's default branch. It's a sparse APFS disk image (`.asif`) with the files at one commit, installed dependencies, and your untracked dev files: `.env*` files, anything listed in `.worktreeinclude`, and untracked git hooks such as Husky's. grove never copies `.env.prod*`, `.env.sentry-build-plugin`, or backup files such as `.env.bak`.
-2. `grove new` clones the golden image, mounts the clone, and registers it as a regular git worktree of your main checkout on the branch you name.
-3. The agent works in the mount like any checkout. It can edit, commit, push, install packages, and run the app. Only the blocks it changes take disk space.
+2. `grove new` clones the golden image, mounts the clone, and registers it as a regular git worktree of your main checkout on the branch you name. That mounted clone is a workspace: its own image file, mounted at its own path, with a git worktree inside it.
+3. The agent works in the workspace like any checkout. It can edit, commit, push, install packages, and run the app. Only the blocks it changes take disk space.
 4. `grove rm` saves uncommitted changes to a ref under `refs/grove/`, unmounts the image, and deletes it. The branch and its commits stay in your repo.
 
-Every workspace is a worktree of the same repo, so its branches and commits show up in your main checkout right away.
+Each workspace's worktree belongs to your main checkout's repo, so its branches and commits show up there right away. grove manages only its own workspaces: `grove ls`, `grove rm`, and sync never touch a worktree made with `git worktree add`.
 
 ## Requirements
 
@@ -238,7 +238,7 @@ Pass a second path to also run it against a real checkout.
 Set `GROVE_TEST_PMS=` (empty) to skip the package manager sections, in about 5 minutes.
 
 `.claude/skills/verify-grove` drives every grove command the way a user does, in a disposable sandbox with its own `GROVE_HOME`.
-Its `acceptance.sh` gives a fresh Claude Code agent, with no CLAUDE.md, hooks, or memory, only this README and a small npm repo.
+Its `acceptance.sh` gives a fresh Claude Code agent, with no CLAUDE.md, hooks, or memory, only this README and a small pnpm repo.
 The agent sets grove up, runs two workspaces at once, merges one branch and syncs, removes a workspace with uncommitted work and restores that work into a new branch, reopens a workspace after an eject, and removes the finished project.
 A grader then checks the result from git and the disk, not from the agent's report:
 
@@ -246,7 +246,7 @@ A grader then checks the result from git and the disk, not from the agent's repo
 .claude/skills/verify-grove/scripts/acceptance.sh --model haiku --runs 3
 ```
 
-CI runs lint on Linux and `grove-test.sh` on a macOS 26 runner for every pull request.
+CI runs lint on Linux, and the pnpm, npm, and shared sections of `grove-test.sh` on a macOS 26 runner, for every pull request.
 It runs the acceptance test, three Haiku runs, when the README, grove, or the test changes.
 
 The last acceptance runs, on 2026-11-26:
