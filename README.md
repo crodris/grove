@@ -172,6 +172,27 @@ A repo deleted without `grove remove` shows as `(repo missing)`.
 Pass the folder name that line starts with, such as `grove remove app-1a2b3c4d`, to delete that repo's golden image.
 If the repo left workspaces behind, `grove remove` keeps them, since without the repo grove cannot save their uncommitted work, and prints the command that deletes them after a reboot.
 
+## Moving from git worktrees
+
+grove doesn't touch worktrees made with `git worktree add`, by you or by an agent's own worktree feature, wherever they live.
+To clean up the ones you made before grove, list them for each repo:
+
+```sh
+git -C ~/code/app worktree list
+```
+
+For each one whose branch is merged or deleted on the remote, remove it from the main checkout:
+
+```sh
+git -C ~/code/app worktree remove <path>
+```
+
+git refuses when the worktree has modified or untracked files, so commit them or copy them out first.
+It deletes the worktree's ignored files, such as `node_modules`, build output, and local `.env` files, so copy out any you want to keep.
+A locked worktree needs `git -C ~/code/app worktree unlock <path>` first.
+The branch stays in your repo either way.
+If you deleted a worktree's folder by hand, `git -C ~/code/app worktree prune` clears what git still remembers about it.
+
 ## Keeping macOS responsive
 
 macOS's disk image service hangs, and `diskutil` with it, when an image file is deleted, moved, or overwritten while the image is still attached.
@@ -225,6 +246,7 @@ The steps below are written for the agent.
 - When I close a pull request without merging or drop a branch, run `grove rm <repo> <branch>` from the main checkout. It saves uncommitted work and changed `.env` files first, and prints the ref it saved the work to.
 - To get removed work back, list the saved refs with `git -C <repo> for-each-ref refs/grove/`, then run `git stash apply --index '<ref>'` inside the workspace that should get it. To restore into a new branch, run `grove new` for that branch first.
 - `grove ls` lists each repo's golden image, then every workspace with its path and whether it is mounted.
+- When I ask you to clean up old worktrees that grove didn't make, follow "Moving from git worktrees" in grove's README (https://github.com/crodris/grove#moving-from-git-worktrees). Never pass `--force` to `git worktree remove` without asking me first.
 - When I'm done with a project, or before I delete, move, or rename a repo, run `grove remove <repo>` from outside its workspaces. It removes the workspaces as `grove rm` does, then the golden image. For a repo `grove ls` marks `(repo missing)`, pass the folder name that line starts with.
 - Never kill the grove processes that keep running after your command stops; they finish on their own. One killed during an attach leaves its workspace unusable until a reboot.
 - Edit files only inside the workspace path `grove new` printed. Never delete, move, or edit anything else under `~/.grove`, and remove a workspace only with `grove rm`.
