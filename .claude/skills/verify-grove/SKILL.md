@@ -37,7 +37,7 @@ S=$($V/sandbox.sh create)      # prints the sandbox path under $TMPDIR
 eval "$($V/sandbox.sh env "$S")" # sets S, G (grove under test), R (the sandbox repo), GROVE_HOME
 ```
 
-The sandbox holds `code/hello-app`, a small npm app with a gitignored `.env`, its bare origin `origin.git`, a fake home folder `home/`, a copy of grove's files in `grove-src/`, and `grove-home/`.
+The sandbox holds `code/hello-app`, a small pnpm app with a gitignored `.env`, its bare origin `origin.git`, a fake home folder `home/`, a copy of grove's files in `grove-src/`, and `grove-home/`.
 It is ready when `create` prints its path.
 
 ## Doctor
@@ -48,7 +48,7 @@ $V/sandbox.sh doctor "$S"
 
 It is read-only.
 Every line must say `OK`.
-It checks macOS 26 or later, git 2.38 or later, node and npm, and that `hdiutil info` answers within 30 seconds.
+It checks macOS 26 or later, git 2.38 or later, node and pnpm, and that `hdiutil info` answers within 30 seconds.
 It also prints the grove commit under test and how many volumes are mounted under the sandbox.
 If `hdiutil` does not answer, stop: the disk image service is stuck, and only a reboot fixes it.
 

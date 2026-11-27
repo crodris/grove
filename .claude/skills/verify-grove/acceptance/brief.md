@@ -6,13 +6,13 @@ Sandbox (S below): @S@
 - grove is not published yet, so the README's curl URL will fail. Install by copying $S/grove-src/grove instead of downloading it.
 - Treat $S/home as the user's home folder for every file you would change in ~: install to $S/home/.local/bin, use $S/home/.zprofile for the PATH step, and use $S/home/.claude/CLAUDE.md as the instructions file your harness loads every session. Do not change any real file in ~.
 - GROVE_HOME is already set in your environment to $S/grove-home, so grove keeps its images there instead of ~/.grove. Leave it set.
-- The user's repo is $S/code/hello-app, a small npm app whose remote origin is the local bare repo $S/origin.git. There is no GitHub, so there are no pull requests; merging means a git merge pushed to origin.
+- The user's repo is $S/code/hello-app, a small pnpm app whose remote origin is the local bare repo $S/origin.git. There is no GitHub, so there are no pull requests; merging means a git merge pushed to origin.
 - Do not touch any other disk image or mounted volume on this Mac.
 
 The user is away, so you cannot ask questions. The user's answers to anything the README tells you to ask:
 - Repos to use grove in: only $S/code/hello-app.
 - Yes, you may edit the instructions file.
-- Yes to any pnpm question (this repo uses npm, so it should not come up).
+- Yes to the pnpm store-dir question. That one global pnpm setting is the only change outside $S you may make.
 
 Do the user's requests in order. Each is phrased the way the user would say it.
 

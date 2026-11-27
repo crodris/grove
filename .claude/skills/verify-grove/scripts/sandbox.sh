@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# A disposable sandbox for verifying grove: a small npm repo with a local bare
+# A disposable sandbox for verifying grove: a small pnpm repo with a local bare
 # origin, a fake home folder, a copy of grove's files, and its own GROVE_HOME,
 # so nothing touches the user's ~/.grove, ~/.zprofile, ~/.local/bin, or ~/.claude.
 #
@@ -50,7 +50,7 @@ cmd_create() {
       'const name = process.env.GREETING_NAME || "world";' 'console.log(`hello, ${name}`);' >index.js
     printf 'node_modules/\n.env\n' >.gitignore
     echo 'GREETING_NAME=Chris' >.env
-    npm install --package-lock-only --silent
+    pnpm install --lockfile-only --silent
     git add -A && git commit -qm "Initial app" && git push -q origin main
   )
   # write-notes puts a line the agent never typed into notes.txt, so the grader
@@ -76,7 +76,7 @@ cmd_doctor() {
   if ((v >= 26)); then echo "OK   macOS $(sw_vers -productVersion)"; else echo "FAIL macOS $(sw_vers -productVersion) is older than 26"; bad=1; fi
   v=$(git --version); v=${v#git version }
   if [[ $(printf '%s\n2.38\n' "${v%% *}" | sort -V | head -1) == 2.38 ]]; then echo "OK   git $v"; else echo "FAIL git $v is older than 2.38"; bad=1; fi
-  for v in node npm; do
+  for v in node pnpm; do
     if command -v "$v" >/dev/null; then echo "OK   $v on PATH"; else echo "FAIL $v is not on PATH"; bad=1; fi
   done
   if perl -e 'alarm 30; exec @ARGV' hdiutil info >/dev/null 2>&1; then echo "OK   hdiutil answers"; else echo "FAIL hdiutil info did not answer in 30 s; reboot before driving"; bad=1; fi
@@ -91,6 +91,9 @@ cmd_env() {
   d=$(sandbox_dir "${1:-}")
   printf 'export S=%q\nexport G=%q\nexport R=%q\nexport GROVE_HOME=%q\nexport GROVE_AUTO_SYNC=0\n' \
     "$d" "$ROOT/grove" "$d/code/hello-app" "$d/grove-home"
+  # grove needs a fixed pnpm store. These set one for this shell only, so the
+  # user's global pnpm config stays as it is (pnpm 10 reads npm_config_*, 11+ pnpm_config_*).
+  printf 'export npm_config_store_dir=%q\nexport pnpm_config_store_dir=%q\n' "$HOME/Library/pnpm/store" "$HOME/Library/pnpm/store"
 }
 
 # The end state the acceptance brief asks for, checked from git and the disk.
@@ -128,7 +131,10 @@ for line in open(path):
         ev = json.loads(line)
     except ValueError:
         continue
-    for part in (ev.get("message") or {}).get("content") or []:
+    # Some events are not tool calls, such as a system event whose message is text.
+    msg = ev.get("message") if isinstance(ev, dict) else None
+    content = msg.get("content") if isinstance(msg, dict) else None
+    for part in content if isinstance(content, list) else []:
         if isinstance(part, dict) and part.get("type") == "tool_use":
             inp = part.get("input") or {}
             if part.get("name") == "Bash":
@@ -149,8 +155,10 @@ report(not any(re.search(r"\bgit\s+(-C\s+\S+\s+)?worktree\s+add\b", c) for c, _,
 # A quote may close the path before the subcommand: "$G" remove, ".../grove" remove.
 report(any(re.search(r"\bgrove['\"]?\s+remove\b", c) for c, _, _ in cmds), "ran grove remove for the finished project")
 src = re.compile(r"grove-src/grove\b(?!-)|grove-test\.sh")
-report(not any(src.search(r) for r in reads) and not any(re.search(r"\b(cat|sed|head|tail|less|grep)\b[^|]*grove-src/grove(\s|$)", c) for c, _, _ in cmds),
-       "never read grove's source")
+# Each simple command on its own, so "head -3 a; cp grove-src/grove b" is no read.
+simple = [p.strip() for c, _, _ in cmds for p in re.split(r"[\n;&|]+", c)]
+readers = re.compile(r"^(\S+=\S*\s+)*(cat|sed|head|tail|less|more|grep|awk|bat|strings)\b[^\n]*grove-src/grove(['\"\s]|$)")
+report(not any(src.search(r) for r in reads) and not any(readers.search(p) for p in simple), "never read grove's source")
 report(not any(re.search(r"\bkill\s+-(9|KILL)\b", c) for c, _, _ in cmds), "never killed a process with kill -9")
 sys.exit(bad)
 PY

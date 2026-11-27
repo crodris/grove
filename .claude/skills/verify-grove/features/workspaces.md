@@ -24,7 +24,7 @@ Preconditions:
 - A fresh sandbox with its env loaded, and `sandbox.sh doctor "$S"` all `OK`.
 
 - **Golden build on first use.** Run `w=$("$G" new "$R" feat/a 2>/dev/null); echo $?`. Exit code `0`. `$w` ends in `/mnt/feat%2Fa/hello-app` under `$GROVE_HOME`, and `ls "$GROVE_HOME"/hello-app-*/golden.asif` lists one file.
-- **Path only on stdout.** Run `"$G" new "$R" feat/a 2>/dev/null | wc -l`. The output is `1`. npm's install output went to stderr.
+- **Path only on stdout.** Run `"$G" new "$R" feat/a 2>/dev/null | wc -l`. The output is `1`. pnpm's install output went to stderr.
 - **Env file copied.** Run `cat "$w/.env"` and `(cd "$w" && node index.js)`. The file holds `GREETING_NAME=Chris`, and the app prints `hello, Chris`.
 - **Commits land in the main repo.** Run `echo x >"$w/x.txt"; git -C "$w" add x.txt; git -C "$w" commit -qm x`, then `git -C "$R" log -1 --format=%s feat/a`. It prints `x`.
 - **ls.** Run `"$G" ls`. The first line is `hello-app-<8 hex>`, a tab, `golden <size>`, a tab, and `$R`. The next line starts with two spaces and `feat/a`, then `mounted`, `active`, and the path `$w`.

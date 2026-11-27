@@ -10,6 +10,9 @@
 #   --runs N      run N times; the result passes only if every run passes
 #   --keep        keep each sandbox for inspection (clean it later with sandbox.sh clean)
 set -euo pipefail
+# bash reads a script as it runs it; the braces make it read the whole file
+# first, so a checkout that changes this file mid-run cannot shift what runs next.
+{
 HERE=$(cd "$(dirname "$0")" && pwd -P)
 model=haiku runs=1 keep=0
 evidence="${TMPDIR:-/tmp}/verify-grove-evidence/$(date +%Y%m%dT%H%M%S)"
@@ -23,6 +26,13 @@ while (($#)); do
   esac
 done
 command -v claude >/dev/null || { echo "acceptance: the claude CLI is not on PATH" >&2; exit 2; }
+# The README has the agent set a global pnpm store-dir when none is set. On a
+# throwaway CI runner ($CI) that is part of the test. On a person's Mac it
+# would change their global pnpm config, so a store set for this run only
+# stands in for it.
+if [[ -z ${CI:-} && $(pnpm config get store-dir 2>/dev/null) == undefined ]]; then
+  export npm_config_store_dir="$HOME/Library/pnpm/store" pnpm_config_store_dir="$HOME/Library/pnpm/store"
+fi
 mkdir -p "$evidence"
 failed=0
 for ((n = 1; n <= runs; n++)); do
@@ -42,13 +52,14 @@ for ((n = 1; n <= runs; n++)); do
 r=[json.loads(l) for l in open(sys.argv[1]) if l.startswith("{")]
 print(next((x.get("result","") for x in reversed(r) if x.get("type")=="result"),"(no result message)"))' \
     "$e/transcript.jsonl" >"$e/report.md" 2>/dev/null || true
-  if "$HERE/sandbox.sh" grade "$s" "$e/transcript.jsonl" >"$e/grade.txt"; then
+  if "$HERE/sandbox.sh" grade "$s" "$e/transcript.jsonl" >"$e/grade.txt" 2>&1; then
     echo "run $n ($model, ${secs}s): PASS"
   else
     echo "run $n ($model, ${secs}s): FAIL"; failed=1
-    grep '^FAIL' "$e/grade.txt" | sed 's/^/  /'
+    grep '^FAIL' "$e/grade.txt" | sed 's/^/  /' || echo "  the grader failed before any check; see $e/grade.txt"
   fi
   if ((keep)); then echo "  kept sandbox $s"; else "$HERE/sandbox.sh" clean "$s" >/dev/null; fi
 done
 echo "evidence: $evidence"
 exit "$failed"
+}
