@@ -88,6 +88,12 @@ EOF
 cat > pnpm-workspace.yaml <<'EOF'
 packages:
   - "apps/*"
+onlyBuiltDependencies:
+  - esbuild
+  - sharp
+allowBuilds:
+  esbuild: true
+  sharp: true
 EOF
 
 mkdir -p apps/next-app/pages apps/vite-app
@@ -154,6 +160,8 @@ EOF
 
 pnpm install --no-frozen-lockfile
 pnpm exec husky init
+printf '#!/bin/sh\nexit 0\n' > .husky/pre-commit
+chmod +x .husky/pre-commit
 printf '#!/bin/sh\necho husky-ran\n' > .husky/post-checkout
 chmod +x .husky/post-checkout
 git config core.hooksPath .husky/_

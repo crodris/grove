@@ -103,7 +103,7 @@ PORT = "{{PORT}}"
 APP_URL = "http://localhost:{{PORT}}"
 ```
 
-User-local overrides and repo enrollment state live in `$GROVE_HOME/config.toml` (default `~/.grove/config.toml`, mode `0700`).
+User-local overrides and repo enrollment state live in `$GROVE_HOME/config.toml` (default `~/.grove`, directory mode `0700`, config mode `0600`).
 
 ## Roadmap
 

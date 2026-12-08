@@ -731,7 +731,8 @@ fn install_skill_files_inner(
                     fs::create_dir_all(parent)?;
                 }
                 write_file_atomic_direct(&target, bundled_bytes, 0o644, false)?;
-                receipt.files.insert(key, bundled_hash.clone());
+                let post_key = skill_receipt_key(&target);
+                receipt.files.insert(post_key, bundled_hash.clone());
                 receipt_dirty = true;
                 installed.push(target);
             }

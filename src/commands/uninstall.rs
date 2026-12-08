@@ -330,7 +330,17 @@ fn collect_quarantine_referenced_snapshots(
                 p.display()
             ))
         })?;
-        if meta.file_type().is_symlink() || !meta.is_file() {
+        if meta.file_type().is_symlink() {
+            return Err(GroveError::Operational(format!(
+                "refusing to purge saved snapshots: symlink in quarantine directory {}",
+                p.display()
+            )));
+        }
+        if meta.is_dir() {
+            // `<wt-hash>-admin/` directories live beside quarantine JSON records (§6.6).
+            continue;
+        }
+        if !meta.is_file() {
             return Err(GroveError::Operational(format!(
                 "refusing to purge saved snapshots: unexpected non-regular quarantine entry {}",
                 p.display()
@@ -351,17 +361,20 @@ fn collect_quarantine_referenced_snapshots(
                 p.display()
             ))
         })?;
-        let sid = val
-            .get("snapshot_id")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                GroveError::Operational(format!(
-                    "refusing to purge saved snapshots: quarantine record {} missing non-empty snapshot_id",
+        match val.get("snapshot_id") {
+            Some(serde_json::Value::Null) => {
+                // `pre_rename` phase records legitimately have `snapshot_id: null` (§6.6).
+            }
+            Some(serde_json::Value::String(sid)) if !sid.is_empty() => {
+                protected.insert(sid.clone());
+            }
+            _ => {
+                return Err(GroveError::Operational(format!(
+                    "refusing to purge saved snapshots: quarantine record {} has invalid snapshot_id",
                     p.display()
-                ))
-            })?;
-        protected.insert(sid.to_string());
+                )));
+            }
+        }
     }
     Ok(protected)
 }
