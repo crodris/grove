@@ -472,3 +472,54 @@ fn read_capped_and_walk_files_enforce_caps_prune_and_metadata() {
         .unwrap()
         .is_none());
 }
+
+#[test]
+fn walk_files_returns_identical_entries_across_repeated_calls() {
+    let temp = TempDir::new().unwrap();
+    let root_dir = temp.path().join("root");
+    fs::create_dir_all(root_dir.join("apps/web")).unwrap();
+    fs::write(root_dir.join(".env.local"), b"PORT=3000\n").unwrap();
+    fs::write(root_dir.join("apps/web/index.ts"), b"export {};\n").unwrap();
+
+    let safe = SafeRoot::open(&root_dir).unwrap();
+    let first = safe.walk_files(&|_| false).unwrap();
+    let second = safe.walk_files(&|_| false).unwrap();
+
+    assert!(!first.is_empty());
+    assert_eq!(first, second);
+}
+
+#[test]
+fn remove_dir_all_beneath_handles_many_files_in_readonly_dir_across_readdir_chunks() {
+    let _lock = UMASK_LOCK.lock().unwrap();
+    let _umask = UmaskGuard::set(0o022);
+
+    let temp = TempDir::new().unwrap();
+    let store_dir = temp.path().join("store");
+    let root_dir = temp.path().join("root");
+    let target_dir = root_dir.join("many_files");
+    fs::create_dir_all(&store_dir).unwrap();
+    fs::create_dir_all(&target_dir).unwrap();
+
+    let store_file = store_dir.join("shared.bin");
+    fs::write(&store_file, b"store-payload").unwrap();
+    fs::set_permissions(&store_file, fs::Permissions::from_mode(0o444)).unwrap();
+    fs::hard_link(&store_file, target_dir.join("hardlinked_0444.bin")).unwrap();
+
+    for i in 0..600 {
+        let p = target_dir.join(format!("entry_{i:03}.txt"));
+        fs::write(&p, format!("payload-{i}")).unwrap();
+        if i % 2 == 0 {
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o444)).unwrap();
+        }
+    }
+    fs::set_permissions(&target_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let safe = SafeRoot::open(&root_dir).unwrap();
+    safe.remove_dir_all_beneath(Path::new("many_files"))
+        .unwrap();
+
+    assert!(!target_dir.exists());
+    assert_eq!(fs::read(&store_file).unwrap(), b"store-payload");
+    assert_eq!(mode_bits(&store_file), 0o444);
+}

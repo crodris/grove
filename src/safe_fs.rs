@@ -261,31 +261,36 @@ impl SafeRoot {
         while let Some(frame) = stack.last_mut() {
             if !frame.scanned {
                 frame.scanned = true;
-                let stream = DirStream::from_dup(frame.dir_fd.as_raw_fd())?;
-                for entry_res in stream {
-                    let (name_cstr, d_type) = entry_res?;
-                    if is_dot_or_dotdot(&name_cstr) {
-                        continue;
-                    }
-                    let is_dir = match d_type {
-                        libc::DT_DIR => true,
-                        libc::DT_UNKNOWN => {
-                            let st = lstat_at(frame.dir_fd.as_raw_fd(), &name_cstr)?;
-                            (st.st_mode & libc::S_IFMT) == libc::S_IFDIR
+                let mut files_to_unlink = Vec::new();
+                {
+                    let stream = DirStream::open_reopened(frame.dir_fd.as_raw_fd())?;
+                    for entry_res in stream {
+                        let (name_cstr, d_type) = entry_res?;
+                        if is_dot_or_dotdot(&name_cstr) {
+                            continue;
                         }
-                        _ => false,
-                    };
-                    if is_dir {
-                        frame.pending_subdirs.push(name_cstr);
-                    } else {
-                        let rc = unsafe {
-                            libc::unlinkat(frame.dir_fd.as_raw_fd(), name_cstr.as_ptr(), 0)
-                        };
-                        if rc < 0 {
-                            let err = io::Error::last_os_error();
-                            if err.kind() != io::ErrorKind::NotFound {
-                                return Err(err.into());
+                        let is_dir = match d_type {
+                            libc::DT_DIR => true,
+                            libc::DT_UNKNOWN => {
+                                let st = lstat_at(frame.dir_fd.as_raw_fd(), &name_cstr)?;
+                                (st.st_mode & libc::S_IFMT) == libc::S_IFDIR
                             }
+                            _ => false,
+                        };
+                        if is_dir {
+                            frame.pending_subdirs.push(name_cstr);
+                        } else {
+                            files_to_unlink.push(name_cstr);
+                        }
+                    }
+                }
+                for name_cstr in files_to_unlink {
+                    let rc =
+                        unsafe { libc::unlinkat(frame.dir_fd.as_raw_fd(), name_cstr.as_ptr(), 0) };
+                    if rc < 0 {
+                        let err = io::Error::last_os_error();
+                        if err.kind() != io::ErrorKind::NotFound {
+                            return Err(err.into());
                         }
                     }
                 }
@@ -408,7 +413,7 @@ impl SafeRoot {
     ) -> Result<(), GroveError> {
         let mut names = Vec::new();
         {
-            let stream = DirStream::from_dup(dir_fd)?;
+            let stream = DirStream::open_reopened(dir_fd)?;
             for entry_res in stream {
                 let (name_cstr, _d_type) = entry_res?;
                 if is_dot_or_dotdot(&name_cstr) {
@@ -836,6 +841,20 @@ where
     }
 }
 
+#[cfg(target_os = "linux")]
+fn retry_syscall_eintr<F>(mut op: F) -> libc::c_long
+where
+    F: FnMut() -> libc::c_long,
+{
+    loop {
+        let rc = op();
+        if rc < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        return rc;
+    }
+}
+
 fn dup_cloexec(fd: RawFd) -> Result<OwnedFd, GroveError> {
     let dup_fd = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
     if dup_fd < 0 {
@@ -977,7 +996,7 @@ fn rename_noreplace_at(parent_fd: RawFd, tmp: &CStr, leaf: &CStr) -> Result<bool
 
     #[cfg(target_os = "linux")]
     {
-        let rc = unsafe {
+        let rc = retry_syscall_eintr(|| unsafe {
             libc::syscall(
                 libc::SYS_renameat2,
                 parent_fd as libc::c_int,
@@ -986,7 +1005,7 @@ fn rename_noreplace_at(parent_fd: RawFd, tmp: &CStr, leaf: &CStr) -> Result<bool
                 leaf.as_ptr(),
                 libc::RENAME_NOREPLACE,
             )
-        };
+        });
         if rc == 0 {
             return Ok(true);
         }
@@ -1059,16 +1078,24 @@ struct DirStream {
 }
 
 impl DirStream {
-    fn from_dup(dir_fd: RawFd) -> io::Result<Self> {
-        let dup = unsafe { libc::fcntl(dir_fd, libc::F_DUPFD_CLOEXEC, 0) };
-        if dup < 0 {
+    fn open_reopened(dir_fd: RawFd) -> io::Result<Self> {
+        // Re-open "." to get an independent open file description positioned at offset 0
+        // instead of sharing dir_fd's seek cursor via fcntl(F_DUPFD_CLOEXEC).
+        let fresh_fd = retry_eintr(|| unsafe {
+            libc::openat(
+                dir_fd,
+                c".".as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        });
+        if fresh_fd < 0 {
             return Err(io::Error::last_os_error());
         }
-        let ptr = unsafe { libc::fdopendir(dup) };
+        let ptr = unsafe { libc::fdopendir(fresh_fd) };
         if ptr.is_null() {
             let err = io::Error::last_os_error();
             unsafe {
-                libc::close(dup);
+                libc::close(fresh_fd);
             }
             return Err(err);
         }
@@ -1131,13 +1158,15 @@ unsafe fn openat2_beneath(dir_fd: RawFd, path: &CStr, flags: libc::c_int) -> Ope
     how.flags = flags as u64;
     how.mode = 0;
     how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_NO_XDEV;
-    let fd = libc::syscall(
-        libc::SYS_openat2,
-        dir_fd as libc::c_int,
-        path.as_ptr(),
-        &how as *const libc::open_how,
-        std::mem::size_of::<libc::open_how>(),
-    );
+    let fd = retry_syscall_eintr(|| {
+        libc::syscall(
+            libc::SYS_openat2,
+            dir_fd as libc::c_int,
+            path.as_ptr(),
+            &how as *const libc::open_how,
+            std::mem::size_of::<libc::open_how>(),
+        )
+    });
     if fd >= 0 {
         return Openat2Outcome::Opened(OwnedFd::from_raw_fd(fd as RawFd));
     }
@@ -1165,7 +1194,7 @@ fn join_components_bytes(components: &[OsString]) -> Vec<u8> {
 fn query_mnt_id(fd: RawFd) -> Option<u64> {
     let empty = b"\0";
     let mut stx: libc::statx = unsafe { std::mem::zeroed() };
-    let rc = unsafe {
+    let rc = retry_syscall_eintr(|| unsafe {
         libc::syscall(
             libc::SYS_statx,
             fd as libc::c_int,
@@ -1174,7 +1203,7 @@ fn query_mnt_id(fd: RawFd) -> Option<u64> {
             libc::STATX_MNT_ID,
             &mut stx as *mut libc::statx,
         )
-    };
+    });
     if rc == 0 && (stx.stx_mask & libc::STATX_MNT_ID) != 0 {
         return Some(stx.stx_mnt_id);
     }
