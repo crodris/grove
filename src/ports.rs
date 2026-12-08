@@ -1,0 +1,1976 @@
+use crate::config::{
+    read_json, write_json_atomic, GroveHome, LocalSumEntry, LocalSums, PortsConfig, SlotEntry,
+    SlotsState, STATE_SCHEMA_VERSION,
+};
+use crate::env_sync::{
+    normalize_env_bytes, PORT_BLOCK_END, PORT_BLOCK_START, SHADOWED_LINE_PREFIX,
+};
+use crate::exit::GroveError;
+use crate::git::{GitMode, GitRunner};
+use crate::locks::LockManager;
+use crate::safe_fs::{validate_rel_path, SafeRoot};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, TcpStream};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use url::Url;
+
+/// Complete WHATWG / Chromium Fetch restricted port list `>= 1024` (§6.5).
+pub const RESTRICTED_PORTS: &[u16] = &[
+    1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669,
+    6679, 6697, 10080,
+];
+
+/// Minimum allocated positive slot for linked worktrees (`0` is reserved for primary checkouts).
+pub const MIN_SLOT: u16 = 1;
+
+/// Maximum allocated positive slot for linked worktrees (§6.5).
+pub const MAX_SLOT: u16 = 999;
+
+/// Minimum allowed non-privileged base and derived port (§6.5).
+pub const MIN_PORT: u16 = 1024;
+
+/// Maximum size of a `.env*` file read by [`patch_managed_env_file`] (16 MiB).
+const MAX_ENV_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Connect timeout used for loopback port probing (§6.5).
+const LOOPBACK_PROBE_TIMEOUT: Duration = Duration::from_millis(50);
+
+/// Allowed key tokens matching `^([A-Z0-9_]*_)?(TOKEN)(_[A-Z0-9_]+)?$` (§6.5).
+const ALLOWED_KEY_TOKENS: &[&str] = &[
+    "PORT", "URL", "HOST", "ORIGIN", "URI", "ADDR", "ENDPOINT", "SCHEMA", "DB", "DATABASE",
+];
+
+/// Reserved/sensitive key prefixes excluded from `[ports]` (§6.5).
+const EXCLUDED_KEY_PREFIXES: &[&str] = &[
+    "GROVE_",
+    "GIT_",
+    "NPM_CONFIG_",
+    "PNPM_",
+    "BUN_",
+    "YARN_",
+    "COREPACK_",
+    "PIP_",
+    "UV_",
+    "DOCKER_",
+    "AWS_ENDPOINT_URL",
+    "LD_",
+    "DYLD_",
+];
+
+/// Reserved/sensitive key suffixes excluded from `[ports]` (§6.5).
+const EXCLUDED_KEY_SUFFIXES: &[&str] = &["_PROXY", "_CA_BUNDLE"];
+
+/// Exact reserved/sensitive keys excluded from `[ports]` (§6.5).
+const EXCLUDED_EXACT_KEYS: &[&str] = &["OPENAI_BASE_URL", "ANTHROPIC_BASE_URL", "PROXY", "PATH"];
+
+/// Allowed URL schemes for `[ports.files]` templates (§6.5).
+const ALLOWED_URL_SCHEMES: &[&str] = &[
+    "http",
+    "https",
+    "ws",
+    "wss",
+    "postgres",
+    "postgresql",
+    "redis",
+];
+
+/// Result of probing a single loopback port on `127.0.0.1` and `[::1]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PortProbeStatus {
+    Available,
+    InUse,
+    UnavailableSandbox,
+}
+
+/// Detected external listener conflict on an assigned worktree port.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortConflict {
+    pub var: String,
+    pub port: u16,
+}
+
+/// External conflict probe outcome for `grove ports` and `grove run` (§6.5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConflictsReport {
+    Checked(Vec<PortConflict>),
+    UnavailableSandbox,
+}
+
+impl ConflictsReport {
+    /// Serializes conflicts for `grove ports --json`: either an array of conflicts
+    /// or the literal `"unavailable (sandbox)"` string specified by §6.5.
+    pub fn to_json_value(&self) -> serde_json::Value {
+        match self {
+            Self::Checked(list) => serde_json::to_value(list).unwrap_or(serde_json::Value::Null),
+            Self::UnavailableSandbox => serde_json::Value::String("unavailable (sandbox)".into()),
+        }
+    }
+}
+
+/// Request parameters for slot allocation or reallocation.
+#[derive(Debug, Clone)]
+pub struct SlotRequest {
+    pub repo_id: String,
+    pub gitdir: PathBuf,
+    pub worktree_path: PathBuf,
+    pub ports_config: PortsConfig,
+    /// `true` for main checkout, `env_source`, or bare primary checkout (pinned to slot `0`).
+    pub is_primary: bool,
+    pub lock_deadline: Option<Instant>,
+}
+
+/// Concrete port slot assignment and rendered `[ports.files]` mappings for a worktree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlotAssignment {
+    pub repo_id: String,
+    pub gitdir: PathBuf,
+    pub worktree_path: PathBuf,
+    pub slot: u16,
+    /// Slot-derived numeric port variables (`[ports.vars]`).
+    pub vars: BTreeMap<String, u16>,
+    /// Sorted unique slot-derived ports claimed in `slots.json`.
+    pub ports: Vec<u16>,
+    /// Live ports retained from a prior slot during `--reallocate`.
+    pub previous_ports: Vec<u16>,
+    /// Rendered `[ports.files]` templates keyed by normalized repo-relative file path.
+    pub rendered_files: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+impl SlotAssignment {
+    /// Returns `[ports.vars]` with stringified numeric values.
+    pub fn vars_as_strings(&self) -> BTreeMap<String, String> {
+        self.vars
+            .iter()
+            .map(|(k, v)| (k.clone(), v.to_string()))
+            .collect()
+    }
+
+    /// Resolves the managed environment variables to inject for `grove run` (§6.2):
+    /// starts with `[ports.vars]` and overlays either the explicit `--env-file` entry
+    /// or matching `[ports.files]` entries along `caller_rel_dir` (leaving subdir-scoped
+    /// entries untouched when running from repo root without `--env-file`).
+    pub fn resolve_run_vars(
+        &self,
+        env_file: Option<&Path>,
+        caller_rel_dir: &Path,
+    ) -> Result<BTreeMap<String, String>, GroveError> {
+        let mut injected = self.vars_as_strings();
+
+        if let Some(rel) = env_file {
+            let norm_key = normalize_rel_key(rel)?;
+            if let Some(file_vars) = self.rendered_files.get(&norm_key) {
+                for (k, v) in file_vars {
+                    injected.insert(k.clone(), v.clone());
+                }
+            } else if self.rendered_files.is_empty() && norm_key == ".env.local" {
+                // Zero-config default `.env.local` carries `[ports.vars]` directly.
+            } else {
+                return Err(GroveError::Usage(format!(
+                    "env file '{}' is not configured under [ports.files]",
+                    rel.display()
+                )));
+            }
+            return Ok(injected);
+        }
+
+        let caller_comps = normalize_dir_components(caller_rel_dir);
+        let mut matched: Vec<(usize, &str, &BTreeMap<String, String>)> = Vec::new();
+
+        for (file_rel, file_vars) in &self.rendered_files {
+            let parent_comps = parent_dir_components(Path::new(file_rel));
+            if is_dir_prefix(&parent_comps, &caller_comps) {
+                matched.push((parent_comps.len(), file_rel.as_str(), file_vars));
+            }
+        }
+
+        // Shallowest (root) applies first; deepest (closest to caller subdir) wins.
+        matched.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+        for (_, _, file_vars) in matched {
+            for (k, v) in file_vars {
+                injected.insert(k.clone(), v.clone());
+            }
+        }
+
+        Ok(injected)
+    }
+
+    /// Builds the variable map passed to [`format_shell_exports`] for `grove ports --shell`
+    /// and `CLAUDE_ENV_FILE`, including `GROVE_SLOT` plus `[ports.vars]` and matching files.
+    pub fn shell_export_vars(&self, caller_rel_dir: &Path) -> BTreeMap<String, String> {
+        let mut out = self
+            .resolve_run_vars(None, caller_rel_dir)
+            .unwrap_or_else(|_| self.vars_as_strings());
+        out.insert("GROVE_SLOT".to_string(), self.slot.to_string());
+        out
+    }
+}
+
+/// Result of patching a managed `.env*` file via [`patch_managed_env_file`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PatchOutcome {
+    pub path: PathBuf,
+    pub created_new: bool,
+    pub changed: bool,
+    pub normalized_sha256: String,
+    pub shadowed_keys: Vec<String>,
+    pub unshadowed_keys: Vec<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Validation (§6.5)
+// ---------------------------------------------------------------------------
+
+/// Validates an environment variable key against §6.5's port/endpoint allowlist
+/// and reserved/proxy/registry exclusion list.
+pub fn validate_port_env_key(key: &str) -> Result<(), GroveError> {
+    if key.is_empty()
+        || key.as_bytes()[0].is_ascii_digit()
+        || !key
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+    {
+        return Err(GroveError::SafetyRefusal(format!(
+            "invalid [ports] environment variable key '{key}': must match uppercase POSIX identifier"
+        )));
+    }
+
+    if EXCLUDED_EXACT_KEYS.contains(&key)
+        || EXCLUDED_KEY_PREFIXES
+            .iter()
+            .any(|prefix| key.starts_with(prefix))
+        || EXCLUDED_KEY_SUFFIXES
+            .iter()
+            .any(|suffix| key.ends_with(suffix))
+    {
+        return Err(GroveError::SafetyRefusal(format!(
+            "disallowed reserved/sensitive [ports] environment variable key '{key}'"
+        )));
+    }
+
+    if key == "PGPORT" || matches_allowed_port_key_pattern(key) {
+        return Ok(());
+    }
+
+    Err(GroveError::SafetyRefusal(format!(
+        "disallowed [ports] environment variable key '{key}': not in port/endpoint allowlist"
+    )))
+}
+
+fn matches_allowed_port_key_pattern(key: &str) -> bool {
+    // Exact equivalent of:
+    // ^([A-Z0-9_]*_)?(PORT|URL|HOST|ORIGIN|URI|ADDR|ENDPOINT|SCHEMA|DB|DATABASE)(_[A-Z0-9_]+)?$
+    for &tok in ALLOWED_KEY_TOKENS {
+        let mut search_from = 0;
+        while let Some(rel_pos) = key[search_from..].find(tok) {
+            let pos = search_from + rel_pos;
+            let prefix = &key[..pos];
+            let suffix = &key[pos + tok.len()..];
+            let prefix_ok = prefix.is_empty() || prefix.ends_with('_');
+            let suffix_ok = suffix.is_empty() || (suffix.starts_with('_') && suffix.len() > 1);
+            if prefix_ok && suffix_ok {
+                return true;
+            }
+            search_from = pos + 1;
+        }
+    }
+    false
+}
+
+/// Validates a complete [`PortsConfig`] according to §6.5:
+/// - `base_stride >= 1`
+/// - Every `[ports.vars]` key passes the allowlist/exclusion check, base port is in
+///   `1024..=65535`, and slot-1 derived port is within `1024..=65535`
+/// - Every `[ports.files]` path is a valid safe relative file path
+/// - Every `[ports.files]` key passes the allowlist/exclusion check
+/// - Every `[ports.files]` value contains at least one `{{VAR}}` placeholder referencing
+///   `[ports.vars]` or `GROVE_SLOT`, and its rendered value matches the strict integer,
+///   RFC-3986 loopback URL, loopback `host:port`, or safe identifier grammar with zero
+///   whitespace, control characters, quotes, or shell metacharacters.
+pub fn validate_ports_config(cfg: &PortsConfig) -> Result<(), GroveError> {
+    if cfg.base_stride < 1 {
+        return Err(GroveError::SafetyRefusal(
+            "[ports] base_stride must be >= 1".into(),
+        ));
+    }
+
+    let mut sample_vars = BTreeMap::new();
+    sample_vars.insert("GROVE_SLOT".to_string(), "1".to_string());
+
+    for (key, &base) in &cfg.vars {
+        validate_port_env_key(key)?;
+        if base < MIN_PORT {
+            return Err(GroveError::SafetyRefusal(format!(
+                "[ports.vars] `{key}` base port {base} must be in {MIN_PORT}..={}",
+                u16::MAX
+            )));
+        }
+        let derived = u32::from(base) + u32::from(cfg.base_stride);
+        if derived < u32::from(MIN_PORT) || derived > u32::from(u16::MAX) {
+            return Err(GroveError::SafetyRefusal(format!(
+                "[ports.vars] `{key}` derived port {derived} (base={base}, stride={}) exceeds {MIN_PORT}..={}",
+                cfg.base_stride,
+                u16::MAX
+            )));
+        }
+        sample_vars.insert(key.clone(), derived.to_string());
+    }
+
+    for (rel_str, entries) in &cfg.files {
+        let comps = validate_rel_path(Path::new(rel_str))?;
+        if comps.is_empty() {
+            return Err(GroveError::SafetyRefusal(format!(
+                "invalid [ports.files] target path '{rel_str}': must name a file"
+            )));
+        }
+
+        for (key, template) in entries {
+            validate_port_env_key(key)?;
+            let rendered = render_file_template(template, &sample_vars, &cfg.vars)?;
+            validate_rendered_port_value(key, &rendered)?;
+        }
+    }
+
+    Ok(())
+}
+
+fn render_file_template(
+    template: &str,
+    values: &BTreeMap<String, String>,
+    allowed_vars: &BTreeMap<String, u16>,
+) -> Result<String, GroveError> {
+    let bytes = template.as_bytes();
+    let mut out = String::with_capacity(template.len());
+    let mut i = 0;
+    let mut placeholders = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"{{") {
+            let rest = &template[i + 2..];
+            let Some(rel_close) = rest.find("}}") else {
+                return Err(GroveError::SafetyRefusal(format!(
+                    "unclosed '{{{{' placeholder in [ports.files] template '{template}'"
+                )));
+            };
+            let var_name = &rest[..rel_close];
+            if var_name.is_empty()
+                || !var_name
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+            {
+                return Err(GroveError::SafetyRefusal(format!(
+                    "invalid placeholder '{{{{{var_name}}}}}' in [ports.files] template '{template}'"
+                )));
+            }
+            if var_name != "GROVE_SLOT" && !allowed_vars.contains_key(var_name) {
+                return Err(GroveError::SafetyRefusal(format!(
+                    "placeholder '{{{{{var_name}}}}}' does not reference a configured [ports.vars] key or GROVE_SLOT"
+                )));
+            }
+            let val = values.get(var_name).ok_or_else(|| {
+                GroveError::Operational(format!(
+                    "missing value for placeholder '{{{{{var_name}}}}}'"
+                ))
+            })?;
+            out.push_str(val);
+            placeholders += 1;
+            i += 2 + rel_close + 2;
+        } else if bytes[i] == b'{' || bytes[i] == b'}' {
+            return Err(GroveError::SafetyRefusal(format!(
+                "stray brace / shell metacharacter in [ports.files] template '{template}'"
+            )));
+        } else {
+            let ch = template[i..].chars().next().expect("valid utf-8 boundary");
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+
+    if placeholders == 0 {
+        return Err(GroveError::SafetyRefusal(format!(
+            "[ports.files] template '{template}' must contain at least one {{{{VAR}}}} placeholder"
+        )));
+    }
+
+    Ok(out)
+}
+
+fn validate_rendered_port_value(key: &str, value: &str) -> Result<(), GroveError> {
+    if value.is_empty() {
+        return Err(GroveError::SafetyRefusal(format!(
+            "rendered [ports.files] value for '{key}' must not be empty"
+        )));
+    }
+
+    if contains_disallowed_shell_chars(value) {
+        return Err(GroveError::SafetyRefusal(format!(
+            "rendered [ports.files] value for '{key}' contains whitespace, control characters, quotes, or shell metacharacters"
+        )));
+    }
+
+    // Grammar (1): integer `^\d+$`
+    if value.bytes().all(|b| b.is_ascii_digit()) {
+        return Ok(());
+    }
+
+    // Grammar (2): strict RFC-3986 loopback URL
+    if value.contains("://") {
+        return validate_loopback_url(key, value);
+    }
+
+    // Grammar (3): loopback `host:port`
+    if is_loopback_host_port(value) {
+        return Ok(());
+    }
+
+    // Grammar (4): safe identifier `^[A-Za-z0-9_-]+$`
+    if value
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Ok(());
+    }
+
+    Err(GroveError::SafetyRefusal(format!(
+        "rendered [ports.files] value '{value}' for '{key}' does not match allowed integer, loopback URL, loopback host:port, or safe identifier grammar"
+    )))
+}
+
+fn contains_disallowed_shell_chars(s: &str) -> bool {
+    s.chars().any(|c| {
+        c.is_whitespace()
+            || c.is_control()
+            || matches!(
+                c,
+                '\'' | '"'
+                    | '`'
+                    | '$'
+                    | ';'
+                    | '&'
+                    | '|'
+                    | '<'
+                    | '>'
+                    | '('
+                    | ')'
+                    | '{'
+                    | '}'
+                    | '\\'
+                    | '*'
+                    | '?'
+                    | '!'
+                    | '~'
+                    | '#'
+            )
+    })
+}
+
+fn validate_loopback_url(key: &str, value: &str) -> Result<(), GroveError> {
+    let parsed = Url::parse(value).map_err(|err| {
+        GroveError::SafetyRefusal(format!(
+            "invalid RFC-3986 URL '{value}' for [ports.files] key '{key}': {err}"
+        ))
+    })?;
+
+    if parsed.cannot_be_a_base() {
+        return Err(GroveError::SafetyRefusal(format!(
+            "invalid authority URL '{value}' for [ports.files] key '{key}'"
+        )));
+    }
+
+    let scheme = parsed.scheme();
+    if !ALLOWED_URL_SCHEMES.contains(&scheme) {
+        return Err(GroveError::SafetyRefusal(format!(
+            "disallowed URL scheme '{scheme}' in [ports.files] key '{key}'"
+        )));
+    }
+
+    // Inspect raw authority directly to prevent IP-encoding normalization tricks (e.g. 2130706433)
+    // and ensure empty `@` userinfo is caught for http/ws schemes.
+    let scheme_sep = value
+        .find("://")
+        .ok_or_else(|| GroveError::SafetyRefusal(format!("missing '://' in URL '{value}'")))?;
+    let after_scheme = &value[scheme_sep + 3..];
+    let authority = after_scheme
+        .split_once('/')
+        .map(|(auth, _)| auth)
+        .unwrap_or(after_scheme);
+    if authority.is_empty() {
+        return Err(GroveError::SafetyRefusal(format!(
+            "empty URL authority in [ports.files] key '{key}'"
+        )));
+    }
+
+    let allow_userinfo = matches!(scheme, "postgres" | "postgresql" | "redis");
+    let raw_host_port = if let Some((userinfo, host_port)) = authority.split_once('@') {
+        if !allow_userinfo {
+            return Err(GroveError::SafetyRefusal(format!(
+                "userinfo is disallowed for {scheme}:// URL in [ports.files] key '{key}'"
+            )));
+        }
+        if host_port.contains('@') {
+            return Err(GroveError::SafetyRefusal(format!(
+                "invalid repeated '@' in URL authority for [ports.files] key '{key}'"
+            )));
+        }
+        if userinfo.is_empty()
+            || !userinfo
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'))
+        {
+            return Err(GroveError::SafetyRefusal(format!(
+                "invalid userinfo in {scheme}:// URL for [ports.files] key '{key}'"
+            )));
+        }
+        host_port
+    } else {
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(GroveError::SafetyRefusal(format!(
+                "unexpected userinfo in URL for [ports.files] key '{key}'"
+            )));
+        }
+        authority
+    };
+
+    let (raw_host, raw_port) = split_raw_host_port(raw_host_port).ok_or_else(|| {
+        GroveError::SafetyRefusal(format!(
+            "invalid host[:port] '{raw_host_port}' in URL for [ports.files] key '{key}'"
+        ))
+    })?;
+
+    if let Some(port_str) = raw_port {
+        parse_valid_nonzero_port(port_str).ok_or_else(|| {
+            GroveError::SafetyRefusal(format!(
+                "invalid port '{port_str}' in URL for [ports.files] key '{key}'"
+            ))
+        })?;
+    }
+
+    let raw_host_lower = raw_host.to_ascii_lowercase();
+    if !matches!(raw_host_lower.as_str(), "localhost" | "127.0.0.1" | "[::1]") {
+        return Err(GroveError::SafetyRefusal(format!(
+            "disallowed non-loopback URL host '{raw_host}' in [ports.files] key '{key}'"
+        )));
+    }
+
+    let Some(parsed_host) = parsed.host_str() else {
+        return Err(GroveError::SafetyRefusal(format!(
+            "missing URL host in [ports.files] key '{key}'"
+        )));
+    };
+    if !matches!(
+        parsed_host.to_ascii_lowercase().as_str(),
+        "localhost" | "127.0.0.1" | "[::1]"
+    ) {
+        return Err(GroveError::SafetyRefusal(format!(
+            "disallowed non-loopback parsed URL host '{parsed_host}' in [ports.files] key '{key}'"
+        )));
+    }
+
+    Ok(())
+}
+
+fn is_loopback_host_port(value: &str) -> bool {
+    let Some((host, Some(port_str))) = split_raw_host_port(value) else {
+        return false;
+    };
+    let host_lower = host.to_ascii_lowercase();
+    matches!(host_lower.as_str(), "localhost" | "127.0.0.1" | "[::1]")
+        && parse_valid_nonzero_port(port_str).is_some()
+}
+
+fn split_raw_host_port(host_port: &str) -> Option<(&str, Option<&str>)> {
+    if host_port.is_empty() {
+        return None;
+    }
+    if host_port.starts_with('[') {
+        let close = host_port.find(']')?;
+        let host = &host_port[..=close];
+        let rest = &host_port[close + 1..];
+        if rest.is_empty() {
+            Some((host, None))
+        } else if let Some(port_str) = rest.strip_prefix(':') {
+            Some((host, Some(port_str)))
+        } else {
+            None
+        }
+    } else if let Some((host, port_str)) = host_port.split_once(':') {
+        if host.is_empty() || port_str.contains(':') {
+            return None;
+        }
+        Some((host, Some(port_str)))
+    } else {
+        Some((host_port, None))
+    }
+}
+
+fn parse_valid_nonzero_port(port_str: &str) -> Option<u16> {
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let port: u16 = port_str.parse().ok()?;
+    (port >= 1).then_some(port)
+}
+
+// ---------------------------------------------------------------------------
+// Loopback-Only Port Probing & Sandbox Degradation (§6.5)
+// ---------------------------------------------------------------------------
+
+/// Probes `port` strictly on loopback interfaces (`127.0.0.1` and `[::1]`) using
+/// `50ms` `TcpStream::connect_timeout` and `socket2::Socket` with `SO_REUSEADDR=false`.
+///
+/// Gracefully skips IPv6 when unavailable (`EADDRNOTAVAIL` / `EAFNOSUPPORT`) and
+/// degrades to [`PortProbeStatus::UnavailableSandbox`] on sandbox `EPERM`/`EACCES`.
+pub fn probe_loopback_port(port: u16) -> PortProbeStatus {
+    let mut saw_sandbox_eperm = false;
+
+    // 1. IPv4 loopback (`127.0.0.1`)
+    let v4_addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+    match TcpStream::connect_timeout(&SocketAddr::V4(v4_addr), LOOPBACK_PROBE_TIMEOUT) {
+        Ok(_stream) => return PortProbeStatus::InUse,
+        Err(err) if is_sandbox_eperm(&err) => {
+            saw_sandbox_eperm = true;
+        }
+        Err(_) => {}
+    }
+
+    match probe_bind_v4(v4_addr) {
+        PortProbeStatus::InUse => return PortProbeStatus::InUse,
+        PortProbeStatus::UnavailableSandbox => saw_sandbox_eperm = true,
+        PortProbeStatus::Available => {}
+    }
+
+    // 2. IPv6 loopback (`[::1]`) — gracefully skipped if IPv6 is disabled on host
+    let v6_addr = SocketAddrV6::new(Ipv6Addr::LOCALHOST, port, 0, 0);
+    match TcpStream::connect_timeout(&SocketAddr::V6(v6_addr), LOOPBACK_PROBE_TIMEOUT) {
+        Ok(_stream) => return PortProbeStatus::InUse,
+        Err(err) if is_ipv6_unsupported(&err) => {
+            return if saw_sandbox_eperm {
+                PortProbeStatus::UnavailableSandbox
+            } else {
+                PortProbeStatus::Available
+            };
+        }
+        Err(err) if is_sandbox_eperm(&err) => {
+            saw_sandbox_eperm = true;
+        }
+        Err(_) => {}
+    }
+
+    match probe_bind_v6(v6_addr) {
+        PortProbeStatus::InUse => return PortProbeStatus::InUse,
+        PortProbeStatus::UnavailableSandbox => saw_sandbox_eperm = true,
+        PortProbeStatus::Available => {}
+    }
+
+    if saw_sandbox_eperm {
+        PortProbeStatus::UnavailableSandbox
+    } else {
+        PortProbeStatus::Available
+    }
+}
+
+fn probe_bind_v4(addr: SocketAddrV4) -> PortProbeStatus {
+    let socket = match Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)) {
+        Ok(s) => s,
+        Err(err) if is_sandbox_eperm(&err) => return PortProbeStatus::UnavailableSandbox,
+        Err(_) => return PortProbeStatus::UnavailableSandbox,
+    };
+    let _ = socket.set_reuse_address(false);
+    match socket.bind(&SockAddr::from(addr)) {
+        Ok(()) => PortProbeStatus::Available,
+        Err(err) if is_addr_in_use(&err) => PortProbeStatus::InUse,
+        Err(err) if is_sandbox_eperm(&err) => PortProbeStatus::UnavailableSandbox,
+        Err(_) => PortProbeStatus::UnavailableSandbox,
+    }
+}
+
+fn probe_bind_v6(addr: SocketAddrV6) -> PortProbeStatus {
+    let socket = match Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP)) {
+        Ok(s) => s,
+        Err(err) if is_ipv6_unsupported(&err) => return PortProbeStatus::Available,
+        Err(err) if is_sandbox_eperm(&err) => return PortProbeStatus::UnavailableSandbox,
+        Err(_) => return PortProbeStatus::UnavailableSandbox,
+    };
+    let _ = socket.set_reuse_address(false);
+    let _ = socket.set_only_v6(true);
+    match socket.bind(&SockAddr::from(addr)) {
+        Ok(()) => PortProbeStatus::Available,
+        Err(err) if is_ipv6_unsupported(&err) => PortProbeStatus::Available,
+        Err(err) if is_addr_in_use(&err) => PortProbeStatus::InUse,
+        Err(err) if is_sandbox_eperm(&err) => PortProbeStatus::UnavailableSandbox,
+        Err(_) => PortProbeStatus::UnavailableSandbox,
+    }
+}
+
+fn is_addr_in_use(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::AddrInUse || err.raw_os_error() == Some(libc::EADDRINUSE)
+}
+
+fn is_sandbox_eperm(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::PermissionDenied
+        || matches!(err.raw_os_error(), Some(libc::EPERM | libc::EACCES))
+}
+
+fn is_ipv6_unsupported(err: &io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(libc::EADDRNOTAVAIL | libc::EAFNOSUPPORT | libc::EPROTONOSUPPORT | libc::ENETUNREACH)
+    )
+}
+
+/// Checks whether any port in `assignment` has an external listener conflict,
+/// filtering out processes whose `cwd` resides inside `assignment.worktree_path`
+/// and degrading cleanly to [`ConflictsReport::UnavailableSandbox`] on `EPERM` (§6.5).
+pub fn check_external_conflicts(assignment: &SlotAssignment) -> ConflictsReport {
+    let mut conflicts = Vec::new();
+    let wt_canon = canonicalize_best_effort(&assignment.worktree_path);
+
+    for (var, &port) in &assignment.vars {
+        match probe_loopback_port(port) {
+            PortProbeStatus::Available => {}
+            PortProbeStatus::UnavailableSandbox => return ConflictsReport::UnavailableSandbox,
+            PortProbeStatus::InUse => match is_port_listener_in_worktree(port, &wt_canon) {
+                ListenerOwnership::OwnedByWorktree => {}
+                ListenerOwnership::External => {
+                    conflicts.push(PortConflict {
+                        var: var.clone(),
+                        port,
+                    });
+                }
+                ListenerOwnership::UnavailableSandbox => {
+                    return ConflictsReport::UnavailableSandbox;
+                }
+            },
+        }
+    }
+
+    ConflictsReport::Checked(conflicts)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListenerOwnership {
+    OwnedByWorktree,
+    External,
+    UnavailableSandbox,
+}
+
+#[cfg(target_os = "linux")]
+fn is_port_listener_in_worktree(port: u16, wt_canon: &Path) -> ListenerOwnership {
+    let inodes = match linux_listening_socket_inodes(port) {
+        Ok(set) => set,
+        Err(err) if is_sandbox_eperm(&err) => return ListenerOwnership::UnavailableSandbox,
+        Err(_) => return ListenerOwnership::External,
+    };
+    if inodes.is_empty() {
+        return ListenerOwnership::External;
+    }
+
+    let my_uid = unsafe { libc::geteuid() };
+    let proc_entries = match fs::read_dir("/proc") {
+        Ok(rd) => rd,
+        Err(err) if is_sandbox_eperm(&err) => return ListenerOwnership::UnavailableSandbox,
+        Err(_) => return ListenerOwnership::External,
+    };
+
+    let mut found_listener_pid = false;
+    let mut all_in_worktree = true;
+
+    for entry in proc_entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid_str) = name.to_str() else {
+            continue;
+        };
+        if !pid_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let pid_dir = entry.path();
+        let Ok(meta) = fs::metadata(&pid_dir) else {
+            continue;
+        };
+        use std::os::unix::fs::MetadataExt;
+        if meta.uid() != my_uid {
+            continue;
+        }
+
+        let fd_dir = pid_dir.join("fd");
+        let fds = match fs::read_dir(&fd_dir) {
+            Ok(rd) => rd,
+            Err(err) if is_sandbox_eperm(&err) => return ListenerOwnership::UnavailableSandbox,
+            Err(_) => continue,
+        };
+
+        let mut pid_matches = false;
+        for fd_entry in fds.flatten() {
+            if let Ok(target) = fs::read_link(fd_entry.path()) {
+                if let Some(s) = target.to_str() {
+                    if let Some(ino_str) =
+                        s.strip_prefix("socket:[").and_then(|r| r.strip_suffix(']'))
+                    {
+                        if let Ok(ino) = ino_str.parse::<u64>() {
+                            if inodes.contains(&ino) {
+                                pid_matches = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if pid_matches {
+            found_listener_pid = true;
+            match fs::read_link(pid_dir.join("cwd")) {
+                Ok(cwd) => {
+                    let cwd_canon = canonicalize_best_effort(&cwd);
+                    if !cwd_canon.starts_with(wt_canon) {
+                        all_in_worktree = false;
+                    }
+                }
+                Err(err) if is_sandbox_eperm(&err) => return ListenerOwnership::UnavailableSandbox,
+                Err(_) => all_in_worktree = false,
+            }
+        }
+    }
+
+    if found_listener_pid && all_in_worktree {
+        ListenerOwnership::OwnedByWorktree
+    } else {
+        ListenerOwnership::External
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_listening_socket_inodes(port: u16) -> io::Result<HashSet<u64>> {
+    let mut inodes = HashSet::new();
+    for proc_file in ["/proc/net/tcp", "/proc/net/tcp6"] {
+        let content = match fs::read_to_string(proc_file) {
+            Ok(c) => c,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
+        for line in content.lines().skip(1) {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() < 10 {
+                continue;
+            }
+            // State "0A" == TCP_LISTEN
+            if cols[3] != "0A" {
+                continue;
+            }
+            let Some((_, hex_port)) = cols[1].split_once(':') else {
+                continue;
+            };
+            if u16::from_str_radix(hex_port, 16).ok() == Some(port) {
+                if let Ok(ino) = cols[9].parse::<u64>() {
+                    inodes.insert(ino);
+                }
+            }
+        }
+    }
+    Ok(inodes)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_port_listener_in_worktree(port: u16, wt_canon: &Path) -> ListenerOwnership {
+    use std::process::Command;
+
+    // Best-effort macOS/BSD check scoped strictly to processes already found listening on `port`.
+    let pids_out = match Command::new("/usr/sbin/lsof")
+        .args(["-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN", "-Fp"])
+        .output()
+    {
+        Ok(o) => o,
+        Err(err) if is_sandbox_eperm(&err) => return ListenerOwnership::UnavailableSandbox,
+        Err(_) => return ListenerOwnership::External,
+    };
+
+    if !pids_out.status.success() {
+        let stderr = String::from_utf8_lossy(&pids_out.stderr);
+        if stderr.contains("Permission denied") || stderr.contains("Operation not permitted") {
+            return ListenerOwnership::UnavailableSandbox;
+        }
+    }
+
+    let pids: Vec<u32> = String::from_utf8_lossy(&pids_out.stdout)
+        .lines()
+        .filter_map(|line| line.strip_prefix('p')?.parse::<u32>().ok())
+        .collect();
+    if pids.is_empty() {
+        return ListenerOwnership::External;
+    }
+
+    for pid in pids {
+        let cwd_out = match Command::new("/usr/sbin/lsof")
+            .args(["-a", "-p", &pid.to_string(), "-d", "cwd", "-Fn"])
+            .output()
+        {
+            Ok(o) => o,
+            Err(err) if is_sandbox_eperm(&err) => return ListenerOwnership::UnavailableSandbox,
+            Err(_) => return ListenerOwnership::External,
+        };
+        if !cwd_out.status.success() {
+            let stderr = String::from_utf8_lossy(&cwd_out.stderr);
+            if stderr.contains("Permission denied") || stderr.contains("Operation not permitted") {
+                return ListenerOwnership::UnavailableSandbox;
+            }
+        }
+        let cwd = String::from_utf8_lossy(&cwd_out.stdout)
+            .lines()
+            .find_map(|line| line.strip_prefix('n'))
+            .map(PathBuf::from);
+        match cwd {
+            Some(p) if canonicalize_best_effort(&p).starts_with(wt_canon) => {}
+            _ => return ListenerOwnership::External,
+        }
+    }
+
+    ListenerOwnership::OwnedByWorktree
+}
+
+// ---------------------------------------------------------------------------
+// Slot Allocator & Reallocator (§6.5)
+// ---------------------------------------------------------------------------
+
+/// Reads an existing slot assignment strictly read-only (zero writes, zero lockfile creation).
+///
+/// Primary checkouts always resolve to slot `0` with base ports without consulting `slots.json`.
+/// Linked worktrees return `Ok(Some(assignment))` if already recorded in `$GROVE_HOME/slots.json`,
+/// or `Ok(None)` if no slot has been assigned yet.
+pub fn get_existing_slot_readonly(
+    home: &GroveHome,
+    req: &SlotRequest,
+) -> Result<Option<SlotAssignment>, GroveError> {
+    validate_ports_config(&req.ports_config)?;
+    let canon_gitdir = canonicalize_best_effort(&req.gitdir);
+    let canon_wt = canonicalize_best_effort(&req.worktree_path);
+
+    if req.is_primary {
+        return Ok(Some(build_primary_assignment(
+            &req.repo_id,
+            &canon_gitdir,
+            &canon_wt,
+            &req.ports_config,
+        )?));
+    }
+
+    let gitdir_key = path_to_utf8_key(&canon_gitdir)?;
+    let slots = load_optional_slots(&home.slots_path())?;
+    let Some(entry) = slots.entries.get(&gitdir_key) else {
+        return Ok(None);
+    };
+
+    let assignment = build_assignment_for_slot(
+        &req.repo_id,
+        &canon_gitdir,
+        &canon_wt,
+        entry.slot,
+        &req.ports_config,
+        entry.previous_ports.clone(),
+    )?;
+    Ok(Some(assignment))
+}
+
+/// Allocates a deterministic positive slot (`1..=999`) for a linked worktree (or returns
+/// its existing valid slot; primary checkouts receive reserved slot `0`).
+///
+/// Records ONLY slot-derived ports in `$GROVE_HOME/slots.json`'s `ports` set, skipping
+/// `RESTRICTED_PORTS`, active `ports` + `previous_ports`, slot-0 base ports, and
+/// loopback-only probes while skipping probes on ports already owned by the same `<gitdir>`.
+pub fn allocate_or_get_slot(
+    home: &GroveHome,
+    locks: &LockManager,
+    req: &SlotRequest,
+) -> Result<SlotAssignment, GroveError> {
+    validate_ports_config(&req.ports_config)?;
+    let canon_gitdir = canonicalize_best_effort(&req.gitdir);
+    let canon_wt = canonicalize_best_effort(&req.worktree_path);
+
+    if req.is_primary {
+        return build_primary_assignment(&req.repo_id, &canon_gitdir, &canon_wt, &req.ports_config);
+    }
+
+    let gitdir_key = path_to_utf8_key(&canon_gitdir)?;
+    let _slots_lock = locks.acquire_slots(req.lock_deadline)?;
+
+    let mut slots = load_optional_slots(&home.slots_path())?;
+    let mut dirty = prune_stale_slots(home, &mut slots, Some(&gitdir_key));
+    if refresh_previous_ports(&mut slots) {
+        dirty = true;
+    }
+
+    let existing = slots.entries.get(&gitdir_key).cloned();
+    if let Some(ref entry) = existing {
+        if (MIN_SLOT..=MAX_SLOT).contains(&entry.slot) {
+            if let Some((vars, ports)) = compute_slot_vars(&req.ports_config, entry.slot) {
+                let reserved = collect_reserved_ports(
+                    &slots,
+                    Some(&gitdir_key),
+                    &req.ports_config,
+                    &entry.previous_ports,
+                );
+                let repo_slot_taken = slots.entries.iter().any(|(k, e)| {
+                    k != &gitdir_key && e.repo_id == req.repo_id && e.slot == entry.slot
+                });
+                let owned: HashSet<u16> = entry.ports.iter().copied().collect();
+
+                let no_reserved_collision =
+                    !repo_slot_taken && ports.iter().all(|p| !reserved.contains(p));
+                let new_ports_free = no_reserved_collision
+                    && ports
+                        .iter()
+                        .filter(|p| !owned.contains(p))
+                        .all(|&p| probe_loopback_port(p) != PortProbeStatus::InUse);
+
+                if no_reserved_collision && new_ports_free {
+                    let wt_str = path_to_utf8_key(&canon_wt)?;
+                    let updated_entry = SlotEntry {
+                        repo_id: req.repo_id.clone(),
+                        worktree_path: wt_str,
+                        slot: entry.slot,
+                        vars: vars.clone(),
+                        ports: ports.clone(),
+                        previous_ports: entry.previous_ports.clone(),
+                    };
+                    if updated_entry != *entry {
+                        slots.entries.insert(gitdir_key.clone(), updated_entry);
+                        dirty = true;
+                    }
+                    if dirty {
+                        write_json_atomic(&home.slots_path(), &slots, 0o600)?;
+                    }
+                    return build_assignment_for_slot(
+                        &req.repo_id,
+                        &canon_gitdir,
+                        &canon_wt,
+                        entry.slot,
+                        &req.ports_config,
+                        entry.previous_ports.clone(),
+                    );
+                }
+            }
+        }
+    }
+
+    // Existing slot missing or invalidated by config change: preserve any still-live old ports.
+    let mut previous_ports = Vec::new();
+    let owned: HashSet<u16> = existing
+        .as_ref()
+        .map(|e| e.ports.iter().copied().collect())
+        .unwrap_or_default();
+    if let Some(ref entry) = existing {
+        let mut old_candidates: BTreeSet<u16> = entry.previous_ports.iter().copied().collect();
+        old_candidates.extend(entry.ports.iter().copied());
+        for p in old_candidates {
+            if probe_loopback_port(p) != PortProbeStatus::Available {
+                previous_ports.push(p);
+            }
+        }
+    }
+
+    let chosen = find_available_slot(
+        &slots,
+        Some(&gitdir_key),
+        &req.repo_id,
+        &req.ports_config,
+        &previous_ports,
+        &owned,
+        None,
+    )?;
+
+    let wt_str = path_to_utf8_key(&canon_wt)?;
+    slots.entries.insert(
+        gitdir_key,
+        SlotEntry {
+            repo_id: req.repo_id.clone(),
+            worktree_path: wt_str,
+            slot: chosen.slot,
+            vars: chosen.vars,
+            ports: chosen.ports,
+            previous_ports: previous_ports.clone(),
+        },
+    );
+    write_json_atomic(&home.slots_path(), &slots, 0o600)?;
+
+    build_assignment_for_slot(
+        &req.repo_id,
+        &canon_gitdir,
+        &canon_wt,
+        chosen.slot,
+        &req.ports_config,
+        previous_ports,
+    )
+}
+
+/// Safely reallocates a linked worktree to a fresh port slot (§6.5):
+/// 1. Acquires locks in canonical ascending [`LockRank`] order (`worktree.lock` → `slots.lock`).
+/// 2. Moves any currently bound old ports into `previous_ports` so live listeners are never
+///    double-assigned to sibling worktrees.
+/// 3. Claims a fresh slot (never reusing the prior slot) and atomically writes `slots.json`.
+/// 4. Re-patches managed `.env*` files and updates `<gitdir>/grove-local-sums.json`.
+pub fn reallocate_slot(
+    home: &GroveHome,
+    locks: &LockManager,
+    git: &GitRunner,
+    req: &SlotRequest,
+    secret_mode: u32,
+) -> Result<SlotAssignment, GroveError> {
+    validate_ports_config(&req.ports_config)?;
+    if req.is_primary {
+        return Err(GroveError::SafetyRefusal(
+            "cannot reallocate port slot for primary checkout (pinned to slot 0)".into(),
+        ));
+    }
+
+    let canon_gitdir = canonicalize_best_effort(&req.gitdir);
+    let canon_wt = canonicalize_best_effort(&req.worktree_path);
+    let gitdir_key = path_to_utf8_key(&canon_gitdir)?;
+
+    // Canonical lock order (§5.3): Rank 2 (Worktree) -> Rank 6 (Slots).
+    let _wt_lock = locks.acquire_worktree_path(&canon_gitdir, req.lock_deadline)?;
+
+    let assignment = {
+        let _slots_lock = locks.acquire_slots(req.lock_deadline)?;
+        let mut slots = load_optional_slots(&home.slots_path())?;
+        let _ = prune_stale_slots(home, &mut slots, Some(&gitdir_key));
+        let _ = refresh_previous_ports(&mut slots);
+
+        let existing = slots.entries.get(&gitdir_key).cloned();
+        let old_slot = existing.as_ref().map(|e| e.slot);
+
+        let mut new_previous_ports = BTreeSet::new();
+        let mut excluded_old_ports = BTreeSet::new();
+        if let Some(ref entry) = existing {
+            for &p in entry.ports.iter().chain(entry.previous_ports.iter()) {
+                excluded_old_ports.insert(p);
+                if probe_loopback_port(p) != PortProbeStatus::Available {
+                    new_previous_ports.insert(p);
+                }
+            }
+        }
+        let previous_ports: Vec<u16> = new_previous_ports.into_iter().collect();
+        let extra_excluded: Vec<u16> = excluded_old_ports.into_iter().collect();
+
+        // During `--reallocate`, probe all candidate ports (pass empty `owned` set)
+        // and exclude the old slot + old ports so a genuinely fresh slot is chosen.
+        let chosen = find_available_slot(
+            &slots,
+            Some(&gitdir_key),
+            &req.repo_id,
+            &req.ports_config,
+            &extra_excluded,
+            &HashSet::new(),
+            old_slot,
+        )?;
+
+        let wt_str = path_to_utf8_key(&canon_wt)?;
+        slots.entries.insert(
+            gitdir_key,
+            SlotEntry {
+                repo_id: req.repo_id.clone(),
+                worktree_path: wt_str,
+                slot: chosen.slot,
+                vars: chosen.vars,
+                ports: chosen.ports,
+                previous_ports: previous_ports.clone(),
+            },
+        );
+        write_json_atomic(&home.slots_path(), &slots, 0o600)?;
+
+        build_assignment_for_slot(
+            &req.repo_id,
+            &canon_gitdir,
+            &canon_wt,
+            chosen.slot,
+            &req.ports_config,
+            previous_ports,
+        )?
+    };
+
+    // Still holding `worktree.lock` (after releasing `slots.lock`): re-patch `.env*` & sums.
+    patch_worktree_env_files(git, &canon_wt, &canon_gitdir, &assignment, secret_mode)?;
+
+    Ok(assignment)
+}
+
+struct SelectedSlot {
+    slot: u16,
+    vars: BTreeMap<String, u16>,
+    ports: Vec<u16>,
+}
+
+fn find_available_slot(
+    slots: &SlotsState,
+    self_gitdir_key: Option<&str>,
+    repo_id: &str,
+    ports_config: &PortsConfig,
+    extra_reserved_ports: &[u16],
+    owned_ports: &HashSet<u16>,
+    exclude_slot: Option<u16>,
+) -> Result<SelectedSlot, GroveError> {
+    let reserved =
+        collect_reserved_ports(slots, self_gitdir_key, ports_config, extra_reserved_ports);
+
+    let taken_repo_slots: HashSet<u16> = slots
+        .entries
+        .iter()
+        .filter(|(k, e)| self_gitdir_key.is_none_or(|sk| k.as_str() != sk) && e.repo_id == repo_id)
+        .map(|(_, e)| e.slot)
+        .collect();
+
+    for slot in MIN_SLOT..=MAX_SLOT {
+        if exclude_slot == Some(slot) || taken_repo_slots.contains(&slot) {
+            continue;
+        }
+        let Some((vars, ports)) = compute_slot_vars(ports_config, slot) else {
+            // Higher slots will only increase derived ports further above 65535.
+            break;
+        };
+        if ports.iter().any(|p| reserved.contains(p)) {
+            continue;
+        }
+        let all_free = ports
+            .iter()
+            .filter(|p| !owned_ports.contains(p))
+            .all(|&p| probe_loopback_port(p) != PortProbeStatus::InUse);
+        if all_free {
+            return Ok(SelectedSlot { slot, vars, ports });
+        }
+    }
+
+    Err(GroveError::Operational(format!(
+        "no available port slot in {MIN_SLOT}..={MAX_SLOT} for repository '{repo_id}'"
+    )))
+}
+
+fn collect_reserved_ports(
+    slots: &SlotsState,
+    self_gitdir_key: Option<&str>,
+    ports_config: &PortsConfig,
+    extra_reserved: &[u16],
+) -> HashSet<u16> {
+    let mut reserved: HashSet<u16> = RESTRICTED_PORTS.iter().copied().collect();
+    // Reserve repo's own slot-0 base ports (§6.5).
+    reserved.extend(ports_config.vars.values().copied());
+    reserved.extend(extra_reserved.iter().copied());
+
+    for (k, entry) in &slots.entries {
+        if self_gitdir_key.is_some_and(|sk| k.as_str() == sk) {
+            continue;
+        }
+        reserved.extend(entry.ports.iter().copied());
+        reserved.extend(entry.previous_ports.iter().copied());
+    }
+
+    reserved
+}
+
+fn compute_slot_vars(
+    ports_config: &PortsConfig,
+    slot: u16,
+) -> Option<(BTreeMap<String, u16>, Vec<u16>)> {
+    let mut vars = BTreeMap::new();
+    let mut ports_set = BTreeSet::new();
+
+    for (key, &base) in &ports_config.vars {
+        let derived = u32::from(base) + u32::from(slot) * u32::from(ports_config.base_stride);
+        if derived < u32::from(MIN_PORT) || derived > u32::from(u16::MAX) {
+            return None;
+        }
+        let port = derived as u16;
+        vars.insert(key.clone(), port);
+        ports_set.insert(port);
+    }
+
+    Some((vars, ports_set.into_iter().collect()))
+}
+
+fn build_primary_assignment(
+    repo_id: &str,
+    canon_gitdir: &Path,
+    canon_wt: &Path,
+    ports_config: &PortsConfig,
+) -> Result<SlotAssignment, GroveError> {
+    build_assignment_for_slot(repo_id, canon_gitdir, canon_wt, 0, ports_config, Vec::new())
+}
+
+fn build_assignment_for_slot(
+    repo_id: &str,
+    canon_gitdir: &Path,
+    canon_wt: &Path,
+    slot: u16,
+    ports_config: &PortsConfig,
+    previous_ports: Vec<u16>,
+) -> Result<SlotAssignment, GroveError> {
+    let (vars, ports) = compute_slot_vars(ports_config, slot).ok_or_else(|| {
+        GroveError::Operational(format!(
+            "slot {slot} produces out-of-range derived ports for repository '{repo_id}'"
+        ))
+    })?;
+
+    let mut template_values: BTreeMap<String, String> = vars
+        .iter()
+        .map(|(k, v)| (k.clone(), v.to_string()))
+        .collect();
+    template_values.insert("GROVE_SLOT".to_string(), slot.to_string());
+
+    let mut rendered_files = BTreeMap::new();
+    for (rel_raw, entries) in &ports_config.files {
+        let rel_key = normalize_rel_key(Path::new(rel_raw))?;
+        let mut rendered_entries = BTreeMap::new();
+        for (k, tmpl) in entries {
+            let rendered = render_file_template(tmpl, &template_values, &ports_config.vars)?;
+            validate_rendered_port_value(k, &rendered)?;
+            rendered_entries.insert(k.clone(), rendered);
+        }
+        rendered_files.insert(rel_key, rendered_entries);
+    }
+
+    Ok(SlotAssignment {
+        repo_id: repo_id.to_string(),
+        gitdir: canon_gitdir.to_path_buf(),
+        worktree_path: canon_wt.to_path_buf(),
+        slot,
+        vars,
+        ports,
+        previous_ports,
+        rendered_files,
+    })
+}
+
+fn prune_stale_slots(
+    home: &GroveHome,
+    slots: &mut SlotsState,
+    preserve_gitdir_key: Option<&str>,
+) -> bool {
+    let before = slots.entries.len();
+    slots.entries.retain(|gitdir_key, entry| {
+        if preserve_gitdir_key.is_some_and(|pk| pk == gitdir_key) {
+            return true;
+        }
+        let gitdir = Path::new(gitdir_key);
+        // Never prune locked worktrees or entries with an active quarantine record (§6.5).
+        if fs::symlink_metadata(gitdir.join("locked")).is_ok() {
+            return true;
+        }
+        if has_active_quarantine_record(home, &entry.repo_id, gitdir_key) {
+            return true;
+        }
+        is_gitdir_live(gitdir)
+    });
+    slots.entries.len() != before
+}
+
+fn has_active_quarantine_record(home: &GroveHome, repo_id: &str, gitdir_key: &str) -> bool {
+    let wt_hash = &sha256_hex(gitdir_key.as_bytes())[..16];
+    let record_path = home
+        .quarantine_dir()
+        .join(repo_id)
+        .join(format!("{wt_hash}.json"));
+    fs::symlink_metadata(record_path).is_ok()
+}
+
+fn is_gitdir_live(gitdir: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(gitdir) else {
+        return false;
+    };
+    if !meta.is_dir() {
+        return false;
+    }
+
+    let gitdir_file = gitdir.join("gitdir");
+    let Ok(bytes) = fs::read(&gitdir_file) else {
+        return false;
+    };
+    let trimmed = trim_line_endings(&bytes);
+    if trimmed.is_empty() {
+        return false;
+    }
+    let target = Path::new(OsStr::from_bytes(trimmed));
+    let resolved = if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        gitdir.join(target)
+    };
+    fs::symlink_metadata(&resolved).is_ok()
+}
+
+fn refresh_previous_ports(slots: &mut SlotsState) -> bool {
+    let mut changed = false;
+    for entry in slots.entries.values_mut() {
+        if entry.previous_ports.is_empty() {
+            continue;
+        }
+        let before = entry.previous_ports.len();
+        entry
+            .previous_ports
+            .retain(|&p| probe_loopback_port(p) != PortProbeStatus::Available);
+        if entry.previous_ports.len() != before {
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn load_optional_slots(path: &Path) -> Result<SlotsState, GroveError> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => read_json::<SlotsState>(path),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(SlotsState {
+            version: STATE_SCHEMA_VERSION,
+            entries: BTreeMap::new(),
+        }),
+        Err(err) => Err(err.into()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `.env*` Managed Port Block Patching (§6.5)
+// ---------------------------------------------------------------------------
+
+/// Patches a `.env*` file beneath `root` via [`SafeRoot`] (`is_secret: true` with `secret_mode`):
+/// - Top-inserts `# >>> grove managed ports >>> ... # <<< grove managed ports <<<`
+/// - Shadows conflicting `KEY=...` and `export KEY=...` lines below as
+///   `# [grove-shadowed] <original line>`
+/// - Uncomments previously shadowed lines when a key leaves `vars`
+/// - Preserves normalized SHA-256 (patching a missing file yields `sha256("")`).
+pub fn patch_managed_env_file(
+    root: &SafeRoot,
+    rel: &Path,
+    vars: &BTreeMap<String, String>,
+    secret_mode: u32,
+) -> Result<PatchOutcome, GroveError> {
+    for (k, v) in vars {
+        if k.is_empty()
+            || !k
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        {
+            return Err(GroveError::SafetyRefusal(format!(
+                "invalid managed env key '{k}'"
+            )));
+        }
+        if v.bytes().any(|b| b == b'\n' || b == b'\r' || b == 0) {
+            return Err(GroveError::SafetyRefusal(format!(
+                "managed env value for '{k}' contains newline or NUL byte"
+            )));
+        }
+    }
+
+    let (created_new, existing_bytes) = match root.lstat(rel)? {
+        None => (true, Vec::new()),
+        Some(entry) => {
+            if entry.is_symlink {
+                return Err(GroveError::SafetyRefusal(format!(
+                    "refusing symlink at managed env file {}",
+                    rel.display()
+                )));
+            }
+            if entry.is_dir {
+                return Err(GroveError::SafetyRefusal(format!(
+                    "refusing directory at managed env file {}",
+                    rel.display()
+                )));
+            }
+            (false, root.read_capped(rel, MAX_ENV_FILE_BYTES)?)
+        }
+    };
+
+    let body_lines = strip_existing_managed_blocks(&existing_bytes);
+    let mut processed_body = Vec::with_capacity(existing_bytes.len());
+    let mut shadowed_keys = Vec::new();
+    let mut unshadowed_keys = Vec::new();
+
+    for line in body_lines {
+        if let Some(orig) = line.strip_prefix(SHADOWED_LINE_PREFIX) {
+            if let Some(key) = parse_env_assignment_key(orig) {
+                if vars.contains_key(key) {
+                    processed_body.extend_from_slice(line);
+                    shadowed_keys.push(key.to_string());
+                } else {
+                    processed_body.extend_from_slice(orig);
+                    unshadowed_keys.push(key.to_string());
+                }
+            } else {
+                processed_body.extend_from_slice(line);
+            }
+        } else if let Some(key) = parse_env_assignment_key(line) {
+            if vars.contains_key(key) {
+                processed_body.extend_from_slice(SHADOWED_LINE_PREFIX);
+                processed_body.extend_from_slice(line);
+                shadowed_keys.push(key.to_string());
+            } else {
+                processed_body.extend_from_slice(line);
+            }
+        } else {
+            processed_body.extend_from_slice(line);
+        }
+    }
+
+    let mut new_bytes = Vec::with_capacity(processed_body.len() + 128);
+    if !vars.is_empty() {
+        new_bytes.extend_from_slice(PORT_BLOCK_START);
+        new_bytes.push(b'\n');
+        for (k, v) in vars {
+            new_bytes.extend_from_slice(k.as_bytes());
+            new_bytes.push(b'=');
+            new_bytes.extend_from_slice(v.as_bytes());
+            new_bytes.push(b'\n');
+        }
+        new_bytes.extend_from_slice(PORT_BLOCK_END);
+        new_bytes.push(b'\n');
+        if !processed_body.is_empty() {
+            new_bytes.push(b'\n');
+            new_bytes.extend_from_slice(&processed_body);
+        }
+    } else {
+        new_bytes.extend_from_slice(&processed_body);
+    }
+
+    let changed = created_new || new_bytes != existing_bytes;
+    if changed {
+        root.write_atomic_replace(rel, &new_bytes, secret_mode, true)?;
+    }
+
+    let normalized = normalize_env_bytes(&new_bytes);
+    let normalized_sha256 = sha256_hex(&normalized);
+
+    Ok(PatchOutcome {
+        path: rel.to_path_buf(),
+        created_new,
+        changed,
+        normalized_sha256,
+        shadowed_keys,
+        unshadowed_keys,
+    })
+}
+
+/// Patches all managed `.env*` files for `assignment` in `worktree_path` and updates
+/// `<gitdir>/grove-local-sums.json` (§6.5).
+///
+/// - When `[ports.files]` is empty (zero-config), patches root `.env.local` ONLY if it is
+///   untracked and gitignored.
+/// - When `[ports.files]` is non-empty, patches every configured untracked file.
+pub fn patch_worktree_env_files(
+    git: &GitRunner,
+    worktree_path: &Path,
+    gitdir: &Path,
+    assignment: &SlotAssignment,
+    secret_mode: u32,
+) -> Result<Vec<PatchOutcome>, GroveError> {
+    let wt_root = SafeRoot::open(worktree_path)?;
+    let sums_path = gitdir.join("grove-local-sums.json");
+    let mut sums = load_optional_local_sums(&sums_path)?;
+    let mut sums_dirty = false;
+    let mut outcomes = Vec::new();
+
+    let targets: Vec<(PathBuf, BTreeMap<String, String>, bool)> =
+        if assignment.rendered_files.is_empty() {
+            vec![(
+                PathBuf::from(".env.local"),
+                assignment.vars_as_strings(),
+                true,
+            )]
+        } else {
+            assignment
+                .rendered_files
+                .iter()
+                .map(|(rel, vars)| (PathBuf::from(rel), vars.clone(), false))
+                .collect()
+        };
+
+    for (rel, vars, require_gitignored) in targets {
+        if is_tracked_in_worktree(git, worktree_path, &rel)? {
+            continue;
+        }
+        if require_gitignored && !is_gitignored_in_worktree(git, worktree_path, &rel)? {
+            continue;
+        }
+
+        let outcome = patch_managed_env_file(&wt_root, &rel, &vars, secret_mode)?;
+        let rel_key = normalize_rel_key(&rel)?;
+        if outcome.created_new {
+            sums.files.insert(
+                rel_key,
+                LocalSumEntry {
+                    normalized_sha256: outcome.normalized_sha256.clone(),
+                    synthesized: true,
+                },
+            );
+            sums_dirty = true;
+        } else if let Some(existing) = sums.files.get_mut(&rel_key) {
+            if existing.synthesized && existing.normalized_sha256 != outcome.normalized_sha256 {
+                existing.normalized_sha256 = outcome.normalized_sha256.clone();
+                sums_dirty = true;
+            }
+        }
+        outcomes.push(outcome);
+    }
+
+    if sums_dirty {
+        write_json_atomic(&sums_path, &sums, 0o600)?;
+    }
+
+    Ok(outcomes)
+}
+
+fn strip_existing_managed_blocks(bytes: &[u8]) -> Vec<&[u8]> {
+    let mut out = Vec::new();
+    let mut in_block = false;
+    let mut just_exited_block = false;
+    let mut stripped_any = false;
+    let mut pending: Vec<&[u8]> = Vec::new();
+
+    for line in bytes.split_inclusive(|&b| b == b'\n') {
+        let trimmed = trim_line_endings(line);
+        if !in_block && trimmed == PORT_BLOCK_START {
+            in_block = true;
+            pending.push(line);
+            continue;
+        }
+        if in_block {
+            if trimmed == PORT_BLOCK_END {
+                pending.clear();
+                in_block = false;
+                just_exited_block = true;
+                stripped_any = true;
+            } else {
+                pending.push(line);
+            }
+            continue;
+        }
+        if just_exited_block {
+            just_exited_block = false;
+            if trimmed.is_empty() {
+                continue;
+            }
+        }
+        out.push(line);
+    }
+
+    if in_block {
+        out.extend(pending);
+    }
+
+    if stripped_any && out.iter().all(|l| trim_line_endings(l).is_empty()) {
+        out.clear();
+    }
+
+    out
+}
+
+fn parse_env_assignment_key(line: &[u8]) -> Option<&str> {
+    let text = std::str::from_utf8(trim_line_endings(line)).ok()?;
+    let trimmed = text.trim_start_matches([' ', '\t']);
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+
+    let after_export = if let Some(rest) = trimmed.strip_prefix("export") {
+        if rest.starts_with([' ', '\t']) {
+            rest.trim_start_matches([' ', '\t'])
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+
+    let (raw_key, _) = after_export.split_once('=')?;
+    let key = raw_key.trim_end_matches([' ', '\t']);
+    if key.is_empty()
+        || key.as_bytes()[0].is_ascii_digit()
+        || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return None;
+    }
+    Some(key)
+}
+
+fn is_tracked_in_worktree(git: &GitRunner, wt: &Path, rel: &Path) -> Result<bool, GroveError> {
+    let out = git.run(
+        GitMode::ReadOnly,
+        wt,
+        &[
+            OsStr::new("ls-files"),
+            OsStr::new("--error-unmatch"),
+            OsStr::new("--"),
+            rel.as_os_str(),
+        ],
+    )?;
+    Ok(out.status.success())
+}
+
+fn is_gitignored_in_worktree(git: &GitRunner, wt: &Path, rel: &Path) -> Result<bool, GroveError> {
+    let out = git.run(
+        GitMode::ReadOnly,
+        wt,
+        &[
+            OsStr::new("check-ignore"),
+            OsStr::new("-q"),
+            OsStr::new("--"),
+            rel.as_os_str(),
+        ],
+    )?;
+    Ok(out.status.success())
+}
+
+fn load_optional_local_sums(path: &Path) -> Result<LocalSums, GroveError> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => read_json::<LocalSums>(path),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(LocalSums::default()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shell Exports (`grove ports --shell` & `CLAUDE_ENV_FILE`) & Argv Substitution
+// ---------------------------------------------------------------------------
+
+/// Formats strictly POSIX single-quoted `export` lines for `grove ports --shell` and
+/// `CLAUDE_ENV_FILE` (§6.1, §6.5).
+///
+/// Always emits `GROVE_WORKTREE`, `GROVE_EXPORTED_KEYS`, `GROVE_SLOT` (when present in
+/// `vars`), and every validated port/endpoint variable in deterministic sorted order.
+pub fn format_shell_exports(
+    wt: &Path,
+    vars: &BTreeMap<String, String>,
+) -> Result<String, GroveError> {
+    let wt_str = path_to_utf8_key(wt)?;
+    if wt_str.bytes().any(|b| b == 0 || b == b'\n' || b == b'\r') {
+        return Err(GroveError::SafetyRefusal(
+            "worktree path contains NUL or newline and cannot be safely exported".into(),
+        ));
+    }
+
+    let mut exported_keys = Vec::new();
+    let mut slot_val: Option<&str> = None;
+
+    for (k, v) in vars {
+        if v.chars().any(|c| c.is_control()) {
+            return Err(GroveError::SafetyRefusal(format!(
+                "refusing shell export for '{k}': value contains control character or newline"
+            )));
+        }
+        if k == "GROVE_SLOT" {
+            if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(GroveError::SafetyRefusal(format!(
+                    "invalid GROVE_SLOT value '{v}'"
+                )));
+            }
+            slot_val = Some(v.as_str());
+        } else {
+            validate_port_env_key(k)?;
+            exported_keys.push(k.as_str());
+        }
+    }
+
+    let mut out = String::new();
+    out.push_str("export GROVE_WORKTREE=");
+    out.push_str(&posix_single_quote(&wt_str));
+    out.push('\n');
+
+    out.push_str("export GROVE_EXPORTED_KEYS=");
+    out.push_str(&posix_single_quote(&exported_keys.join(",")));
+    out.push('\n');
+
+    if let Some(slot) = slot_val {
+        out.push_str("export GROVE_SLOT=");
+        out.push_str(&posix_single_quote(slot));
+        out.push('\n');
+    }
+
+    for key in exported_keys {
+        let val = &vars[key];
+        out.push_str("export ");
+        out.push_str(key);
+        out.push('=');
+        out.push_str(&posix_single_quote(val));
+        out.push('\n');
+    }
+
+    Ok(out)
+}
+
+/// Appends validated POSIX single-quoted exports to `$CLAUDE_ENV_FILE` (§6.1).
+pub fn append_claude_env_file(
+    claude_env_file: &Path,
+    wt: &Path,
+    vars: &BTreeMap<String, String>,
+) -> Result<(), GroveError> {
+    let content = format_shell_exports(wt, vars)?;
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(claude_env_file)?;
+    file.write_all(content.as_bytes())?;
+    file.sync_all()?;
+    Ok(())
+}
+
+/// Strictly POSIX single-quotes `s` (`'...'`, escaping internal `'` as `'\''`).
+pub fn posix_single_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for ch in s.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// Substitutes `{{VAR}}` placeholders in `args` in a single left-to-right pass (§6.2):
+/// - Replaces `{{VAR}}` ONLY when `VAR` is present in `vars`.
+/// - Unescapes `{{{VAR}}}` to literal `{{VAR}}` without double-substituting.
+/// - Leaves unknown `{{FOO}}` placeholders completely untouched.
+pub fn substitute_argv_placeholders(
+    args: &[OsString],
+    vars: &BTreeMap<String, String>,
+) -> Vec<OsString> {
+    args.iter()
+        .map(|arg| substitute_single_arg(arg, vars))
+        .collect()
+}
+
+fn substitute_single_arg(arg: &OsString, vars: &BTreeMap<String, String>) -> OsString {
+    let bytes = arg.as_bytes();
+    if !bytes.windows(2).any(|w| w == b"{{") {
+        return arg.clone();
+    }
+
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"{{{") {
+            if let Some(rel_end) = find_bytes(&bytes[i + 3..], b"}}}") {
+                let name_bytes = &bytes[i + 3..i + 3 + rel_end];
+                if let Some(name) = valid_placeholder_name(name_bytes) {
+                    if vars.contains_key(name) {
+                        out.extend_from_slice(b"{{");
+                        out.extend_from_slice(name_bytes);
+                        out.extend_from_slice(b"}}");
+                        i += 3 + rel_end + 3;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        if bytes[i..].starts_with(b"{{") {
+            if let Some(rel_end) = find_bytes(&bytes[i + 2..], b"}}") {
+                let name_bytes = &bytes[i + 2..i + 2 + rel_end];
+                if let Some(name) = valid_placeholder_name(name_bytes) {
+                    if let Some(val) = vars.get(name) {
+                        out.extend_from_slice(val.as_bytes());
+                        i += 2 + rel_end + 2;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        out.push(bytes[i]);
+        i += 1;
+    }
+
+    OsString::from(OsStr::from_bytes(&out))
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn valid_placeholder_name(bytes: &[u8]) -> Option<&str> {
+    if bytes.is_empty() {
+        return None;
+    }
+    if !bytes
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return None;
+    }
+    std::str::from_utf8(bytes).ok()
+}
+
+// ---------------------------------------------------------------------------
+// Path & Digest Helpers
+// ---------------------------------------------------------------------------
+
+fn normalize_rel_key(rel: &Path) -> Result<String, GroveError> {
+    let comps = validate_rel_path(rel)?;
+    if comps.is_empty() {
+        return Err(GroveError::SafetyRefusal(format!(
+            "expected file path, got '{}'",
+            rel.display()
+        )));
+    }
+    let mut parts = Vec::with_capacity(comps.len());
+    for comp in comps {
+        let s = comp.to_str().ok_or_else(|| {
+            GroveError::SafetyRefusal(format!("non-UTF-8 relative path: {}", rel.display()))
+        })?;
+        parts.push(s.to_string());
+    }
+    Ok(parts.join("/"))
+}
+
+fn normalize_dir_components(rel: &Path) -> Vec<OsString> {
+    validate_rel_path(rel).unwrap_or_default()
+}
+
+fn parent_dir_components(rel_file: &Path) -> Vec<OsString> {
+    let mut comps = validate_rel_path(rel_file).unwrap_or_default();
+    if !comps.is_empty() {
+        comps.pop();
+    }
+    comps
+}
+
+fn is_dir_prefix(prefix: &[OsString], target: &[OsString]) -> bool {
+    prefix.len() <= target.len() && prefix.iter().zip(target.iter()).all(|(a, b)| a == b)
+}
+
+fn path_to_utf8_key(path: &Path) -> Result<String, GroveError> {
+    path.to_str()
+        .map(ToString::to_string)
+        .ok_or_else(|| GroveError::SafetyRefusal(format!("non-UTF-8 path: {}", path.display())))
+}
+
+fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn trim_line_endings(mut bytes: &[u8]) -> &[u8] {
+    while let Some(&last) = bytes.last() {
+        if last == b'\n' || last == b'\r' {
+            bytes = &bytes[..bytes.len() - 1];
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}

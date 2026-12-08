@@ -1,0 +1,1127 @@
+mod support;
+
+use assert_cmd::Command;
+use grove::config::{
+    read_json, GroveHome, LocalSums, PortsConfig, RepoEnrollment, SlotsState, UserConfig,
+};
+use grove::env_sync::normalize_env_bytes;
+use grove::locks::LockManager;
+use grove::ports::{
+    allocate_or_get_slot, format_shell_exports, patch_managed_env_file, reallocate_slot,
+    substitute_argv_placeholders, validate_ports_config, ConflictsReport, SlotRequest,
+    RESTRICTED_PORTS,
+};
+use grove::safe_fs::SafeRoot;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::fs;
+use std::net::TcpListener;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use support::{canonical, git_ok, ReadOnlyGuard, TestRepo};
+use tempfile::TempDir;
+
+const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+fn setup_grove_home() -> (TempDir, GroveHome) {
+    let temp = TempDir::new().expect("create grove home tempdir");
+    let root = canonical(temp.path()).join("grove-home");
+    let home = GroveHome::ensure_initialized_at(root).expect("init grove home");
+    (temp, home)
+}
+
+fn enroll_repo(home: &GroveHome, repo: &TestRepo, repo_id: &str) {
+    let common_dir = repo.common_dir();
+    let grove_dir = common_dir.join("grove");
+    fs::create_dir_all(&grove_dir).expect("create common_dir/grove");
+    fs::write(grove_dir.join("id"), format!("{repo_id}\n")).expect("write grove/id");
+
+    let mut cfg = UserConfig::load_or_default(&home.config_path()).expect("load config");
+    cfg.repos.insert(
+        repo_id.to_string(),
+        RepoEnrollment {
+            id: repo_id.to_string(),
+            canonical_common_dir: common_dir,
+            baseline_ref: Some("refs/heads/main".to_string()),
+            ..RepoEnrollment::default()
+        },
+    );
+    cfg.save_atomic(&home.config_path()).expect("save config");
+}
+
+fn worktree_gitdir(wt_path: &Path) -> PathBuf {
+    let raw = git_ok(
+        wt_path,
+        &["rev-parse", "--path-format=absolute", "--git-dir"],
+    );
+    canonical(Path::new(&raw))
+}
+
+#[test]
+fn validator_enforces_key_allowlist_url_schemes_and_restricted_ports() {
+    // 1. Key allowlist & exclusion list rejections
+    let rejected_keys = [
+        "NODE_ENV",
+        "RAILS_ENV",
+        "NODE_OPTIONS",
+        "PATH",
+        "GROVE_AUTO_SYNC",
+        "GROVE_PORT",
+        "GIT_URL",
+        "NPM_CONFIG_URL",
+        "PNPM_PORT",
+        "BUN_PORT",
+        "YARN_PORT",
+        "COREPACK_URL",
+        "PIP_INDEX_URL",
+        "UV_INDEX_URL",
+        "DOCKER_HOST",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "SSL_CA_BUNDLE",
+        "AWS_ENDPOINT_URL",
+        "AWS_ENDPOINT_URL_S3",
+        "OPENAI_BASE_URL",
+        "ANTHROPIC_BASE_URL",
+        "LD_HOST",
+        "DYLD_PORT",
+        "ARBITRARY_CUSTOM_KEY",
+    ];
+    for key in rejected_keys {
+        let cfg = PortsConfig {
+            base_stride: 1,
+            vars: BTreeMap::from([(key.to_string(), 3000)]),
+            files: BTreeMap::new(),
+        };
+        assert!(
+            validate_ports_config(&cfg).is_err(),
+            "expected key `{key}` in [ports.vars] to be rejected"
+        );
+
+        let cfg_file = PortsConfig {
+            base_stride: 1,
+            vars: BTreeMap::from([("PORT".to_string(), 3000)]),
+            files: BTreeMap::from([(
+                ".env.local".to_string(),
+                BTreeMap::from([(key.to_string(), "{{PORT}}".to_string())]),
+            )]),
+        };
+        assert!(
+            validate_ports_config(&cfg_file).is_err(),
+            "expected key `{key}` in [ports.files] to be rejected"
+        );
+    }
+
+    // 2. Bad stride & port bounds
+    let bad_stride = PortsConfig {
+        base_stride: 0,
+        vars: BTreeMap::from([("PORT".to_string(), 3000)]),
+        files: BTreeMap::new(),
+    };
+    assert!(validate_ports_config(&bad_stride).is_err());
+
+    let low_base = PortsConfig {
+        base_stride: 1,
+        vars: BTreeMap::from([("PORT".to_string(), 80)]),
+        files: BTreeMap::new(),
+    };
+    assert!(validate_ports_config(&low_base).is_err());
+
+    let overflow_derived = PortsConfig {
+        base_stride: 1,
+        vars: BTreeMap::from([("PORT".to_string(), 65535)]),
+        files: BTreeMap::new(),
+    };
+    assert!(validate_ports_config(&overflow_derived).is_err());
+
+    // 3. Disallowed URL schemes, host spoofing, missing placeholder, shell metachars
+    let rejected_templates = [
+        ("APP_URL", "file://localhost/etc/passwd"),
+        ("APP_URL", "file://localhost/etc/passwd_{{GROVE_SLOT}}"),
+        ("APP_URL", "http://localhost@evil.com:{{PORT}}"),
+        ("APP_URL", "http://evil.com:{{PORT}}"),
+        ("APP_URL", "http://127.0.0.2:{{PORT}}"),
+        ("APP_URL", "http://0.0.0.0:{{PORT}}"),
+        ("APP_URL", "http://user:pass@localhost:{{PORT}}"),
+        ("APP_URL", "ftp://localhost:{{PORT}}"),
+        ("APP_URL", "http://localhost:3000"), // missing {{VAR}}
+        ("APP_URL", "http://localhost:{{UNKNOWN_VAR}}"),
+        ("APP_URL", "http://localhost:{{PORT}}/$(whoami)"),
+        ("APP_URL", "http://localhost:{{PORT}};id"),
+        ("APP_URL", "http://localhost:{{PORT}} 'quoted'"),
+        ("APP_URL", "http://localhost:{{PORT}}\nFOO=bar"),
+    ];
+    for (key, tmpl) in rejected_templates {
+        let cfg = PortsConfig {
+            base_stride: 1,
+            vars: BTreeMap::from([("PORT".to_string(), 3000)]),
+            files: BTreeMap::from([(
+                ".env.local".to_string(),
+                BTreeMap::from([(key.to_string(), tmpl.to_string())]),
+            )]),
+        };
+        assert!(
+            validate_ports_config(&cfg).is_err(),
+            "expected template `{key}={tmpl}` to be rejected"
+        );
+    }
+
+    // 4. Valid config: PGPORT, VITE_PORT, loopback URLs, static Postgres :5432 with {{GROVE_SLOT}}
+    let valid_cfg = PortsConfig {
+        base_stride: 1,
+        vars: BTreeMap::from([
+            ("PORT".to_string(), 3000),
+            ("VITE_PORT".to_string(), 5173),
+            ("PGPORT".to_string(), 5500),
+        ]),
+        files: BTreeMap::from([(
+            ".env.local".to_string(),
+            BTreeMap::from([
+                (
+                    "NEXT_PUBLIC_APP_URL".to_string(),
+                    "http://localhost:{{PORT}}".to_string(),
+                ),
+                (
+                    "DATABASE_URL".to_string(),
+                    "postgres://u:p@127.0.0.1:5432/app_{{GROVE_SLOT}}".to_string(),
+                ),
+                (
+                    "WS_URL".to_string(),
+                    "ws://[::1]:{{VITE_PORT}}/ws".to_string(),
+                ),
+                (
+                    "REDIS_URI".to_string(),
+                    "redis://user:pass@127.0.0.1:6379/{{GROVE_SLOT}}".to_string(),
+                ),
+                ("BIND_ADDR".to_string(), "127.0.0.1:{{PORT}}".to_string()),
+                ("DB_SCHEMA".to_string(), "grove_{{GROVE_SLOT}}".to_string()),
+            ]),
+        )]),
+    };
+    validate_ports_config(&valid_cfg).expect("valid ports config must pass");
+
+    // 5. Complete 19 WHATWG/Chromium restricted ports >= 1024 skipped independently of socket probes
+    assert_eq!(RESTRICTED_PORTS.len(), 19);
+    let expected_restricted: [u16; 19] = [
+        1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668,
+        6669, 6679, 6697, 10080,
+    ];
+    assert_eq!(RESTRICTED_PORTS, &expected_restricted);
+
+    for &rp in RESTRICTED_PORTS {
+        let (_home_tmp, home) = setup_grove_home();
+        let repo = TestRepo::new_local("main");
+        enroll_repo(&home, &repo, "restricted-test");
+        let wt = repo.add_worktree("wt1", "feat/rp");
+        let gitdir = worktree_gitdir(&wt);
+        let locks = LockManager::from_home(&home);
+
+        let cfg = PortsConfig {
+            base_stride: 1,
+            vars: BTreeMap::from([("PORT".to_string(), rp - 1)]),
+            files: BTreeMap::new(),
+        };
+        let assignment = allocate_or_get_slot(
+            &home,
+            &locks,
+            &SlotRequest {
+                repo_id: "restricted-test".to_string(),
+                gitdir,
+                worktree_path: wt,
+                ports_config: cfg,
+                is_primary: false,
+                lock_deadline: None,
+            },
+        )
+        .expect("allocate slot skipping restricted port");
+
+        assert!(
+            !RESTRICTED_PORTS.contains(&assignment.vars["PORT"]),
+            "allocator assigned restricted port {}",
+            assignment.vars["PORT"]
+        );
+        assert_ne!(
+            assignment.vars["PORT"], rp,
+            "allocator failed to skip restricted port {rp}"
+        );
+        assert!(
+            assignment.slot >= 2,
+            "slot 1 would hit restricted port {rp}, expected slot >= 2, got {}",
+            assignment.slot
+        );
+    }
+
+    // 6. Static :5432 in DATABASE_URL is NOT claimed in slots.json and two worktrees don't collide
+    let (_home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_local("main");
+    enroll_repo(&home, &repo, "static-pg-repo");
+    let wt1 = repo.add_worktree("wt1", "feat/pg1");
+    let wt2 = repo.add_worktree("wt2", "feat/pg2");
+    let gd1 = worktree_gitdir(&wt1);
+    let gd2 = worktree_gitdir(&wt2);
+    let locks = LockManager::from_home(&home);
+
+    let shared_pg_cfg = PortsConfig {
+        base_stride: 1,
+        vars: BTreeMap::from([("PORT".to_string(), 31000)]),
+        files: BTreeMap::from([(
+            ".env.local".to_string(),
+            BTreeMap::from([(
+                "DATABASE_URL".to_string(),
+                "postgres://u:p@127.0.0.1:5432/app_{{GROVE_SLOT}}".to_string(),
+            )]),
+        )]),
+    };
+
+    let a1 = allocate_or_get_slot(
+        &home,
+        &locks,
+        &SlotRequest {
+            repo_id: "static-pg-repo".to_string(),
+            gitdir: gd1.clone(),
+            worktree_path: wt1,
+            ports_config: shared_pg_cfg.clone(),
+            is_primary: false,
+            lock_deadline: None,
+        },
+    )
+    .expect("alloc wt1");
+
+    let a2 = allocate_or_get_slot(
+        &home,
+        &locks,
+        &SlotRequest {
+            repo_id: "static-pg-repo".to_string(),
+            gitdir: gd2.clone(),
+            worktree_path: wt2,
+            ports_config: shared_pg_cfg,
+            is_primary: false,
+            lock_deadline: None,
+        },
+    )
+    .expect("alloc wt2");
+
+    assert_ne!(a1.slot, a2.slot);
+    assert!(!a1.ports.contains(&5432));
+    assert!(!a2.ports.contains(&5432));
+    assert_eq!(
+        a1.rendered_files[".env.local"]["DATABASE_URL"],
+        format!("postgres://u:p@127.0.0.1:5432/app_{}", a1.slot)
+    );
+    assert_eq!(
+        a2.rendered_files[".env.local"]["DATABASE_URL"],
+        format!("postgres://u:p@127.0.0.1:5432/app_{}", a2.slot)
+    );
+
+    let persisted: SlotsState = read_json(&home.slots_path()).expect("read slots.json");
+    for entry in persisted.entries.values() {
+        assert!(
+            !entry.ports.contains(&5432),
+            "static port 5432 must never be claimed in slots.json"
+        );
+    }
+}
+
+#[test]
+fn patch_env_file_top_inserts_shadows_exports_uncomments_and_normalizes_empty() {
+    let temp = TempDir::new().expect("tempdir");
+    let root_path = canonical(temp.path());
+    let root = SafeRoot::open(&root_path).expect("open SafeRoot");
+
+    // 1. Existing file with `export PORT=3000` and `NEXTAUTH_URL`
+    let initial = b"export PORT=3000\nNEXTAUTH_URL=http://localhost:${PORT}\nAPI_PORT=4000\n";
+    let initial_sha = sha256_hex(initial);
+    fs::write(root_path.join(".env.local"), initial).expect("write initial .env.local");
+
+    let vars_1 = BTreeMap::from([("PORT".to_string(), "3001".to_string())]);
+    let out1 = patch_managed_env_file(&root, Path::new(".env.local"), &vars_1, 0o600)
+        .expect("patch existing .env.local");
+    assert!(!out1.created_new);
+    assert!(out1.changed);
+    assert_eq!(out1.normalized_sha256, initial_sha);
+
+    let patched_1 = fs::read_to_string(root_path.join(".env.local")).expect("read patched");
+    assert!(
+        patched_1.starts_with(
+            "# >>> grove managed ports >>>\nPORT=3001\n# <<< grove managed ports <<<\n"
+        ),
+        "expected top-inserted managed block, got:\n{patched_1}"
+    );
+    assert!(
+        patched_1.contains("# [grove-shadowed] export PORT=3000\n"),
+        "expected export PORT=3000 to be shadowed, got:\n{patched_1}"
+    );
+    assert!(patched_1.contains("NEXTAUTH_URL=http://localhost:${PORT}\n"));
+    assert!(patched_1.contains("API_PORT=4000\n"));
+    assert_eq!(normalize_env_bytes(patched_1.as_bytes()), initial);
+
+    // 2. Removing PORT from managed set and managing API_PORT restores `export PORT=3000` and shadows `API_PORT=4000`
+    let vars_2 = BTreeMap::from([("API_PORT".to_string(), "4001".to_string())]);
+    let out2 = patch_managed_env_file(&root, Path::new(".env.local"), &vars_2, 0o600)
+        .expect("re-patch with different key");
+    assert!(out2.changed);
+    assert_eq!(out2.normalized_sha256, initial_sha);
+
+    let patched_2 = fs::read_to_string(root_path.join(".env.local")).expect("read re-patched");
+    assert!(
+        patched_2.contains("\nexport PORT=3000\n"),
+        "expected export PORT=3000 to be uncommented, got:\n{patched_2}"
+    );
+    assert!(
+        !patched_2.contains("# [grove-shadowed] export PORT=3000"),
+        "PORT must no longer be shadowed"
+    );
+    assert!(
+        patched_2.contains("# [grove-shadowed] API_PORT=4000\n"),
+        "expected API_PORT=4000 to be shadowed, got:\n{patched_2}"
+    );
+    assert_eq!(normalize_env_bytes(patched_2.as_bytes()), initial);
+
+    // 3. Patching a missing file produces synthesized port-only file normalizing to sha256("")
+    let synth_vars = BTreeMap::from([("PORT".to_string(), "3005".to_string())]);
+    let synth_out = patch_managed_env_file(&root, Path::new(".env.synth"), &synth_vars, 0o600)
+        .expect("patch missing file");
+    assert!(synth_out.created_new);
+    assert!(synth_out.changed);
+    assert_eq!(synth_out.normalized_sha256, EMPTY_SHA256);
+
+    let synth_bytes = fs::read(root_path.join(".env.synth")).expect("read synth");
+    assert!(normalize_env_bytes(&synth_bytes).is_empty());
+    let synth_mode = fs::metadata(root_path.join(".env.synth"))
+        .expect("stat synth")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(synth_mode, 0o600);
+}
+
+#[test]
+fn grove_run_clears_stale_claude_env_keys_preserves_path_and_substitutes_argv() {
+    let (_home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(
+        ".grove.toml",
+        r#"
+version = 1
+
+[ports]
+base_stride = 1
+
+[ports.vars]
+PORT = 32000
+API_PORT = 33000
+
+[ports.files."apps/api/.env.local"]
+PORT = "{{API_PORT}}"
+API_URL = "http://localhost:{{API_PORT}}"
+"#,
+        "add .grove.toml",
+    );
+    enroll_repo(&home, &repo, "run-test-repo");
+
+    let wt_a = repo.add_worktree("wt-a", "feat/a");
+    let wt_b = repo.add_worktree("wt-b", "feat/b");
+    fs::create_dir_all(wt_b.join("apps/api/src")).expect("create subdir");
+
+    let locks = LockManager::from_home(&home);
+    let wt_b_gd = worktree_gitdir(&wt_b);
+    let wt_b_cfg = PortsConfig {
+        base_stride: 1,
+        vars: BTreeMap::from([("PORT".to_string(), 32000), ("API_PORT".to_string(), 33000)]),
+        files: BTreeMap::from([(
+            "apps/api/.env.local".to_string(),
+            BTreeMap::from([
+                ("PORT".to_string(), "{{API_PORT}}".to_string()),
+                (
+                    "API_URL".to_string(),
+                    "http://localhost:{{API_PORT}}".to_string(),
+                ),
+            ]),
+        )]),
+    };
+    let assigned_b = allocate_or_get_slot(
+        &home,
+        &locks,
+        &SlotRequest {
+            repo_id: "run-test-repo".to_string(),
+            gitdir: wt_b_gd,
+            worktree_path: wt_b.clone(),
+            ports_config: wt_b_cfg,
+            is_primary: false,
+            lock_deadline: None,
+        },
+    )
+    .expect("allocate wtB slot");
+
+    let wt_b_port = assigned_b.vars["PORT"].to_string();
+    let wt_b_api_port = assigned_b.vars["API_PORT"].to_string();
+
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let custom_path = format!("/repo/bin:{orig_path}");
+
+    // 1. Stale CLAUDE_ENV_FILE keys from wtA cleared, PATH preserved, root PORT not overridden by subdir
+    let out = Command::cargo_bin("grove")
+        .unwrap()
+        .current_dir(&wt_b)
+        .env("GROVE_HOME", &home.root)
+        .env("GROVE_WORKTREE", &wt_a)
+        .env("GROVE_EXPORTED_KEYS", "PORT,VITE_PORT")
+        .env("PORT", "3001")
+        .env("VITE_PORT", "5174")
+        .env("PATH", &custom_path)
+        .args(["run", "--", "env"])
+        .output()
+        .expect("run grove run -- env");
+
+    assert!(
+        out.status.success(),
+        "grove run -- env failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let env_map: BTreeMap<String, String> = stdout
+        .lines()
+        .filter_map(|l| {
+            l.split_once('=')
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+        })
+        .collect();
+
+    assert!(
+        !env_map.contains_key("VITE_PORT"),
+        "stale VITE_PORT from wtA must be unset in wtB, env={env_map:?}"
+    );
+    assert_eq!(
+        env_map.get("PORT").map(String::as_str),
+        Some(wt_b_port.as_str()),
+        "root PORT must be wtB's root PORT (not subdir-scoped API_PORT)"
+    );
+    assert_eq!(
+        env_map.get("GROVE_WORKTREE").map(String::as_str),
+        Some(wt_b.to_str().unwrap())
+    );
+    assert_eq!(
+        env_map.get("GROVE_SLOT").map(String::as_str),
+        Some(assigned_b.slot.to_string().as_str())
+    );
+    assert!(
+        env_map
+            .get("PATH")
+            .is_some_and(|p| p.starts_with("/repo/bin:")),
+        "caller PATH must preserve /repo/bin"
+    );
+
+    // 2. Running from subdir `apps/api/src` auto-matches `apps/api/.env.local`
+    let sub_out = Command::cargo_bin("grove")
+        .unwrap()
+        .current_dir(wt_b.join("apps/api/src"))
+        .env("GROVE_HOME", &home.root)
+        .args(["run", "--", "env"])
+        .output()
+        .expect("run from subdir");
+    assert!(sub_out.status.success());
+    let sub_stdout = String::from_utf8_lossy(&sub_out.stdout);
+    assert!(
+        sub_stdout.contains(&format!("PORT={wt_b_api_port}\n")),
+        "expected subdir PORT={wt_b_api_port}, got:\n{sub_stdout}"
+    );
+    assert!(
+        sub_stdout.contains(&format!("API_URL=http://localhost:{wt_b_api_port}\n")),
+        "expected subdir API_URL, got:\n{sub_stdout}"
+    );
+
+    // 3. Running from repo root WITH `--env-file apps/api/.env.local` applies that file's overrides
+    let ef_out = Command::cargo_bin("grove")
+        .unwrap()
+        .current_dir(&wt_b)
+        .env("GROVE_HOME", &home.root)
+        .args(["run", "--env-file", "apps/api/.env.local", "--", "env"])
+        .output()
+        .expect("run with --env-file");
+    assert!(ef_out.status.success());
+    let ef_stdout = String::from_utf8_lossy(&ef_out.stdout);
+    assert!(ef_stdout.contains(&format!("PORT={wt_b_api_port}\n")));
+
+    // 4. Argv placeholder substitution (`{{PORT}}`, escaped `{{{PORT}}}`, unknown `{{FOO}}`)
+    let echo_out = Command::cargo_bin("grove")
+        .unwrap()
+        .current_dir(&wt_b)
+        .env("GROVE_HOME", &home.root)
+        .args([
+            "run",
+            "--",
+            "echo",
+            "--port",
+            "{{PORT}}",
+            "{{{PORT}}}",
+            "{{UNKNOWN_KEY}}",
+        ])
+        .output()
+        .expect("run echo with placeholders");
+    assert!(echo_out.status.success());
+    let echo_stdout = String::from_utf8_lossy(&echo_out.stdout);
+    assert_eq!(
+        echo_stdout.trim(),
+        format!("--port {wt_b_port} {{{{PORT}}}} {{{{UNKNOWN_KEY}}}}")
+    );
+}
+
+#[test]
+fn grove_ports_is_strictly_readonly_in_chmod_500_sandbox() {
+    let (_home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(
+        ".grove.toml",
+        r#"
+version = 1
+
+[ports]
+base_stride = 1
+
+[ports.vars]
+PORT = 34000
+VITE_PORT = 35000
+"#,
+        "add .grove.toml",
+    );
+    enroll_repo(&home, &repo, "ro-sandbox-repo");
+    let wt = repo.add_worktree("wt-ro", "feat/ro");
+    let gd = worktree_gitdir(&wt);
+    let locks = LockManager::from_home(&home);
+
+    let cfg = PortsConfig {
+        base_stride: 1,
+        vars: BTreeMap::from([
+            ("PORT".to_string(), 34000),
+            ("VITE_PORT".to_string(), 35000),
+        ]),
+        files: BTreeMap::new(),
+    };
+    let assigned = allocate_or_get_slot(
+        &home,
+        &locks,
+        &SlotRequest {
+            repo_id: "ro-sandbox-repo".to_string(),
+            gitdir: gd.clone(),
+            worktree_path: wt.clone(),
+            ports_config: cfg,
+            is_primary: false,
+            lock_deadline: None,
+        },
+    )
+    .expect("allocate slot before locking down sandbox");
+
+    let index_path = gd.join("index");
+    let index_mtime_before = fs::metadata(&index_path)
+        .expect("stat index")
+        .modified()
+        .unwrap();
+
+    // Lock down both $GROVE_HOME and .git (common dir containing worktrees/<name>) to chmod -R a-w (0500/0400)
+    let _ro_home = ReadOnlyGuard::make_readonly_recursive(&home.root);
+    let _ro_git = ReadOnlyGuard::make_readonly_recursive(&repo.common_dir());
+
+    // 1. `grove ports --json` succeeds with zero writes
+    let json_out = Command::cargo_bin("grove")
+        .unwrap()
+        .current_dir(&wt)
+        .env("GROVE_HOME", &home.root)
+        .args(["ports", "--json"])
+        .output()
+        .expect("run grove ports --json");
+    assert!(
+        json_out.status.success(),
+        "grove ports --json failed in chmod a-w sandbox: stderr={}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&json_out.stdout).expect("valid JSON output");
+    assert_eq!(parsed["slot"].as_u64(), Some(u64::from(assigned.slot)));
+    assert_eq!(
+        parsed["vars"]["PORT"].as_u64(),
+        Some(u64::from(assigned.vars["PORT"]))
+    );
+    assert_eq!(
+        parsed["vars"]["VITE_PORT"].as_u64(),
+        Some(u64::from(assigned.vars["VITE_PORT"]))
+    );
+
+    // 2. `grove ports --shell` succeeds and outputs strictly POSIX single-quoted exports
+    let shell_out = Command::cargo_bin("grove")
+        .unwrap()
+        .current_dir(&wt)
+        .env("GROVE_HOME", &home.root)
+        .args(["ports", "--shell"])
+        .output()
+        .expect("run grove ports --shell");
+    assert!(
+        shell_out.status.success(),
+        "grove ports --shell failed in chmod a-w sandbox: stderr={}",
+        String::from_utf8_lossy(&shell_out.stderr)
+    );
+    let shell_str = String::from_utf8_lossy(&shell_out.stdout);
+    assert!(shell_str.contains(&format!("export GROVE_WORKTREE='{}'\n", wt.display())));
+    assert!(shell_str.contains("export GROVE_EXPORTED_KEYS='PORT,VITE_PORT'\n"));
+    assert!(shell_str.contains(&format!("export GROVE_SLOT='{}'\n", assigned.slot)));
+    assert!(shell_str.contains(&format!("export PORT='{}'\n", assigned.vars["PORT"])));
+    assert!(shell_str.contains(&format!(
+        "export VITE_PORT='{}'\n",
+        assigned.vars["VITE_PORT"]
+    )));
+
+    let index_mtime_after = fs::metadata(&index_path)
+        .expect("stat index after")
+        .modified()
+        .unwrap();
+    assert_eq!(
+        index_mtime_before, index_mtime_after,
+        "read-only grove ports must not refresh git index"
+    );
+}
+
+#[test]
+fn reallocate_preserves_live_previous_ports_and_repatches_env_files() {
+    let (_home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(".gitignore", ".env.local\n", "ignore .env.local");
+    enroll_repo(&home, &repo, "realloc-repo");
+
+    let wt1 = repo.add_worktree("wt1", "feat/r1");
+    let wt2 = repo.add_worktree("wt2", "feat/r2");
+    let gd1 = worktree_gitdir(&wt1);
+    let gd2 = worktree_gitdir(&wt2);
+    let locks = LockManager::from_home(&home);
+
+    let cfg = PortsConfig {
+        base_stride: 1,
+        vars: BTreeMap::from([("PORT".to_string(), 36000)]),
+        files: BTreeMap::new(),
+    };
+
+    let a1 = allocate_or_get_slot(
+        &home,
+        &locks,
+        &SlotRequest {
+            repo_id: "realloc-repo".to_string(),
+            gitdir: gd1.clone(),
+            worktree_path: wt1.clone(),
+            ports_config: cfg.clone(),
+            is_primary: false,
+            lock_deadline: None,
+        },
+    )
+    .expect("alloc wt1");
+    let old_port = a1.vars["PORT"];
+
+    // Hold the old port with a live loopback listener
+    let listener = TcpListener::bind(("127.0.0.1", old_port)).expect("bind live port");
+
+    // Re-calling allocate_or_get_slot for wt1 skips probing its own owned port -> keeps same slot
+    let same = allocate_or_get_slot(
+        &home,
+        &locks,
+        &SlotRequest {
+            repo_id: "realloc-repo".to_string(),
+            gitdir: gd1.clone(),
+            worktree_path: wt1.clone(),
+            ports_config: cfg.clone(),
+            is_primary: false,
+            lock_deadline: None,
+        },
+    )
+    .expect("re-get own slot while bound");
+    assert_eq!(same.slot, a1.slot);
+
+    // Reallocate wt1 while listener is still active
+    let git = grove::git::GitRunner::new();
+    let reallocated = reallocate_slot(
+        &home,
+        &locks,
+        &git,
+        &SlotRequest {
+            repo_id: "realloc-repo".to_string(),
+            gitdir: gd1.clone(),
+            worktree_path: wt1.clone(),
+            ports_config: cfg.clone(),
+            is_primary: false,
+            lock_deadline: None,
+        },
+        0o600,
+    )
+    .expect("reallocate wt1");
+
+    assert_ne!(reallocated.slot, a1.slot);
+    assert!(
+        reallocated.previous_ports.contains(&old_port),
+        "live old port {old_port} must move to previous_ports: {:?}",
+        reallocated.previous_ports
+    );
+
+    // .env.local must be re-patched with the new port and recorded in grove-local-sums.json
+    let env_content = fs::read_to_string(wt1.join(".env.local")).expect("read patched .env.local");
+    assert!(env_content.contains(&format!("PORT={}\n", reallocated.vars["PORT"])));
+    let sums: LocalSums = read_json(&gd1.join("grove-local-sums.json")).expect("read local sums");
+    let sum_entry = sums.files.get(".env.local").expect(".env.local recorded");
+    assert!(sum_entry.synthesized);
+    assert_eq!(sum_entry.normalized_sha256, EMPTY_SHA256);
+
+    // Allocating wt2 must skip both wt1's new port AND wt1's live previous_ports
+    let a2 = allocate_or_get_slot(
+        &home,
+        &locks,
+        &SlotRequest {
+            repo_id: "realloc-repo".to_string(),
+            gitdir: gd2,
+            worktree_path: wt2,
+            ports_config: cfg,
+            is_primary: false,
+            lock_deadline: None,
+        },
+    )
+    .expect("alloc wt2");
+    assert_ne!(a2.vars["PORT"], old_port);
+    assert_ne!(a2.vars["PORT"], reallocated.vars["PORT"]);
+
+    drop(listener);
+}
+
+#[test]
+fn shell_exports_and_argv_placeholder_edge_cases() {
+    // POSIX single-quoting of path containing single quote and shell metachars
+    let tricky_wt = Path::new("/tmp/it's a $(whoami) `dir`");
+    let vars = BTreeMap::from([
+        ("GROVE_SLOT".to_string(), "3".to_string()),
+        ("PORT".to_string(), "3003".to_string()),
+        (
+            "NEXT_PUBLIC_APP_URL".to_string(),
+            "http://localhost:3003".to_string(),
+        ),
+    ]);
+    let exported = format_shell_exports(tricky_wt, &vars).expect("format exports");
+    assert!(exported.contains("export GROVE_WORKTREE='/tmp/it'\\''s a $(whoami) `dir`'\n"));
+    assert!(exported.contains("export GROVE_EXPORTED_KEYS='NEXT_PUBLIC_APP_URL,PORT'\n"));
+    assert!(exported.contains("export GROVE_SLOT='3'\n"));
+    assert!(exported.contains("export NEXT_PUBLIC_APP_URL='http://localhost:3003'\n"));
+    assert!(exported.contains("export PORT='3003'\n"));
+
+    // Rejects unsafe key and newline in value
+    let bad_key = BTreeMap::from([("NODE_ENV".to_string(), "production".to_string())]);
+    assert!(format_shell_exports(Path::new("/tmp/wt"), &bad_key).is_err());
+
+    let bad_val = BTreeMap::from([("PORT".to_string(), "3001\nrm -rf /".to_string())]);
+    assert!(format_shell_exports(Path::new("/tmp/wt"), &bad_val).is_err());
+
+    // Argv substitution: known keys, escaped triple braces, unknown keys, no double substitution
+    let subst_vars = BTreeMap::from([
+        ("PORT".to_string(), "3007".to_string()),
+        ("A".to_string(), "{{PORT}}".to_string()),
+    ]);
+    let args: Vec<OsString> = [
+        "--port",
+        "{{PORT}}",
+        "{{{PORT}}}",
+        "{{UNKNOWN}}",
+        "http://localhost:{{PORT}}/{{{PORT}}}",
+        "{{A}}",
+    ]
+    .into_iter()
+    .map(OsString::from)
+    .collect();
+    let rendered = substitute_argv_placeholders(&args, &subst_vars);
+    let rendered_strs: Vec<String> = rendered
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        rendered_strs,
+        vec![
+            "--port",
+            "3007",
+            "{{PORT}}",
+            "{{UNKNOWN}}",
+            "http://localhost:3007/{{PORT}}",
+            "{{PORT}}", // single pass: {{A}} -> {{PORT}}, NOT 3007
+        ]
+    );
+}
+
+#[test]
+fn slot_pruning_preserves_locked_and_quarantined_entries_while_reclaiming_dead_ones() {
+    let (_home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_local("main");
+    enroll_repo(&home, &repo, "prune-repo");
+
+    let wt_alive = repo.add_worktree("wt-alive", "feat/alive");
+    let wt_dead = repo.add_worktree("wt-dead", "feat/dead");
+    let wt_locked = repo.add_worktree("wt-locked", "feat/locked");
+    let wt_quar = repo.add_worktree("wt-quar", "feat/quar");
+    let wt_new = repo.add_worktree("wt-new", "feat/new");
+
+    let gd_alive = worktree_gitdir(&wt_alive);
+    let gd_dead = worktree_gitdir(&wt_dead);
+    let gd_locked = worktree_gitdir(&wt_locked);
+    let gd_quar = worktree_gitdir(&wt_quar);
+    let gd_new = worktree_gitdir(&wt_new);
+
+    let locks = LockManager::from_home(&home);
+    let cfg = PortsConfig {
+        base_stride: 1,
+        vars: BTreeMap::from([("PORT".to_string(), 37000)]),
+        files: BTreeMap::new(),
+    };
+
+    for (gd, wt) in [
+        (&gd_alive, &wt_alive),
+        (&gd_dead, &wt_dead),
+        (&gd_locked, &wt_locked),
+        (&gd_quar, &wt_quar),
+    ] {
+        allocate_or_get_slot(
+            &home,
+            &locks,
+            &SlotRequest {
+                repo_id: "prune-repo".to_string(),
+                gitdir: gd.clone(),
+                worktree_path: wt.clone(),
+                ports_config: cfg.clone(),
+                is_primary: false,
+                lock_deadline: None,
+            },
+        )
+        .expect("initial slot alloc");
+    }
+
+    // Remove directories for dead, locked, and quarantined worktrees
+    fs::remove_dir_all(&wt_dead).expect("rm wt_dead");
+    fs::remove_dir_all(&wt_locked).expect("rm wt_locked");
+    fs::remove_dir_all(&wt_quar).expect("rm wt_quar");
+
+    // Mark wt_locked with `<gitdir>/locked`
+    fs::write(gd_locked.join("locked"), "in-use\n").expect("write locked");
+
+    // Mark wt_quar with `$GROVE_HOME/quarantine/prune-repo/<wt-hash>.json`
+    let quar_hash = &sha256_hex(gd_quar.to_str().unwrap().as_bytes())[..16];
+    let quar_dir = home.quarantine_dir().join("prune-repo");
+    fs::create_dir_all(&quar_dir).expect("mkdir quarantine");
+    fs::write(quar_dir.join(format!("{quar_hash}.json")), "{}\n").expect("write quarantine record");
+
+    // Allocating wt_new should prune ONLY wt_dead (slot 2) and preserve wt_alive, wt_locked, wt_quar
+    let a_new = allocate_or_get_slot(
+        &home,
+        &locks,
+        &SlotRequest {
+            repo_id: "prune-repo".to_string(),
+            gitdir: gd_new,
+            worktree_path: wt_new,
+            ports_config: cfg,
+            is_primary: false,
+            lock_deadline: None,
+        },
+    )
+    .expect("alloc wt_new");
+
+    assert_eq!(a_new.slot, 2, "dead slot 2 should be reclaimed");
+    let persisted: SlotsState = read_json(&home.slots_path()).expect("read slots.json");
+    assert!(persisted.entries.contains_key(gd_alive.to_str().unwrap()));
+    assert!(!persisted.entries.contains_key(gd_dead.to_str().unwrap()));
+    assert!(persisted.entries.contains_key(gd_locked.to_str().unwrap()));
+    assert!(persisted.entries.contains_key(gd_quar.to_str().unwrap()));
+}
+
+#[test]
+fn primary_checkout_slot0_base_collision_conflicts_untrusted_pr_and_exit_code() {
+    // 1. ConflictsReport::UnavailableSandbox serializes per §6.5
+    assert_eq!(
+        ConflictsReport::UnavailableSandbox.to_json_value(),
+        serde_json::json!("unavailable (sandbox)")
+    );
+
+    // 2. Slot-0 base port collision avoidance (PORT=38000, API_PORT=38001, stride=1 -> slot 1 skipped)
+    let (_home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(".gitignore", ".env.local\n", "ignore .env.local");
+    repo.commit_file(
+        ".grove.toml",
+        r#"
+version = 1
+
+[ports]
+base_stride = 1
+
+[ports.vars]
+PORT = 38000
+API_PORT = 38001
+"#,
+        "add .grove.toml",
+    );
+    enroll_repo(&home, &repo, "edge-cases-repo");
+
+    // Primary checkout gets slot 0 without creating slots.json
+    let main_out = Command::cargo_bin("grove")
+        .unwrap()
+        .current_dir(&repo.path)
+        .env("GROVE_HOME", &home.root)
+        .args(["ports", "--json"])
+        .output()
+        .expect("run grove ports --json on main");
+    assert!(main_out.status.success());
+    let main_json: serde_json::Value =
+        serde_json::from_slice(&main_out.stdout).expect("parse main json");
+    assert_eq!(main_json["slot"].as_u64(), Some(0));
+    assert_eq!(main_json["vars"]["PORT"].as_u64(), Some(38000));
+    assert_eq!(main_json["vars"]["API_PORT"].as_u64(), Some(38001));
+    assert!(
+        !home.slots_path().exists(),
+        "primary checkout must not write slots.json"
+    );
+
+    // Linked worktree skips slot 1 (PORT=38001 collides with slot-0 API_PORT=38001) and gets slot 2
+    let wt = repo.add_worktree("wt-edge", "feat/edge");
+    let gd = worktree_gitdir(&wt);
+    let locks = LockManager::from_home(&home);
+    let cfg = PortsConfig {
+        base_stride: 1,
+        vars: BTreeMap::from([("PORT".to_string(), 38000), ("API_PORT".to_string(), 38001)]),
+        files: BTreeMap::new(),
+    };
+    let a = allocate_or_get_slot(
+        &home,
+        &locks,
+        &SlotRequest {
+            repo_id: "edge-cases-repo".to_string(),
+            gitdir: gd,
+            worktree_path: wt.clone(),
+            ports_config: cfg,
+            is_primary: false,
+            lock_deadline: None,
+        },
+    )
+    .expect("allocate avoiding slot-0 base overlap");
+    assert_eq!(a.slot, 2);
+    assert_eq!(a.vars["PORT"], 38002);
+    assert_eq!(a.vars["API_PORT"], 38003);
+
+    // 3. External conflict reported by `grove ports --json` and resolved by `grove ports --reallocate --json`
+    let listener = TcpListener::bind(("127.0.0.1", a.vars["PORT"])).expect("bind conflict");
+    let conflict_out = Command::cargo_bin("grove")
+        .unwrap()
+        .current_dir(&wt)
+        .env("GROVE_HOME", &home.root)
+        .args(["ports", "--json"])
+        .output()
+        .expect("run grove ports --json with conflict");
+    assert!(conflict_out.status.success());
+    let conflict_json: serde_json::Value =
+        serde_json::from_slice(&conflict_out.stdout).expect("parse conflict json");
+    let conflicts_arr = conflict_json["conflicts"]
+        .as_array()
+        .expect("conflicts should be array");
+    assert!(
+        conflicts_arr
+            .iter()
+            .any(|c| c["var"] == "PORT" && c["port"] == a.vars["PORT"]),
+        "expected external conflict on PORT={}, got {conflict_json}",
+        a.vars["PORT"]
+    );
+
+    let realloc_out = Command::cargo_bin("grove")
+        .unwrap()
+        .current_dir(&wt)
+        .env("GROVE_HOME", &home.root)
+        .args(["ports", "--reallocate", "--json"])
+        .output()
+        .expect("run grove ports --reallocate --json");
+    assert!(realloc_out.status.success());
+    let realloc_json: serde_json::Value =
+        serde_json::from_slice(&realloc_out.stdout).expect("parse realloc json");
+    assert_ne!(realloc_json["slot"].as_u64(), Some(u64::from(a.slot)));
+    assert!(realloc_json["previous_ports"]
+        .as_array()
+        .expect("previous_ports array")
+        .iter()
+        .any(|p| p.as_u64() == Some(u64::from(a.vars["PORT"]))));
+    drop(listener);
+
+    // 4. Direct exec exit code propagation in `grove run`
+    let exit_out = Command::cargo_bin("grove")
+        .unwrap()
+        .current_dir(&wt)
+        .env("GROVE_HOME", &home.root)
+        .args(["run", "--", "/bin/sh", "-c", "exit 42"])
+        .output()
+        .expect("run child with exit 42");
+    assert_eq!(exit_out.status.code(), Some(42));
+
+    // 5. Untrusted PR's `.grove.toml` is ignored in favor of `<baseline>:.grove.toml`
+    let wt_pr = repo.add_worktree("wt-pr", "pr-99");
+    repo.git(&["config", "branch.pr-99.github-pr-owner-number", "fork#99"]);
+    fs::write(
+        wt_pr.join(".grove.toml"),
+        "version = 1\n[ports.vars]\nPORT = 49000\n",
+    )
+    .expect("write PR .grove.toml");
+    git_ok(&wt_pr, &["add", ".grove.toml"]);
+    git_ok(&wt_pr, &["commit", "-m", "untrusted PR port override"]);
+
+    let pr_out = Command::cargo_bin("grove")
+        .unwrap()
+        .current_dir(&wt_pr)
+        .env("GROVE_HOME", &home.root)
+        .args(["run", "--", "env"])
+        .output()
+        .expect("run grove run on untrusted PR");
+    assert!(
+        pr_out.status.success(),
+        "grove run on untrusted PR failed: {}",
+        String::from_utf8_lossy(&pr_out.stderr)
+    );
+    let pr_stdout = String::from_utf8_lossy(&pr_out.stdout);
+    let pr_port: u16 = pr_stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("PORT="))
+        .expect("PORT present")
+        .parse()
+        .expect("PORT numeric");
+    assert!(
+        (38000..39000).contains(&pr_port),
+        "untrusted PR must use baseline .grove.toml (38000+slot), not PR's 49000; got {pr_port}"
+    );
+}
+
+#[test]
+fn patch_managed_env_file_is_idempotent_and_never_double_shadows() {
+    let temp = TempDir::new().expect("tempdir");
+    let root_path = canonical(temp.path());
+    let root = SafeRoot::open(&root_path).expect("open SafeRoot");
+
+    let initial = b"export PORT=3000\nOTHER=1\n";
+    fs::write(root_path.join(".env.local"), initial).expect("write initial");
+
+    let vars_1 = BTreeMap::from([("PORT".to_string(), "3001".to_string())]);
+    let o1 = patch_managed_env_file(&root, Path::new(".env.local"), &vars_1, 0o600).unwrap();
+    assert!(o1.changed);
+
+    // Second identical call is a no-op
+    let o2 = patch_managed_env_file(&root, Path::new(".env.local"), &vars_1, 0o600).unwrap();
+    assert!(!o2.changed);
+
+    // Updating port value keeps single `# [grove-shadowed] ` prefix
+    let vars_2 = BTreeMap::from([("PORT".to_string(), "3002".to_string())]);
+    let o3 = patch_managed_env_file(&root, Path::new(".env.local"), &vars_2, 0o600).unwrap();
+    assert!(o3.changed);
+    let text = fs::read_to_string(root_path.join(".env.local")).unwrap();
+    assert!(text.contains("# [grove-shadowed] export PORT=3000\n"));
+    assert!(!text.contains("# [grove-shadowed] # [grove-shadowed]"));
+    assert_eq!(normalize_env_bytes(text.as_bytes()), initial);
+}
