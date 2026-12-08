@@ -3309,12 +3309,38 @@ fn recover_crashed_install_handles_pre_write_crash_with_inherited_group_lock() {
         backup_dir
     };
 
-    // Simulate a crash BEFORE `surviving_members` is written:
-    // 1. Acquire advisory `flock` on `<gitdir>/grove-install-group.lock`, pass inherited FD
-    //    (clearing `FD_CLOEXEC` in `pre_exec`) to leader, then close parent FD.
-    // 2. Leader spawns a helper (which inherits the `flock`) and exits immediately; leader is reaped.
-    // 3. `grove-active-install.json` has ONLY the leader identity + `lock_file` (NO `surviving_members`,
-    //    `helpers_survived: false`).
+    // Simulate a crash BEFORE `surviving_members` is written, with a surviving helper that
+    // moved into a DIFFERENT process group while retaining the inherited `flock`:
+    // 1. Spawn and reap a short-lived leader in its own PGID (`leader_pgid`) so `leader_pgid`
+    //    is completely dead (`ESRCH`) — making the held lock the ONLY reason recovery defers.
+    // 2. Acquire advisory `flock` on `<gitdir>/grove-install-group.lock`, pass the inherited FD
+    //    (clearing `FD_CLOEXEC` in `pre_exec`) to a helper spawned in its own PGID
+    //    (`helper_pid != leader_pgid`), then close the parent FD.
+    // 3. `grove-active-install.json` has ONLY the dead leader PGID + `lock_file`
+    //    (NO `surviving_members`, `helpers_survived: false`).
+    let mut leader_cmd = Command::new("/bin/sh");
+    leader_cmd
+        .args(["-c", "exit 0"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    unsafe {
+        leader_cmd.pre_exec(|| {
+            if libc::setpgid(0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut leader = leader_cmd.spawn().expect("spawn short-lived leader");
+    let leader_pgid = leader.id();
+    let _ = leader.wait().expect("reap leader");
+    assert_ne!(
+        unsafe { libc::kill(-(leader_pgid as libc::pid_t), 0) },
+        0,
+        "original leader PGID {leader_pgid} must be dead so only the held lock defers recovery"
+    );
+
     let lock_path = gitdir.join("grove-install-group.lock");
     let lock_file = fs::OpenOptions::new()
         .read(true)
@@ -3328,21 +3354,14 @@ fn recover_crashed_install_handles_pre_write_crash_with_inherited_group_lock() {
     assert_eq!(rc, 0, "acquire initial advisory flock");
     let child_fd = lock_file.as_raw_fd();
 
-    let helper_pid_file = home_tmp.path().join("lock-helper.pid");
-    let mut leader_cmd = Command::new("/bin/sh");
-    leader_cmd
-        .args([
-            "-c",
-            &format!(
-                "/bin/sleep 60 &\necho $! > '{}'\nexit 0\n",
-                helper_pid_file.display()
-            ),
-        ])
+    let mut helper_cmd = Command::new("/bin/sleep");
+    helper_cmd
+        .arg("60")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     unsafe {
-        leader_cmd.pre_exec(move || {
+        helper_cmd.pre_exec(move || {
             if libc::setpgid(0, 0) != 0 {
                 return Err(std::io::Error::last_os_error());
             }
@@ -3356,28 +3375,17 @@ fn recover_crashed_install_handles_pre_write_crash_with_inherited_group_lock() {
             Ok(())
         });
     }
-    let mut leader = leader_cmd
+    let mut helper = helper_cmd
         .spawn()
-        .expect("spawn leader with inherited lock");
+        .expect("spawn helper in distinct PGID with inherited lock");
     drop(lock_file);
-    let leader_pgid = leader.id();
-    let _ = leader.wait().expect("reap leader");
-
-    let wait_deadline = Instant::now() + Duration::from_secs(3);
-    while fs::read_to_string(&helper_pid_file)
-        .unwrap_or_default()
-        .trim()
-        .is_empty()
-        && Instant::now() < wait_deadline
-    {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let helper_pid: u32 = fs::read_to_string(&helper_pid_file)
-        .expect("read helper pid")
-        .trim()
-        .parse()
-        .expect("parse helper pid");
+    let helper_pid = helper.id();
+    assert_ne!(
+        helper_pid, leader_pgid,
+        "lock-holding helper must run in a distinct PGID from the recorded leader"
+    );
     let helper_start = query_process_start_id(helper_pid).expect("helper must be alive");
+    let _ = home_tmp.path();
 
     let backup_dir = stage_backup("prewrite", "pre-write-original\n");
     let pre_write_json = serde_json::json!({
@@ -3392,13 +3400,19 @@ fn recover_crashed_install_handles_pre_write_crash_with_inherited_group_lock() {
     )
     .unwrap();
 
-    // Recovery MUST refuse rollback and retain both journals + lock file while the helper holds the flock!
+    // Recovery MUST refuse rollback specifically because `grove-install-group.lock` is held,
+    // and retain both journals + lock file while the helper holds the flock!
     let err = recover_crashed_install(&gitdir, &wt)
         .expect_err("recovery must refuse rollback while helper holds grove-install-group.lock");
-    assert!(
-        matches!(err, GroveError::Operational(_)),
-        "expected Operational error, got: {err:?}"
-    );
+    match &err {
+        GroveError::Operational(msg) => {
+            assert!(
+                msg.contains("grove-install-group.lock") && msg.contains("still held"),
+                "expected lock-specific refusal mentioning grove-install-group.lock and still held, got: {msg}"
+            );
+        }
+        other => panic!("expected Operational lock-held error, got: {other:?}"),
+    }
     assert!(gitdir.join("grove-active-install.json").exists());
     assert!(gitdir.join("grove-npm-backup.json").exists());
     assert!(lock_path.exists());
@@ -3410,7 +3424,8 @@ fn recover_crashed_install_handles_pre_write_crash_with_inherited_group_lock() {
     );
 
     // Once the helper exits, the kernel releases the flock and recovery restores cleanly!
-    let _ = unsafe { libc::kill(helper_pid as libc::pid_t, libc::SIGKILL) };
+    let _ = helper.kill();
+    let _ = helper.wait();
     let stop_deadline = Instant::now() + Duration::from_secs(2);
     while is_process_instance_active(helper_pid, &helper_start) && Instant::now() < stop_deadline {
         std::thread::sleep(Duration::from_millis(20));
@@ -3432,4 +3447,338 @@ fn recover_crashed_install_handles_pre_write_crash_with_inherited_group_lock() {
     assert!(!gitdir.join("grove-active-install.json").exists());
     assert!(!gitdir.join("grove-npm-backup.json").exists());
     assert!(!lock_path.exists());
+}
+
+#[test]
+fn recover_crashed_install_checks_group_lock_even_without_active_record() {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (_home_tmp, _home) = setup_grove_home();
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(".gitignore", "node_modules/\n", "gitignore");
+    let wt = repo.add_worktree("wt-lock-no-active", "feat/lock-no-active");
+    let gitdir = worktree_gitdir(&wt);
+    let wt_parent = wt.parent().expect("worktree parent");
+
+    // Stage an interrupted npm backup WITHOUT `grove-active-install.json` (e.g., crash
+    // after spawning `npm ci` with the inherited flock but before writing the active record).
+    let backup_dir = wt_parent.join(".grove-npm-backup-88888-noactive");
+    let _ = fs::remove_dir_all(&backup_dir);
+    fs::create_dir_all(backup_dir.join("0")).unwrap();
+    fs::write(backup_dir.join("0/keep.txt"), "no-active-original\n").unwrap();
+    fs::create_dir_all(wt.join("node_modules")).unwrap();
+    fs::write(wt.join("node_modules/corrupt.txt"), "in-progress\n").unwrap();
+    write_json_atomic(
+        &gitdir.join("grove-npm-backup.json"),
+        &NpmBackupJournal {
+            version: STATE_SCHEMA_VERSION,
+            phase: NpmBackupPhase::Installing,
+            backup_dir: backup_dir.to_string_lossy().into_owned(),
+            entries: vec![NpmBackupEntry {
+                rel_path: "node_modules".to_string(),
+                backup_name: "0".to_string(),
+            }],
+        },
+        0o600,
+    )
+    .unwrap();
+    assert!(!gitdir.join("grove-active-install.json").exists());
+
+    let lock_path = gitdir.join("grove-install-group.lock");
+    let lock_file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&lock_path)
+        .expect("open install group lock");
+    let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    assert_eq!(rc, 0, "acquire advisory flock");
+    let child_fd = lock_file.as_raw_fd();
+
+    let mut helper_cmd = Command::new("/bin/sleep");
+    helper_cmd
+        .arg("60")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    unsafe {
+        helper_cmd.pre_exec(move || {
+            if libc::setpgid(0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let flags = libc::fcntl(child_fd, libc::F_GETFD);
+            if flags < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::fcntl(child_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut helper = helper_cmd.spawn().expect("spawn lock-holding helper");
+    drop(lock_file);
+
+    // Recovery MUST defer even though `grove-active-install.json` does not exist!
+    let err = recover_crashed_install(&gitdir, &wt).expect_err(
+        "recovery must defer while grove-install-group.lock is held without active record",
+    );
+    match &err {
+        GroveError::Operational(msg) => {
+            assert!(
+                msg.contains("grove-install-group.lock") && msg.contains("still held"),
+                "expected lock-held error, got: {msg}"
+            );
+        }
+        other => panic!("expected Operational error, got: {other:?}"),
+    }
+    assert!(gitdir.join("grove-npm-backup.json").exists());
+    assert!(lock_path.exists());
+    assert!(backup_dir.exists());
+    assert!(wt.join("node_modules/corrupt.txt").exists());
+
+    // Once the lock holder exits, recovery removes the stale lock file and restores the backup.
+    let _ = helper.kill();
+    let _ = helper.wait();
+
+    let notes = recover_crashed_install(&gitdir, &wt)
+        .expect("recovery must restore backup once lock is released");
+    assert!(notes
+        .iter()
+        .any(|n| n.contains("restored pre-existing node_modules")));
+    assert_eq!(
+        fs::read_to_string(wt.join("node_modules/keep.txt")).unwrap(),
+        "no-active-original\n"
+    );
+    assert!(!backup_dir.exists());
+    assert!(!gitdir.join("grove-npm-backup.json").exists());
+    assert!(!lock_path.exists());
+}
+
+#[test]
+fn npm_ci_backup_matches_real_npm_double_bang_exclusion_override() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(".gitignore", "node_modules/\n.env.local\n", "gitignore");
+    repo.commit_file(
+        "package.json",
+        r#"{
+  "name": "excl-override-root",
+  "private": true,
+  "workspaces": [
+    "packages/**",
+    "!packages/b/**",
+    "!!packages/b/a"
+  ]
+}
+"#,
+        "root package.json with exclusion overridden by !!packages/b/a",
+    );
+    repo.commit_file(
+        "package-lock.json",
+        "{\"name\":\"excl-override-root\",\"lockfileVersion\":3}\n",
+        "root lockfile",
+    );
+    for (dir, pkg_name) in [
+        ("packages/a", "@excl/a"),
+        ("packages/b/a", "@excl/ba"),
+        ("packages/b/c", "@excl/bc"),
+    ] {
+        repo.commit_file(
+            &format!("{dir}/package.json"),
+            &format!("{{\"name\":\"{pkg_name}\",\"version\":\"1.0.0\"}}\n"),
+            &format!("add {dir}"),
+        );
+    }
+
+    let wt = repo.add_worktree("wt-excl-override", "feat/excl-override");
+
+    // When real `npm` is on PATH, verify its actual `@npmcli/map-workspaces` resolution
+    // includes BOTH `packages/b/a` AND sibling `packages/b/c` (because `!!packages/b/a`
+    // removes the earlier `!packages/b/**` exclusion).
+    if let Ok(real_npm_out) = Command::new("npm")
+        .args(["pkg", "get", "name", "--workspaces", "--json"])
+        .current_dir(&wt)
+        .output()
+    {
+        if real_npm_out.status.success() {
+            let parsed: serde_json::Value = serde_json::from_slice(&real_npm_out.stdout)
+                .expect("parse real npm workspaces json");
+            let obj = parsed.as_object().expect("workspaces object");
+            let mut resolved: Vec<&str> = obj.keys().map(String::as_str).collect();
+            resolved.sort();
+            assert_eq!(
+                resolved,
+                vec!["@excl/a", "@excl/ba", "@excl/bc"],
+                "real npm must keep sibling packages/b/c matched once !!packages/b/a removes !packages/b/**"
+            );
+        }
+    }
+
+    for (rel, sentinel) in [
+        ("node_modules/keep.txt", "root-orig\n"),
+        ("packages/a/node_modules/keep.txt", "a-orig\n"),
+        ("packages/b/a/node_modules/keep.txt", "ba-orig\n"),
+        ("packages/b/c/node_modules/keep.txt", "bc-orig\n"),
+    ] {
+        let p = wt.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, sentinel).unwrap();
+    }
+
+    let fake_bin = home_tmp.path().join("bin-excl-override");
+    let verified_marker = home_tmp.path().join("excl-override-verified.txt");
+    write_executable(
+        &fake_bin,
+        "npm",
+        &format!(
+            "#!/bin/sh\nif [ ! -e node_modules ] && [ ! -e packages/a/node_modules ] && [ ! -e packages/b/a/node_modules ] && [ ! -e packages/b/c/node_modules ]; then\n  echo ok > '{}'\nfi\nmkdir -p node_modules packages/b/c/node_modules\necho partial > packages/b/c/node_modules/partial.txt\nexit 1\n",
+            verified_marker.display()
+        ),
+    );
+
+    enroll_repo(
+        &home,
+        &repo,
+        "excl-override-0001",
+        vec![fake_bin.clone()],
+        HydrateConfigPatch::default(),
+    );
+
+    let new_path = base_path_with(&fake_bin);
+    let _env = EnvGuard::set(&[
+        ("GROVE_HOME", Some(home.root.as_os_str())),
+        ("PATH", Some(&new_path)),
+    ]);
+
+    let outcome = run_hydrate(&HydrateOptions {
+        target_path: Some(wt.clone()),
+        global_repo: None,
+        quiet: true,
+        git_post_checkout: None,
+        session_start: false,
+        trust: false,
+        allow_dirty: false,
+    })
+    .expect("run_hydrate with exclusion override workspaces");
+
+    assert!(
+        outcome.failed_ecosystems.iter().any(|(k, _)| k == ".:js"),
+        "expected root .:js failure, got: {:?}",
+        outcome.failed_ecosystems
+    );
+    assert!(
+        verified_marker.exists(),
+        "Grove must back up root, packages/a, packages/b/a, AND sibling packages/b/c before running npm ci"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("node_modules/keep.txt")).unwrap(),
+        "root-orig\n"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("packages/a/node_modules/keep.txt")).unwrap(),
+        "a-orig\n"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("packages/b/a/node_modules/keep.txt")).unwrap(),
+        "ba-orig\n"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("packages/b/c/node_modules/keep.txt")).unwrap(),
+        "bc-orig\n"
+    );
+    assert!(!wt.join("packages/b/c/node_modules/partial.txt").exists());
+}
+
+#[test]
+fn npm_ci_stops_before_running_when_root_package_json_is_oversized() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(".gitignore", "node_modules/\n.env.local\n", "gitignore");
+
+    // Valid JSON root package.json larger than 2 MiB (MAX_SMALL_FILE_BYTES) declaring workspaces.
+    let pad = " ".repeat((2 * 1024 * 1024) + 128);
+    let oversized_pkg = format!(
+        "{{\"name\":\"oversized-root\",\"private\":true,\"workspaces\":[\"packages/*\"],\"pad\":\"{pad}\"}}\n"
+    );
+    repo.commit_file(
+        "package.json",
+        &oversized_pkg,
+        "oversized root package.json",
+    );
+    repo.commit_file(
+        "package-lock.json",
+        "{\"name\":\"oversized-root\",\"lockfileVersion\":3}\n",
+        "root lockfile",
+    );
+    repo.commit_file(
+        "packages/a/package.json",
+        "{\"name\":\"@oversized/a\",\"version\":\"1.0.0\"}\n",
+        "add packages/a",
+    );
+
+    let wt = repo.add_worktree("wt-oversized-pkg", "feat/oversized-pkg");
+    fs::create_dir_all(wt.join("node_modules")).unwrap();
+    fs::write(wt.join("node_modules/keep.txt"), "root-orig\n").unwrap();
+    fs::create_dir_all(wt.join("packages/a/node_modules")).unwrap();
+    fs::write(wt.join("packages/a/node_modules/keep.txt"), "a-orig\n").unwrap();
+
+    let fake_bin = home_tmp.path().join("bin-oversized-pkg");
+    let invoked_marker = home_tmp.path().join("oversized-npm-invoked.txt");
+    write_executable(
+        &fake_bin,
+        "npm",
+        &format!(
+            "#!/bin/sh\necho invoked > '{}'\nexit 0\n",
+            invoked_marker.display()
+        ),
+    );
+
+    enroll_repo(
+        &home,
+        &repo,
+        "oversized-pkg-0001",
+        vec![fake_bin.clone()],
+        HydrateConfigPatch::default(),
+    );
+
+    let new_path = base_path_with(&fake_bin);
+    let _env = EnvGuard::set(&[
+        ("GROVE_HOME", Some(home.root.as_os_str())),
+        ("PATH", Some(&new_path)),
+    ]);
+
+    let err = run_hydrate(&HydrateOptions {
+        target_path: Some(wt.clone()),
+        global_repo: None,
+        quiet: true,
+        git_post_checkout: None,
+        session_start: false,
+        trust: false,
+        allow_dirty: false,
+    })
+    .expect_err("oversized root package.json must stop hydration before running npm ci");
+
+    assert!(
+        matches!(err, GroveError::SafetyRefusal(_)),
+        "expected SafetyRefusal for oversized package.json, got: {err:?}"
+    );
+    assert!(
+        !invoked_marker.exists(),
+        "npm ci must NEVER be invoked when root package.json cannot be inspected for workspaces"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("node_modules/keep.txt")).unwrap(),
+        "root-orig\n"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("packages/a/node_modules/keep.txt")).unwrap(),
+        "a-orig\n"
+    );
 }

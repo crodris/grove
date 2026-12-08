@@ -43,6 +43,11 @@ pub const MIN_PORT: u16 = 1024;
 /// Maximum size of a `.env*` file read by [`patch_managed_env_file`] (16 MiB).
 const MAX_ENV_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
+/// Maximum serialized size of `<gitdir>/grove-port-patch-recovery.json` (16 MiB).
+/// Matches both `read_optional_recovery_journal_bytes` and `config::read_json` so every
+/// recovery journal written by Grove is guaranteed readable on retry.
+const MAX_RECOVERY_JOURNAL_BYTES: u64 = MAX_ENV_FILE_BYTES;
+
 /// Connect timeout used for loopback port probing (§6.5).
 const LOOPBACK_PROBE_TIMEOUT: Duration = Duration::from_millis(50);
 
@@ -1458,7 +1463,12 @@ where
                         pending.entries.remove(&gitdir_key);
                     }
                 }
-                let _ = save_pending_slots(home, &pending);
+                if let Err(pending_err) = save_pending_slots(home, &pending) {
+                    return Err(GroveError::Operational(format!(
+                        "failed to update slots.json ({err}) and failed to restore {} ({pending_err}); run `grove hydrate` (or clear_pending_slot_reservation) to retry pending-reservation cleanup without moving slots",
+                        pending_slots_path(home).display()
+                    )));
+                }
             }
             return Err(err);
         }
@@ -1526,8 +1536,11 @@ where
                         }
                     }
                     write_json_atomic(&home.slots_path(), &restored, 0o600)?;
-                    let _ = save_pending_slots(home, &pending);
-                    Err(cause)
+                    Err(report_rollback_pending_save_error(
+                        cause,
+                        &pending_slots_path(home),
+                        save_pending_slots(home, &pending),
+                    ))
                 }
                 Err(lock_err) => Err(GroveError::Operational(format!(
                     "reallocation failed ({cause}) and failed to re-acquire slots.lock to restore previous slot ({lock_err})"
@@ -1727,6 +1740,20 @@ fn save_pending_slots(home: &GroveHome, pending: &PendingSlotsState) -> Result<(
     }
 }
 
+fn report_rollback_pending_save_error(
+    cause: GroveError,
+    pending_path: &Path,
+    save_res: Result<(), GroveError>,
+) -> GroveError {
+    match save_res {
+        Ok(()) => cause,
+        Err(pending_err) => GroveError::Operational(format!(
+            "reallocation failed ({cause}) and slots.json was restored, but updating {} failed ({pending_err}); run `grove hydrate` (or clear_pending_slot_reservation) to retry pending-reservation cleanup without moving slots",
+            pending_path.display()
+        )),
+    }
+}
+
 /// Clears any stale pending reallocation reservation for `gitdir` after dotenv files
 /// have been reconciled to the committed `slots.json` assignment (e.g. after `grove hydrate`
 /// recovers from a crashed or partially failed reallocation).
@@ -1736,14 +1763,23 @@ pub fn clear_pending_slot_reservation(
     gitdir: &Path,
     lock_deadline: Option<std::time::Instant>,
 ) -> Result<(), GroveError> {
-    let pending_path = pending_slots_path(home);
-    if !pending_path.exists() {
+    // `slots-pending.json` is written atomically via rename, so an unlocked pre-check
+    // safely avoids waiting on `slots.lock` when no entry exists for this worktree.
+    let pending_snapshot = match load_pending_slots(home) {
+        Ok(state) => state,
+        Err(GroveError::Io(ref err)) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    if pending_snapshot.entries.is_empty() {
         return Ok(());
     }
     let canon_gitdir = canonicalize_best_effort(gitdir);
     let gitdir_key = canon_gitdir.to_str().ok_or_else(|| {
         GroveError::SafetyRefusal(format!("non-UTF-8 gitdir path: {}", canon_gitdir.display()))
     })?;
+    if !pending_snapshot.entries.contains_key(gitdir_key) {
+        return Ok(());
+    }
     let _slots_lock = locks.acquire_slots(lock_deadline)?;
     let mut pending = load_pending_slots(home)?;
     if pending.entries.remove(gitdir_key).is_some() {
@@ -2199,42 +2235,6 @@ fn worktree_patch_targets(assignment: &SlotAssignment) -> Vec<(PathBuf, BTreeMap
     }
 }
 
-fn preflight_managed_env_file(
-    root: &SafeRoot,
-    rel: &Path,
-    vars: &BTreeMap<String, String>,
-) -> Result<(), GroveError> {
-    for (k, v) in vars {
-        validate_port_env_key(k)?;
-        if v.bytes().any(|b| b == b'\n' || b == b'\r' || b == 0) {
-            return Err(GroveError::SafetyRefusal(format!(
-                "managed env value for '{k}' contains newline or NUL byte"
-            )));
-        }
-    }
-
-    match root.lstat(rel)? {
-        None => Ok(()),
-        Some(entry) => {
-            if entry.is_symlink {
-                return Err(GroveError::SafetyRefusal(format!(
-                    "refusing symlink at managed env file {}",
-                    rel.display()
-                )));
-            }
-            if entry.is_dir {
-                return Err(GroveError::SafetyRefusal(format!(
-                    "refusing directory at managed env file {}",
-                    rel.display()
-                )));
-            }
-            let existing_bytes = root.read_capped(rel, MAX_ENV_FILE_BYTES)?;
-            let _ = compute_patched_env_bytes(&existing_bytes, rel, vars)?;
-            Ok(())
-        }
-    }
-}
-
 fn preflight_patch_worktree_env_files(
     git: &GitRunner,
     worktree_path: &Path,
@@ -2242,47 +2242,7 @@ fn preflight_patch_worktree_env_files(
     assignment: &SlotAssignment,
     env_config: &EnvConfig,
 ) -> Result<(), GroveError> {
-    let _ = env_config.parsed_secret_mode()?;
-    let wt_root = SafeRoot::open(worktree_path)?;
-    let targets = worktree_patch_targets(assignment);
-    let mut active_managed = BTreeSet::new();
-
-    for (rel, vars) in &targets {
-        validate_ports_file_path(rel, Some(env_config))?;
-
-        if is_tracked_in_worktree(git, worktree_path, rel)? {
-            continue;
-        }
-        if !is_gitignored_in_worktree(git, worktree_path, rel)? {
-            continue;
-        }
-
-        active_managed.insert(normalize_rel_key(rel)?);
-        preflight_managed_env_file(&wt_root, rel, vars)?;
-    }
-
-    let prev_managed = load_port_managed_targets(gitdir)?;
-    for old_key in &prev_managed {
-        if active_managed.contains(old_key) {
-            continue;
-        }
-        let old_rel = PathBuf::from(old_key);
-        if validate_ports_file_path(&old_rel, Some(env_config)).is_err() {
-            continue;
-        }
-        if is_tracked_in_worktree(git, worktree_path, &old_rel)? {
-            continue;
-        }
-        if !is_gitignored_in_worktree(git, worktree_path, &old_rel)? {
-            continue;
-        }
-        if let Some(entry) = wt_root.lstat(&old_rel)? {
-            if !entry.is_symlink && !entry.is_dir {
-                preflight_managed_env_file(&wt_root, &old_rel, &BTreeMap::new())?;
-            }
-        }
-    }
-
+    let _ = plan_worktree_env_patch(git, worktree_path, gitdir, assignment, env_config)?;
     Ok(())
 }
 
@@ -2368,6 +2328,8 @@ struct PortPatchRecoveryEntry {
     #[serde(default)]
     pub original_bytes_hex: Option<String>,
     pub new_bytes_hex: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub removed: bool,
 }
 
 impl VersionedState for PortPatchRecoveryJournal {
@@ -2377,9 +2339,16 @@ impl VersionedState for PortPatchRecoveryJournal {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlannedEnvAction {
+    Write,
+    Unlink,
+}
+
 struct PlannedEnvWrite {
     rel: PathBuf,
     rel_key: String,
+    action: PlannedEnvAction,
     created_new: bool,
     changed: bool,
     original_bytes: Option<Vec<u8>>,
@@ -2388,6 +2357,18 @@ struct PlannedEnvWrite {
     shadowed_keys: Vec<String>,
     unshadowed_keys: Vec<String>,
     is_active_target: bool,
+}
+
+struct PlannedWorktreeEnvPatch {
+    secret_mode: u32,
+    wt_root: SafeRoot,
+    gitdir_root: SafeRoot,
+    recovery_path: PathBuf,
+    prior_recovery_bytes: Option<Vec<u8>>,
+    prev_managed: BTreeSet<String>,
+    active_managed: BTreeSet<String>,
+    planned: Vec<PlannedEnvWrite>,
+    recovery_journal_bytes: Option<Vec<u8>>,
 }
 
 enum PatchRollbackError {
@@ -2409,6 +2390,88 @@ fn bytes_to_hex(bytes: &[u8]) -> String {
         out.push(HEX[(b & 0x0f) as usize] as char);
     }
     out
+}
+
+fn hex_to_bytes(hex: &str) -> Result<Vec<u8>, GroveError> {
+    let (pairs, remainder) = hex.as_bytes().as_chunks::<2>();
+    if !remainder.is_empty() {
+        return Err(GroveError::Operational(
+            "invalid recovery journal hex length (odd number of hex digits)".into(),
+        ));
+    }
+    let mut out = Vec::with_capacity(pairs.len());
+    for &[hi_b, lo_b] in pairs {
+        let hi = decode_hex_nibble(hi_b)?;
+        let lo = decode_hex_nibble(lo_b)?;
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
+}
+
+fn decode_hex_nibble(b: u8) -> Result<u8, GroveError> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        _ => Err(GroveError::Operational(format!(
+            "invalid hex byte 0x{b:02x} in recovery journal"
+        ))),
+    }
+}
+
+fn serialize_recovery_journal(
+    journal: &PortPatchRecoveryJournal,
+    recovery_path: &Path,
+) -> Result<Vec<u8>, GroveError> {
+    if journal.schema_version() != PortPatchRecoveryJournal::EXPECTED_VERSION {
+        return Err(GroveError::Operational(format!(
+            "refusing to write unsupported {} schema version {} to {} (expected {})",
+            PortPatchRecoveryJournal::SCHEMA_NAME,
+            journal.schema_version(),
+            recovery_path.display(),
+            PortPatchRecoveryJournal::EXPECTED_VERSION
+        )));
+    }
+    let mut bytes = serde_json::to_vec_pretty(journal).map_err(|err| {
+        GroveError::Operational(format!(
+            "failed to serialize {} for {}: {err}",
+            PortPatchRecoveryJournal::SCHEMA_NAME,
+            recovery_path.display()
+        ))
+    })?;
+    bytes.push(b'\n');
+    if bytes.len() as u64 > MAX_RECOVERY_JOURNAL_BYTES {
+        return Err(GroveError::Operational(format!(
+            "planned recovery journal {} is {} bytes, exceeding the {} byte safety cap; aborting before modifying any dotenv file",
+            recovery_path.display(),
+            bytes.len(),
+            MAX_RECOVERY_JOURNAL_BYTES
+        )));
+    }
+    Ok(bytes)
+}
+
+fn parse_recovery_journal(
+    bytes: &[u8],
+    recovery_path: &Path,
+) -> Result<PortPatchRecoveryJournal, GroveError> {
+    let journal: PortPatchRecoveryJournal = serde_json::from_slice(bytes).map_err(|err| {
+        GroveError::Operational(format!(
+            "invalid {} JSON at {}: {err}",
+            PortPatchRecoveryJournal::SCHEMA_NAME,
+            recovery_path.display()
+        ))
+    })?;
+    if journal.schema_version() != PortPatchRecoveryJournal::EXPECTED_VERSION {
+        return Err(GroveError::Operational(format!(
+            "unsupported {} schema version {} at {} (expected {})",
+            PortPatchRecoveryJournal::SCHEMA_NAME,
+            journal.schema_version(),
+            recovery_path.display(),
+            PortPatchRecoveryJournal::EXPECTED_VERSION
+        )));
+    }
+    Ok(journal)
 }
 
 fn plan_managed_env_write(
@@ -2460,6 +2523,7 @@ fn plan_managed_env_write(
     Ok(PlannedEnvWrite {
         rel,
         rel_key,
+        action: PlannedEnvAction::Write,
         created_new,
         changed,
         original_bytes,
@@ -2468,6 +2532,275 @@ fn plan_managed_env_write(
         shadowed_keys,
         unshadowed_keys,
         is_active_target,
+    })
+}
+
+fn plan_incoming_journal_reconciliation(
+    git: &GitRunner,
+    worktree_path: &Path,
+    wt_root: &SafeRoot,
+    rel_key: &str,
+    entry: &PortPatchRecoveryEntry,
+    env_config: &EnvConfig,
+) -> Result<Option<PlannedEnvWrite>, GroveError> {
+    let rel = PathBuf::from(rel_key);
+    validate_ports_file_path(&rel, Some(env_config)).map_err(|err| {
+        GroveError::SafetyRefusal(format!(
+            "cannot safely reconcile recovery journal target {}: {err}",
+            rel.display()
+        ))
+    })?;
+
+    let original_bytes = match (entry.existed, entry.original_bytes_hex.as_deref()) {
+        (true, Some(hex)) => Some(hex_to_bytes(hex)?),
+        (false, None) => None,
+        (true, None) => {
+            return Err(GroveError::Operational(format!(
+                "invalid recovery journal entry for {}: existed=true without original_bytes_hex",
+                rel.display()
+            )));
+        }
+        (false, Some(_)) => {
+            return Err(GroveError::Operational(format!(
+                "invalid recovery journal entry for {}: existed=false with original_bytes_hex",
+                rel.display()
+            )));
+        }
+    };
+    let journal_new_bytes = hex_to_bytes(&entry.new_bytes_hex)?;
+
+    let Some(stat) = wt_root.lstat(&rel)? else {
+        // Target no longer exists on disk, so it cannot reference any unresolved slot.
+        return Ok(None);
+    };
+    if stat.is_symlink {
+        return Err(GroveError::SafetyRefusal(format!(
+            "cannot safely reconcile recovery journal target {}: target is a symlink",
+            rel.display()
+        )));
+    }
+    if stat.is_dir {
+        return Err(GroveError::SafetyRefusal(format!(
+            "cannot safely reconcile recovery journal target {}: target is a directory",
+            rel.display()
+        )));
+    }
+    if is_tracked_in_worktree(git, worktree_path, &rel)? {
+        return Err(GroveError::SafetyRefusal(format!(
+            "cannot safely reconcile recovery journal target {}: file is tracked in Git",
+            rel.display()
+        )));
+    }
+    if !is_gitignored_in_worktree(git, worktree_path, &rel)? {
+        return Err(GroveError::SafetyRefusal(format!(
+            "cannot safely reconcile recovery journal target {}: file is not gitignored",
+            rel.display()
+        )));
+    }
+
+    let current_bytes = wt_root.read_capped(&rel, MAX_ENV_FILE_BYTES)?;
+    let (_, has_managed_block) = strip_managed_port_blocks(&current_bytes);
+
+    // 1. Exact match to a Grove-created file from the unresolved transaction: unlink it.
+    if !entry.existed && !entry.removed && current_bytes == journal_new_bytes {
+        return Ok(Some(PlannedEnvWrite {
+            rel,
+            rel_key: rel_key.to_string(),
+            action: PlannedEnvAction::Unlink,
+            created_new: false,
+            changed: true,
+            original_bytes: Some(current_bytes),
+            new_bytes: Vec::new(),
+            normalized_sha256: sha256_hex(b""),
+            shadowed_keys: Vec::new(),
+            unshadowed_keys: Vec::new(),
+            is_active_target: false,
+        }));
+    }
+
+    // 2. File still carries a Grove managed port block: strip it (or unlink if Grove created
+    //    the file and only the managed block remained).
+    if has_managed_block {
+        let PatchedEnvResult {
+            new_bytes,
+            shadowed_keys,
+            unshadowed_keys,
+        } = compute_patched_env_bytes(&current_bytes, &rel, &BTreeMap::new())?;
+        if (!entry.existed || entry.removed) && new_bytes.is_empty() {
+            return Ok(Some(PlannedEnvWrite {
+                rel,
+                rel_key: rel_key.to_string(),
+                action: PlannedEnvAction::Unlink,
+                created_new: false,
+                changed: true,
+                original_bytes: Some(current_bytes),
+                new_bytes: Vec::new(),
+                normalized_sha256: sha256_hex(b""),
+                shadowed_keys,
+                unshadowed_keys,
+                is_active_target: false,
+            }));
+        }
+        let normalized = normalize_env_bytes(&new_bytes);
+        let normalized_sha256 = sha256_hex(&normalized);
+        return Ok(Some(PlannedEnvWrite {
+            rel,
+            rel_key: rel_key.to_string(),
+            action: PlannedEnvAction::Write,
+            created_new: false,
+            changed: true,
+            original_bytes: Some(current_bytes),
+            new_bytes,
+            normalized_sha256,
+            shadowed_keys,
+            unshadowed_keys,
+            is_active_target: false,
+        }));
+    }
+
+    // 3. Pre-existing file with no managed port block that already matches pre-patch bytes.
+    if entry.existed
+        && !entry.removed
+        && original_bytes.as_deref() == Some(current_bytes.as_slice())
+    {
+        return Ok(None);
+    }
+
+    // 4. Externally modified beyond what Grove can safely reconcile: retain journal & slots.
+    Err(GroveError::Operational(format!(
+        "cannot safely reconcile recovery journal target {}: file was modified externally and no longer has a Grove managed port block; retaining recovery state and pending slot reservations",
+        rel.display()
+    )))
+}
+
+fn plan_worktree_env_patch(
+    git: &GitRunner,
+    worktree_path: &Path,
+    gitdir: &Path,
+    assignment: &SlotAssignment,
+    env_config: &EnvConfig,
+) -> Result<PlannedWorktreeEnvPatch, GroveError> {
+    let secret_mode = env_config.parsed_secret_mode()?;
+    let wt_root = SafeRoot::open(worktree_path)?;
+    let gitdir_root = SafeRoot::open(gitdir)?;
+    let recovery_path = gitdir.join(PORT_PATCH_RECOVERY_FILE);
+    let prior_recovery_bytes = read_optional_recovery_journal_bytes(&gitdir_root)?;
+
+    let incoming_journal = match prior_recovery_bytes.as_deref() {
+        Some(bytes) => Some(parse_recovery_journal(bytes, &recovery_path)?),
+        None => None,
+    };
+    let mut incoming_entries: BTreeMap<String, &PortPatchRecoveryEntry> = BTreeMap::new();
+    if let Some(ref journal) = incoming_journal {
+        for entry in &journal.entries {
+            let norm_key = normalize_rel_key(Path::new(&entry.rel_key))?;
+            if incoming_entries.insert(norm_key.clone(), entry).is_some() {
+                return Err(GroveError::Operational(format!(
+                    "invalid recovery journal at {}: duplicate entry for '{}'",
+                    recovery_path.display(),
+                    norm_key
+                )));
+            }
+        }
+    }
+
+    let prev_managed = load_port_managed_targets(gitdir)?;
+    let mut active_managed = BTreeSet::new();
+    let mut planned = Vec::new();
+
+    for (rel, vars) in worktree_patch_targets(assignment) {
+        validate_ports_file_path(&rel, Some(env_config))?;
+
+        if is_tracked_in_worktree(git, worktree_path, &rel)? {
+            continue;
+        }
+        if !is_gitignored_in_worktree(git, worktree_path, &rel)? {
+            continue;
+        }
+
+        let rel_key = normalize_rel_key(&rel)?;
+        let item = plan_managed_env_write(&wt_root, rel, rel_key.clone(), &vars, true)?;
+        active_managed.insert(rel_key);
+        planned.push(item);
+    }
+
+    for old_key in &prev_managed {
+        if active_managed.contains(old_key) || incoming_entries.contains_key(old_key) {
+            continue;
+        }
+        let old_rel = PathBuf::from(old_key);
+        if validate_ports_file_path(&old_rel, Some(env_config)).is_err() {
+            continue;
+        }
+        if is_tracked_in_worktree(git, worktree_path, &old_rel)? {
+            continue;
+        }
+        if !is_gitignored_in_worktree(git, worktree_path, &old_rel)? {
+            continue;
+        }
+        let Some(entry) = wt_root.lstat(&old_rel)? else {
+            continue;
+        };
+        if entry.is_symlink || entry.is_dir {
+            continue;
+        }
+        let item =
+            plan_managed_env_write(&wt_root, old_rel, old_key.clone(), &BTreeMap::new(), false)?;
+        planned.push(item);
+    }
+
+    // Reconcile any targets recorded in an incoming recovery journal that are not already
+    // actively managed by the current assignment before allowing recovery state or old
+    // pending slots to be cleared.
+    for (journal_key, entry) in &incoming_entries {
+        if active_managed.contains(journal_key) {
+            continue;
+        }
+        if let Some(item) = plan_incoming_journal_reconciliation(
+            git,
+            worktree_path,
+            &wt_root,
+            journal_key,
+            entry,
+            env_config,
+        )? {
+            planned.push(item);
+        }
+    }
+
+    let recovery_entries: Vec<PortPatchRecoveryEntry> = planned
+        .iter()
+        .filter(|item| item.changed)
+        .map(|item| PortPatchRecoveryEntry {
+            rel_key: item.rel_key.clone(),
+            existed: !item.created_new,
+            secret_mode,
+            original_bytes_hex: item.original_bytes.as_deref().map(bytes_to_hex),
+            new_bytes_hex: bytes_to_hex(&item.new_bytes),
+            removed: item.action == PlannedEnvAction::Unlink,
+        })
+        .collect();
+    let recovery_journal_bytes = if recovery_entries.is_empty() {
+        None
+    } else {
+        let journal = PortPatchRecoveryJournal {
+            version: STATE_SCHEMA_VERSION,
+            target_slot: assignment.slot,
+            entries: recovery_entries,
+        };
+        Some(serialize_recovery_journal(&journal, &recovery_path)?)
+    };
+
+    Ok(PlannedWorktreeEnvPatch {
+        secret_mode,
+        wt_root,
+        gitdir_root,
+        recovery_path,
+        prior_recovery_bytes,
+        prev_managed,
+        active_managed,
+        planned,
+        recovery_journal_bytes,
     })
 }
 
@@ -2480,66 +2813,110 @@ fn rollback_published_env_writes(
     let mut errors = Vec::new();
     for &idx in published_indices.iter().rev() {
         let item = &planned[idx];
-        // Verify the on-disk target still matches the exact bytes published by this
-        // transaction before restoring or unlinking it so external edits made after
-        // publication are never overwritten or deleted.
-        let current = match wt_root.lstat(&item.rel) {
-            Ok(Some(entry)) if entry.is_symlink => {
-                errors.push(format!(
-                    "{}: target became a symlink after publication; leaving unresolved",
-                    item.rel.display()
-                ));
-                continue;
-            }
-            Ok(Some(entry)) if entry.is_dir => {
-                errors.push(format!(
-                    "{}: target became a directory after publication; leaving unresolved",
-                    item.rel.display()
-                ));
-                continue;
-            }
-            Ok(Some(_)) => match wt_root.read_capped(&item.rel, MAX_ENV_FILE_BYTES) {
-                Ok(bytes) => bytes,
-                Err(err) => {
+        match item.action {
+            PlannedEnvAction::Write => {
+                // Verify the on-disk target still matches the exact bytes published by this
+                // transaction before restoring or unlinking it so external edits made after
+                // publication are never overwritten or deleted.
+                let current = match wt_root.lstat(&item.rel) {
+                    Ok(Some(entry)) if entry.is_symlink => {
+                        errors.push(format!(
+                            "{}: target became a symlink after publication; leaving unresolved",
+                            item.rel.display()
+                        ));
+                        continue;
+                    }
+                    Ok(Some(entry)) if entry.is_dir => {
+                        errors.push(format!(
+                            "{}: target became a directory after publication; leaving unresolved",
+                            item.rel.display()
+                        ));
+                        continue;
+                    }
+                    Ok(Some(_)) => match wt_root.read_capped(&item.rel, MAX_ENV_FILE_BYTES) {
+                        Ok(bytes) => bytes,
+                        Err(err) => {
+                            errors.push(format!(
+                                "{}: could not verify published content before rollback ({err}); leaving unresolved",
+                                item.rel.display()
+                            ));
+                            continue;
+                        }
+                    },
+                    Ok(None) => {
+                        errors.push(format!(
+                            "{}: target was removed after publication; leaving unresolved",
+                            item.rel.display()
+                        ));
+                        continue;
+                    }
+                    Err(err) => {
+                        errors.push(format!(
+                            "{}: could not inspect target before rollback ({err}); leaving unresolved",
+                            item.rel.display()
+                        ));
+                        continue;
+                    }
+                };
+                if current != item.new_bytes {
                     errors.push(format!(
-                        "{}: could not verify published content before rollback ({err}); leaving unresolved",
+                        "{}: target was modified externally after publication; refusing to overwrite or unlink and leaving unresolved",
                         item.rel.display()
                     ));
                     continue;
                 }
-            },
-            Ok(None) => {
-                errors.push(format!(
-                    "{}: target was removed after publication; leaving unresolved",
-                    item.rel.display()
-                ));
-                continue;
+                // POSIX `renameat`/`unlinkat` cannot atomically combine the verification read above
+                // with the subsequent restore/unlink against a concurrent external editor save landing
+                // in the narrow window between them; this check protects against edits observed before
+                // rollback executes.
+                let res = match item.original_bytes.as_ref() {
+                    Some(orig) => wt_root.write_atomic_replace(&item.rel, orig, secret_mode, true),
+                    None => wt_root.unlink_file_beneath(&item.rel),
+                };
+                if let Err(err) = res {
+                    errors.push(format!("{}: {err}", item.rel.display()));
+                }
             }
-            Err(err) => {
-                errors.push(format!(
-                    "{}: could not inspect target before rollback ({err}); leaving unresolved",
-                    item.rel.display()
-                ));
-                continue;
+            PlannedEnvAction::Unlink => {
+                // Verify the unlinked target is still absent before restoring its pre-unlink
+                // bytes so a concurrently recreated file is never overwritten.
+                match wt_root.lstat(&item.rel) {
+                    Ok(None) => {}
+                    Ok(Some(_)) => {
+                        errors.push(format!(
+                            "{}: target was recreated after unlink; refusing to overwrite and leaving unresolved",
+                            item.rel.display()
+                        ));
+                        continue;
+                    }
+                    Err(err) => {
+                        errors.push(format!(
+                            "{}: could not inspect unlinked target before rollback ({err}); leaving unresolved",
+                            item.rel.display()
+                        ));
+                        continue;
+                    }
+                }
+                let Some(orig) = item.original_bytes.as_ref() else {
+                    errors.push(format!(
+                        "{}: missing original bytes for unlinked target; leaving unresolved",
+                        item.rel.display()
+                    ));
+                    continue;
+                };
+                match wt_root.write_atomic_noreplace(&item.rel, orig, secret_mode, true) {
+                    Ok(WriteOutcome::Created) => {}
+                    Ok(WriteOutcome::AlreadyExists) => {
+                        errors.push(format!(
+                            "{}: target was concurrently recreated during rollback; leaving unresolved",
+                            item.rel.display()
+                        ));
+                    }
+                    Err(err) => {
+                        errors.push(format!("{}: {err}", item.rel.display()));
+                    }
+                }
             }
-        };
-        if current != item.new_bytes {
-            errors.push(format!(
-                "{}: target was modified externally after publication; refusing to overwrite or unlink and leaving unresolved",
-                item.rel.display()
-            ));
-            continue;
-        }
-        // POSIX `renameat`/`unlinkat` cannot atomically combine the verification read above
-        // with the subsequent restore/unlink against a concurrent external editor save landing
-        // in the narrow window between them; this check protects against edits observed before
-        // rollback executes.
-        let res = match item.original_bytes.as_ref() {
-            Some(orig) => wt_root.write_atomic_replace(&item.rel, orig, secret_mode, true),
-            None => wt_root.unlink_file_beneath(&item.rel),
-        };
-        if let Err(err) = res {
-            errors.push(format!("{}: {err}", item.rel.display()));
         }
     }
     errors
@@ -2558,7 +2935,9 @@ fn read_optional_recovery_journal_bytes(
                     gitdir_root.root_path().join(rel).display()
                 )));
             }
-            Ok(Some(gitdir_root.read_capped(rel, MAX_ENV_FILE_BYTES)?))
+            Ok(Some(
+                gitdir_root.read_capped(rel, MAX_RECOVERY_JOURNAL_BYTES)?,
+            ))
         }
     }
 }
@@ -2588,6 +2967,26 @@ fn finalize_rollback_recovery_journal(
             let _ = remove_file_if_exists(recovery_path);
         }
     }
+}
+
+fn verify_target_git_eligible(
+    git: &GitRunner,
+    worktree_path: &Path,
+    rel: &Path,
+) -> Result<(), GroveError> {
+    if is_tracked_in_worktree(git, worktree_path, rel)? {
+        return Err(GroveError::SafetyRefusal(format!(
+            "refusing to modify {}: target became tracked in Git after planning",
+            rel.display()
+        )));
+    }
+    if !is_gitignored_in_worktree(git, worktree_path, rel)? {
+        return Err(GroveError::SafetyRefusal(format!(
+            "refusing to modify {}: target is no longer gitignored after planning",
+            rel.display()
+        )));
+    }
+    Ok(())
 }
 
 fn verify_existing_target_unchanged(
@@ -2682,107 +3081,39 @@ fn patch_worktree_env_files_transactional<FAfterTarget>(
 where
     FAfterTarget: FnMut(&Path),
 {
-    let secret_mode = env_config
-        .parsed_secret_mode()
-        .map_err(|cause| PatchRollbackError::RolledBack { cause })?;
-    let wt_root =
-        SafeRoot::open(worktree_path).map_err(|cause| PatchRollbackError::RolledBack { cause })?;
     let sums_path = gitdir.join("grove-local-sums.json");
     let orig_sums_opt = read_json_optional::<LocalSums>(&sums_path)
         .map_err(|cause| PatchRollbackError::RolledBack { cause })?;
     let mut sums = orig_sums_opt.clone().unwrap_or_default();
     let mut sums_dirty = false;
 
-    let prev_managed = load_port_managed_targets(gitdir)
+    // Phase 1: plan & snapshot all targets (including formerly managed and incoming recovery
+    // journal targets) and pre-serialize the recovery journal under MAX_RECOVERY_JOURNAL_BYTES
+    // before mutating any file on disk.
+    let PlannedWorktreeEnvPatch {
+        secret_mode,
+        wt_root,
+        gitdir_root,
+        recovery_path,
+        prior_recovery_bytes,
+        prev_managed,
+        active_managed,
+        planned,
+        recovery_journal_bytes,
+    } = plan_worktree_env_patch(git, worktree_path, gitdir, assignment, env_config)
         .map_err(|cause| PatchRollbackError::RolledBack { cause })?;
-    let mut active_managed = BTreeSet::new();
-    let mut planned = Vec::new();
 
-    let targets = worktree_patch_targets(assignment);
-
-    // Phase 1: plan & snapshot all targets before mutating any file on disk.
-    for (rel, vars) in targets {
-        validate_ports_file_path(&rel, Some(env_config))
-            .map_err(|cause| PatchRollbackError::RolledBack { cause })?;
-
-        if is_tracked_in_worktree(git, worktree_path, &rel)
-            .map_err(|cause| PatchRollbackError::RolledBack { cause })?
-        {
-            continue;
-        }
-        if !is_gitignored_in_worktree(git, worktree_path, &rel)
-            .map_err(|cause| PatchRollbackError::RolledBack { cause })?
-        {
-            continue;
-        }
-
-        let rel_key =
-            normalize_rel_key(&rel).map_err(|cause| PatchRollbackError::RolledBack { cause })?;
-        let item = plan_managed_env_write(&wt_root, rel, rel_key.clone(), &vars, true)
-            .map_err(|cause| PatchRollbackError::RolledBack { cause })?;
-        active_managed.insert(rel_key);
-        planned.push(item);
-    }
-
-    for old_key in &prev_managed {
-        if active_managed.contains(old_key) {
-            continue;
-        }
-        let old_rel = PathBuf::from(old_key);
-        if validate_ports_file_path(&old_rel, Some(env_config)).is_err() {
-            continue;
-        }
-        if is_tracked_in_worktree(git, worktree_path, &old_rel)
-            .map_err(|cause| PatchRollbackError::RolledBack { cause })?
-        {
-            continue;
-        }
-        if !is_gitignored_in_worktree(git, worktree_path, &old_rel)
-            .map_err(|cause| PatchRollbackError::RolledBack { cause })?
-        {
-            continue;
-        }
-        let Some(entry) = wt_root
-            .lstat(&old_rel)
-            .map_err(|cause| PatchRollbackError::RolledBack { cause })?
-        else {
-            continue;
-        };
-        if entry.is_symlink || entry.is_dir {
-            continue;
-        }
-        let item =
-            plan_managed_env_write(&wt_root, old_rel, old_key.clone(), &BTreeMap::new(), false)
-                .map_err(|cause| PatchRollbackError::RolledBack { cause })?;
-        planned.push(item);
-    }
-
-    // Phase 2: snapshot any incoming recovery journal, then persist the new recovery
-    // journal before publishing any changed dotenv file.
-    let recovery_path = gitdir.join(PORT_PATCH_RECOVERY_FILE);
-    let gitdir_root =
-        SafeRoot::open(gitdir).map_err(|cause| PatchRollbackError::RolledBack { cause })?;
-    let prior_recovery_bytes = read_optional_recovery_journal_bytes(&gitdir_root)
-        .map_err(|cause| PatchRollbackError::RolledBack { cause })?;
-    let recovery_entries: Vec<PortPatchRecoveryEntry> = planned
-        .iter()
-        .filter(|item| item.changed)
-        .map(|item| PortPatchRecoveryEntry {
-            rel_key: item.rel_key.clone(),
-            existed: !item.created_new,
-            secret_mode,
-            original_bytes_hex: item.original_bytes.as_deref().map(bytes_to_hex),
-            new_bytes_hex: bytes_to_hex(&item.new_bytes),
-        })
-        .collect();
-    let wrote_recovery_journal = !recovery_entries.is_empty();
-    if wrote_recovery_journal {
-        let journal = PortPatchRecoveryJournal {
-            version: STATE_SCHEMA_VERSION,
-            target_slot: assignment.slot,
-            entries: recovery_entries,
-        };
-        write_json_atomic(&recovery_path, &journal, 0o600)
+    // Phase 2: persist the pre-serialized recovery journal atomically before publishing any
+    // changed dotenv file, guaranteeing every journal written is readable on retry.
+    let wrote_recovery_journal = recovery_journal_bytes.is_some();
+    if let Some(ref journal_bytes) = recovery_journal_bytes {
+        gitdir_root
+            .write_atomic_replace(
+                Path::new(PORT_PATCH_RECOVERY_FILE),
+                journal_bytes,
+                0o600,
+                true,
+            )
             .map_err(|cause| PatchRollbackError::RolledBack { cause })?;
     }
 
@@ -2794,68 +3125,102 @@ where
         if !item.changed {
             continue;
         }
-        match item.original_bytes.as_deref() {
-            None => match wt_root.write_atomic_noreplace_reporting_sync(
-                &item.rel,
-                &item.new_bytes,
-                secret_mode,
-                true,
-            ) {
-                Ok((WriteOutcome::Created, None)) => {
-                    published_indices.push(idx);
-                    after_each_target_publish(&item.rel);
-                }
-                Ok((WriteOutcome::Created, Some(sync_err))) => {
-                    // Atomic creation already published the new file; include it in rollback!
-                    published_indices.push(idx);
-                    publish_err = Some(sync_err.into());
-                    break;
-                }
-                Ok((WriteOutcome::AlreadyExists, _)) => {
+        // Recheck Git eligibility (untracked + gitignored) immediately before publication so
+        // a target staged or unignored after planning is never modified.
+        if let Err(err) = verify_target_git_eligible(git, worktree_path, &item.rel) {
+            publish_err = Some(err);
+            break;
+        }
+        match item.action {
+            PlannedEnvAction::Unlink => {
+                let Some(orig) = item.original_bytes.as_deref() else {
                     publish_err = Some(GroveError::Operational(format!(
-                        "refusing to overwrite {}: target was concurrently created after planning",
+                        "internal error: planned unlink of {} missing snapshot bytes",
                         item.rel.display()
                     )));
                     break;
-                }
-                Err(err) => {
-                    publish_err = Some(err);
-                    break;
-                }
-            },
-            Some(orig) => {
-                // Re-verify on-disk contents immediately before replacement so edits made
-                // after planning are rejected instead of clobbered. Note that POSIX `renameat`
-                // cannot make this pre-check and the replacement atomic against a concurrent
-                // external editor save landing between the check and `renameat`, so this check
-                // is best-effort for existing files while absent targets above use true atomic
-                // no-replace creation.
+                };
                 if let Err(err) = verify_existing_target_unchanged(&wt_root, &item.rel, orig) {
                     publish_err = Some(err);
                     break;
                 }
-                match wt_root.write_atomic_replace_reporting_sync(
+                match wt_root.unlink_file_beneath(&item.rel) {
+                    Ok(()) => {
+                        published_indices.push(idx);
+                        after_each_target_publish(&item.rel);
+                    }
+                    Err(err) => {
+                        if matches!(wt_root.lstat(&item.rel), Ok(None)) {
+                            published_indices.push(idx);
+                        }
+                        publish_err = Some(err);
+                        break;
+                    }
+                }
+            }
+            PlannedEnvAction::Write => match item.original_bytes.as_deref() {
+                None => match wt_root.write_atomic_noreplace_reporting_sync(
                     &item.rel,
                     &item.new_bytes,
                     secret_mode,
                     true,
                 ) {
-                    Ok(None) => {
+                    Ok((WriteOutcome::Created, None)) => {
                         published_indices.push(idx);
                         after_each_target_publish(&item.rel);
                     }
-                    Ok(Some(sync_err)) => {
-                        // `renameat` already published the new file; include it in rollback!
+                    Ok((WriteOutcome::Created, Some(sync_err))) => {
+                        // Atomic creation already published the new file; include it in rollback!
                         published_indices.push(idx);
                         publish_err = Some(sync_err.into());
+                        break;
+                    }
+                    Ok((WriteOutcome::AlreadyExists, _)) => {
+                        publish_err = Some(GroveError::Operational(format!(
+                            "refusing to overwrite {}: target was concurrently created after planning",
+                            item.rel.display()
+                        )));
                         break;
                     }
                     Err(err) => {
                         publish_err = Some(err);
                         break;
                     }
+                },
+                Some(orig) => {
+                    // Re-verify on-disk contents immediately before replacement so edits made
+                    // after planning are rejected instead of clobbered. Note that POSIX `renameat`
+                    // cannot make this pre-check and the replacement atomic against a concurrent
+                    // external editor save landing between the check and `renameat`, so this check
+                    // is best-effort for existing files while absent targets above use true atomic
+                    // no-replace creation.
+                    if let Err(err) = verify_existing_target_unchanged(&wt_root, &item.rel, orig) {
+                        publish_err = Some(err);
+                        break;
+                    }
+                    match wt_root.write_atomic_replace_reporting_sync(
+                        &item.rel,
+                        &item.new_bytes,
+                        secret_mode,
+                        true,
+                    ) {
+                        Ok(None) => {
+                            published_indices.push(idx);
+                            after_each_target_publish(&item.rel);
+                        }
+                        Ok(Some(sync_err)) => {
+                            // `renameat` already published the new file; include it in rollback!
+                            published_indices.push(idx);
+                            publish_err = Some(sync_err.into());
+                            break;
+                        }
+                        Err(err) => {
+                            publish_err = Some(err);
+                            break;
+                        }
+                    }
                 }
-            }
+            },
         }
     }
 
@@ -2890,14 +3255,18 @@ where
                 },
             );
             sums_dirty = true;
+        } else if item.action == PlannedEnvAction::Unlink
+            && sums.files.remove(&item.rel_key).is_some()
+        {
+            sums_dirty = true;
         }
     }
 
     let mut sums_written = false;
     let meta_result: Result<(), GroveError> = (|| {
         if sums_dirty {
-            write_json_atomic(&sums_path, &sums, 0o600)?;
             sums_written = true;
+            write_json_atomic(&sums_path, &sums, 0o600)?;
         }
         if active_managed != prev_managed {
             save_port_managed_targets(gitdir, active_managed)?;
@@ -2934,7 +3303,8 @@ where
         });
     }
 
-    // All files and metadata committed cleanly; remove any active or stale recovery journal.
+    // All active, formerly managed, and incoming-journal targets and metadata committed
+    // cleanly; remove any active or stale recovery journal.
     let _ = remove_file_if_exists(&recovery_path);
 
     let mut outcomes = Vec::new();
@@ -3260,9 +3630,10 @@ fn path_to_utf8_key(path: &Path) -> Result<String, GroveError> {
 mod tests {
     use super::{
         allocate_or_get_slot, check_recomputed_slot_against_saved_reservations,
-        patch_worktree_env_files, pending_slots_path, reallocate_slot_with_hooks,
-        PendingSlotsState, PortPatchRecoveryJournal, SlotAssignment, SlotRequest,
-        PORT_PATCH_RECOVERY_FILE,
+        clear_pending_slot_reservation, patch_worktree_env_files, pending_slots_path,
+        reallocate_slot_with_hooks, report_rollback_pending_save_error, save_pending_slots,
+        PendingSlotReservation, PendingSlotsState, PortPatchRecoveryJournal, SlotAssignment,
+        SlotRequest, PORT_PATCH_RECOVERY_FILE,
     };
     use crate::config::{read_json, EnvConfig, GroveHome, PortsConfig, SlotsState};
     use crate::exit::GroveError;
@@ -3270,10 +3641,11 @@ mod tests {
     use crate::locks::LockManager;
     use std::collections::BTreeMap;
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{symlink, PermissionsExt};
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
     use tempfile::TempDir;
 
     fn git_ok(cwd: &Path, args: &[&str]) -> String {
@@ -4105,6 +4477,546 @@ mod tests {
             "CUSTOM_B=created_concurrently\n",
             "concurrently created target 2 must not be overwritten"
         );
+        let persisted2: SlotsState = read_json(&home.slots_path()).unwrap();
+        assert_eq!(persisted2.entries[gd1.to_str().unwrap()].slot, 1);
+        assert!(!pending_slots_path(&home).exists());
+        assert!(!gd1.join(PORT_PATCH_RECOVERY_FILE).exists());
+    }
+
+    #[test]
+    fn oversized_planned_recovery_journal_aborts_before_writing_journal_or_mutating_targets() {
+        let (_temp, home, wt1, gd1, _wt2, _gd2) = setup_repo_with_two_worktrees();
+        let locks = LockManager::from_home(&home);
+        let git = GitRunner::new();
+        let env_cfg = EnvConfig::default();
+
+        let dir_a = wt1.join("a");
+        let dir_b = wt1.join("b");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        let orig_a = "PORT=32900\nSMALL=1\n";
+        fs::write(dir_a.join(".env.local"), orig_a).unwrap();
+        // ~4.5 MiB valid dotenv file (under 16 MiB MAX_ENV_FILE_BYTES), whose hex-encoded
+        // original + replacement snapshots exceed 16 MiB MAX_RECOVERY_JOURNAL_BYTES.
+        let mut big_b = String::from("PORT=32900\nBIG=");
+        big_b.push_str(&"x".repeat(4_500_000));
+        big_b.push('\n');
+        fs::write(dir_b.join(".env.local"), &big_b).unwrap();
+
+        let ports_cfg = PortsConfig {
+            base_stride: 1,
+            vars: BTreeMap::from([("PORT".to_string(), 32900)]),
+            files: BTreeMap::from([
+                (
+                    "a/.env.local".to_string(),
+                    BTreeMap::from([("PORT".to_string(), "{{PORT}}".to_string())]),
+                ),
+                (
+                    "b/.env.local".to_string(),
+                    BTreeMap::from([("PORT".to_string(), "{{PORT}}".to_string())]),
+                ),
+            ]),
+        };
+
+        let req1 = SlotRequest {
+            repo_id: "repo-oversized-journal".to_string(),
+            gitdir: gd1.clone(),
+            worktree_path: wt1.clone(),
+            ports_config: ports_cfg,
+            is_primary: false,
+            lock_deadline: None,
+        };
+        let a1 = allocate_or_get_slot(&home, &locks, &req1).unwrap();
+        assert_eq!(a1.slot, 1);
+
+        let err = patch_worktree_env_files(&git, &wt1, &gd1, &a1, &env_cfg)
+            .expect_err("oversized planned recovery journal must abort cleanly");
+        assert!(
+            err.to_string().contains("exceeding the") && err.to_string().contains("safety cap"),
+            "unexpected error: {err}"
+        );
+
+        // Neither target nor the recovery journal may be written on abort.
+        assert_eq!(
+            fs::read_to_string(dir_a.join(".env.local")).unwrap(),
+            orig_a
+        );
+        assert_eq!(fs::read_to_string(dir_b.join(".env.local")).unwrap(), big_b);
+        assert!(
+            !gd1.join(PORT_PATCH_RECOVERY_FILE).exists(),
+            "oversized recovery journal must never be written to disk"
+        );
+
+        // Reallocation must also abort cleanly without mutating slots.json or leaving pending state.
+        let err_realloc =
+            reallocate_slot_with_hooks(&home, &locks, &git, &req1, &env_cfg, || {}, |_| {})
+                .expect_err(
+                "reallocate_slot must reject oversized recovery journal before mutating targets",
+            );
+        assert!(err_realloc.to_string().contains("safety cap"));
+        let persisted: SlotsState = read_json(&home.slots_path()).unwrap();
+        assert_eq!(persisted.entries[gd1.to_str().unwrap()].slot, 1);
+        assert!(!pending_slots_path(&home).exists());
+        assert!(!gd1.join(PORT_PATCH_RECOVERY_FILE).exists());
+    }
+
+    #[test]
+    fn retry_reconciles_leftover_incoming_journal_target_or_retains_recovery_and_slots() {
+        let (_temp, home, wt1, gd1, wt2, gd2) = setup_repo_with_two_worktrees();
+        let locks = LockManager::from_home(&home);
+        let git = GitRunner::new();
+        let env_cfg = EnvConfig::default();
+
+        let dir_a = wt1.join("a");
+        let dir_b = wt1.join("b");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        fs::write(dir_b.join(".env.local"), "DB_SCHEMA=schema_0\n").unwrap();
+
+        let cfg_b_only = PortsConfig {
+            base_stride: 1,
+            vars: BTreeMap::new(),
+            files: BTreeMap::from([(
+                "b/.env.local".to_string(),
+                BTreeMap::from([("DB_SCHEMA".to_string(), "schema_{{GROVE_SLOT}}".to_string())]),
+            )]),
+        };
+        let cfg_a_and_b = PortsConfig {
+            base_stride: 1,
+            vars: BTreeMap::new(),
+            files: BTreeMap::from([
+                (
+                    "a/.env.local".to_string(),
+                    BTreeMap::from([(
+                        "DB_SCHEMA".to_string(),
+                        "schema_{{GROVE_SLOT}}".to_string(),
+                    )]),
+                ),
+                (
+                    "b/.env.local".to_string(),
+                    BTreeMap::from([(
+                        "DB_SCHEMA".to_string(),
+                        "schema_{{GROVE_SLOT}}".to_string(),
+                    )]),
+                ),
+            ]),
+        };
+
+        // Initial slot 1 manages ONLY `b/.env.local`; `a/.env.local` is absent and NOT in
+        // `grove-port-targets.json`.
+        let req_b_only = SlotRequest {
+            repo_id: "repo-journal-reconcile".to_string(),
+            gitdir: gd1.clone(),
+            worktree_path: wt1.clone(),
+            ports_config: cfg_b_only.clone(),
+            is_primary: false,
+            lock_deadline: None,
+        };
+        let a1 = allocate_or_get_slot(&home, &locks, &req_b_only).unwrap();
+        assert_eq!(a1.slot, 1);
+        patch_worktree_env_files(&git, &wt1, &gd1, &a1, &env_cfg).unwrap();
+        assert!(!dir_a.join(".env.local").exists());
+
+        // Failed reallocation with A+B creates `a/.env.local` (`DB_SCHEMA=schema_2`) and then
+        // fails rollback (leaving `a/.env.local` on slot 2, `b/.env.local` on slot 1, and
+        // `a/.env.local` recorded ONLY in the recovery journal, not in `grove-port-targets.json`).
+        let req_a_and_b = SlotRequest {
+            ports_config: cfg_a_and_b,
+            ..req_b_only.clone()
+        };
+        fs::set_permissions(&dir_b, fs::Permissions::from_mode(0o555)).unwrap();
+        let _guard = ModeRestoreGuard {
+            paths: vec![(dir_a.clone(), 0o755), (dir_b.clone(), 0o755)],
+        };
+        let dir_a_hook = dir_a.clone();
+        reallocate_slot_with_hooks(
+            &home,
+            &locks,
+            &git,
+            &req_a_and_b,
+            &env_cfg,
+            || {},
+            move |rel| {
+                if rel == Path::new("a/.env.local") {
+                    fs::set_permissions(&dir_a_hook, fs::Permissions::from_mode(0o555)).unwrap();
+                }
+            },
+        )
+        .expect_err("initial reallocation must fail rollback");
+
+        let a_file = dir_a.join(".env.local");
+        let b_file = dir_b.join(".env.local");
+        let recovery_path = gd1.join(PORT_PATCH_RECOVERY_FILE);
+        let gd1_key = gd1.to_str().unwrap();
+        let grove_created_a = fs::read(&a_file).unwrap();
+        assert!(String::from_utf8_lossy(&grove_created_a).contains("DB_SCHEMA=schema_2"));
+        assert!(fs::read_to_string(&b_file)
+            .unwrap()
+            .contains("DB_SCHEMA=schema_1"));
+        assert!(recovery_path.exists());
+        assert!(pending_slots_path(&home).exists());
+
+        // User removes `a/.env.local` from config and makes `b/` writable, while `a/` is still
+        // read-only (unwritable): retry MUST fail and retain BOTH recovery journal and slots 1 & 2.
+        fs::set_permissions(&dir_b, fs::Permissions::from_mode(0o755)).unwrap();
+        reallocate_slot_with_hooks(&home, &locks, &git, &req_b_only, &env_cfg, || {}, |_| {})
+            .expect_err("retry must fail when leftover journal target a/.env.local is unwritable");
+        assert!(recovery_path.exists());
+        assert!(pending_slots_path(&home).exists());
+        assert!(fs::read_to_string(&b_file)
+            .unwrap()
+            .contains("DB_SCHEMA=schema_1"));
+        let persisted_ro: SlotsState = read_json(&home.slots_path()).unwrap();
+        assert_eq!(persisted_ro.entries[gd1_key].slot, 2);
+
+        // If `a/.env.local` is externally modified without a Grove managed port block, retry
+        // MUST refuse to clear the recovery journal or release slot 2.
+        fs::set_permissions(&dir_a, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(&a_file, "DB_SCHEMA=schema_2\nUSER_EDITED=1\n").unwrap();
+        let err_mod =
+            reallocate_slot_with_hooks(&home, &locks, &git, &req_b_only, &env_cfg, || {}, |_| {})
+                .expect_err(
+                    "retry must refuse externally modified leftover target without managed block",
+                );
+        assert!(
+            err_mod.to_string().contains("cannot safely reconcile"),
+            "unexpected error: {err_mod}"
+        );
+        assert!(recovery_path.exists());
+        assert!(pending_slots_path(&home).exists());
+        let persisted_mod: SlotsState = read_json(&home.slots_path()).unwrap();
+        assert_eq!(persisted_mod.entries[gd1_key].slot, 2);
+
+        // If `a/.env.local` becomes tracked in Git, retry MUST refuse and retain recovery state.
+        fs::write(&a_file, &grove_created_a).unwrap();
+        git_ok(&wt1, &["add", "-f", "a/.env.local"]);
+        let err_tracked =
+            reallocate_slot_with_hooks(&home, &locks, &git, &req_b_only, &env_cfg, || {}, |_| {})
+                .expect_err("retry must refuse tracked leftover journal target");
+        assert!(err_tracked.to_string().contains("tracked in Git"));
+        assert!(recovery_path.exists());
+        assert!(pending_slots_path(&home).exists());
+        git_ok(&wt1, &["rm", "--cached", "a/.env.local"]);
+
+        // If `a/.env.local` is replaced by a symlink, retry MUST refuse and retain recovery state.
+        let decoy = wt1.join("decoy.txt");
+        fs::write(&decoy, "decoy\n").unwrap();
+        fs::remove_file(&a_file).unwrap();
+        symlink(&decoy, &a_file).unwrap();
+        let err_symlink =
+            reallocate_slot_with_hooks(&home, &locks, &git, &req_b_only, &env_cfg, || {}, |_| {})
+                .expect_err("retry must refuse symlinked leftover journal target");
+        assert!(err_symlink.to_string().contains("symlink"));
+        assert!(recovery_path.exists());
+        assert!(pending_slots_path(&home).exists());
+        fs::remove_file(&a_file).unwrap();
+        fs::remove_file(&decoy).unwrap();
+
+        // Sibling worktree allocating while `a/.env.local` is unresolved MUST NOT claim slot 1 or 2.
+        let sibling_while_unresolved = allocate_or_get_slot(
+            &home,
+            &locks,
+            &SlotRequest {
+                repo_id: "repo-journal-reconcile".to_string(),
+                gitdir: gd2.clone(),
+                worktree_path: wt2.clone(),
+                ports_config: cfg_b_only.clone(),
+                is_primary: false,
+                lock_deadline: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            sibling_while_unresolved.slot, 3,
+            "slots 1 (pending) and 2 (unresolved) must both remain protected from siblings"
+        );
+
+        // Restore the exact Grove-created `a/.env.local` (with `DB_SCHEMA=schema_2`).
+        // Retry with config removing A MUST unlink `a/.env.local`, update `b/.env.local`,
+        // and clear both the recovery journal and pending slot reservation!
+        fs::write(&a_file, &grove_created_a).unwrap();
+        let healed =
+            reallocate_slot_with_hooks(&home, &locks, &git, &req_b_only, &env_cfg, || {}, |_| {})
+                .unwrap();
+        assert_eq!(healed.slot, 4);
+        assert!(
+            !a_file.exists(),
+            "Grove-created leftover journal target a/.env.local must be removed on retry"
+        );
+        assert!(fs::read_to_string(&b_file)
+            .unwrap()
+            .contains("DB_SCHEMA=schema_4"));
+        assert!(!recovery_path.exists());
+        assert!(!pending_slots_path(&home).exists());
+    }
+
+    #[test]
+    fn retry_strips_managed_block_from_leftover_journal_target_with_user_content() {
+        let (_temp, home, wt1, gd1, _wt2, _gd2) = setup_repo_with_two_worktrees();
+        let locks = LockManager::from_home(&home);
+        let git = GitRunner::new();
+        let env_cfg = EnvConfig::default();
+
+        let dir_a = wt1.join("a");
+        let dir_b = wt1.join("b");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        fs::write(dir_b.join(".env.local"), "DB_SCHEMA=schema_0\n").unwrap();
+
+        let cfg_b_only = PortsConfig {
+            base_stride: 1,
+            vars: BTreeMap::new(),
+            files: BTreeMap::from([(
+                "b/.env.local".to_string(),
+                BTreeMap::from([("DB_SCHEMA".to_string(), "schema_{{GROVE_SLOT}}".to_string())]),
+            )]),
+        };
+        let cfg_a_and_b = PortsConfig {
+            base_stride: 1,
+            vars: BTreeMap::new(),
+            files: BTreeMap::from([
+                (
+                    "a/.env.local".to_string(),
+                    BTreeMap::from([(
+                        "DB_SCHEMA".to_string(),
+                        "schema_{{GROVE_SLOT}}".to_string(),
+                    )]),
+                ),
+                (
+                    "b/.env.local".to_string(),
+                    BTreeMap::from([(
+                        "DB_SCHEMA".to_string(),
+                        "schema_{{GROVE_SLOT}}".to_string(),
+                    )]),
+                ),
+            ]),
+        };
+
+        let req_b_only = SlotRequest {
+            repo_id: "repo-journal-strip-user".to_string(),
+            gitdir: gd1.clone(),
+            worktree_path: wt1.clone(),
+            ports_config: cfg_b_only,
+            is_primary: false,
+            lock_deadline: None,
+        };
+        let a1 = allocate_or_get_slot(&home, &locks, &req_b_only).unwrap();
+        patch_worktree_env_files(&git, &wt1, &gd1, &a1, &env_cfg).unwrap();
+
+        let req_a_and_b = SlotRequest {
+            ports_config: cfg_a_and_b,
+            ..req_b_only.clone()
+        };
+        fs::set_permissions(&dir_b, fs::Permissions::from_mode(0o555)).unwrap();
+        let _guard = ModeRestoreGuard {
+            paths: vec![(dir_a.clone(), 0o755), (dir_b.clone(), 0o755)],
+        };
+        let dir_a_hook = dir_a.clone();
+        reallocate_slot_with_hooks(
+            &home,
+            &locks,
+            &git,
+            &req_a_and_b,
+            &env_cfg,
+            || {},
+            move |rel| {
+                if rel == Path::new("a/.env.local") {
+                    fs::set_permissions(&dir_a_hook, fs::Permissions::from_mode(0o555)).unwrap();
+                }
+            },
+        )
+        .expect_err("initial reallocation must fail rollback");
+
+        // User restores permissions, adds custom content below the Grove managed block in
+        // `a/.env.local`, removes A from config, and retries.
+        fs::set_permissions(&dir_a, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&dir_b, fs::Permissions::from_mode(0o755)).unwrap();
+        let a_file = dir_a.join(".env.local");
+        let mut a_with_user = fs::read_to_string(&a_file).unwrap();
+        a_with_user.push_str("\nUSER_KEEP=preserve_me\n");
+        fs::write(&a_file, a_with_user).unwrap();
+
+        let healed =
+            reallocate_slot_with_hooks(&home, &locks, &git, &req_b_only, &env_cfg, || {}, |_| {})
+                .unwrap();
+        assert_eq!(healed.slot, 3);
+        let a_after = fs::read_to_string(&a_file).unwrap();
+        assert!(
+            !a_after.contains("DB_SCHEMA=schema_2") && a_after.contains("USER_KEEP=preserve_me"),
+            "retry must strip stale managed port block while preserving user content:\n{a_after}"
+        );
+        assert!(!gd1.join(PORT_PATCH_RECOVERY_FILE).exists());
+        assert!(!pending_slots_path(&home).exists());
+    }
+
+    #[test]
+    fn clear_pending_slot_reservation_skips_slots_lock_when_gitdir_has_no_entry() {
+        let (_temp, home, wt1, gd1, wt2, gd2) = setup_repo_with_two_worktrees();
+        let locks = LockManager::from_home(&home);
+        let gd2_key = gd2.to_str().unwrap().to_string();
+
+        // Populate `slots-pending.json` with an entry ONLY for sibling `gd2`.
+        let mut pending = PendingSlotsState::default();
+        pending.entries.insert(
+            gd2_key.clone(),
+            PendingSlotReservation {
+                repo_id: "repo-pending-fastpath".to_string(),
+                worktree_path: wt2.to_str().unwrap().to_string(),
+                slot: 2,
+                extra_slots: Vec::new(),
+                ports: vec![33102],
+            },
+        );
+        save_pending_slots(&home, &pending).unwrap();
+
+        // Hold `slots.lock` and pass an already-expired deadline.
+        let held_lock = locks.acquire_slots(None).unwrap();
+        let expired = Instant::now().checked_sub(Duration::from_secs(1));
+
+        // `gd1` has no entry in `slots-pending.json` -> MUST return Ok(()) immediately without
+        // waiting on `slots.lock`.
+        clear_pending_slot_reservation(&home, &locks, &gd1, expired)
+            .expect("worktree without a pending entry must not wait on slots.lock");
+
+        // `gd2` DOES have an entry -> MUST attempt to acquire `slots.lock` and honor the deadline.
+        let err = clear_pending_slot_reservation(&home, &locks, &gd2, expired)
+            .expect_err("worktree with a pending entry must still acquire slots.lock");
+        assert!(
+            matches!(err, GroveError::Operational(_))
+                && err.to_string().to_ascii_lowercase().contains("lock"),
+            "expected lock error, got {err:?}"
+        );
+
+        // Once `slots.lock` is released, `gd2` clears its entry cleanly without moving `wt1`.
+        drop(held_lock);
+        clear_pending_slot_reservation(&home, &locks, &gd2, None).unwrap();
+        assert!(!pending_slots_path(&home).exists());
+        let _ = wt1;
+    }
+
+    #[test]
+    fn rollback_pending_save_error_reports_both_failures_and_preserves_cause_on_ok() {
+        let pending_path = Path::new("/tmp/grove/slots-pending.json");
+
+        let ok_err = report_rollback_pending_save_error(
+            GroveError::Operational("original patch failed".into()),
+            pending_path,
+            Ok(()),
+        );
+        assert_eq!(ok_err.to_string(), "original patch failed");
+
+        let combined = report_rollback_pending_save_error(
+            GroveError::Operational("original patch failed".into()),
+            pending_path,
+            Err(GroveError::Operational("disk full writing pending".into())),
+        );
+        let msg = combined.to_string();
+        assert!(
+            msg.contains("original patch failed")
+                && msg.contains("disk full writing pending")
+                && msg.contains("grove hydrate"),
+            "combined error must report both failures and retry guidance: {msg}"
+        );
+    }
+
+    #[test]
+    fn publication_rechecks_git_eligibility_before_writing_each_target_and_rolls_back() {
+        let (_temp, home, wt1, gd1, _wt2, _gd2) = setup_repo_with_two_worktrees();
+        let locks = LockManager::from_home(&home);
+        let git = GitRunner::new();
+        let env_cfg = EnvConfig::default();
+
+        let dir_a = wt1.join("a");
+        let dir_b = wt1.join("b");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        fs::write(dir_a.join(".env.local"), "PORT=33200\n").unwrap();
+        fs::write(dir_b.join(".env.local"), "PORT=33200\n").unwrap();
+
+        let ports_cfg = PortsConfig {
+            base_stride: 1,
+            vars: BTreeMap::from([("PORT".to_string(), 33200)]),
+            files: BTreeMap::from([
+                (
+                    "a/.env.local".to_string(),
+                    BTreeMap::from([("PORT".to_string(), "{{PORT}}".to_string())]),
+                ),
+                (
+                    "b/.env.local".to_string(),
+                    BTreeMap::from([("PORT".to_string(), "{{PORT}}".to_string())]),
+                ),
+            ]),
+        };
+
+        let req1 = SlotRequest {
+            repo_id: "repo-git-recheck".to_string(),
+            gitdir: gd1.clone(),
+            worktree_path: wt1.clone(),
+            ports_config: ports_cfg,
+            is_primary: false,
+            lock_deadline: None,
+        };
+        let a1 = allocate_or_get_slot(&home, &locks, &req1).unwrap();
+        assert_eq!(a1.slot, 1);
+        patch_worktree_env_files(&git, &wt1, &gd1, &a1, &env_cfg).unwrap();
+        let pre_a = fs::read_to_string(dir_a.join(".env.local")).unwrap();
+        let pre_b = fs::read_to_string(dir_b.join(".env.local")).unwrap();
+
+        // Case A: `b/.env.local` is force-staged after planning (bytes unchanged).
+        let wt1_hook = wt1.clone();
+        let err = reallocate_slot_with_hooks(
+            &home,
+            &locks,
+            &git,
+            &req1,
+            &env_cfg,
+            || {},
+            move |rel| {
+                if rel == Path::new("a/.env.local") {
+                    git_ok(&wt1_hook, &["add", "-f", "b/.env.local"]);
+                }
+            },
+        )
+        .expect_err("must abort publication when target 2 becomes tracked after planning");
+        assert!(
+            err.to_string().contains("tracked in Git after planning"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(fs::read_to_string(dir_a.join(".env.local")).unwrap(), pre_a);
+        assert_eq!(fs::read_to_string(dir_b.join(".env.local")).unwrap(), pre_b);
+        let persisted: SlotsState = read_json(&home.slots_path()).unwrap();
+        assert_eq!(persisted.entries[gd1.to_str().unwrap()].slot, 1);
+        assert!(!pending_slots_path(&home).exists());
+        assert!(!gd1.join(PORT_PATCH_RECOVERY_FILE).exists());
+
+        // Unstage `b/.env.local` and verify Case B: `.gitignore` stops ignoring `b/.env.local`
+        // after planning (bytes unchanged).
+        git_ok(&wt1, &["rm", "--cached", "b/.env.local"]);
+        let gitignore_path = wt1.join(".gitignore");
+        let orig_gitignore = fs::read_to_string(&gitignore_path).unwrap();
+        let gitignore_hook = gitignore_path.clone();
+        let err2 = reallocate_slot_with_hooks(
+            &home,
+            &locks,
+            &git,
+            &req1,
+            &env_cfg,
+            || {},
+            move |rel| {
+                if rel == Path::new("a/.env.local") {
+                    fs::write(&gitignore_hook, "a/.env*\n").unwrap();
+                }
+            },
+        )
+        .expect_err("must abort publication when target 2 stops being gitignored after planning");
+        fs::write(&gitignore_path, orig_gitignore).unwrap();
+        assert!(
+            err2.to_string()
+                .contains("no longer gitignored after planning"),
+            "unexpected error: {err2}"
+        );
+        assert_eq!(fs::read_to_string(dir_a.join(".env.local")).unwrap(), pre_a);
+        assert_eq!(fs::read_to_string(dir_b.join(".env.local")).unwrap(), pre_b);
         let persisted2: SlotsState = read_json(&home.slots_path()).unwrap();
         assert_eq!(persisted2.entries[gd1.to_str().unwrap()].slot, 1);
         assert!(!pending_slots_path(&home).exists());

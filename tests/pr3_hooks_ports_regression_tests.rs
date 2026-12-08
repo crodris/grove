@@ -7,14 +7,18 @@ use grove::hooks::{
     remove_claude_session_start, HookInstallOutcome, GROVE_HOOK_SENTINEL,
 };
 use grove::locks::LockManager;
-use grove::ports::{allocate_or_get_slot, patch_worktree_env_files, reallocate_slot, SlotRequest};
-use serde_json::Value;
+use grove::ports::{
+    allocate_or_get_slot, clear_pending_slot_reservation, patch_worktree_env_files,
+    reallocate_slot, SlotRequest,
+};
+use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
+use std::time::{Duration, Instant};
 use support::{canonical, git_ok, ReadOnlyGuard, TestRepo};
 use tempfile::TempDir;
 
@@ -313,4 +317,125 @@ fn reallocate_slot_rolls_back_first_target_when_second_target_parent_is_readonly
     );
     let persisted2: SlotsState = read_json(&home.slots_path()).unwrap();
     assert_eq!(persisted2.entries[gd.to_str().unwrap()].slot, 1);
+}
+
+#[test]
+fn clear_pending_slot_reservation_avoids_slots_lock_when_only_sibling_is_pending() {
+    let (_home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_local("main");
+    let wt1 = repo.add_worktree("wt1", "feat/pending-fast-1");
+    let wt2 = repo.add_worktree("wt2", "feat/pending-fast-2");
+    let gd1 = worktree_gitdir(&wt1);
+    let gd2 = worktree_gitdir(&wt2);
+    let locks = LockManager::from_home(&home);
+
+    let pending_json = json!({
+        "version": 1,
+        "entries": {
+            gd2.to_str().unwrap(): {
+                "repo_id": "repo-fastpath",
+                "worktree_path": wt2.to_str().unwrap(),
+                "slot": 2,
+                "ports": [34102]
+            }
+        }
+    });
+    fs::write(
+        home.root.join("slots-pending.json"),
+        serde_json::to_vec_pretty(&pending_json).unwrap(),
+    )
+    .unwrap();
+
+    let _held_slots = locks.acquire_slots(None).unwrap();
+    let expired = Instant::now().checked_sub(Duration::from_secs(1));
+
+    // `wt1` has no entry in `slots-pending.json` and must return Ok(()) without waiting on `slots.lock`.
+    clear_pending_slot_reservation(&home, &locks, &gd1, expired).unwrap();
+}
+
+#[test]
+fn hydrate_retry_reconciles_leftover_recovery_journal_target_removed_from_config() {
+    let (_home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(".gitignore", ".env*\n**/.env*\n", "ignore dotenv");
+
+    let wt = repo.add_worktree("wt1", "feat/journal-reconcile-hydrate");
+    let gd = worktree_gitdir(&wt);
+    let locks = LockManager::from_home(&home);
+    let git = GitRunner::new();
+    let env_cfg = EnvConfig::default();
+
+    let dir_a = wt.join("a");
+    let dir_b = wt.join("b");
+    fs::create_dir_all(&dir_a).unwrap();
+    fs::create_dir_all(&dir_b).unwrap();
+    fs::write(dir_b.join(".env.local"), "DB_SCHEMA=schema_0\n").unwrap();
+
+    let cfg_b_only = PortsConfig {
+        base_stride: 1,
+        vars: BTreeMap::new(),
+        files: BTreeMap::from([(
+            "b/.env.local".to_string(),
+            BTreeMap::from([("DB_SCHEMA".to_string(), "schema_{{GROVE_SLOT}}".to_string())]),
+        )]),
+    };
+    let req = SlotRequest {
+        repo_id: "repo-hydrate-reconcile".to_string(),
+        gitdir: gd.clone(),
+        worktree_path: wt.clone(),
+        ports_config: cfg_b_only,
+        is_primary: false,
+        lock_deadline: None,
+    };
+    let assigned = allocate_or_get_slot(&home, &locks, &req).unwrap();
+    assert_eq!(assigned.slot, 1);
+
+    // Simulate a leftover Grove-created `a/.env.local` from a prior failed reallocation that
+    // is recorded ONLY in `grove-port-patch-recovery.json` (not in `grove-port-targets.json`).
+    let leftover_body =
+        "# >>> grove managed ports >>>\nDB_SCHEMA=schema_2\n# <<< grove managed ports <<<\n";
+    let a_file = dir_a.join(".env.local");
+    fs::write(&a_file, leftover_body).unwrap();
+    let leftover_hex: String = leftover_body
+        .as_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let recovery_path = gd.join("grove-port-patch-recovery.json");
+    let recovery_json = json!({
+        "version": 1,
+        "target_slot": 2,
+        "entries": [
+            {
+                "rel_key": "a/.env.local",
+                "existed": false,
+                "secret_mode": 384,
+                "original_bytes_hex": null,
+                "new_bytes_hex": leftover_hex
+            }
+        ]
+    });
+    fs::write(
+        &recovery_path,
+        serde_json::to_vec_pretty(&recovery_json).unwrap(),
+    )
+    .unwrap();
+
+    // If `a/.env.local` is externally modified without a managed block, patching MUST fail
+    // and retain the recovery journal.
+    fs::write(&a_file, "DB_SCHEMA=schema_2\nMANUAL=1\n").unwrap();
+    let err = patch_worktree_env_files(&git, &wt, &gd, &assigned, &env_cfg)
+        .expect_err("must retain recovery journal when leftover target was externally modified");
+    assert!(err.to_string().contains("cannot safely reconcile"));
+    assert!(recovery_path.exists());
+
+    // Once `a/.env.local` matches the Grove-created file, patching reconciles and removes it
+    // cleanly along with the recovery journal.
+    fs::write(&a_file, leftover_body).unwrap();
+    patch_worktree_env_files(&git, &wt, &gd, &assigned, &env_cfg).unwrap();
+    assert!(!a_file.exists());
+    assert!(!recovery_path.exists());
+    assert!(fs::read_to_string(dir_b.join(".env.local"))
+        .unwrap()
+        .contains("DB_SCHEMA=schema_1"));
 }
