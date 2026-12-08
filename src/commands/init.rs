@@ -5,7 +5,7 @@ use crate::gate::{find_enrollment_by_id, normalize_remote_url, read_grove_id};
 use crate::git::{discover_repo_pretrust, list_worktrees, resolve_baseline, GitMode, GitRunner};
 use crate::hooks::{
     install_claude_session_start, install_launcher, install_post_checkout_hook,
-    install_skill_files, HookInstallOutcome,
+    install_skill_files_for_home, HookInstallOutcome,
 };
 use crate::locks::LockManager;
 use crate::safe_fs::SafeRoot;
@@ -136,7 +136,7 @@ pub fn exec(global_repo: Option<&Path>, yes: bool) -> Result<(), GroveError> {
         let settings_path = home_dir.join(".claude/settings.json");
         install_claude_session_start(&settings_path, &home)?;
         settings_installed = Some(settings_path);
-        installed_skills = install_skill_files(&home_dir)?;
+        installed_skills = install_skill_files_for_home(&home_dir, &home)?;
     }
 
     eprintln!("grove: enrolled repo `{repo_id}` (id={nonce_uuid})");

@@ -78,3 +78,31 @@ jobs:
           set -euo pipefail
           .claude/skills/verify-grove/scripts/sandbox.sh doctor
           .claude/skills/verify-grove/scripts/sandbox.sh drive
+
+  framework-smoke:
+    name: Real Next.js + Vite + Husky v9 smoke (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Run real Next.js, Vite, and Husky v9 smoke test
+        shell: bash
+        run: .claude/skills/verify-grove/scripts/framework-smoke.sh

@@ -6,20 +6,28 @@ use crate::git::{GitMode, GitRunner};
 use crate::hydrate::HydrateOutcome;
 use crate::ports::{append_claude_env_file, posix_single_quote};
 use crate::trust::TrustState;
-use crate::{canonicalize_best_effort, home_dir, trim_line_endings};
+use crate::{canonicalize_best_effort, home_dir, sha256_hex, trim_line_endings};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Sentinel line embedded in every Grove v2-managed Git `post-checkout` hook (§6.1).
 pub const GROVE_HOOK_SENTINEL: &str = "# grove-managed-hook-v2";
+
+/// Sentinel line embedded in every Grove v2-managed launcher script (`$GROVE_HOME/bin/grove`).
+pub const GROVE_LAUNCHER_SENTINEL: &str = "# grove-launcher-v2";
+
+/// Sentinel line embedded in the bundled `assets/SKILL.md`.
+pub const GROVE_SKILL_SENTINEL: &str = "<!-- grove-managed-skill-v2 -->";
 
 /// Claude Code `SessionStart` hook matcher installed by `grove init` (§6.1).
 pub const SESSION_START_MATCHER: &str = "startup|resume|clear|compact";
@@ -80,15 +88,47 @@ pub fn install_launcher(home: &GroveHome) -> Result<PathBuf, GroveError> {
     let exe_str = path_to_utf8(&canon_exe)?;
     let home_str = path_to_utf8(&canon_home)?;
 
+    let launcher_path = home.bin_dir().join("grove");
+    if is_same_file_or_path(&canon_exe, &launcher_path) {
+        return Ok(launcher_path);
+    }
+
     let script = format!(
-        "#!/bin/sh\n# grove-launcher-v2\nif [ -z \"${{GROVE_HOME:-}}\" ]; then\n  export GROVE_HOME={}\nfi\nexec {} \"$@\"\n",
+        "#!/bin/sh\n{GROVE_LAUNCHER_SENTINEL}\nif [ -z \"${{GROVE_HOME:-}}\" ]; then\n  export GROVE_HOME={}\nfi\nexec {} \"$@\"\n",
         posix_single_quote(home_str),
         posix_single_quote(exe_str),
     );
 
-    let launcher_path = home.bin_dir().join("grove");
     write_file_atomic_direct(&launcher_path, script.as_bytes(), 0o700, true)?;
     Ok(launcher_path)
+}
+
+/// Returns true iff `path` is a non-symlink regular file containing `GROVE_LAUNCHER_SENTINEL`.
+pub fn is_grove_launcher_script(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 64 * 1024 {
+        return false;
+    }
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return false;
+    };
+    text.starts_with("#!") && text.lines().any(|l| l.trim() == GROVE_LAUNCHER_SENTINEL)
+}
+
+fn is_same_file_or_path(canon_a: &Path, b: &Path) -> bool {
+    let canon_b = fs::canonicalize(b).unwrap_or_else(|_| canonicalize_best_effort(b));
+    if canon_a == canon_b {
+        return true;
+    }
+    match (fs::metadata(canon_a), fs::metadata(b)) {
+        (Ok(ma), Ok(mb)) => ma.dev() == mb.dev() && ma.ino() == mb.ino(),
+        _ => false,
+    }
 }
 
 /// Installs or updates Grove's Claude Code `SessionStart` hook in `settings_path` (§6.1).
@@ -572,44 +612,213 @@ pub fn emit_session_start_output(
 }
 
 /// Installs the bundled `SKILL.md` into detected global skill directories (§6.1):
-/// always `~/.claude/skills/grove/SKILL.md`, and `~/.agents/skills/grove/SKILL.md` when `~/.agents` exists.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct InstalledSkillsReceipt {
+    version: u32,
+    #[serde(default)]
+    files: BTreeMap<String, String>,
+}
+
+fn installed_skills_receipt_path(home: &GroveHome) -> PathBuf {
+    home.root.join("installed-skills.json")
+}
+
+fn load_installed_skills_receipt(home: &GroveHome) -> InstalledSkillsReceipt {
+    let path = installed_skills_receipt_path(home);
+    fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<InstalledSkillsReceipt>(&bytes).ok())
+        .filter(|r| r.version == 1)
+        .unwrap_or_else(|| InstalledSkillsReceipt {
+            version: 1,
+            files: BTreeMap::new(),
+        })
+}
+
+fn save_installed_skills_receipt(
+    home: &GroveHome,
+    receipt: &InstalledSkillsReceipt,
+) -> Result<(), GroveError> {
+    let path = installed_skills_receipt_path(home);
+    if receipt.files.is_empty() {
+        match fs::remove_file(&path) {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(err.into()),
+        }
+    }
+    let bytes = serde_json::to_vec_pretty(receipt).map_err(|err| {
+        GroveError::Operational(format!("failed to serialize skill receipt: {err}"))
+    })?;
+    write_file_atomic_direct(&path, &bytes, 0o600, true)
+}
+
+fn sha256_bytes(bytes: &[u8]) -> String {
+    sha256_hex(bytes)
+}
+
+fn skill_receipt_key(path: &Path) -> String {
+    canonicalize_best_effort(path)
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Installs Grove's bundled `SKILL.md` into agent skill directories while preserving any
+/// pre-existing user-authored or user-edited `SKILL.md` (§6.1, §6.2).
 pub fn install_skill_files(home_dir: &Path) -> Result<Vec<PathBuf>, GroveError> {
+    install_skill_files_inner(home_dir, None)
+}
+
+/// Installs Grove's bundled `SKILL.md` and records installed content digests in
+/// `$GROVE_HOME/installed-skills.json` so subsequent `init` and `uninstall --global`
+/// runs preserve user-authored or user-edited skill files.
+pub fn install_skill_files_for_home(
+    home_dir: &Path,
+    grove_home: &GroveHome,
+) -> Result<Vec<PathBuf>, GroveError> {
+    install_skill_files_inner(home_dir, Some(grove_home))
+}
+
+fn install_skill_files_inner(
+    home_dir: &Path,
+    grove_home: Option<&GroveHome>,
+) -> Result<Vec<PathBuf>, GroveError> {
     let mut targets = vec![home_dir.join(".claude/skills/grove/SKILL.md")];
     let agents_dir = home_dir.join(".agents");
     if agents_dir.is_dir() {
         targets.push(agents_dir.join("skills/grove/SKILL.md"));
     }
 
+    let mut receipt = grove_home
+        .map(load_installed_skills_receipt)
+        .unwrap_or_else(|| InstalledSkillsReceipt {
+            version: 1,
+            files: BTreeMap::new(),
+        });
+    let bundled_bytes = BUNDLED_SKILL_MD.as_bytes();
+    let bundled_hash = sha256_bytes(bundled_bytes);
+
     let mut installed = Vec::with_capacity(targets.len());
+    let mut receipt_dirty = false;
     for target in targets {
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)?;
+        let key = skill_receipt_key(&target);
+        match fs::symlink_metadata(&target) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    continue;
+                }
+                let existing_bytes = fs::read(&target)?;
+                let existing_hash = sha256_bytes(&existing_bytes);
+                let owned_by_grove = receipt
+                    .files
+                    .get(&key)
+                    .is_some_and(|recorded| recorded == &existing_hash)
+                    || existing_hash == bundled_hash;
+                if !owned_by_grove {
+                    continue;
+                }
+                if existing_hash != bundled_hash {
+                    write_file_atomic_direct(&target, bundled_bytes, 0o644, false)?;
+                }
+                if receipt.files.get(&key) != Some(&bundled_hash) {
+                    receipt.files.insert(key, bundled_hash.clone());
+                    receipt_dirty = true;
+                }
+                installed.push(target);
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                write_file_atomic_direct(&target, bundled_bytes, 0o644, false)?;
+                receipt.files.insert(key, bundled_hash.clone());
+                receipt_dirty = true;
+                installed.push(target);
+            }
+            Err(err) => return Err(err.into()),
         }
-        write_file_atomic_direct(&target, BUNDLED_SKILL_MD.as_bytes(), 0o644, false)?;
-        installed.push(target);
+    }
+    if let Some(home) = grove_home {
+        if receipt_dirty {
+            save_installed_skills_receipt(home, &receipt)?;
+        }
     }
     Ok(installed)
 }
 
-/// Removes Grove's installed global `SKILL.md` files from `~/.claude/skills/grove/SKILL.md`
-/// and `~/.agents/skills/grove/SKILL.md` (§6.2).
+/// Removes Grove's unmodified installed global `SKILL.md` files while preserving any
+/// user-authored or user-edited `SKILL.md` (§6.2).
 pub fn remove_skill_files(home_dir: &Path) -> Result<Vec<PathBuf>, GroveError> {
+    remove_skill_files_inner(home_dir, None)
+}
+
+/// Removes Grove's unmodified installed global `SKILL.md` files verified against
+/// `$GROVE_HOME/installed-skills.json` digests, preserving any user-authored or edited file.
+pub fn remove_skill_files_for_home(
+    home_dir: &Path,
+    grove_home: &GroveHome,
+) -> Result<Vec<PathBuf>, GroveError> {
+    remove_skill_files_inner(home_dir, Some(grove_home))
+}
+
+fn remove_skill_files_inner(
+    home_dir: &Path,
+    grove_home: Option<&GroveHome>,
+) -> Result<Vec<PathBuf>, GroveError> {
     let candidates = [
         home_dir.join(".claude/skills/grove/SKILL.md"),
         home_dir.join(".agents/skills/grove/SKILL.md"),
     ];
+    let mut receipt = grove_home
+        .map(load_installed_skills_receipt)
+        .unwrap_or_else(|| InstalledSkillsReceipt {
+            version: 1,
+            files: BTreeMap::new(),
+        });
+    let bundled_hash = sha256_bytes(BUNDLED_SKILL_MD.as_bytes());
+    let mut receipt_dirty = false;
     let mut removed = Vec::new();
+
     for path in candidates {
+        let key = skill_receipt_key(&path);
         match fs::symlink_metadata(&path) {
-            Ok(_) => {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    continue;
+                }
+                let existing_bytes = fs::read(&path)?;
+                let existing_hash = sha256_bytes(&existing_bytes);
+                let owned_and_unedited = receipt
+                    .files
+                    .get(&key)
+                    .is_some_and(|recorded| recorded == &existing_hash)
+                    || existing_hash == bundled_hash;
+                if !owned_and_unedited {
+                    if receipt.files.remove(&key).is_some() {
+                        receipt_dirty = true;
+                    }
+                    continue;
+                }
                 fs::remove_file(&path)?;
+                if receipt.files.remove(&key).is_some() {
+                    receipt_dirty = true;
+                }
                 removed.push(path.clone());
                 if let Some(parent) = path.parent() {
                     let _ = fs::remove_dir(parent);
                 }
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                if receipt.files.remove(&key).is_some() {
+                    receipt_dirty = true;
+                }
+            }
             Err(err) => return Err(err.into()),
+        }
+    }
+    if let Some(home) = grove_home {
+        if receipt_dirty {
+            save_installed_skills_receipt(home, &receipt)?;
         }
     }
     Ok(removed)

@@ -3,8 +3,8 @@ use crate::exit::GroveError;
 use crate::gate::{find_enrollment_by_id, read_grove_id};
 use crate::git::{discover_repo_pretrust, list_worktrees, GitRunner};
 use crate::hooks::{
-    discover_common_dir_best_effort, remove_claude_session_start, remove_skill_files,
-    restore_or_remove_post_checkout_hook, HookUninstallOutcome,
+    discover_common_dir_best_effort, is_grove_launcher_script, remove_claude_session_start,
+    remove_skill_files_for_home, restore_or_remove_post_checkout_hook, HookUninstallOutcome,
 };
 use crate::locks::LockManager;
 use crate::safe_fs::SafeRoot;
@@ -114,6 +114,7 @@ pub fn exec(
 }
 
 fn uninstall_global() -> Result<(), GroveError> {
+    let home_ro = GroveHome::resolve_readonly()?;
     if let Some(home_dir) = home_dir() {
         let settings_path = home_dir.join(".claude/settings.json");
         if remove_claude_session_start(&settings_path)? {
@@ -122,18 +123,24 @@ fn uninstall_global() -> Result<(), GroveError> {
                 settings_path.display()
             );
         }
-        let removed_skills = remove_skill_files(&home_dir)?;
+        let removed_skills = remove_skill_files_for_home(&home_dir, &home_ro)?;
         for skill in removed_skills {
             eprintln!("grove: removed {}", skill.display());
         }
     }
 
-    let home_ro = GroveHome::resolve_readonly()?;
     let launcher = home_ro.bin_dir().join("grove");
     match fs::symlink_metadata(&launcher) {
         Ok(_) => {
-            fs::remove_file(&launcher)?;
-            eprintln!("grove: removed launcher {}", launcher.display());
+            if is_grove_launcher_script(&launcher) {
+                fs::remove_file(&launcher)?;
+                eprintln!("grove: removed launcher {}", launcher.display());
+            } else {
+                eprintln!(
+                    "grove: notice: preserved {} because it is not a Grove-managed launcher script",
+                    launcher.display()
+                );
+            }
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => return Err(err.into()),
@@ -208,7 +215,8 @@ fn purge_saved_snapshots(home: &GroveHome, repo_id: &str) -> Result<(), GroveErr
     }
 
     // Protect any `snapshot_id` referenced by an active `$GROVE_HOME/quarantine/<repo-id>/` record (§6.6).
-    let protected = collect_quarantine_referenced_snapshots(home, repo_id);
+    // Fail closed if any quarantine record cannot be read or parsed before deleting any saved snapshot.
+    let protected = collect_quarantine_referenced_snapshots(home, repo_id)?;
     if protected.is_empty() {
         let saved_root = SafeRoot::open(&home.saved_dir())?;
         saved_root.remove_dir_all_beneath(Path::new(repo_id))?;
@@ -292,26 +300,68 @@ fn prune_orphaned_worktree_locks(home: &GroveHome, remaining_config: &UserConfig
     }
 }
 
-fn collect_quarantine_referenced_snapshots(home: &GroveHome, repo_id: &str) -> HashSet<String> {
+fn collect_quarantine_referenced_snapshots(
+    home: &GroveHome,
+    repo_id: &str,
+) -> Result<HashSet<String>, GroveError> {
     let mut protected = HashSet::new();
     let q_dir = home.quarantine_dir().join(repo_id);
-    let Ok(entries) = fs::read_dir(&q_dir) else {
-        return protected;
+    let entries = match fs::read_dir(&q_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(protected),
+        Err(err) => {
+            return Err(GroveError::Operational(format!(
+                "refusing to purge saved snapshots: cannot read quarantine directory {}: {err}",
+                q_dir.display()
+            )));
+        }
     };
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry.map_err(|err| {
+            GroveError::Operational(format!(
+                "refusing to purge saved snapshots: error reading quarantine directory {}: {err}",
+                q_dir.display()
+            ))
+        })?;
         let p = entry.path();
+        let meta = fs::symlink_metadata(&p).map_err(|err| {
+            GroveError::Operational(format!(
+                "refusing to purge saved snapshots: cannot stat quarantine entry {}: {err}",
+                p.display()
+            ))
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(GroveError::Operational(format!(
+                "refusing to purge saved snapshots: unexpected non-regular quarantine entry {}",
+                p.display()
+            )));
+        }
         if p.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
-        if let Ok(text) = fs::read_to_string(&p) {
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
-                if let Some(sid) = val.get("snapshot_id").and_then(|v| v.as_str()) {
-                    if !sid.is_empty() {
-                        protected.insert(sid.to_string());
-                    }
-                }
-            }
-        }
+        let text = fs::read_to_string(&p).map_err(|err| {
+            GroveError::Operational(format!(
+                "refusing to purge saved snapshots: unreadable quarantine record {}: {err}",
+                p.display()
+            ))
+        })?;
+        let val: serde_json::Value = serde_json::from_str(&text).map_err(|err| {
+            GroveError::Operational(format!(
+                "refusing to purge saved snapshots: malformed quarantine record {}: {err}",
+                p.display()
+            ))
+        })?;
+        let sid = val
+            .get("snapshot_id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                GroveError::Operational(format!(
+                    "refusing to purge saved snapshots: quarantine record {} missing non-empty snapshot_id",
+                    p.display()
+                ))
+            })?;
+        protected.insert(sid.to_string());
     }
-    protected
+    Ok(protected)
 }

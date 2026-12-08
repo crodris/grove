@@ -1508,3 +1508,165 @@ fn session_start_skips_git_for_unenrolled_dedups_blocked_downgrade_and_guards_sh
         "post-checkout wrapper must guard $_grove_orig with -f && -x, got:\n{wrapper_text}"
     );
 }
+
+#[test]
+fn uninstall_purge_saved_fails_closed_on_malformed_quarantine_record() {
+    let repo = TestRepo::new_with_origin("main");
+    let home_tmp = TempDir::new().unwrap();
+    let home_dir = canonical(home_tmp.path());
+    let grove_home = home_dir.join(".grove");
+
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+
+    let cfg = UserConfig::load(&grove_home.join("config.toml")).expect("load config");
+    let repo_id = cfg.repos.keys().next().expect("enrolled repo id").clone();
+
+    let saved_file = grove_home
+        .join("saved")
+        .join(&repo_id)
+        .join("feat-a")
+        .join("snap-1")
+        .join("keep.txt");
+    fs::create_dir_all(saved_file.parent().unwrap()).unwrap();
+    fs::write(&saved_file, "recovery-data\n").unwrap();
+
+    let q_file = grove_home
+        .join("quarantine")
+        .join(&repo_id)
+        .join("corrupt.json");
+    fs::create_dir_all(q_file.parent().unwrap()).unwrap();
+    fs::write(&q_file, "{not valid json").unwrap();
+
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["uninstall", "--purge-saved"])
+        .assert()
+        .failure();
+
+    assert!(
+        saved_file.is_file(),
+        "saved recovery snapshot must remain intact when quarantine scan fails closed"
+    );
+    assert_eq!(fs::read_to_string(&saved_file).unwrap(), "recovery-data\n");
+}
+
+#[test]
+fn init_and_global_uninstall_preserve_user_authored_and_edited_skill_files() {
+    let repo = TestRepo::new_with_origin("main");
+    let home_tmp = TempDir::new().unwrap();
+    let home_dir = canonical(home_tmp.path());
+    let grove_home = home_dir.join(".grove");
+
+    // 1. Pre-existing user-authored ~/.claude/skills/grove/SKILL.md must never be overwritten or deleted.
+    let claude_skill = home_dir.join(".claude/skills/grove/SKILL.md");
+    fs::create_dir_all(claude_skill.parent().unwrap()).unwrap();
+    fs::write(&claude_skill, "# Custom user skill\n").unwrap();
+
+    // Create ~/.agents so Grove installs its own copy there.
+    fs::create_dir_all(home_dir.join(".agents")).unwrap();
+    let agents_skill = home_dir.join(".agents/skills/grove/SKILL.md");
+
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+
+    assert_eq!(
+        fs::read_to_string(&claude_skill).unwrap(),
+        "# Custom user skill\n",
+        "grove init must preserve pre-existing user-authored SKILL.md"
+    );
+    assert!(
+        agents_skill.is_file(),
+        "grove init should install its bundled SKILL.md into ~/.agents when absent"
+    );
+
+    // 2. Edit the Grove-installed ~/.agents skill; re-init and uninstall --global must preserve edits.
+    fs::write(&agents_skill, "# User edited grove skill\n").unwrap();
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+    assert_eq!(
+        fs::read_to_string(&agents_skill).unwrap(),
+        "# User edited grove skill\n",
+        "re-running grove init must preserve user edits to SKILL.md"
+    );
+
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["uninstall", "--global"])
+        .assert()
+        .success();
+
+    assert_eq!(
+        fs::read_to_string(&claude_skill).unwrap(),
+        "# Custom user skill\n",
+        "uninstall --global must preserve pre-existing user-authored SKILL.md"
+    );
+    assert_eq!(
+        fs::read_to_string(&agents_skill).unwrap(),
+        "# User edited grove skill\n",
+        "uninstall --global must preserve user-edited SKILL.md"
+    );
+}
+
+#[test]
+fn init_and_global_uninstall_preserve_real_binary_installed_at_launcher_path() {
+    let repo = TestRepo::new_with_origin("main");
+    let home_tmp = TempDir::new().unwrap();
+    let home_dir = canonical(home_tmp.path());
+    let grove_home = home_dir.join(".grove");
+
+    fs::create_dir_all(grove_home.join("bin")).unwrap();
+    fs::set_permissions(&grove_home, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(grove_home.join("bin"), fs::Permissions::from_mode(0o700)).unwrap();
+
+    let src_bin = assert_cmd::cargo::cargo_bin("grove");
+    let dst_bin = grove_home.join("bin/grove");
+    fs::copy(&src_bin, &dst_bin).expect("copy grove binary to $GROVE_HOME/bin/grove");
+    fs::set_permissions(&dst_bin, fs::Permissions::from_mode(0o700)).unwrap();
+    let orig_len = fs::metadata(&dst_bin).unwrap().len();
+
+    let init_out = std::process::Command::new(&dst_bin)
+        .current_dir(&repo.path)
+        .env("HOME", &home_dir)
+        .env("GROVE_HOME", &grove_home)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(["init", "--yes"])
+        .output()
+        .expect("run grove init from $GROVE_HOME/bin/grove");
+    assert!(
+        init_out.status.success(),
+        "grove init from $GROVE_HOME/bin/grove failed: {}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+    assert_eq!(
+        fs::metadata(&dst_bin).unwrap().len(),
+        orig_len,
+        "grove init must not overwrite a real binary installed at $GROVE_HOME/bin/grove with a self-execing wrapper"
+    );
+
+    let ver_out = std::process::Command::new(&dst_bin)
+        .args(["--grove-v2", "--version"])
+        .output()
+        .expect("run --version after init");
+    assert!(ver_out.status.success());
+
+    let uninst_out = std::process::Command::new(&dst_bin)
+        .current_dir(&repo.path)
+        .env("HOME", &home_dir)
+        .env("GROVE_HOME", &grove_home)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(["uninstall", "--global"])
+        .output()
+        .expect("run grove uninstall --global from $GROVE_HOME/bin/grove");
+    assert!(uninst_out.status.success());
+    assert!(
+        dst_bin.is_file(),
+        "uninstall --global must preserve a non-wrapper real binary at $GROVE_HOME/bin/grove"
+    );
+}

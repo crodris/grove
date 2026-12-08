@@ -436,6 +436,8 @@ pub enum AbiCheck {
         pin_source: String,
         reason: String,
     },
+    Interrupted(i32),
+    TimedOut,
 }
 
 /// Computed manifest & tracked config hashes used by both `grove hydrate` and
@@ -1336,6 +1338,8 @@ pub fn check_runtime_pin_abi_in_dir(
         effective_deadline,
     )? {
         ProbeOutput::Ok(text) => text,
+        ProbeOutput::Interrupted(sig) => return Ok(AbiCheck::Interrupted(sig)),
+        ProbeOutput::TimedOut => return Ok(AbiCheck::TimedOut),
         ProbeOutput::Failed(reason) => {
             return Ok(AbiCheck::ProbeUnavailable {
                 runtime: spec.runtime.to_string(),
@@ -1425,6 +1429,8 @@ impl RuntimePinSpec {
 enum ProbeOutput {
     Ok(String),
     Failed(String),
+    Interrupted(i32),
+    TimedOut,
 }
 
 fn probe_runtime_version(
@@ -1434,10 +1440,11 @@ fn probe_runtime_version(
     tool_env: &SanitizedToolEnv,
     deadline: Instant,
 ) -> Result<ProbeOutput, GroveError> {
+    if let Some(sig) = SignalTrapGuard::take_signal() {
+        return Ok(ProbeOutput::Interrupted(sig));
+    }
     if Instant::now() >= deadline {
-        return Ok(ProbeOutput::Failed(
-            "runtime version probe timed out before start".to_string(),
-        ));
+        return Ok(ProbeOutput::TimedOut);
     }
 
     let extra_env = [
@@ -1456,12 +1463,8 @@ fn probe_runtime_version(
             "failed to spawn `{}`: {err}",
             bin.display()
         ))),
-        SubprocessOutcome::Interrupted(_) => Ok(ProbeOutput::Failed(
-            "runtime version probe interrupted by signal".to_string(),
-        )),
-        SubprocessOutcome::TimedOut => Ok(ProbeOutput::Failed(
-            "runtime version probe timed out".to_string(),
-        )),
+        SubprocessOutcome::Interrupted(sig) => Ok(ProbeOutput::Interrupted(sig)),
+        SubprocessOutcome::TimedOut => Ok(ProbeOutput::TimedOut),
     }
 }
 
@@ -2909,7 +2912,7 @@ fn run_pgid_subprocess(
     let active_path = active_install_gitdir.map(|gd| gd.join("grove-active-install.json"));
     if let Some(ref path) = active_path {
         let started_at_os = query_process_start_id(pgid).unwrap_or_default();
-        let _ = write_json_atomic(
+        if let Err(err) = write_json_atomic(
             path,
             &ActiveInstall {
                 version: STATE_SCHEMA_VERSION,
@@ -2917,7 +2920,10 @@ fn run_pgid_subprocess(
                 started_at_os,
             },
             0o600,
-        );
+        ) {
+            terminate_process_group(pgid, Some(&mut child));
+            return Err(err);
+        }
     }
 
     let result = loop {
@@ -3714,14 +3720,31 @@ pub fn run_hydrate_with_io(
                 &tool_env,
                 Some(deadline),
             )?;
-            abi_cache.insert(cache_key, res.clone());
+            if !matches!(res, AbiCheck::Interrupted(_) | AbiCheck::TimedOut) {
+                abi_cache.insert(cache_key, res.clone());
+            }
             res
         };
 
-        if let AbiCheck::Mismatch { hint, .. } = abi {
-            warnings.push(hint);
-            skipped_ecosystems.push(key);
-            continue;
+        match abi {
+            AbiCheck::Interrupted(sig) => {
+                timed_out = true;
+                warnings.push(format!(
+                    "runtime version probe for {key} interrupted by signal {sig}"
+                ));
+                break;
+            }
+            AbiCheck::TimedOut => {
+                timed_out = true;
+                warnings.push(format!("runtime version probe for {key} timed out"));
+                break;
+            }
+            AbiCheck::Mismatch { hint, .. } => {
+                warnings.push(hint);
+                skipped_ecosystems.push(key);
+                continue;
+            }
+            AbiCheck::NoPin | AbiCheck::Matched { .. } | AbiCheck::ProbeUnavailable { .. } => {}
         }
 
         let Some(pm_bin) = tool_env.resolve(target.pm.binary_name()) else {

@@ -1969,3 +1969,173 @@ fn manual_hydrate_exits_zero_on_unborn_head() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn interrupted_runtime_probe_aborts_without_launching_installer() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (_home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_with_origin("main");
+
+    fs::write(repo.path.join(".nvmrc"), "20\n").unwrap();
+    fs::write(
+        repo.path.join("package.json"),
+        r#"{"name":"probe-int","private":true}"#,
+    )
+    .unwrap();
+    fs::write(repo.path.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
+    git_ok(&repo.path, &["add", "."]);
+    git_ok(&repo.path, &["commit", "-m", "add nvmrc and pnpm-lock"]);
+    git_ok(&repo.path, &["push", "origin", "main"]);
+
+    let wt = repo.add_worktree("wt-probe-int", "feat/probe-int");
+
+    let bin_tmp = TempDir::new().unwrap();
+    let bin_dir = canonical(bin_tmp.path());
+    let probe_started = bin_dir.join("probe-started");
+    let pm_ran = bin_dir.join("pm-ran");
+
+    let node_path = bin_dir.join("node");
+    fs::write(
+        &node_path,
+        format!(
+            "#!/bin/sh\necho started > '{}'\nsleep 30\necho v20.11.0\n",
+            probe_started.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&node_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let pnpm_path = bin_dir.join("pnpm");
+    fs::write(
+        &pnpm_path,
+        format!("#!/bin/sh\necho ran > '{}'\nexit 0\n", pm_ran.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&pnpm_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+    enroll_repo(
+        &home,
+        &repo,
+        "probe-int-0001",
+        vec![bin_dir.clone()],
+        HydrateConfigPatch {
+            post_checkout_timeout_secs: Some(20),
+            ..Default::default()
+        },
+    );
+
+    let path_with_bin = format!("{}:/usr/bin:/bin", bin_dir.display());
+    let child = std::process::Command::new(assert_cmd::cargo::cargo_bin("grove"))
+        .current_dir(&wt)
+        .env("GROVE_HOME", &home.root)
+        .env("PATH", &path_with_bin)
+        .args(["hydrate"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn grove hydrate");
+
+    let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !probe_started.exists() && std::time::Instant::now() < wait_deadline {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert!(probe_started.exists(), "node probe did not start in time");
+
+    unsafe {
+        libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+    }
+    let out = child.wait_with_output().expect("wait grove hydrate");
+    assert!(
+        !out.status.success(),
+        "interrupted manual grove hydrate should exit non-zero"
+    );
+    assert!(
+        !pm_ran.exists(),
+        "package manager must NEVER launch after runtime probe was interrupted by SIGTERM"
+    );
+}
+
+#[test]
+fn active_install_journal_write_failure_terminates_child_and_restores_npm_backup() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (_home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_with_origin("main");
+
+    fs::write(repo.path.join(".gitignore"), "node_modules/\n").unwrap();
+    fs::write(
+        repo.path.join("package.json"),
+        r#"{"name":"journal-fail","private":true}"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.path.join("package-lock.json"),
+        r#"{"lockfileVersion":3}"#,
+    )
+    .unwrap();
+    git_ok(&repo.path, &["add", "."]);
+    git_ok(&repo.path, &["commit", "-m", "add package-lock"]);
+    git_ok(&repo.path, &["push", "origin", "main"]);
+
+    let wt = repo.add_worktree("wt-journal-fail", "feat/journal-fail");
+    let wt_gitdir = canonical(Path::new(git_ok(&wt, &["rev-parse", "--git-dir"]).trim()));
+
+    // Pre-existing node_modules that must be restored on failure.
+    fs::create_dir_all(wt.join("node_modules")).unwrap();
+    fs::write(wt.join("node_modules/keep.txt"), "original-deps\n").unwrap();
+
+    // Place a directory at grove-active-install.json so atomic rename fails with EISDIR.
+    fs::create_dir_all(wt_gitdir.join("grove-active-install.json")).unwrap();
+
+    let bin_tmp = TempDir::new().unwrap();
+    let bin_dir = canonical(bin_tmp.path());
+    let npm_pid_file = bin_dir.join("npm.pid");
+    let npm_path = bin_dir.join("npm");
+    fs::write(
+        &npm_path,
+        format!(
+            "#!/bin/sh\necho $$ > '{}'\nsleep 30\n",
+            npm_pid_file.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&npm_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+    enroll_repo(
+        &home,
+        &repo,
+        "journal-fail-0001",
+        vec![bin_dir.clone()],
+        HydrateConfigPatch::default(),
+    );
+
+    let path_with_bin = format!("{}:/usr/bin:/bin", bin_dir.display());
+    let out = Command::new(assert_cmd::cargo::cargo_bin("grove"))
+        .current_dir(&wt)
+        .env("GROVE_HOME", &home.root)
+        .env("PATH", &path_with_bin)
+        .args(["hydrate"])
+        .output()
+        .expect("run grove hydrate with unwritable active-install journal");
+    assert!(
+        !out.status.success(),
+        "hydrate must fail when grove-active-install.json cannot be written"
+    );
+
+    // Verify pre-existing node_modules was restored.
+    assert_eq!(
+        fs::read_to_string(wt.join("node_modules/keep.txt")).unwrap(),
+        "original-deps\n",
+        "pre-existing node_modules must be restored after active-install journal write failure"
+    );
+
+    // If npm managed to write its PID before termination, confirm it is no longer alive.
+    if let Ok(pid_str) = fs::read_to_string(&npm_pid_file) {
+        if let Ok(pid) = pid_str.trim().parse::<libc::pid_t>() {
+            let alive = unsafe { libc::kill(pid, 0) == 0 };
+            assert!(
+                !alive,
+                "spawned npm pid {pid} must be terminated on journal write failure"
+            );
+        }
+    }
+}

@@ -66,7 +66,7 @@ impl Default for GitRunner {
 impl GitRunner {
     pub fn new() -> Self {
         Self {
-            git_bin: PathBuf::from("git"),
+            git_bin: resolve_safe_git_binary(),
         }
     }
 
@@ -1125,6 +1125,37 @@ fn normalize_lexical(path: &Path) -> PathBuf {
         }
     }
     out
+}
+
+fn resolve_safe_git_binary() -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Component;
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            if !dir.is_absolute() || dir.components().any(|c| matches!(c, Component::ParentDir)) {
+                continue;
+            }
+            let cand = dir.join("git");
+            if let Ok(meta) = fs::metadata(&cand) {
+                if meta.is_file() && (meta.permissions().mode() & 0o111) != 0 {
+                    return cand;
+                }
+            }
+        }
+    }
+    for fallback in [
+        "/usr/bin/git",
+        "/opt/homebrew/bin/git",
+        "/usr/local/bin/git",
+    ] {
+        let p = Path::new(fallback);
+        if let Ok(meta) = fs::metadata(p) {
+            if meta.is_file() && (meta.permissions().mode() & 0o111) != 0 {
+                return p.to_path_buf();
+            }
+        }
+    }
+    PathBuf::from("git")
 }
 
 fn bytes_to_trimmed_path(bytes: &[u8]) -> PathBuf {
