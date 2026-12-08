@@ -3,7 +3,7 @@ use crate::exit::GroveError;
 use crate::git::{list_worktrees, GitMode, GitRunner};
 use crate::safe_fs::{SafeRoot, WriteOutcome};
 use crate::trust::TrustState;
-use globset::Glob;
+use globset::GlobBuilder;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -211,20 +211,25 @@ pub fn normalize_env_bytes(bytes: &[u8]) -> Vec<u8> {
     let mut in_managed_block = false;
     let mut just_exited_block = false;
     let mut stripped_any_block = false;
+    let mut pending_block: Vec<&[u8]> = Vec::new();
 
     for line in bytes.split_inclusive(|&b| b == b'\n') {
         let trimmed = trim_eol(line);
 
-        if trimmed == PORT_BLOCK_START {
+        if !in_managed_block && trimmed == PORT_BLOCK_START {
             in_managed_block = true;
-            stripped_any_block = true;
+            pending_block.push(line);
             continue;
         }
 
         if in_managed_block {
             if trimmed == PORT_BLOCK_END {
+                pending_block.clear();
                 in_managed_block = false;
                 just_exited_block = true;
+                stripped_any_block = true;
+            } else {
+                pending_block.push(line);
             }
             continue;
         }
@@ -240,6 +245,16 @@ pub fn normalize_env_bytes(bytes: &[u8]) -> Vec<u8> {
             out.extend_from_slice(rest);
         } else {
             out.extend_from_slice(line);
+        }
+    }
+
+    if in_managed_block {
+        for line in pending_block {
+            if let Some(rest) = line.strip_prefix(SHADOWED_LINE_PREFIX) {
+                out.extend_from_slice(rest);
+            } else {
+                out.extend_from_slice(line);
+            }
         }
     }
 
@@ -285,8 +300,9 @@ pub fn sync_local_files(params: &EnvSyncParams) -> Result<EnvSyncReport, GroveEr
 
     let nested_worktrees = collect_nested_worktree_rels(&params.git, &env_source_canon)?;
 
-    let walked =
-        source_root.walk_files(&|rel| should_prune_entry(rel, &nested_worktrees, &source_root))?;
+    let walked = source_root.walk_files_with_kind(&|rel, is_dir| {
+        should_prune_entry(rel, is_dir, &nested_worktrees, &source_root)
+    })?;
 
     let mut candidates = Vec::new();
     for entry in walked {
@@ -329,14 +345,18 @@ pub fn sync_local_files(params: &EnvSyncParams) -> Result<EnvSyncReport, GroveEr
             continue;
         }
 
-        let (src_bytes, src_mode) = if entry.is_symlink {
+        let (src_bytes, src_mode, target_is_secret) = if entry.is_symlink {
             match read_allowed_external_symlink(
                 &source_root,
                 &env_source_canon,
                 rel,
                 &params.env_config,
             )? {
-                SymlinkReadOutcome::Allowed { bytes, mode } => (bytes, mode),
+                SymlinkReadOutcome::Allowed {
+                    bytes,
+                    mode,
+                    target_is_secret,
+                } => (bytes, mode, target_is_secret),
                 SymlinkReadOutcome::Blocked(v) => {
                     report.blocked.push((rel.clone(), v));
                     continue;
@@ -348,10 +368,10 @@ pub fn sync_local_files(params: &EnvSyncParams) -> Result<EnvSyncReport, GroveEr
             }
         } else {
             let bytes = source_root.read_capped(rel, MAX_ENV_FILE_BYTES)?;
-            (bytes, entry.mode)
+            (bytes, entry.mode, false)
         };
 
-        let is_secret = is_secret_path(rel);
+        let is_secret = is_secret_path(rel) || target_is_secret;
         let write_mode = if is_secret {
             secret_mode
         } else {
@@ -444,14 +464,6 @@ fn handle_existing_target(
     let target_norm_sha = normalized_sha256_hex(&target_bytes);
 
     match sums.files.get(rel_key).cloned() {
-        Some(existing) if existing.synthesized => {
-            // Preserve synthesized port-only entries untouched.
-            if target_norm_sha == existing.normalized_sha256 {
-                report.unchanged.push(rel.to_path_buf());
-            } else {
-                report.kept_edited.push(rel.to_path_buf());
-            }
-        }
         Some(existing) => {
             if target_norm_sha != existing.normalized_sha256 {
                 report.kept_edited.push(rel.to_path_buf());
@@ -550,7 +562,7 @@ fn find_matching_pattern<'a>(normalized_path: &str, patterns: &'a [String]) -> O
                 return Some(pat.as_str());
             }
         }
-        if let Ok(glob) = Glob::new(&norm_pat) {
+        if let Ok(glob) = GlobBuilder::new(&norm_pat).literal_separator(true).build() {
             if glob.compile_matcher().is_match(normalized_path) {
                 return Some(pat.as_str());
             }
@@ -665,6 +677,7 @@ fn collect_nested_worktree_rels(
 
 fn should_prune_entry(
     rel: &Path,
+    is_dir: bool,
     nested_worktrees: &HashSet<PathBuf>,
     source_root: &SafeRoot,
 ) -> bool {
@@ -675,17 +688,24 @@ fn should_prune_entry(
         if name.as_bytes().starts_with(b".grove-") {
             return true;
         }
-        if let Some(name_str) = name.to_str() {
-            if PRUNED_BUILD_DIRS.contains(&name_str) {
-                return true;
+        if is_dir {
+            if let Some(name_str) = name.to_str() {
+                if PRUNED_BUILD_DIRS.contains(&name_str) {
+                    return true;
+                }
             }
         }
     }
 
-    if let Some(rel_str) = rel.to_str() {
-        if PRUNED_NESTED_DIRS.contains(&rel_str) {
-            return true;
-        }
+    if !is_dir {
+        return false;
+    }
+
+    if PRUNED_NESTED_DIRS
+        .iter()
+        .any(|nested| rel.ends_with(nested))
+    {
+        return true;
     }
 
     if nested_worktrees.contains(rel) {
@@ -749,7 +769,11 @@ fn load_worktreeinclude(
 // ---------------------------------------------------------------------------
 
 enum SymlinkReadOutcome {
-    Allowed { bytes: Vec<u8>, mode: u32 },
+    Allowed {
+        bytes: Vec<u8>,
+        mode: u32,
+        target_is_secret: bool,
+    },
     Blocked(DenylistVerdict),
     Skipped,
 }
@@ -803,6 +827,7 @@ fn read_allowed_external_symlink(
             return Ok(SymlinkReadOutcome::Allowed {
                 bytes,
                 mode: meta.mode,
+                target_is_secret: is_secret_path(rel_to_root),
             });
         }
     }
@@ -859,7 +884,8 @@ fn batch_tracked_files(
 ) -> Result<HashSet<PathBuf>, GroveError> {
     let mut tracked = HashSet::new();
     for chunk in paths.chunks(LS_FILES_CHUNK_SIZE) {
-        let mut args: Vec<&OsStr> = Vec::with_capacity(chunk.len() + 3);
+        let mut args: Vec<&OsStr> = Vec::with_capacity(chunk.len() + 4);
+        args.push(OsStr::new("--literal-pathspecs"));
         args.push(OsStr::new("ls-files"));
         args.push(OsStr::new("-z"));
         args.push(OsStr::new("--"));

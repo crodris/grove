@@ -399,6 +399,16 @@ impl SafeRoot {
     /// Walks all regular files, symlinks, and non-pruned directories beneath the root,
     /// enforcing mount confinement and never following symlinks.
     pub fn walk_files(&self, prune: &dyn Fn(&Path) -> bool) -> Result<Vec<SafeEntry>, GroveError> {
+        self.walk_files_with_kind(&|rel, _is_dir| prune(rel))
+    }
+
+    /// Walks all regular files, symlinks, and non-pruned directories beneath the root,
+    /// passing `(rel_path, is_dir)` to `prune`, enforcing mount confinement and never
+    /// following symlinks.
+    pub fn walk_files_with_kind(
+        &self,
+        prune: &dyn Fn(&Path, bool) -> bool,
+    ) -> Result<Vec<SafeEntry>, GroveError> {
         let mut results = Vec::new();
         self.walk_dir(self.dir_fd.as_raw_fd(), Path::new(""), prune, &mut results)?;
         Ok(results)
@@ -408,7 +418,7 @@ impl SafeRoot {
         &self,
         dir_fd: RawFd,
         rel_dir: &Path,
-        prune: &dyn Fn(&Path) -> bool,
+        prune: &dyn Fn(&Path, bool) -> bool,
         results: &mut Vec<SafeEntry>,
     ) -> Result<(), GroveError> {
         let mut names = Vec::new();
@@ -444,7 +454,7 @@ impl SafeRoot {
 
             match kind {
                 libc::S_IFDIR => {
-                    if prune(&child_rel) {
+                    if prune(&child_rel, true) {
                         continue;
                     }
                     if st.st_dev as u64 != self.root_dev {
@@ -464,7 +474,7 @@ impl SafeRoot {
                     self.walk_dir(child_fd.as_raw_fd(), &child_rel, prune, results)?;
                 }
                 libc::S_IFLNK => {
-                    if prune(&child_rel) {
+                    if prune(&child_rel, false) {
                         continue;
                     }
                     results.push(SafeEntry {
@@ -476,7 +486,7 @@ impl SafeRoot {
                     });
                 }
                 libc::S_IFREG => {
-                    if prune(&child_rel) {
+                    if prune(&child_rel, false) {
                         continue;
                     }
                     results.push(SafeEntry {

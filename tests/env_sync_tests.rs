@@ -621,3 +621,252 @@ fn secret_mode_0640_untracked_worktreeinclude_and_none_env_source() {
         & 0o777;
     assert_eq!(env_mode, 0o640);
 }
+
+#[test]
+fn synthesized_port_only_env_upgrades_when_unedited_and_keeps_user_edits() {
+    const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(".gitignore", ".env*\n", "ignore env");
+
+    let wt = repo.add_worktree("wt-synth-upgrade", "feat/synth-upgrade");
+    let gitdir = worktree_gitdir(&repo, &wt);
+
+    // Pre-seed two synthesized port-only files in the worktree (simulating UNVERIFIED/UNTRUSTED_PR)
+    fs::create_dir_all(wt.join("apps/edited")).expect("mkdir apps/edited");
+    fs::write(
+        wt.join(".env.local"),
+        "# >>> grove managed ports >>>\nPORT=3001\n# <<< grove managed ports <<<\n",
+    )
+    .expect("write unedited synth .env.local");
+    fs::write(
+        wt.join("apps/edited/.env.local"),
+        "# >>> grove managed ports >>>\nPORT=3002\n# <<< grove managed ports <<<\n\nUSER_ADDED=yes\n",
+    )
+    .expect("write edited synth .env.local");
+
+    let mut initial_sums = LocalSums {
+        version: STATE_SCHEMA_VERSION,
+        files: BTreeMap::new(),
+    };
+    initial_sums.files.insert(
+        ".env.local".to_string(),
+        LocalSumEntry {
+            normalized_sha256: EMPTY_SHA256.to_string(),
+            synthesized: true,
+        },
+    );
+    initial_sums.files.insert(
+        "apps/edited/.env.local".to_string(),
+        LocalSumEntry {
+            normalized_sha256: EMPTY_SHA256.to_string(),
+            synthesized: true,
+        },
+    );
+    write_json_atomic(&gitdir.join("grove-local-sums.json"), &initial_sums, 0o600)
+        .expect("write initial sums");
+
+    // Real source files exist in <env_source>
+    fs::write(repo.path.join(".env.local"), "REAL_KEY=from-source\n")
+        .expect("write src .env.local");
+    fs::create_dir_all(repo.path.join("apps/edited")).expect("mkdir src apps/edited");
+    fs::write(
+        repo.path.join("apps/edited/.env.local"),
+        "REAL_EDITED_KEY=from-source\n",
+    )
+    .expect("write src apps/edited/.env.local");
+
+    let params = EnvSyncParams {
+        git: GitRunner::new(),
+        trust_state: full_trust(),
+        env_source: Some(repo.path.clone()),
+        worktree_path: wt.clone(),
+        gitdir: gitdir.clone(),
+        env_config: EnvConfig::default(),
+    };
+
+    let report = sync_local_files(&params).expect("sync synthesized upgrade");
+
+    assert_eq!(report.refreshed, vec![PathBuf::from(".env.local")]);
+    assert_eq!(
+        report.kept_edited,
+        vec![PathBuf::from("apps/edited/.env.local")]
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join(".env.local")).unwrap(),
+        "REAL_KEY=from-source\n"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("apps/edited/.env.local")).unwrap(),
+        "# >>> grove managed ports >>>\nPORT=3002\n# <<< grove managed ports <<<\n\nUSER_ADDED=yes\n"
+    );
+
+    let sums: LocalSums =
+        read_json(&gitdir.join("grove-local-sums.json")).expect("read updated sums");
+    let upgraded = sums.files.get(".env.local").expect(".env.local sum");
+    assert!(!upgraded.synthesized);
+    assert_ne!(upgraded.normalized_sha256, EMPTY_SHA256);
+
+    let kept = sums
+        .files
+        .get("apps/edited/.env.local")
+        .expect("apps/edited/.env.local sum");
+    assert!(kept.synthesized);
+}
+
+#[test]
+fn tracked_file_under_dynamic_route_bracket_path_is_not_copied() {
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(".gitignore", ".env*\n", "ignore env");
+
+    // Force-track a `.env.local` under a Next.js/SvelteKit dynamic route `apps/[id]/.env.local`
+    let dynamic_rel = "apps/[id]/.env.local";
+    let dynamic_abs = repo.path.join(dynamic_rel);
+    fs::create_dir_all(dynamic_abs.parent().unwrap()).expect("mkdir apps/[id]");
+    fs::write(&dynamic_abs, "TRACKED_DYNAMIC=v1\n").expect("write tracked dynamic env");
+    repo.git(&["add", "-f", dynamic_rel]);
+    repo.git(&["commit", "-m", "track dynamic route env"]);
+
+    let wt = repo.add_worktree("wt-dynamic", "feat/dynamic");
+    let gitdir = worktree_gitdir(&repo, &wt);
+
+    // Modify the tracked file in <env_source> and also add an untracked sibling to ensure sync runs
+    fs::write(&dynamic_abs, "MODIFIED_IN_SOURCE=v2\n").expect("modify source dynamic env");
+    fs::write(repo.path.join(".env.local"), "UNTRACKED=1\n").expect("write untracked .env.local");
+
+    let params = EnvSyncParams {
+        git: GitRunner::new(),
+        trust_state: full_trust(),
+        env_source: Some(repo.path.clone()),
+        worktree_path: wt.clone(),
+        gitdir,
+        env_config: EnvConfig::default(),
+    };
+
+    let report = sync_local_files(&params).expect("sync with dynamic route");
+    assert_eq!(report.copied, vec![PathBuf::from(".env.local")]);
+    assert!(report.refreshed.is_empty());
+    assert!(report.adopted.is_empty());
+    assert!(report.kept_edited.is_empty());
+    assert_eq!(
+        fs::read_to_string(wt.join(dynamic_rel)).unwrap(),
+        "TRACKED_DYNAMIC=v1\n"
+    );
+}
+
+#[test]
+fn allow_single_star_glob_does_not_cross_path_separators() {
+    let cfg = EnvConfig {
+        allow: vec!["apps/live-chat/*".to_string()],
+        ..EnvConfig::default()
+    };
+
+    assert_eq!(
+        check_denylist(Path::new("apps/live-chat/.env"), &cfg),
+        DenylistVerdict::Allowed
+    );
+    assert!(matches!(
+        check_denylist(Path::new("apps/live-chat/.env.production"), &cfg),
+        DenylistVerdict::BlockedImmutable(_)
+    ));
+    assert!(matches!(
+        check_denylist(Path::new("apps/live-chat/deploy/prod/.env"), &cfg),
+        DenylistVerdict::BlockedOverridable(_)
+    ));
+}
+
+#[test]
+fn pruning_preserves_regular_file_named_build_and_prunes_nested_monorepo_vendor_bundle() {
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(
+        ".gitignore",
+        ".env*\nbuild\napps/api/vendor/bundle/\n",
+        "ignore env, build file, and nested vendor/bundle",
+    );
+    repo.commit_file(".worktreeinclude", "build\n", "include build file");
+
+    fs::write(repo.path.join("build"), "BUILD_FILE_CONTENT=1\n").expect("write build file");
+    fs::create_dir_all(repo.path.join("apps/api/vendor/bundle")).expect("mkdir vendor/bundle");
+    fs::write(
+        repo.path.join("apps/api/vendor/bundle/.env.local"),
+        "PRUNED=1\n",
+    )
+    .expect("write pruned nested env");
+
+    let wt = repo.add_worktree("wt-prune-kind", "feat/prune-kind");
+    let gitdir = worktree_gitdir(&repo, &wt);
+
+    let params = EnvSyncParams {
+        git: GitRunner::new(),
+        trust_state: full_trust(),
+        env_source: Some(repo.path.clone()),
+        worktree_path: wt.clone(),
+        gitdir,
+        env_config: EnvConfig::default(),
+    };
+
+    let report = sync_local_files(&params).expect("sync with build file and nested vendor/bundle");
+    assert_eq!(report.copied, vec![PathBuf::from("build")]);
+    assert_eq!(
+        fs::read_to_string(wt.join("build")).unwrap(),
+        "BUILD_FILE_CONTENT=1\n"
+    );
+    assert!(!wt.join("apps/api/vendor/bundle/.env.local").exists());
+}
+
+#[test]
+fn external_symlink_with_non_secret_name_pointing_to_secret_uses_secret_mode() {
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(".gitignore", "local.conf\n", "ignore local.conf");
+    repo.commit_file(".worktreeinclude", "local.conf\n", "include local.conf");
+
+    let ext_dir = TempDir::new().expect("ext dir");
+    let ext_secret = ext_dir.path().join(".env.local");
+    fs::write(&ext_secret, "EXT_SECRET=1\n").expect("write ext .env.local");
+    fs::set_permissions(&ext_secret, fs::Permissions::from_mode(0o644)).expect("chmod ext");
+
+    symlink(&ext_secret, repo.path.join("local.conf")).expect("symlink local.conf");
+
+    let wt = repo.add_worktree("wt-ext-secret", "feat/ext-secret");
+    let gitdir = worktree_gitdir(&repo, &wt);
+
+    let params = EnvSyncParams {
+        git: GitRunner::new(),
+        trust_state: full_trust(),
+        env_source: Some(repo.path.clone()),
+        worktree_path: wt.clone(),
+        gitdir,
+        env_config: EnvConfig {
+            allow_external_symlink_roots: vec![ext_dir.path().to_path_buf()],
+            ..EnvConfig::default()
+        },
+    };
+
+    let report = sync_local_files(&params).expect("sync external secret symlink");
+    assert_eq!(report.copied, vec![PathBuf::from("local.conf")]);
+    assert_eq!(
+        fs::read_to_string(wt.join("local.conf")).unwrap(),
+        "EXT_SECRET=1\n"
+    );
+    let mode = fs::metadata(wt.join("local.conf"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600, "expected secret_mode 0o600 for secret target");
+}
+
+#[test]
+fn normalize_env_bytes_preserves_trailing_lines_on_unclosed_port_block_and_crlf() {
+    let unclosed_lf = b"# >>> grove managed ports >>>\nPORT=3001\nUSER_VAR=keep-me\n";
+    assert_eq!(normalize_env_bytes(unclosed_lf), unclosed_lf);
+
+    let unclosed_crlf = b"# >>> grove managed ports >>>\r\nPORT=3001\r\nUSER_VAR=keep-me\r\n";
+    assert_eq!(normalize_env_bytes(unclosed_crlf), unclosed_crlf);
+
+    let closed_crlf = b"# >>> grove managed ports >>>\r\nPORT=3001\r\n# <<< grove managed ports <<<\r\n\r\nAPI_KEY=secret\r\n# [grove-shadowed] PORT=3000\r\n";
+    assert_eq!(
+        normalize_env_bytes(closed_crlf),
+        b"API_KEY=secret\r\nPORT=3000\r\n"
+    );
+}
