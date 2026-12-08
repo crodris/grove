@@ -1,0 +1,903 @@
+use crate::config::{read_json, write_json_atomic, EnvConfig, LocalSumEntry, LocalSums};
+use crate::exit::GroveError;
+use crate::git::{list_worktrees, GitMode, GitRunner};
+use crate::safe_fs::{SafeRoot, WriteOutcome};
+use crate::trust::TrustState;
+use globset::Glob;
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
+use sha2::{Digest, Sha256};
+use std::collections::HashSet;
+use std::ffi::OsStr;
+use std::fs;
+use std::io;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use unicode_normalization::UnicodeNormalization;
+
+/// Maximum size of a single `.env*`, certificate, or `.worktreeinclude` file synced by Engine 2 (16 MiB).
+const MAX_ENV_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Maximum size of a `.worktreeinclude` rule file (1 MiB).
+const MAX_WORKTREEINCLUDE_BYTES: u64 = 1024 * 1024;
+
+/// Maximum path arguments per `git ls-files -z -- ...` chunk.
+const LS_FILES_CHUNK_SIZE: usize = 512;
+
+/// Managed port block start marker (§6.5).
+pub const PORT_BLOCK_START: &[u8] = b"# >>> grove managed ports >>>";
+
+/// Managed port block end marker (§6.5).
+pub const PORT_BLOCK_END: &[u8] = b"# <<< grove managed ports <<<";
+
+/// Prefix used to shadow duplicate env assignments below the managed port block (§6.5).
+pub const SHADOWED_LINE_PREFIX: &[u8] = b"# [grove-shadowed] ";
+
+/// Heavy gitignored build / package-store directory names pruned during `<env_source>` walks (§6.4).
+const PRUNED_BUILD_DIRS: &[&str] = &[
+    "node_modules",
+    ".next",
+    ".nuxt",
+    ".svelte-kit",
+    ".astro",
+    ".turbo",
+    ".parcel-cache",
+    ".vite",
+    ".cache",
+    "dist",
+    "build",
+    "target",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".gradle",
+    ".dart_tool",
+    "coverage",
+    ".nyc_output",
+];
+
+/// Heavy nested build / package-store relative paths pruned during `<env_source>` walks.
+const PRUNED_NESTED_DIRS: &[&str] = &["vendor/bundle", ".yarn/cache", ".yarn/unplugged"];
+
+/// Exact sensitive sub-tokens checked against every path component (§6.4).
+const SENSITIVE_TOKENS: &[&str] = &[
+    "prod",
+    "production",
+    "prd",
+    "live",
+    "secret",
+    "secrets",
+    "vault",
+    "keys",
+];
+
+/// Result of evaluating a repo-relative path against the Engine 2 hard security denylist (§6.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DenylistVerdict {
+    Allowed,
+    BlockedImmutable(String),
+    BlockedOverridable(String),
+}
+
+/// Input parameters for [`sync_local_files`].
+#[derive(Debug, Clone)]
+pub struct EnvSyncParams {
+    pub git: GitRunner,
+    pub trust_state: TrustState,
+    pub env_source: Option<PathBuf>,
+    pub worktree_path: PathBuf,
+    pub gitdir: PathBuf,
+    pub env_config: EnvConfig,
+}
+
+/// Summary of actions taken by [`sync_local_files`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EnvSyncReport {
+    pub copied: Vec<PathBuf>,
+    pub refreshed: Vec<PathBuf>,
+    pub adopted: Vec<PathBuf>,
+    pub unchanged: Vec<PathBuf>,
+    pub kept_edited: Vec<PathBuf>,
+    pub blocked: Vec<(PathBuf, DenylistVerdict)>,
+    pub skipped_symlinks: Vec<PathBuf>,
+}
+
+/// Evaluates `rel_path` against the Engine 2 hard security denylist (§6.4).
+///
+/// Normalizes the path to Unicode NFC lowercase, splits on `/`, and splits every component
+/// into sub-tokens on `[._-]+`. Immutable rules (`.envrc*`, `.env.me`, `.env.sentry-build-plugin`,
+/// `*.bak*`, `*.backup*`, `*.orig`, sensitive basename tokens other than `live`, and user-local
+/// `deny_extra`) cannot be overridden by `[repos.<id>.env] allow`.
+pub fn check_denylist(rel_path: &Path, env_cfg: &EnvConfig) -> DenylistVerdict {
+    let normalized = normalize_path_nfc_lower(rel_path);
+    let components: Vec<&str> = normalized.split('/').filter(|c| !c.is_empty()).collect();
+    if components.is_empty() {
+        return DenylistVerdict::BlockedImmutable("empty relative path".into());
+    }
+
+    let (dir_components, basename) = (
+        &components[..components.len() - 1],
+        components[components.len() - 1],
+    );
+
+    // 1. Immutable filename & glob denials (never overridable by `allow`).
+    if basename.starts_with(".envrc") {
+        return DenylistVerdict::BlockedImmutable(format!(
+            "immutable denylist filename '{basename}' (.envrc*)"
+        ));
+    }
+    if basename == ".env.me" {
+        return DenylistVerdict::BlockedImmutable("immutable denylist filename '.env.me'".into());
+    }
+    if basename == ".env.sentry-build-plugin" {
+        return DenylistVerdict::BlockedImmutable(
+            "immutable denylist filename '.env.sentry-build-plugin'".into(),
+        );
+    }
+    if basename.contains(".bak") {
+        return DenylistVerdict::BlockedImmutable(format!(
+            "immutable backup filename '{basename}' (*.bak*)"
+        ));
+    }
+    if basename.contains(".backup") {
+        return DenylistVerdict::BlockedImmutable(format!(
+            "immutable backup filename '{basename}' (*.backup*)"
+        ));
+    }
+    if basename.ends_with(".orig") {
+        return DenylistVerdict::BlockedImmutable(format!(
+            "immutable backup filename '{basename}' (*.orig)"
+        ));
+    }
+
+    // 2. Immutable sensitive basename tokens (every sensitive token except `live`).
+    for tok in split_component_tokens(basename) {
+        if is_sensitive_token(tok) && tok != "live" {
+            return DenylistVerdict::BlockedImmutable(format!(
+                "immutable sensitive basename token '{tok}' in '{basename}'"
+            ));
+        }
+    }
+
+    // 3. User-local `deny_extra` (takes precedence over `allow`).
+    if let Some(matched_pat) = find_matching_pattern(&normalized, &env_cfg.deny_extra) {
+        return DenylistVerdict::BlockedImmutable(format!(
+            "matched user deny_extra pattern '{matched_pat}'"
+        ));
+    }
+
+    // 4. Overridable denials: basename `live` token or any directory-name sensitive token.
+    let mut overridable_reason: Option<String> = None;
+
+    for tok in split_component_tokens(basename) {
+        if tok == "live" {
+            overridable_reason = Some(format!("sensitive basename token 'live' in '{basename}'"));
+            break;
+        }
+    }
+
+    if overridable_reason.is_none() {
+        'dirs: for dir in dir_components {
+            for tok in split_component_tokens(dir) {
+                if is_sensitive_token(tok) {
+                    overridable_reason = Some(format!(
+                        "sensitive directory token '{tok}' in component '{dir}'"
+                    ));
+                    break 'dirs;
+                }
+            }
+        }
+    }
+
+    if let Some(reason) = overridable_reason {
+        if find_matching_pattern(&normalized, &env_cfg.allow).is_some() {
+            return DenylistVerdict::Allowed;
+        }
+        return DenylistVerdict::BlockedOverridable(reason);
+    }
+
+    DenylistVerdict::Allowed
+}
+
+/// Normalizes `.env*` bytes for checksum comparison (§6.4, §6.5):
+/// - Strips `# >>> grove managed ports >>>` ... `# <<< grove managed ports <<<` blocks
+///   (and a single separator newline immediately following the end marker).
+/// - Restores lines shadowed with `# [grove-shadowed] `.
+/// - Trims empty-block newlines so synthesized port-only files normalize to `b""` (`sha256("")`).
+pub fn normalize_env_bytes(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut in_managed_block = false;
+    let mut just_exited_block = false;
+    let mut stripped_any_block = false;
+
+    for line in bytes.split_inclusive(|&b| b == b'\n') {
+        let trimmed = trim_eol(line);
+
+        if trimmed == PORT_BLOCK_START {
+            in_managed_block = true;
+            stripped_any_block = true;
+            continue;
+        }
+
+        if in_managed_block {
+            if trimmed == PORT_BLOCK_END {
+                in_managed_block = false;
+                just_exited_block = true;
+            }
+            continue;
+        }
+
+        if just_exited_block {
+            just_exited_block = false;
+            if trimmed.is_empty() {
+                continue;
+            }
+        }
+
+        if let Some(rest) = line.strip_prefix(SHADOWED_LINE_PREFIX) {
+            out.extend_from_slice(rest);
+        } else {
+            out.extend_from_slice(line);
+        }
+    }
+
+    if stripped_any_block && out.iter().all(|&b| b == b'\n' || b == b'\r') {
+        out.clear();
+    }
+
+    out
+}
+
+/// Synchronizes untracked+gitignored `.env*`, `**/certificates/*.pem`,
+/// `.claude/settings.local.json`, and `.worktreeinclude` files from `<env_source>` into
+/// the target worktree, adopting matching pre-existing copies and drift-refreshing
+/// unedited copies (§6.4).
+///
+/// Fails closed with [`GroveError::TrustRefusal`] unless `params.trust_state` is
+/// [`TrustState::FullTrust`].
+pub fn sync_local_files(params: &EnvSyncParams) -> Result<EnvSyncReport, GroveError> {
+    if !matches!(params.trust_state, TrustState::FullTrust { .. }) {
+        return Err(GroveError::TrustRefusal(format!(
+            "refusing local file sync without FullTrust (state: {:?})",
+            params.trust_state
+        )));
+    }
+
+    let secret_mode = params.env_config.parsed_secret_mode()?;
+
+    let Some(env_source_raw) = params.env_source.as_ref() else {
+        return Ok(EnvSyncReport::default());
+    };
+
+    let env_source_canon = canonicalize_or_self(env_source_raw);
+    let target_canon = canonicalize_or_self(&params.worktree_path);
+    if env_source_canon == target_canon {
+        return Ok(EnvSyncReport::default());
+    }
+
+    let source_root = SafeRoot::open(&env_source_canon)?;
+    let target_root = SafeRoot::open(&target_canon)?;
+
+    let worktreeinclude =
+        load_worktreeinclude(&params.git, &target_canon, &source_root, &env_source_canon)?;
+
+    let nested_worktrees = collect_nested_worktree_rels(&params.git, &env_source_canon)?;
+
+    let walked =
+        source_root.walk_files(&|rel| should_prune_entry(rel, &nested_worktrees, &source_root))?;
+
+    let mut candidates = Vec::new();
+    for entry in walked {
+        if entry.is_dir {
+            continue;
+        }
+        if is_sync_candidate(&entry.rel_path, worktreeinclude.as_ref()) {
+            candidates.push(entry);
+        }
+    }
+
+    if candidates.is_empty() {
+        return Ok(EnvSyncReport::default());
+    }
+
+    let candidate_paths: Vec<PathBuf> = candidates.iter().map(|e| e.rel_path.clone()).collect();
+    let ignored_in_source = batch_check_ignore(&params.git, &env_source_canon, &candidate_paths)?;
+    let ignored_in_target = batch_check_ignore(&params.git, &target_canon, &candidate_paths)?;
+    let tracked_in_source = batch_tracked_files(&params.git, &env_source_canon, &candidate_paths)?;
+    let tracked_in_target = batch_tracked_files(&params.git, &target_canon, &candidate_paths)?;
+
+    let sums_path = params.gitdir.join("grove-local-sums.json");
+    let mut sums = load_optional_sums(&sums_path)?;
+    let mut sums_dirty = false;
+    let mut report = EnvSyncReport::default();
+
+    for entry in candidates {
+        let rel = &entry.rel_path;
+        if !ignored_in_source.contains(rel)
+            || !ignored_in_target.contains(rel)
+            || tracked_in_source.contains(rel)
+            || tracked_in_target.contains(rel)
+        {
+            continue;
+        }
+
+        let verdict = check_denylist(rel, &params.env_config);
+        if verdict != DenylistVerdict::Allowed {
+            report.blocked.push((rel.clone(), verdict));
+            continue;
+        }
+
+        let (src_bytes, src_mode) = if entry.is_symlink {
+            match read_allowed_external_symlink(
+                &source_root,
+                &env_source_canon,
+                rel,
+                &params.env_config,
+            )? {
+                SymlinkReadOutcome::Allowed { bytes, mode } => (bytes, mode),
+                SymlinkReadOutcome::Blocked(v) => {
+                    report.blocked.push((rel.clone(), v));
+                    continue;
+                }
+                SymlinkReadOutcome::Skipped => {
+                    report.skipped_symlinks.push(rel.clone());
+                    continue;
+                }
+            }
+        } else {
+            let bytes = source_root.read_capped(rel, MAX_ENV_FILE_BYTES)?;
+            (bytes, entry.mode)
+        };
+
+        let is_secret = is_secret_path(rel);
+        let write_mode = if is_secret {
+            secret_mode
+        } else {
+            src_mode & 0o755
+        };
+
+        let src_norm_sha = normalized_sha256_hex(&src_bytes);
+        let rel_key = rel_path_key(rel)?;
+
+        match target_root.lstat(rel)? {
+            None => {
+                match target_root.write_atomic_noreplace(rel, &src_bytes, write_mode, is_secret)? {
+                    WriteOutcome::Created => {
+                        sums.files.insert(
+                            rel_key,
+                            LocalSumEntry {
+                                normalized_sha256: src_norm_sha,
+                                synthesized: false,
+                            },
+                        );
+                        sums_dirty = true;
+                        report.copied.push(rel.clone());
+                    }
+                    WriteOutcome::AlreadyExists => {
+                        handle_existing_target(
+                            &target_root,
+                            rel,
+                            &rel_key,
+                            &src_bytes,
+                            &src_norm_sha,
+                            write_mode,
+                            is_secret,
+                            &mut sums,
+                            &mut sums_dirty,
+                            &mut report,
+                        )?;
+                    }
+                }
+            }
+            Some(target_entry) => {
+                if target_entry.is_symlink {
+                    return Err(GroveError::SafetyRefusal(format!(
+                        "refusing symlink at target worktree path {}",
+                        rel.display()
+                    )));
+                }
+                if target_entry.is_dir {
+                    return Err(GroveError::SafetyRefusal(format!(
+                        "refusing directory at target worktree file path {}",
+                        rel.display()
+                    )));
+                }
+                handle_existing_target(
+                    &target_root,
+                    rel,
+                    &rel_key,
+                    &src_bytes,
+                    &src_norm_sha,
+                    write_mode,
+                    is_secret,
+                    &mut sums,
+                    &mut sums_dirty,
+                    &mut report,
+                )?;
+            }
+        }
+    }
+
+    if sums_dirty {
+        write_json_atomic(&sums_path, &sums, 0o600)?;
+    }
+
+    Ok(report)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_existing_target(
+    target_root: &SafeRoot,
+    rel: &Path,
+    rel_key: &str,
+    src_bytes: &[u8],
+    src_norm_sha: &str,
+    write_mode: u32,
+    is_secret: bool,
+    sums: &mut LocalSums,
+    sums_dirty: &mut bool,
+    report: &mut EnvSyncReport,
+) -> Result<(), GroveError> {
+    let target_bytes = target_root.read_capped(rel, MAX_ENV_FILE_BYTES)?;
+    let target_norm_sha = normalized_sha256_hex(&target_bytes);
+
+    match sums.files.get(rel_key).cloned() {
+        Some(existing) if existing.synthesized => {
+            // Preserve synthesized port-only entries untouched.
+            if target_norm_sha == existing.normalized_sha256 {
+                report.unchanged.push(rel.to_path_buf());
+            } else {
+                report.kept_edited.push(rel.to_path_buf());
+            }
+        }
+        Some(existing) => {
+            if target_norm_sha != existing.normalized_sha256 {
+                report.kept_edited.push(rel.to_path_buf());
+                return Ok(());
+            }
+            if src_norm_sha == existing.normalized_sha256 {
+                report.unchanged.push(rel.to_path_buf());
+                return Ok(());
+            }
+
+            // Re-verify target checksum immediately before atomic replacement (§4.3, §6.4).
+            let recheck_bytes = target_root.read_capped(rel, MAX_ENV_FILE_BYTES)?;
+            if normalized_sha256_hex(&recheck_bytes) != existing.normalized_sha256 {
+                report.kept_edited.push(rel.to_path_buf());
+                return Ok(());
+            }
+
+            target_root.write_atomic_replace(rel, src_bytes, write_mode, is_secret)?;
+            sums.files.insert(
+                rel_key.to_string(),
+                LocalSumEntry {
+                    normalized_sha256: src_norm_sha.to_string(),
+                    synthesized: false,
+                },
+            );
+            *sums_dirty = true;
+            report.refreshed.push(rel.to_path_buf());
+        }
+        None => {
+            if target_norm_sha == src_norm_sha {
+                // Adopt pre-existing copy matching `<env_source>` (e.g. Claude-copied `.worktreeinclude`).
+                sums.files.insert(
+                    rel_key.to_string(),
+                    LocalSumEntry {
+                        normalized_sha256: src_norm_sha.to_string(),
+                        synthesized: false,
+                    },
+                );
+                *sums_dirty = true;
+                report.adopted.push(rel.to_path_buf());
+            } else {
+                report.kept_edited.push(rel.to_path_buf());
+            }
+        }
+    }
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Denylist & Normalization Helpers
+// ---------------------------------------------------------------------------
+
+fn normalize_path_nfc_lower(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim_start_matches("./").trim_start_matches('/');
+    trimmed.nfc().collect::<String>().to_lowercase()
+}
+
+fn split_component_tokens(component: &str) -> impl Iterator<Item = &str> {
+    component
+        .split(['.', '_', '-'])
+        .filter(|tok| !tok.is_empty())
+}
+
+fn is_sensitive_token(tok: &str) -> bool {
+    if SENSITIVE_TOKENS.contains(&tok) {
+        return true;
+    }
+    if let Some(rest) = tok.strip_prefix("prod") {
+        if rest == "db"
+            || rest == "local"
+            || (!rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn find_matching_pattern<'a>(normalized_path: &str, patterns: &'a [String]) -> Option<&'a str> {
+    for pat in patterns {
+        let norm_pat = normalize_pattern_nfc_lower(pat);
+        if norm_pat.is_empty() {
+            continue;
+        }
+        if norm_pat == normalized_path {
+            return Some(pat.as_str());
+        }
+        if let Some(prefix) = norm_pat.strip_suffix('/') {
+            if normalized_path == prefix
+                || normalized_path
+                    .strip_prefix(prefix)
+                    .is_some_and(|rest| rest.starts_with('/'))
+            {
+                return Some(pat.as_str());
+            }
+        }
+        if let Ok(glob) = Glob::new(&norm_pat) {
+            if glob.compile_matcher().is_match(normalized_path) {
+                return Some(pat.as_str());
+            }
+        }
+    }
+    None
+}
+
+fn normalize_pattern_nfc_lower(pat: &str) -> String {
+    let trimmed = pat.trim().trim_start_matches("./").trim_start_matches('/');
+    trimmed.nfc().collect::<String>().to_lowercase()
+}
+
+fn trim_eol(line: &[u8]) -> &[u8] {
+    let line = line.strip_suffix(b"\n").unwrap_or(line);
+    line.strip_suffix(b"\r").unwrap_or(line)
+}
+
+fn normalized_sha256_hex(bytes: &[u8]) -> String {
+    let normalized = normalize_env_bytes(bytes);
+    let digest = Sha256::digest(&normalized);
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+// ---------------------------------------------------------------------------
+// Candidate Discovery, Pruning & `.worktreeinclude`
+// ---------------------------------------------------------------------------
+
+fn is_sync_candidate(rel_path: &Path, worktreeinclude: Option<&Gitignore>) -> bool {
+    if is_dotenv_file(rel_path) {
+        return true;
+    }
+    if is_certificate_pem(rel_path) {
+        return true;
+    }
+    if rel_path == Path::new(".claude/settings.local.json") {
+        return true;
+    }
+    if let Some(matcher) = worktreeinclude {
+        if matcher
+            .matched_path_or_any_parents(rel_path, false)
+            .is_ignore()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_dotenv_file(rel_path: &Path) -> bool {
+    rel_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name.to_ascii_lowercase().starts_with(".env"))
+}
+
+fn is_certificate_pem(rel_path: &Path) -> bool {
+    let parent_is_certs = rel_path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name == "certificates");
+    let is_pem = rel_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name.to_ascii_lowercase().ends_with(".pem"));
+    parent_is_certs && is_pem
+}
+
+fn is_secret_path(rel_path: &Path) -> bool {
+    if is_dotenv_file(rel_path) {
+        return true;
+    }
+    if rel_path == Path::new(".claude/settings.local.json") {
+        return true;
+    }
+    rel_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| {
+            let lower = name.to_ascii_lowercase();
+            lower.ends_with(".pem") || lower.ends_with(".key")
+        })
+}
+
+fn collect_nested_worktree_rels(
+    git: &GitRunner,
+    env_source_canon: &Path,
+) -> Result<HashSet<PathBuf>, GroveError> {
+    let worktrees = list_worktrees(git, env_source_canon)?;
+    let mut nested = HashSet::new();
+    for wt in worktrees {
+        if wt.is_bare || wt.is_prunable {
+            continue;
+        }
+        let wt_canon = canonicalize_or_self(&wt.path);
+        if wt_canon != env_source_canon {
+            if let Ok(rel) = wt_canon.strip_prefix(env_source_canon) {
+                if !rel.as_os_str().is_empty() {
+                    nested.insert(rel.to_path_buf());
+                }
+            }
+        }
+    }
+    Ok(nested)
+}
+
+fn should_prune_entry(
+    rel: &Path,
+    nested_worktrees: &HashSet<PathBuf>,
+    source_root: &SafeRoot,
+) -> bool {
+    if let Some(name) = rel.file_name() {
+        if name == OsStr::new(".git") {
+            return true;
+        }
+        if name.as_bytes().starts_with(b".grove-") {
+            return true;
+        }
+        if let Some(name_str) = name.to_str() {
+            if PRUNED_BUILD_DIRS.contains(&name_str) {
+                return true;
+            }
+        }
+    }
+
+    if let Some(rel_str) = rel.to_str() {
+        if PRUNED_NESTED_DIRS.contains(&rel_str) {
+            return true;
+        }
+    }
+
+    if nested_worktrees.contains(rel) {
+        return true;
+    }
+
+    // Prune any directory containing a `.git` file or directory.
+    matches!(source_root.lstat(&rel.join(".git")), Ok(Some(_)))
+}
+
+fn load_worktreeinclude(
+    git: &GitRunner,
+    target_worktree: &Path,
+    source_root: &SafeRoot,
+    env_source_canon: &Path,
+) -> Result<Option<Gitignore>, GroveError> {
+    // Under FullTrust: read tracked `.worktreeinclude` from `HEAD:.worktreeinclude` first.
+    let show_out = git.run_strs(
+        GitMode::ReadOnly,
+        target_worktree,
+        &["show", "HEAD:.worktreeinclude"],
+    )?;
+
+    let raw_bytes = if show_out.status.success() {
+        Some(show_out.stdout)
+    } else {
+        // Fallback: untracked `.worktreeinclude` in `<env_source>` read via `SafeRoot`.
+        let rel = Path::new(".worktreeinclude");
+        match source_root.lstat(rel)? {
+            Some(entry) if !entry.is_dir && !entry.is_symlink => {
+                let tracked = batch_tracked_files(git, env_source_canon, &[rel.to_path_buf()])?;
+                if tracked.contains(rel) {
+                    None
+                } else {
+                    Some(source_root.read_capped(rel, MAX_WORKTREEINCLUDE_BYTES)?)
+                }
+            }
+            _ => None,
+        }
+    };
+
+    let Some(bytes) = raw_bytes else {
+        return Ok(None);
+    };
+
+    let content = String::from_utf8_lossy(&bytes);
+    let mut builder = GitignoreBuilder::new("");
+    for line in content.lines() {
+        let _ = builder.add_line(None, line);
+    }
+    let matcher = builder.build().map_err(|err| {
+        GroveError::Operational(format!(
+            "failed to compile .worktreeinclude patterns: {err}"
+        ))
+    })?;
+    Ok(Some(matcher))
+}
+
+// ---------------------------------------------------------------------------
+// External Source Symlink Resolution
+// ---------------------------------------------------------------------------
+
+enum SymlinkReadOutcome {
+    Allowed { bytes: Vec<u8>, mode: u32 },
+    Blocked(DenylistVerdict),
+    Skipped,
+}
+
+fn read_allowed_external_symlink(
+    source_root: &SafeRoot,
+    env_source_canon: &Path,
+    rel: &Path,
+    env_cfg: &EnvConfig,
+) -> Result<SymlinkReadOutcome, GroveError> {
+    if env_cfg.allow_external_symlink_roots.is_empty() {
+        return Ok(SymlinkReadOutcome::Skipped);
+    }
+
+    let link_target = source_root.read_symlink(rel)?;
+    let abs_target = if link_target.is_absolute() {
+        link_target
+    } else {
+        let parent = env_source_canon
+            .join(rel)
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| env_source_canon.to_path_buf());
+        parent.join(link_target)
+    };
+
+    let Ok(canon_target) = fs::canonicalize(&abs_target) else {
+        return Ok(SymlinkReadOutcome::Skipped);
+    };
+
+    for allowed_root in &env_cfg.allow_external_symlink_roots {
+        let Ok(canon_root) = fs::canonicalize(allowed_root) else {
+            continue;
+        };
+        if let Ok(rel_to_root) = canon_target.strip_prefix(&canon_root) {
+            if rel_to_root.as_os_str().is_empty() {
+                continue;
+            }
+            let target_verdict = check_denylist(rel_to_root, env_cfg);
+            if target_verdict != DenylistVerdict::Allowed {
+                return Ok(SymlinkReadOutcome::Blocked(target_verdict));
+            }
+            let allowed_safe = SafeRoot::open(&canon_root)?;
+            let Some(meta) = allowed_safe.lstat(rel_to_root)? else {
+                return Ok(SymlinkReadOutcome::Skipped);
+            };
+            if meta.is_dir || meta.is_symlink {
+                return Ok(SymlinkReadOutcome::Skipped);
+            }
+            let bytes = allowed_safe.read_capped(rel_to_root, MAX_ENV_FILE_BYTES)?;
+            return Ok(SymlinkReadOutcome::Allowed {
+                bytes,
+                mode: meta.mode,
+            });
+        }
+    }
+
+    Ok(SymlinkReadOutcome::Skipped)
+}
+
+// ---------------------------------------------------------------------------
+// Batched Git Ignore & Tracked Checks
+// ---------------------------------------------------------------------------
+
+fn batch_check_ignore(
+    git: &GitRunner,
+    repo_dir: &Path,
+    paths: &[PathBuf],
+) -> Result<HashSet<PathBuf>, GroveError> {
+    if paths.is_empty() {
+        return Ok(HashSet::new());
+    }
+
+    let mut stdin = Vec::new();
+    for p in paths {
+        stdin.extend_from_slice(p.as_os_str().as_bytes());
+        stdin.push(0);
+    }
+
+    let out = git.run_with_stdin(
+        GitMode::ReadOnly,
+        repo_dir,
+        &[
+            OsStr::new("check-ignore"),
+            OsStr::new("--stdin"),
+            OsStr::new("-z"),
+        ],
+        &stdin,
+    )?;
+
+    match out.status.code() {
+        Some(0) => Ok(parse_nul_paths(&out.stdout)),
+        Some(1) => Ok(HashSet::new()),
+        _ => Err(GroveError::Operational(format!(
+            "git check-ignore failed in {} (status={}): {}",
+            repo_dir.display(),
+            out.status,
+            out.stderr_lossy().trim()
+        ))),
+    }
+}
+
+fn batch_tracked_files(
+    git: &GitRunner,
+    repo_dir: &Path,
+    paths: &[PathBuf],
+) -> Result<HashSet<PathBuf>, GroveError> {
+    let mut tracked = HashSet::new();
+    for chunk in paths.chunks(LS_FILES_CHUNK_SIZE) {
+        let mut args: Vec<&OsStr> = Vec::with_capacity(chunk.len() + 3);
+        args.push(OsStr::new("ls-files"));
+        args.push(OsStr::new("-z"));
+        args.push(OsStr::new("--"));
+        for p in chunk {
+            args.push(p.as_os_str());
+        }
+        let out = git.run_checked(GitMode::ReadOnly, repo_dir, &args)?;
+        tracked.extend(parse_nul_paths(&out.stdout));
+    }
+    Ok(tracked)
+}
+
+fn parse_nul_paths(stdout: &[u8]) -> HashSet<PathBuf> {
+    stdout
+        .split(|&b| b == 0)
+        .filter(|slice| !slice.is_empty())
+        .map(|slice| PathBuf::from(OsStr::from_bytes(slice)))
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// State & Path Helpers
+// ---------------------------------------------------------------------------
+
+fn load_optional_sums(path: &Path) -> Result<LocalSums, GroveError> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => read_json::<LocalSums>(path),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(LocalSums::default()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn rel_path_key(rel: &Path) -> Result<String, GroveError> {
+    rel.to_str()
+        .map(ToString::to_string)
+        .ok_or_else(|| GroveError::SafetyRefusal("non-UTF-8 relative path in env sync".into()))
+}
+
+fn canonicalize_or_self(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}

@@ -1,5 +1,6 @@
 pub mod cli;
 pub mod config;
+pub mod env_sync;
 pub mod exit;
 pub mod gate;
 pub mod git;

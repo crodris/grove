@@ -3,9 +3,10 @@ use crate::SCRUBBED_GIT_ENV_VARS;
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus};
+use std::process::{Command, ExitStatus, Stdio};
 
 /// Minimum supported Git version required by Grove v2 (§4.1).
 pub const MIN_GIT_VERSION: (u32, u32, u32) = (2, 38, 0);
@@ -139,11 +140,12 @@ impl GitRunner {
         Ok((major, minor, patch))
     }
 
-    /// Executes `git` in `cwd` under the requested [`GitMode`].
-    ///
-    /// Returns `Ok(GitOutput)` whenever `git` spawned and exited, even on non-zero
-    /// exit codes; callers that require exit status 0 can use [`Self::run_checked`].
-    pub fn run(&self, mode: GitMode, cwd: &Path, args: &[&OsStr]) -> Result<GitOutput, GroveError> {
+    fn build_command(
+        &self,
+        mode: GitMode,
+        cwd: &Path,
+        args: &[&OsStr],
+    ) -> Result<Command, GroveError> {
         let mut cmd = Command::new(&self.git_bin);
         for var in SCRUBBED_GIT_ENV_VARS {
             cmd.env_remove(var);
@@ -176,8 +178,57 @@ impl GitRunner {
         }
 
         cmd.args(args);
+        Ok(cmd)
+    }
 
+    /// Executes `git` in `cwd` under the requested [`GitMode`].
+    ///
+    /// Returns `Ok(GitOutput)` whenever `git` spawned and exited, even on non-zero
+    /// exit codes; callers that require exit status 0 can use [`Self::run_checked`].
+    pub fn run(&self, mode: GitMode, cwd: &Path, args: &[&OsStr]) -> Result<GitOutput, GroveError> {
+        let mut cmd = self.build_command(mode, cwd, args)?;
         let output = cmd.output()?;
+        Ok(GitOutput {
+            status: output.status,
+            stdout: output.stdout,
+            stderr: output.stderr,
+        })
+    }
+
+    /// Executes `git` in `cwd` under the requested [`GitMode`], piping `stdin_bytes`
+    /// to the child's stdin without risk of pipe deadlock.
+    pub fn run_with_stdin(
+        &self,
+        mode: GitMode,
+        cwd: &Path,
+        args: &[&OsStr],
+        stdin_bytes: &[u8],
+    ) -> Result<GitOutput, GroveError> {
+        let mut cmd = self.build_command(mode, cwd, args)?;
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut child = cmd.spawn()?;
+        let mut stdin_pipe = child.stdin.take();
+        let output = std::thread::scope(|s| -> std::io::Result<std::process::Output> {
+            let writer = s.spawn(move || -> std::io::Result<()> {
+                if let Some(mut pipe) = stdin_pipe.take() {
+                    pipe.write_all(stdin_bytes)?;
+                }
+                Ok(())
+            });
+            let output = child.wait_with_output()?;
+            let write_res = writer
+                .join()
+                .unwrap_or_else(|_| Err(std::io::Error::other("stdin writer thread panicked")));
+            if let Err(err) = write_res {
+                if err.kind() != std::io::ErrorKind::BrokenPipe {
+                    return Err(err);
+                }
+            }
+            Ok(output)
+        })?;
         Ok(GitOutput {
             status: output.status,
             stdout: output.stdout,

@@ -1,0 +1,623 @@
+mod support;
+
+use grove::config::{
+    read_json, write_json_atomic, EnvConfig, LocalSumEntry, LocalSums, STATE_SCHEMA_VERSION,
+};
+use grove::env_sync::{
+    check_denylist, normalize_env_bytes, sync_local_files, DenylistVerdict, EnvSyncParams,
+};
+use grove::exit::GroveError;
+use grove::git::{list_worktrees, GitRunner};
+use grove::trust::{FullTrustSource, TrustState};
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::{symlink, PermissionsExt};
+use std::path::{Path, PathBuf};
+use support::{git_ok, TestRepo};
+use tempfile::TempDir;
+
+fn full_trust() -> TrustState {
+    TrustState::FullTrust {
+        source: FullTrustSource::BaselineAncestor,
+    }
+}
+
+fn worktree_gitdir(repo: &TestRepo, wt_path: &Path) -> PathBuf {
+    let git = GitRunner::new();
+    let wts = list_worktrees(&git, &repo.path).expect("list worktrees");
+    wts.into_iter()
+        .find(|wt| wt.path == wt_path)
+        .expect("find worktree")
+        .gitdir
+}
+
+#[test]
+fn denylist_tokenization_and_immutable_overrides() {
+    let default_cfg = EnvConfig::default();
+
+    // Immutable basenames and sensitive basename tokens (other than `live`)
+    let immutable_cases = [
+        ".env.production",
+        ".env.prod.local",
+        ".env.prod2",
+        ".env.proddb",
+        ".env.prodlocal",
+        ".env.prod-eu",
+        ".env.me",
+        ".envrc",
+        ".envrc.local",
+        ".env.sentry-build-plugin",
+        ".env.bak",
+        ".env.bak.1",
+        ".env.backup",
+        ".env.backup.2026",
+        ".env.orig",
+        "config/production.pem",
+        "apps/web/.ENV.PRODUCTION",
+    ];
+
+    let permissive_allow_cfg = EnvConfig {
+        allow: immutable_cases.iter().map(|s| (*s).to_string()).collect(),
+        ..EnvConfig::default()
+    };
+
+    for path in immutable_cases {
+        assert!(
+            matches!(
+                check_denylist(Path::new(path), &default_cfg),
+                DenylistVerdict::BlockedImmutable(_)
+            ),
+            "expected BlockedImmutable for {path} under default config"
+        );
+        assert!(
+            matches!(
+                check_denylist(Path::new(path), &permissive_allow_cfg),
+                DenylistVerdict::BlockedImmutable(_)
+            ),
+            "expected BlockedImmutable for {path} even when explicitly listed in allow"
+        );
+    }
+
+    // Overridable: directory-name sensitive tokens & `live` token
+    assert!(matches!(
+        check_denylist(Path::new("apps/live-chat/.env"), &default_cfg),
+        DenylistVerdict::BlockedOverridable(_)
+    ));
+    assert!(matches!(
+        check_denylist(Path::new("deploy/prod/server.pem"), &default_cfg),
+        DenylistVerdict::BlockedOverridable(_)
+    ));
+
+    let allowed_cfg = EnvConfig {
+        allow: vec![
+            "apps/live-chat/.env".to_string(),
+            "deploy/prod/server.pem".to_string(),
+        ],
+        ..EnvConfig::default()
+    };
+    assert_eq!(
+        check_denylist(Path::new("apps/live-chat/.env"), &allowed_cfg),
+        DenylistVerdict::Allowed
+    );
+    assert_eq!(
+        check_denylist(Path::new("deploy/prod/server.pem"), &allowed_cfg),
+        DenylistVerdict::Allowed
+    );
+
+    // No false positives on `product` or `reproduce`
+    assert_eq!(
+        check_denylist(Path::new("packages/product/.env.local"), &default_cfg),
+        DenylistVerdict::Allowed
+    );
+    assert_eq!(
+        check_denylist(Path::new("apps/reproduce/.env.development"), &default_cfg),
+        DenylistVerdict::Allowed
+    );
+
+    // Unicode NFD vs NFC normalization: NFD "cafe\u{0301}" matches NFC "caf\u{00e9}" in allow
+    let nfc_allow_cfg = EnvConfig {
+        allow: vec!["apps/live-caf\u{00e9}/.env".to_string()],
+        ..EnvConfig::default()
+    };
+    assert_eq!(
+        check_denylist(Path::new("apps/live-cafe\u{0301}/.env"), &nfc_allow_cfg),
+        DenylistVerdict::Allowed
+    );
+
+    // User-local deny_extra takes precedence even if in allow
+    let deny_extra_cfg = EnvConfig {
+        allow: vec!["apps/custom/.env.local".to_string()],
+        deny_extra: vec!["apps/custom/.env.*".to_string()],
+        ..EnvConfig::default()
+    };
+    assert!(matches!(
+        check_denylist(Path::new("apps/custom/.env.local"), &deny_extra_cfg),
+        DenylistVerdict::BlockedImmutable(_)
+    ));
+}
+
+#[test]
+fn normalize_env_bytes_strips_managed_port_block_and_restores_shadowed_lines() {
+    let original = b"API_KEY=secret\nPORT=3000\nexport VITE_PORT=5173\n";
+    let patched = b"# >>> grove managed ports >>>\nPORT=3001\nVITE_PORT=5174\n# <<< grove managed ports <<<\n\nAPI_KEY=secret\n# [grove-shadowed] PORT=3000\n# [grove-shadowed] export VITE_PORT=5173\n";
+    assert_eq!(normalize_env_bytes(patched), original);
+
+    let synthesized_port_only =
+        b"# >>> grove managed ports >>>\nPORT=3001\n# <<< grove managed ports <<<\n";
+    assert_eq!(normalize_env_bytes(synthesized_port_only), b"");
+
+    let synthesized_with_blank_lines =
+        b"# >>> grove managed ports >>>\nPORT=3001\n# <<< grove managed ports <<<\n\n\n";
+    assert_eq!(normalize_env_bytes(synthesized_with_blank_lines), b"");
+}
+
+#[test]
+fn refuses_non_full_trust_states() {
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(".gitignore", ".env*\n", "ignore env");
+    fs::write(repo.path.join(".env.local"), "FOO=bar\n").expect("write env");
+    let wt = repo.add_worktree("wt-untrusted", "feat/untrusted");
+    let gitdir = worktree_gitdir(&repo, &wt);
+
+    let non_full_states = [
+        TrustState::Unenrolled,
+        TrustState::UntrustedPr {
+            reason: "pr ref".into(),
+        },
+        TrustState::BlockedTrustDowngrade {
+            reason: "downgrade".into(),
+        },
+        TrustState::Unverified {
+            reason: "unverified".into(),
+        },
+    ];
+
+    for state in non_full_states {
+        let params = EnvSyncParams {
+            git: GitRunner::new(),
+            trust_state: state,
+            env_source: Some(repo.path.clone()),
+            worktree_path: wt.clone(),
+            gitdir: gitdir.clone(),
+            env_config: EnvConfig::default(),
+        };
+        let err = sync_local_files(&params).expect_err("must refuse non-FullTrust");
+        assert!(
+            matches!(err, GroveError::TrustRefusal(_)),
+            "expected TrustRefusal, got {err:?}"
+        );
+    }
+    assert!(!wt.join(".env.local").exists());
+}
+
+#[test]
+fn copies_missing_gitignored_files_pruning_nested_worktrees_and_dot_grove_dirs() {
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(
+        ".gitignore",
+        ".env*\n!.env.example\ncertificates/*.pem\n.claude/settings.local.json\n.npmrc\nscripts/local-helper.sh\n.claude/worktrees/\nvendor/subrepo/\n",
+        "add gitignore",
+    );
+    repo.commit_file(".env.example", "FOO=example\n", "track .env.example");
+    repo.commit_file(
+        ".worktreeinclude",
+        ".npmrc\nscripts/local-helper.sh\n",
+        "add worktreeinclude",
+    );
+
+    // Create target worktree and unignore `.env.target-only` in target's `.gitignore`
+    let wt = repo.add_worktree("wt-copy", "feat/copy");
+    let gitdir = worktree_gitdir(&repo, &wt);
+    fs::write(
+        wt.join(".gitignore"),
+        ".env*\n!.env.example\n!.env.target-unignored\ncertificates/*.pem\n.claude/settings.local.json\n.npmrc\nscripts/local-helper.sh\n",
+    )
+    .expect("update target gitignore");
+
+    // Populate source files in main (<env_source>)
+    fs::write(repo.path.join(".env.local"), "API_KEY=dev-123\n").expect("write .env.local");
+    fs::write(repo.path.join(".env.target-unignored"), "SKIP=me\n")
+        .expect("write .env.target-unignored");
+    fs::write(repo.path.join(".env.prod.local"), "SECRET=prod\n").expect("write .env.prod.local");
+
+    fs::create_dir_all(repo.path.join("apps/web")).expect("mkdir apps/web");
+    fs::write(
+        repo.path.join("apps/web/.env.development"),
+        "NEXT_PUBLIC=1\n",
+    )
+    .expect("write apps/web/.env.development");
+
+    fs::create_dir_all(repo.path.join("certificates")).expect("mkdir certificates");
+    fs::write(
+        repo.path.join("certificates/dev.pem"),
+        "-----BEGIN CERT-----\n",
+    )
+    .expect("write dev.pem");
+
+    fs::create_dir_all(repo.path.join(".claude")).expect("mkdir .claude");
+    fs::write(
+        repo.path.join(".claude/settings.local.json"),
+        "{\"permissions\":{}}\n",
+    )
+    .expect("write settings.local.json");
+
+    fs::write(
+        repo.path.join(".npmrc"),
+        "//registry.npmjs.org/:_authToken=dev\n",
+    )
+    .expect("write .npmrc");
+    fs::create_dir_all(repo.path.join("scripts")).expect("mkdir scripts");
+    let helper_src = repo.path.join("scripts/local-helper.sh");
+    fs::write(&helper_src, "#!/bin/sh\necho hi\n").expect("write helper");
+    fs::set_permissions(&helper_src, fs::Permissions::from_mode(0o755)).expect("chmod helper");
+
+    // Nested registered worktree inside main/.claude/worktrees/other
+    let nested_wt = repo.path.join(".claude/worktrees/other");
+    fs::create_dir_all(nested_wt.parent().unwrap()).expect("mkdir nested wt parent");
+    repo.git(&[
+        "worktree",
+        "add",
+        "-b",
+        "feat/nested-other",
+        nested_wt.to_str().unwrap(),
+    ]);
+    fs::write(nested_wt.join(".env.local"), "NESTED_WT=1\n").expect("write nested wt env");
+
+    // Sibling .grove-quarantine-1 dir inside main/.claude/worktrees/
+    let quarantine_dir = repo.path.join(".claude/worktrees/.grove-quarantine-1");
+    fs::create_dir_all(&quarantine_dir).expect("mkdir quarantine dir");
+    fs::write(quarantine_dir.join(".env.local"), "QUARANTINE=1\n").expect("write quarantine env");
+
+    // Nested standalone .git repo inside main/vendor/subrepo
+    let nested_repo = repo.path.join("vendor/subrepo");
+    fs::create_dir_all(&nested_repo).expect("mkdir nested repo");
+    git_ok(&nested_repo, &["init", "-b", "main"]);
+    fs::write(nested_repo.join(".env.local"), "NESTED_GIT=1\n").expect("write nested git env");
+
+    // Pre-seed a synthesized: true entry in grove-local-sums.json to verify it is preserved
+    let mut initial_sums = LocalSums {
+        version: STATE_SCHEMA_VERSION,
+        files: BTreeMap::new(),
+    };
+    initial_sums.files.insert(
+        "apps/synth/.env.local".to_string(),
+        LocalSumEntry {
+            normalized_sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+                .to_string(),
+            synthesized: true,
+        },
+    );
+    write_json_atomic(&gitdir.join("grove-local-sums.json"), &initial_sums, 0o600)
+        .expect("write initial sums");
+
+    let params = EnvSyncParams {
+        git: GitRunner::new(),
+        trust_state: full_trust(),
+        env_source: Some(repo.path.clone()),
+        worktree_path: wt.clone(),
+        gitdir: gitdir.clone(),
+        env_config: EnvConfig::default(),
+    };
+
+    let report = sync_local_files(&params).expect("sync_local_files");
+
+    // Expected copies exist with matching contents
+    assert_eq!(
+        fs::read_to_string(wt.join(".env.local")).unwrap(),
+        "API_KEY=dev-123\n"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("apps/web/.env.development")).unwrap(),
+        "NEXT_PUBLIC=1\n"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("certificates/dev.pem")).unwrap(),
+        "-----BEGIN CERT-----\n"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join(".claude/settings.local.json")).unwrap(),
+        "{\"permissions\":{}}\n"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join(".npmrc")).unwrap(),
+        "//registry.npmjs.org/:_authToken=dev\n"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("scripts/local-helper.sh")).unwrap(),
+        "#!/bin/sh\necho hi\n"
+    );
+
+    // Secret files written with mode 0o600
+    for secret_rel in [
+        ".env.local",
+        "apps/web/.env.development",
+        "certificates/dev.pem",
+        ".claude/settings.local.json",
+    ] {
+        let mode = fs::metadata(wt.join(secret_rel))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "expected 0o600 for secret {secret_rel}");
+    }
+
+    // Non-secret executable .worktreeinclude preserves exec bit (& 0o755)
+    let helper_mode = fs::metadata(wt.join("scripts/local-helper.sh"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        helper_mode & 0o100,
+        0o100,
+        "expected owner exec bit preserved"
+    );
+
+    // Skipped / pruned / blocked files were NOT copied
+    assert!(!wt.join(".env.target-unignored").exists());
+    assert!(!wt.join(".env.prod.local").exists());
+    assert!(!wt.join(".claude/worktrees/other/.env.local").exists());
+    assert!(!wt
+        .join(".claude/worktrees/.grove-quarantine-1/.env.local")
+        .exists());
+    assert!(!wt.join("vendor/subrepo/.env.local").exists());
+    assert!(
+        report
+            .blocked
+            .iter()
+            .any(|(p, v)| p == Path::new(".env.prod.local")
+                && matches!(v, DenylistVerdict::BlockedImmutable(_))),
+        "expected .env.prod.local in report.blocked: {:?}",
+        report.blocked
+    );
+
+    // Tracked .env.example was not recorded in copied or sums
+    assert!(!report.copied.contains(&PathBuf::from(".env.example")));
+
+    // grove-local-sums.json records copied files with synthesized: false and preserves synthesized: true
+    let sums: LocalSums =
+        read_json(&gitdir.join("grove-local-sums.json")).expect("read grove-local-sums.json");
+    assert_eq!(
+        sums.files.get(".env.local").map(|e| e.synthesized),
+        Some(false)
+    );
+    assert_eq!(sums.files.get(".npmrc").map(|e| e.synthesized), Some(false));
+    assert_eq!(
+        sums.files
+            .get("apps/synth/.env.local")
+            .map(|e| e.synthesized),
+        Some(true)
+    );
+}
+
+#[test]
+fn drift_refresh_updates_unedited_copy_and_preserves_user_edits() {
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(".gitignore", ".env*\n", "ignore env");
+    fs::write(repo.path.join(".env.local"), "API_KEY=v1\nPORT=3000\n").expect("write v1");
+
+    let wt = repo.add_worktree("wt-drift", "feat/drift");
+    let gitdir = worktree_gitdir(&repo, &wt);
+
+    let params = EnvSyncParams {
+        git: GitRunner::new(),
+        trust_state: full_trust(),
+        env_source: Some(repo.path.clone()),
+        worktree_path: wt.clone(),
+        gitdir: gitdir.clone(),
+        env_config: EnvConfig::default(),
+    };
+
+    // 1. Initial sync copies v1
+    let r1 = sync_local_files(&params).expect("sync 1");
+    assert_eq!(r1.copied, vec![PathBuf::from(".env.local")]);
+    assert_eq!(
+        fs::read_to_string(wt.join(".env.local")).unwrap(),
+        "API_KEY=v1\nPORT=3000\n"
+    );
+
+    // Simulate Engine 3 patching a managed port block into wt/.env.local (still unedited!)
+    fs::write(
+        wt.join(".env.local"),
+        "# >>> grove managed ports >>>\nPORT=3001\n# <<< grove managed ports <<<\n\nAPI_KEY=v1\n# [grove-shadowed] PORT=3000\n",
+    )
+    .expect("patch ports");
+
+    // 2. Modify main/.env.local to v2 -> second sync refreshes unedited wt/.env.local
+    fs::write(repo.path.join(".env.local"), "API_KEY=v2\nPORT=3000\n").expect("write v2");
+    let r2 = sync_local_files(&params).expect("sync 2");
+    assert_eq!(r2.refreshed, vec![PathBuf::from(".env.local")]);
+    assert!(r2.kept_edited.is_empty());
+    assert_eq!(
+        fs::read_to_string(wt.join(".env.local")).unwrap(),
+        "API_KEY=v2\nPORT=3000\n"
+    );
+
+    // 3. User edits wt/.env.local -> modify main/.env.local to v3 -> wt/.env.local kept untouched
+    fs::write(
+        wt.join(".env.local"),
+        "API_KEY=my-custom-override\nPORT=3000\n",
+    )
+    .expect("user edit");
+    fs::write(repo.path.join(".env.local"), "API_KEY=v3\nPORT=3000\n").expect("write v3");
+
+    let r3 = sync_local_files(&params).expect("sync 3");
+    assert!(r3.refreshed.is_empty());
+    assert_eq!(r3.kept_edited, vec![PathBuf::from(".env.local")]);
+    assert_eq!(
+        fs::read_to_string(wt.join(".env.local")).unwrap(),
+        "API_KEY=my-custom-override\nPORT=3000\n"
+    );
+}
+
+#[test]
+fn adopts_claude_copied_worktreeinclude_npmrc_matching_env_source() {
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(".gitignore", ".npmrc\n", "ignore npmrc");
+    repo.commit_file(".worktreeinclude", ".npmrc\n", "include npmrc");
+    let npmrc_body = "//npm.pkg.github.com/:_authToken=ghp_dev\n";
+    fs::write(repo.path.join(".npmrc"), npmrc_body).expect("write main .npmrc");
+
+    let wt = repo.add_worktree("wt-adopt", "feat/adopt");
+    let gitdir = worktree_gitdir(&repo, &wt);
+
+    // Simulate Claude Code pre-copying .npmrc into the worktree before Grove runs
+    fs::write(wt.join(".npmrc"), npmrc_body).expect("pre-copy wt .npmrc");
+
+    let params = EnvSyncParams {
+        git: GitRunner::new(),
+        trust_state: full_trust(),
+        env_source: Some(repo.path.clone()),
+        worktree_path: wt.clone(),
+        gitdir: gitdir.clone(),
+        env_config: EnvConfig::default(),
+    };
+
+    let report = sync_local_files(&params).expect("sync adopt");
+    assert_eq!(report.adopted, vec![PathBuf::from(".npmrc")]);
+    assert!(report.copied.is_empty());
+
+    let sums: LocalSums =
+        read_json(&gitdir.join("grove-local-sums.json")).expect("read grove-local-sums.json");
+    let entry = sums.files.get(".npmrc").expect(".npmrc recorded in sums");
+    assert!(!entry.synthesized);
+}
+
+#[test]
+fn external_source_symlinks_require_allowlisted_root_and_apply_denylist() {
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(".gitignore", ".env*\n", "ignore env");
+
+    let ext_dir = TempDir::new().expect("ext dir");
+    let allowed_target = ext_dir.path().join("dev.env");
+    let blocked_target = ext_dir.path().join("production.env");
+    fs::write(&allowed_target, "EXT_DEV=1\n").expect("write allowed ext target");
+    fs::write(&blocked_target, "EXT_PROD=1\n").expect("write blocked ext target");
+
+    symlink(&allowed_target, repo.path.join(".env.local")).expect("symlink allowed");
+    symlink(&blocked_target, repo.path.join(".env.development")).expect("symlink blocked");
+
+    let wt = repo.add_worktree("wt-symlink", "feat/symlink");
+    let gitdir = worktree_gitdir(&repo, &wt);
+
+    // 1. Rejected by default when allow_external_symlink_roots is empty
+    let params_default = EnvSyncParams {
+        git: GitRunner::new(),
+        trust_state: full_trust(),
+        env_source: Some(repo.path.clone()),
+        worktree_path: wt.clone(),
+        gitdir: gitdir.clone(),
+        env_config: EnvConfig::default(),
+    };
+    let r1 = sync_local_files(&params_default).expect("sync default symlinks");
+    assert!(r1.copied.is_empty());
+    assert!(r1.skipped_symlinks.contains(&PathBuf::from(".env.local")));
+    assert!(!wt.join(".env.local").exists());
+
+    // 2. Allowed when under allow_external_symlink_roots, but target denylist still blocks production.env
+    let params_allowed = EnvSyncParams {
+        env_config: EnvConfig {
+            allow_external_symlink_roots: vec![ext_dir.path().to_path_buf()],
+            ..EnvConfig::default()
+        },
+        ..params_default
+    };
+    let r2 = sync_local_files(&params_allowed).expect("sync allowed symlinks");
+    assert_eq!(r2.copied, vec![PathBuf::from(".env.local")]);
+    assert_eq!(
+        fs::read_to_string(wt.join(".env.local")).unwrap(),
+        "EXT_DEV=1\n"
+    );
+    assert!(!wt.join(".env.development").exists());
+    assert!(r2
+        .blocked
+        .iter()
+        .any(|(p, v)| p == Path::new(".env.development")
+            && matches!(v, DenylistVerdict::BlockedImmutable(_))));
+
+    // 3. Target symlink in worktree is refused fail-closed with SafetyRefusal
+    let wt_target_link = repo.add_worktree("wt-target-link", "feat/target-link");
+    let gitdir_link = worktree_gitdir(&repo, &wt_target_link);
+    symlink(&allowed_target, wt_target_link.join(".env.local")).expect("target symlink");
+    let params_target_link = EnvSyncParams {
+        git: GitRunner::new(),
+        trust_state: full_trust(),
+        env_source: Some(repo.path.clone()),
+        worktree_path: wt_target_link,
+        gitdir: gitdir_link,
+        env_config: EnvConfig {
+            allow_external_symlink_roots: vec![ext_dir.path().to_path_buf()],
+            ..EnvConfig::default()
+        },
+    };
+    let err = sync_local_files(&params_target_link).expect_err("must refuse target symlink");
+    assert!(matches!(err, GroveError::SafetyRefusal(_)));
+}
+
+#[test]
+fn secret_mode_0640_untracked_worktreeinclude_and_none_env_source() {
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(
+        ".gitignore",
+        ".env*\n.worktreeinclude\nlocal.conf\n",
+        "ignore env and local.conf",
+    );
+    fs::write(repo.path.join(".worktreeinclude"), "local.conf\n")
+        .expect("write untracked .worktreeinclude");
+    fs::write(repo.path.join(".env.local"), "SECRET=1\n").expect("write .env.local");
+    fs::write(repo.path.join("local.conf"), "mode=dev\n").expect("write local.conf");
+
+    let wt = repo.add_worktree("wt-modes", "feat/modes");
+    let gitdir = worktree_gitdir(&repo, &wt);
+
+    // None env_source is a clean no-op
+    let none_report = sync_local_files(&EnvSyncParams {
+        git: GitRunner::new(),
+        trust_state: full_trust(),
+        env_source: None,
+        worktree_path: wt.clone(),
+        gitdir: gitdir.clone(),
+        env_config: EnvConfig::default(),
+    })
+    .expect("none env_source");
+    assert_eq!(none_report, Default::default());
+
+    // World-readable secret_mode fails closed
+    let bad_mode_err = sync_local_files(&EnvSyncParams {
+        git: GitRunner::new(),
+        trust_state: full_trust(),
+        env_source: Some(repo.path.clone()),
+        worktree_path: wt.clone(),
+        gitdir: gitdir.clone(),
+        env_config: EnvConfig {
+            secret_mode: "0644".to_string(),
+            ..EnvConfig::default()
+        },
+    })
+    .expect_err("world-readable secret_mode must fail");
+    assert!(matches!(bad_mode_err, GroveError::SafetyRefusal(_)));
+
+    // secret_mode 0640 applies to secrets while untracked .worktreeinclude copies local.conf
+    let report = sync_local_files(&EnvSyncParams {
+        git: GitRunner::new(),
+        trust_state: full_trust(),
+        env_source: Some(repo.path.clone()),
+        worktree_path: wt.clone(),
+        gitdir,
+        env_config: EnvConfig {
+            secret_mode: "0640".to_string(),
+            ..EnvConfig::default()
+        },
+    })
+    .expect("sync 0640");
+
+    assert!(report.copied.contains(&PathBuf::from(".env.local")));
+    assert!(report.copied.contains(&PathBuf::from("local.conf")));
+    let env_mode = fs::metadata(wt.join(".env.local"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(env_mode, 0o640);
+}
