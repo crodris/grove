@@ -13,6 +13,10 @@ pub const MAX_TRUST_DEPTH: usize = 500;
 /// Maximum anchor OIDs passed in one `git rev-list --not` batch.
 const ANCESTOR_BATCH_SIZE: usize = 256;
 
+/// Maximum commits pre-indexed per shared branch `rebase (finish)` entry before falling back
+/// to on-demand ancestry range verification in `eval_inner`.
+const BRANCH_REBASE_PREFETCH_LIMIT: usize = MAX_TRUST_DEPTH + 5;
+
 /// Reason a checkout attained [`TrustState::FullTrust`] (§6.4).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FullTrustSource {
@@ -778,6 +782,9 @@ struct LineageIndex {
     head_rebase_segments_by_oid: HashMap<String, Vec<RebaseSegmentAnchor>>,
     branch_rebase_finishes: Vec<BranchRebaseFinish>,
     branch_rebase_by_oid: HashMap<String, Vec<usize>>,
+    /// Indices into `branch_rebase_finishes` whose `--ancestry-path` exceeded
+    /// `BRANCH_REBASE_PREFETCH_LIMIT` and require on-demand ancestry fallback.
+    overflowed_branch_rebase_finishes: Vec<usize>,
     direct_anchors: HashSet<String>,
     reachable_anchors: Vec<String>,
     known_unanchored: HashSet<String>,
@@ -941,6 +948,8 @@ impl<'a> LazyLineageEvaluator<'a> {
     }
 
     /// Evaluates rules 1–5 for `oid`, tracking depth-cap and cycle hits.
+    /// Rule groups are split into `#[inline(never)]` helpers so debug-build stack frames stay
+    /// compact across deep (`MAX_TRUST_DEPTH = 500`) lineage chains.
     fn eval_inner(
         &mut self,
         oid: &str,
@@ -965,6 +974,41 @@ impl<'a> LazyLineageEvaluator<'a> {
         let mut hit_depth_limit = false;
         let mut hit_cycle = false;
 
+        let tr_res = self.eval_direct_transitions(oid, depth, visiting)?;
+        if tr_res.trusted {
+            return Ok(EvalOutcome::TRUSTED);
+        }
+        hit_depth_limit |= tr_res.hit_depth_limit;
+        hit_cycle |= tr_res.hit_cycle;
+
+        let head_reb_res = self.eval_head_rebase_segments(oid, depth, visiting)?;
+        if head_reb_res.trusted {
+            return Ok(EvalOutcome::TRUSTED);
+        }
+        hit_depth_limit |= head_reb_res.hit_depth_limit;
+        hit_cycle |= head_reb_res.hit_cycle;
+
+        let branch_reb_res = self.eval_branch_rebase_finishes(oid, depth, visiting)?;
+        if branch_reb_res.trusted {
+            return Ok(EvalOutcome::TRUSTED);
+        }
+        hit_depth_limit |= branch_reb_res.hit_depth_limit;
+        hit_cycle |= branch_reb_res.hit_cycle;
+
+        Ok(EvalOutcome {
+            trusted: false,
+            hit_depth_limit,
+            hit_cycle,
+        })
+    }
+
+    #[inline(never)]
+    fn eval_direct_transitions(
+        &mut self,
+        oid: &str,
+        depth: usize,
+        visiting: &mut HashSet<String>,
+    ) -> Result<EvalOutcome, GroveError> {
         let transitions = self
             .index
             .as_ref()
@@ -974,11 +1018,17 @@ impl<'a> LazyLineageEvaluator<'a> {
             .cloned()
             .unwrap_or_default();
 
-        let parents = if !transitions.is_empty() {
-            self.commit_parents(oid)?
-        } else {
-            Vec::new()
-        };
+        if transitions.is_empty() {
+            return Ok(EvalOutcome {
+                trusted: false,
+                hit_depth_limit: false,
+                hit_cycle: false,
+            });
+        }
+
+        let parents = self.commit_parents(oid)?;
+        let mut hit_depth_limit = false;
+        let mut hit_cycle = false;
 
         // Rules 2, 3, 4, and 5b (revert) from direct transitions targeting `oid`.
         for tr in &transitions {
@@ -1052,8 +1102,20 @@ impl<'a> LazyLineageEvaluator<'a> {
             }
         }
 
-        // Rule 5a (i): Contiguous HEAD reflog rebase segment `(start)`..`(finish)` containing `oid`
-        // whose pre-rebase tip AND `--onto` base both satisfy is_trusted.
+        Ok(EvalOutcome {
+            trusted: false,
+            hit_depth_limit,
+            hit_cycle,
+        })
+    }
+
+    #[inline(never)]
+    fn eval_head_rebase_segments(
+        &mut self,
+        oid: &str,
+        depth: usize,
+        visiting: &mut HashSet<String>,
+    ) -> Result<EvalOutcome, GroveError> {
         let head_segments = self
             .index
             .as_ref()
@@ -1062,6 +1124,9 @@ impl<'a> LazyLineageEvaluator<'a> {
             .get(oid)
             .cloned()
             .unwrap_or_default();
+
+        let mut hit_depth_limit = false;
+        let mut hit_cycle = false;
 
         for seg in &head_segments {
             let pre_res = self.eval_recursive(&seg.pre_rebase_tip, depth + 1, visiting)?;
@@ -1077,22 +1142,81 @@ impl<'a> LazyLineageEvaluator<'a> {
             }
         }
 
-        // Rule 5a (ii): Shared branch reflog `(finish): refs/heads/... onto <onto_oid>` transitions
-        // (pre-indexed by OID via `--ancestry-path` and filtered against broken HEAD rebases).
-        let matching_finishes: Vec<BranchRebaseFinish> = {
+        Ok(EvalOutcome {
+            trusted: false,
+            hit_depth_limit,
+            hit_cycle,
+        })
+    }
+
+    #[inline(never)]
+    fn eval_branch_rebase_finishes(
+        &mut self,
+        oid: &str,
+        depth: usize,
+        visiting: &mut HashSet<String>,
+    ) -> Result<EvalOutcome, GroveError> {
+        let (matching_indices, overflowed_indices): (Vec<usize>, Vec<usize>) = {
             let idx = self.index.as_ref().expect("lineage index initialized");
-            idx.branch_rebase_by_oid
-                .get(oid)
-                .map(|indices| {
-                    indices
-                        .iter()
-                        .map(|&i| idx.branch_rebase_finishes[i].clone())
-                        .collect()
-                })
-                .unwrap_or_default()
+            (
+                idx.branch_rebase_by_oid
+                    .get(oid)
+                    .cloned()
+                    .unwrap_or_default(),
+                idx.overflowed_branch_rebase_finishes.clone(),
+            )
         };
 
-        for fin in &matching_finishes {
+        let mut hit_depth_limit = false;
+        let mut hit_cycle = false;
+
+        for &fin_idx in &matching_indices {
+            let fin = self
+                .index
+                .as_ref()
+                .expect("lineage index initialized")
+                .branch_rebase_finishes[fin_idx]
+                .clone();
+            let pre_res = self.eval_recursive(&fin.pre_rebase_tip, depth + 1, visiting)?;
+            hit_depth_limit |= pre_res.hit_depth_limit;
+            hit_cycle |= pre_res.hit_cycle;
+            if pre_res.trusted {
+                let onto_res = self.eval_recursive(&fin.onto_oid, depth + 1, visiting)?;
+                if onto_res.trusted {
+                    return Ok(EvalOutcome::TRUSTED);
+                }
+                hit_depth_limit |= onto_res.hit_depth_limit;
+                hit_cycle |= onto_res.hit_cycle;
+            }
+        }
+
+        for fin_idx in overflowed_indices {
+            if matching_indices.contains(&fin_idx) {
+                continue;
+            }
+            let fin = self
+                .index
+                .as_ref()
+                .expect("lineage index initialized")
+                .branch_rebase_finishes[fin_idx]
+                .clone();
+            let in_range = oid == fin.post_rebase_tip
+                || (oid != fin.onto_oid
+                    && is_ancestor_of_any(
+                        &self.ctx.git,
+                        &self.ctx.common_dir,
+                        &fin.onto_oid,
+                        &[oid.to_string()],
+                    )?
+                    && is_ancestor_of_any(
+                        &self.ctx.git,
+                        &self.ctx.common_dir,
+                        oid,
+                        std::slice::from_ref(&fin.post_rebase_tip),
+                    )?);
+            if !in_range {
+                continue;
+            }
             let pre_res = self.eval_recursive(&fin.pre_rebase_tip, depth + 1, visiting)?;
             hit_depth_limit |= pre_res.hit_depth_limit;
             hit_cycle |= pre_res.hit_cycle;
@@ -1244,9 +1368,14 @@ fn build_lineage_index(
     }
 
     // Pre-index shared branch rebase finishes by OID via `--ancestry-path` once per finish
-    // so Rule 5a (ii) performs O(1) lookups without per-commit subprocess fanout.
-    let branch_rebase_by_oid =
-        index_branch_rebase_finishes(&ctx.git, &ctx.common_dir, &branch_rebase_finishes)?;
+    // so Rule 5a (ii) performs O(1) lookups without per-commit subprocess fanout, tracking
+    // overflowed finishes (> BRANCH_REBASE_PREFETCH_LIMIT commits) for exact ancestry fallback.
+    let indexed_branch_rebases = index_branch_rebase_finishes_with_limit(
+        &ctx.git,
+        &ctx.common_dir,
+        &branch_rebase_finishes,
+        BRANCH_REBASE_PREFETCH_LIMIT,
+    )?;
 
     let mut reachable_anchors = vec![ctx.baseline.oid.clone()];
     if ctx.trust_config.remote_branches {
@@ -1267,7 +1396,8 @@ fn build_lineage_index(
             transitions_by_new,
             head_rebase_segments_by_oid,
             branch_rebase_finishes,
-            branch_rebase_by_oid,
+            branch_rebase_by_oid: indexed_branch_rebases.by_oid,
+            overflowed_branch_rebase_finishes: indexed_branch_rebases.overflowed,
             direct_anchors,
             reachable_anchors,
             known_unanchored: prefetched.known_unanchored,
@@ -1336,13 +1466,20 @@ fn prefetch_unanchored_and_parents(
     })
 }
 
-fn index_branch_rebase_finishes(
+struct IndexedBranchRebases {
+    by_oid: HashMap<String, Vec<usize>>,
+    overflowed: Vec<usize>,
+}
+
+fn index_branch_rebase_finishes_with_limit(
     git: &GitRunner,
     common_dir: &Path,
     finishes: &[BranchRebaseFinish],
-) -> Result<HashMap<String, Vec<usize>>, GroveError> {
+    limit: usize,
+) -> Result<IndexedBranchRebases, GroveError> {
     let mut by_oid: HashMap<String, Vec<usize>> = HashMap::new();
-    let max_count = format!("--max-count={}", MAX_TRUST_DEPTH + 5);
+    let mut overflowed: Vec<usize> = Vec::new();
+    let max_count = format!("--max-count={limit}");
 
     for (idx, fin) in finishes.iter().enumerate() {
         by_oid
@@ -1359,17 +1496,25 @@ fn index_branch_rebase_finishes(
             &["rev-list", "--ancestry-path", &max_count, &range, "--"],
         )?;
         if !out.status.success() {
+            overflowed.push(idx);
             continue;
         }
+        let mut seen_count = 0usize;
         for line in out.stdout_lossy().lines() {
             let oid = line.trim();
-            if is_valid_hex_oid(oid) && oid != fin.post_rebase_tip {
-                by_oid.entry(oid.to_string()).or_default().push(idx);
+            if is_valid_hex_oid(oid) {
+                seen_count += 1;
+                if oid != fin.post_rebase_tip {
+                    by_oid.entry(oid.to_string()).or_default().push(idx);
+                }
             }
+        }
+        if seen_count >= limit {
+            overflowed.push(idx);
         }
     }
 
-    Ok(by_oid)
+    Ok(IndexedBranchRebases { by_oid, overflowed })
 }
 
 fn collect_worktree_gitdirs(common_dir: &Path, target_gitdir: &Path) -> Vec<PathBuf> {
@@ -1656,4 +1801,87 @@ fn extract_reverted_oid(commit_body: &str) -> Option<String> {
 
 fn is_valid_hex_oid(s: &str) -> bool {
     (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::SCRUBBED_GIT_ENV_VARS;
+    use std::process::Command;
+    use tempfile::TempDir;
+
+    fn git_ok(cwd: &Path, args: &[&str]) -> String {
+        let mut cmd = Command::new("git");
+        for var in SCRUBBED_GIT_ENV_VARS {
+            cmd.env_remove(var);
+        }
+        let out = cmd
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Grove Test")
+            .env("GIT_AUTHOR_EMAIL", "grove-test@example.com")
+            .env("GIT_COMMITTER_NAME", "Grove Test")
+            .env("GIT_COMMITTER_EMAIL", "grove-test@example.com")
+            .current_dir(cwd)
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn branch_rebase_prefetch_limit_marks_overflow_for_exact_fallback() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        git_ok(&repo, &["init", "-b", "main"]);
+        fs::write(repo.join("f.txt"), "base\n").unwrap();
+        git_ok(&repo, &["add", "f.txt"]);
+        git_ok(&repo, &["commit", "-m", "base"]);
+        let onto_oid = git_ok(&repo, &["rev-parse", "HEAD"]);
+        let tree_oid = git_ok(&repo, &["rev-parse", "HEAD^{tree}"]);
+
+        // Build 4 linear rebased commits onto `onto_oid`: c1 -> c2 -> c3 -> c4.
+        let mut cur = onto_oid.clone();
+        let mut chain = Vec::new();
+        for i in 1..=4 {
+            cur = git_ok(
+                &repo,
+                &["commit-tree", &tree_oid, "-p", &cur, "-m", &format!("r{i}")],
+            );
+            chain.push(cur.clone());
+        }
+
+        let finishes = vec![BranchRebaseFinish {
+            pre_rebase_tip: onto_oid.clone(),
+            onto_oid,
+            post_rebase_tip: chain[3].clone(),
+        }];
+
+        let git = GitRunner::new();
+        let common_dir = fs::canonicalize(repo.join(".git")).unwrap();
+
+        // Limit = 2 truncates the 4-commit range: c1 and c2 are omitted from `by_oid`,
+        // and finish index 0 is recorded in `overflowed` for on-demand ancestry fallback.
+        let indexed =
+            index_branch_rebase_finishes_with_limit(&git, &common_dir, &finishes, 2).unwrap();
+        assert_eq!(indexed.overflowed, vec![0]);
+        assert!(indexed.by_oid.contains_key(&chain[3]));
+        assert!(indexed.by_oid.contains_key(&chain[2]));
+        assert!(!indexed.by_oid.contains_key(&chain[0]));
+
+        // Limit = 10 indexes all 4 commits with zero overflow.
+        let full =
+            index_branch_rebase_finishes_with_limit(&git, &common_dir, &finishes, 10).unwrap();
+        assert!(full.overflowed.is_empty());
+        for oid in &chain {
+            assert!(full.by_oid.contains_key(oid));
+        }
+    }
 }

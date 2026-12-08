@@ -1291,3 +1291,107 @@ fn inductive_lineage_handles_reflog_cycles_and_enforces_500_commit_depth_cap() {
         }
     );
 }
+
+#[test]
+fn branch_rebase_finish_overflow_fallback_trusts_commits_beyond_prefetch_cap() {
+    let git = GitRunner::new();
+    let repo = TestRepo::new_with_origin("main");
+
+    // Create a trusted branch with 1 local commit off initial main, then advance origin/main
+    // so `onto_oid` is the new origin/main.
+    let wt_big = repo.add_worktree("wt-big-rebase", "big-rebase");
+    let pre_rebase_tip = commit_in(&wt_big, "pre.txt", "pre\n", "trusted pre-rebase commit");
+    let onto_oid = push_to_origin_and_fetch(&repo, "main", "onto.txt", "onto\n", "advance main");
+
+    // Simulate a single rebase spanning 506 commits (> BRANCH_REBASE_PREFETCH_LIMIT = 505)
+    // whose original worktree was deleted (only `refs/heads/big-rebase` reflog remains).
+    let tree_oid = git_ok(&repo.path, &["rev-parse", &format!("{onto_oid}^{{tree}}")]);
+    let mut cur = onto_oid.clone();
+    let mut oldest_rebased_oid = String::new();
+    for i in 1..=506 {
+        cur = git_ok(
+            &repo.path,
+            &[
+                "commit-tree",
+                &tree_oid,
+                "-p",
+                &cur,
+                "-m",
+                &format!("rebased commit {i}"),
+            ],
+        );
+        if i == 1 {
+            oldest_rebased_oid = cur.clone();
+        }
+    }
+    let post_rebase_tip = cur;
+
+    repo.git(&["worktree", "remove", wt_big.to_str().unwrap()]);
+    repo.git(&[
+        "update-ref",
+        "-m",
+        &format!("rebase (finish): refs/heads/big-rebase onto {onto_oid}"),
+        "refs/heads/big-rebase",
+        &post_rebase_tip,
+        &pre_rebase_tip,
+    ]);
+
+    // Check out a fresh worktree stacked on the OLDEST rebased commit (`r1`, 505 commits below
+    // `post_rebase_tip`, strictly omitted by `--max-count=505` prefetch!).
+    // Because the overflow fallback checks exact ancestry range, `r1` is verified in 1 inductive
+    // hop (`pre_rebase_tip` + `onto_oid`) and returns FullTrust!
+    let wt_oldest = repo.root.join("wt-oldest-rebased");
+    repo.git(&[
+        "worktree",
+        "add",
+        "-b",
+        "stacked-on-r1",
+        wt_oldest.to_str().unwrap(),
+        &oldest_rebased_oid,
+    ]);
+    let wt_oldest = canonical(&wt_oldest);
+
+    let state_oldest =
+        evaluate_trust(&make_ctx(&git, &repo, &wt_oldest, TrustConfig::default())).unwrap();
+    assert_eq!(
+        state_oldest,
+        TrustState::FullTrust {
+            source: FullTrustSource::VerifiedLocalLineage
+        }
+    );
+
+    // An unrelated untrusted commit outside `onto_oid..post_rebase_tip` must STILL fail closed
+    // even when an overflowed branch rebase finish exists in the repo.
+    let unrelated_oid = git_ok(
+        &repo.path,
+        &[
+            "commit-tree",
+            &tree_oid,
+            "-p",
+            &onto_oid,
+            "-m",
+            "unrelated external commit",
+        ],
+    );
+    let wt_unrelated = repo.root.join("wt-unrelated-outside-rebase");
+    repo.git(&[
+        "worktree",
+        "add",
+        "-b",
+        "unrelated-branch",
+        wt_unrelated.to_str().unwrap(),
+        &unrelated_oid,
+    ]);
+    let wt_unrelated = canonical(&wt_unrelated);
+    let state_unrelated = evaluate_trust(&make_ctx(
+        &git,
+        &repo,
+        &wt_unrelated,
+        TrustConfig::default(),
+    ))
+    .unwrap();
+    assert!(
+        matches!(state_unrelated, TrustState::Unverified { .. }),
+        "commit outside overflowed rebase range must remain Unverified, got {state_unrelated:?}"
+    );
+}
