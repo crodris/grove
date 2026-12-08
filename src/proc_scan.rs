@@ -1,0 +1,1183 @@
+use crate::exit::GroveError;
+use crate::hydrate::{is_process_instance_active, query_process_start_id};
+use std::collections::HashSet;
+use std::ffi::OsStr;
+use std::fs;
+use std::io;
+use std::os::unix::ffi::OsStrExt;
+#[cfg(any(target_os = "linux", test))]
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
+
+/// A same-UID live process holding a `cwd`, open file descriptor, or executable under a target directory (§6.6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveProcessHit {
+    pub pid: u32,
+    pub reason: String,
+    pub path: PathBuf,
+}
+
+/// Outcome of scanning same-UID processes for open references inside a target worktree (§6.6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProcScanResult {
+    Clear,
+    Busy(Vec<ActiveProcessHit>),
+    SameUidPermissionDenied(String),
+}
+
+/// Returns the platform-native start-time identity for the current process (§5.2),
+/// matching [`crate::hydrate::query_process_start_id`].
+pub fn current_process_start_id() -> Result<String, GroveError> {
+    let pid = std::process::id();
+    query_process_start_id(pid).ok_or_else(|| {
+        GroveError::Operational(format!(
+            "failed to query platform-native start identifier for current process {pid}"
+        ))
+    })
+}
+
+/// Returns `true` if `pid` is still active and its OS-native start-time identity matches
+/// `expected_start_id` (§5.2), sharing the exact format and zombie checks in `src/hydrate.rs`.
+pub fn is_pid_start_alive(pid: u32, expected_start_id: &str) -> bool {
+    if pid == 0 || expected_start_id.is_empty() {
+        return false;
+    }
+    is_process_instance_active(pid, expected_start_id)
+}
+
+/// Scans live processes owned by the current effective UID (`euid`) for any `cwd`, open vnode FD,
+/// or executable path under canonicalized `target_dir` (§6.6).
+///
+/// Ignores `self` PID, other-UID processes (including root daemons), `ENOENT`/`ESRCH` exit races,
+/// and `git fsmonitor--daemon`. Fails safe with [`ProcScanResult::SameUidPermissionDenied`] when
+/// inspecting a same-UID process returns `EPERM`/`EACCES`.
+pub fn scan_open_processes_under(target_dir: &Path) -> ProcScanResult {
+    let canonical_target = match canonicalize_target_dir(target_dir) {
+        Ok(path) => path,
+        Err(err) if is_permission_denied(&err) => {
+            return ProcScanResult::SameUidPermissionDenied(format!(
+                "permission denied inspecting target directory {}: {err}",
+                target_dir.display()
+            ));
+        }
+        Err(err) => {
+            return ProcScanResult::SameUidPermissionDenied(format!(
+                "failed to resolve target directory {}: {err}",
+                target_dir.display()
+            ));
+        }
+    };
+
+    scan_open_processes_under_canonical(&canonical_target)
+}
+
+fn is_permission_denied(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::PermissionDenied
+        || matches!(err.raw_os_error(), Some(libc::EACCES | libc::EPERM))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_not_found_or_esrch(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::NotFound || err.raw_os_error() == Some(libc::ESRCH)
+}
+
+fn canonicalize_target_dir(target_dir: &Path) -> Result<PathBuf, io::Error> {
+    let abs = if target_dir.is_absolute() {
+        target_dir.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(target_dir)
+    };
+
+    match fs::canonicalize(&abs) {
+        Ok(canonical) => Ok(canonical),
+        Err(err) if is_permission_denied(&err) => Err(err),
+        Err(_) => {
+            // If a leaf directory does not exist yet (e.g., deleted or non-existent target),
+            // canonicalize the deepest existing ancestor so symlinks like `/var` -> `/private/var`
+            // still align with kernel paths returned by `libproc` and `/proc`.
+            let mut tail: Vec<std::ffi::OsString> = Vec::new();
+            let mut cursor = abs.as_path();
+            while let Some(parent) = cursor.parent() {
+                if let Some(name) = cursor.file_name() {
+                    tail.push(name.to_os_string());
+                }
+                cursor = parent;
+                match fs::canonicalize(cursor) {
+                    Ok(mut base) => {
+                        for component in tail.into_iter().rev() {
+                            base.push(component);
+                        }
+                        return Ok(lexical_normalize(&base));
+                    }
+                    Err(err) if is_permission_denied(&err) => return Err(err),
+                    Err(_) => continue,
+                }
+            }
+            Ok(lexical_normalize(&abs))
+        }
+    }
+}
+
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::RootDir => out.push(Component::RootDir.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(part) => out.push(part),
+        }
+    }
+    out
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn strip_linux_deleted_suffix(path: &Path) -> PathBuf {
+    let bytes = path.as_os_str().as_bytes();
+    if let Some(stripped) = bytes.strip_suffix(b" (deleted)") {
+        if !stripped.is_empty() {
+            return PathBuf::from(OsStr::from_bytes(stripped));
+        }
+    }
+    path.to_path_buf()
+}
+
+fn path_matches_target(candidate: &Path, canonical_target: &Path, strip_deleted: bool) -> bool {
+    if candidate.starts_with(canonical_target) {
+        return true;
+    }
+    #[cfg(any(target_os = "linux", test))]
+    if strip_deleted {
+        return strip_linux_deleted_suffix(candidate).starts_with(canonical_target);
+    }
+    #[cfg(not(any(target_os = "linux", test)))]
+    let _ = strip_deleted;
+    false
+}
+
+fn path_basename_bytes(path: &Path) -> Option<&[u8]> {
+    path.file_name().map(OsStr::as_bytes)
+}
+
+fn is_git_fsmonitor_daemon_cmdline(exe: Option<&Path>, argv: &[&[u8]]) -> bool {
+    let exe_base = exe.and_then(path_basename_bytes);
+    if exe_base == Some(b"git-fsmonitor--daemon") {
+        return true;
+    }
+    let argv0_base = argv
+        .first()
+        .copied()
+        .and_then(|a| Path::new(OsStr::from_bytes(a)).file_name())
+        .map(OsStr::as_bytes);
+    if argv0_base == Some(b"git-fsmonitor--daemon") {
+        return true;
+    }
+    if exe_base != Some(b"git") && argv0_base != Some(b"git") {
+        return false;
+    }
+
+    let mut i = 1usize;
+    while i < argv.len() {
+        let arg = argv[i];
+        if arg == b"--" {
+            return argv.get(i + 1).copied() == Some(b"fsmonitor--daemon");
+        }
+        if matches!(
+            arg,
+            b"-C"
+                | b"-c"
+                | b"--git-dir"
+                | b"--work-tree"
+                | b"--namespace"
+                | b"--super-prefix"
+                | b"--config-env"
+        ) {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with(b"-") {
+            i += 1;
+            continue;
+        }
+        return arg == b"fsmonitor--daemon";
+    }
+    false
+}
+
+#[derive(Default)]
+struct ScanCollector {
+    hits: Vec<ActiveProcessHit>,
+    seen: HashSet<(u32, String, PathBuf)>,
+    permission_denied: Option<String>,
+}
+
+impl ScanCollector {
+    fn record_hit(&mut self, pid: u32, reason: &str, path: PathBuf) {
+        let key = (pid, reason.to_string(), path.clone());
+        if self.seen.insert(key) {
+            self.hits.push(ActiveProcessHit {
+                pid,
+                reason: reason.to_string(),
+                path,
+            });
+        }
+    }
+
+    fn record_permission_denied(&mut self, msg: String) {
+        if self.permission_denied.is_none() {
+            self.permission_denied = Some(msg);
+        }
+    }
+
+    fn finish(mut self) -> ProcScanResult {
+        if !self.hits.is_empty() {
+            self.hits
+                .sort_by(|a, b| (a.pid, &a.reason, &a.path).cmp(&(b.pid, &b.reason, &b.path)));
+            ProcScanResult::Busy(self.hits)
+        } else if let Some(msg) = self.permission_denied {
+            ProcScanResult::SameUidPermissionDenied(msg)
+        } else {
+            ProcScanResult::Clear
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// macOS (`libproc` + `KERN_PROCARGS2`)
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "macos")]
+const PROC_UID_ONLY: u32 = 4;
+
+#[cfg(target_os = "macos")]
+const PROC_PIDFDVNODEPATHINFO: libc::c_int = 2;
+
+#[cfg(target_os = "macos")]
+const MAX_MACOS_PROCARGS2_BYTES: usize = 2 * 1024 * 1024;
+
+#[cfg(any(target_os = "macos", test))]
+#[repr(C)]
+struct ProcFileInfo {
+    fi_openflags: u32,
+    fi_status: u32,
+    fi_offset: libc::off_t,
+    fi_type: i32,
+    fi_guardflags: u32,
+}
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct VnodeFdInfoWithPath {
+    pfi: ProcFileInfo,
+    pvip: libc::vnode_info_path,
+}
+
+#[cfg(target_os = "macos")]
+fn clear_errno() {
+    unsafe {
+        *libc::__error() = 0;
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn vip_path_to_pathbuf(vip_path: &[[libc::c_char; 32]; 32]) -> Option<PathBuf> {
+    let flat: &[u8; 1024] =
+        unsafe { &*(vip_path as *const [[libc::c_char; 32]; 32] as *const [u8; 1024]) };
+    let end = flat.iter().position(|&b| b == 0).unwrap_or(flat.len());
+    if end == 0 {
+        None
+    } else {
+        Some(PathBuf::from(OsStr::from_bytes(&flat[..end])))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn c_bytes_until_nul(chars: &[libc::c_char]) -> &[u8] {
+    let bytes: &[u8] =
+        unsafe { std::slice::from_raw_parts(chars.as_ptr().cast::<u8>(), chars.len()) };
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    &bytes[..end]
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_procargs2_argv(buf: &[u8]) -> Option<(PathBuf, Vec<&[u8]>)> {
+    let int_size = std::mem::size_of::<libc::c_int>();
+    if buf.len() < int_size {
+        return None;
+    }
+    let mut argc_bytes = [0u8; std::mem::size_of::<libc::c_int>()];
+    argc_bytes.copy_from_slice(&buf[..int_size]);
+    let argc = libc::c_int::from_ne_bytes(argc_bytes);
+    if argc < 0 {
+        return None;
+    }
+    let mut pos = int_size;
+    let exec_end = buf[pos..].iter().position(|&b| b == 0)?;
+    let exec_path = PathBuf::from(OsStr::from_bytes(&buf[pos..pos + exec_end]));
+    pos += exec_end + 1;
+    while pos < buf.len() && buf[pos] == 0 {
+        pos += 1;
+    }
+    let mut argv = Vec::with_capacity((argc as usize).min(64));
+    for _ in 0..argc {
+        if pos >= buf.len() {
+            break;
+        }
+        let arg_end = buf[pos..].iter().position(|&b| b == 0)?;
+        argv.push(&buf[pos..pos + arg_end]);
+        pos += arg_end + 1;
+    }
+    Some((exec_path, argv))
+}
+
+#[cfg(target_os = "macos")]
+fn list_same_uid_pids_macos(euid: libc::uid_t) -> Result<Vec<libc::pid_t>, String> {
+    clear_errno();
+    let approx_bytes = unsafe { libc::proc_listpids(PROC_UID_ONLY, euid, std::ptr::null_mut(), 0) };
+    let approx_err = io::Error::last_os_error();
+    if approx_bytes < 0
+        || (approx_bytes == 0 && approx_err.raw_os_error().is_some_and(|code| code != 0))
+    {
+        if is_permission_denied(&approx_err) {
+            return Err(format!(
+                "permission denied listing same-UID processes via proc_listpids: {approx_err}"
+            ));
+        }
+        return Err(format!(
+            "failed to list same-UID processes via proc_listpids: {approx_err}"
+        ));
+    }
+
+    let pid_size = std::mem::size_of::<libc::pid_t>();
+    let mut cap = ((approx_bytes.max(0) as usize) / pid_size)
+        .saturating_add(64)
+        .clamp(128, 1_048_576);
+
+    for _attempt in 0..6 {
+        let mut pids = vec![0 as libc::pid_t; cap];
+        let buf_bytes =
+            libc::c_int::try_from(pids.len().saturating_mul(pid_size)).unwrap_or(libc::c_int::MAX);
+        clear_errno();
+        let bytes = unsafe {
+            libc::proc_listpids(
+                PROC_UID_ONLY,
+                euid,
+                pids.as_mut_ptr().cast::<libc::c_void>(),
+                buf_bytes,
+            )
+        };
+        let err = io::Error::last_os_error();
+        if bytes < 0 || (bytes == 0 && err.raw_os_error().is_some_and(|code| code != 0)) {
+            if err.raw_os_error() == Some(libc::ESRCH) {
+                return Ok(Vec::new());
+            }
+            if is_permission_denied(&err) {
+                return Err(format!(
+                    "permission denied listing same-UID processes via proc_listpids: {err}"
+                ));
+            }
+            return Err(format!(
+                "failed to list same-UID processes via proc_listpids: {err}"
+            ));
+        }
+        let count = (bytes as usize) / pid_size;
+        if count < pids.len() || cap >= 1_048_576 {
+            pids.truncate(count);
+            pids.retain(|&p| p > 0);
+            pids.sort_unstable();
+            pids.dedup();
+            return Ok(pids);
+        }
+        cap = cap.saturating_mul(2).min(1_048_576);
+    }
+
+    Err("proc_listpids exceeded maximum buffer growth attempts".to_string())
+}
+
+#[cfg(target_os = "macos")]
+fn query_macos_procargs2_raw(pid_int: libc::c_int) -> Result<Option<Vec<u8>>, io::Error> {
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid_int];
+    for _attempt in 0..3 {
+        let mut size: libc::size_t = 0;
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as libc::c_uint,
+                std::ptr::null_mut(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            return match err.raw_os_error() {
+                Some(libc::ESRCH | libc::ENOENT | libc::EINVAL) => Ok(None),
+                Some(libc::EPERM | libc::EACCES) => Err(err),
+                _ => Ok(None),
+            };
+        }
+        if size == 0 || size > MAX_MACOS_PROCARGS2_BYTES {
+            return Ok(None);
+        }
+        let mut buf = vec![0u8; size];
+        let mut actual_size = size;
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as libc::c_uint,
+                buf.as_mut_ptr().cast::<libc::c_void>(),
+                &mut actual_size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc == 0 {
+            buf.truncate(actual_size);
+            return Ok(Some(buf));
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ENOMEM) {
+            continue;
+        }
+        return match err.raw_os_error() {
+            Some(libc::ESRCH | libc::ENOENT | libc::EINVAL) => Ok(None),
+            Some(libc::EPERM | libc::EACCES) => Err(err),
+            _ => Ok(None),
+        };
+    }
+    Ok(None)
+}
+
+#[cfg(target_os = "macos")]
+fn list_process_fds_macos(
+    pid_int: libc::c_int,
+) -> Result<Option<Vec<libc::proc_fdinfo>>, io::Error> {
+    clear_errno();
+    let approx_bytes =
+        unsafe { libc::proc_pidinfo(pid_int, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
+    let approx_err = io::Error::last_os_error();
+    if approx_bytes < 0
+        || (approx_bytes == 0 && approx_err.raw_os_error().is_some_and(|code| code != 0))
+    {
+        return match approx_err.raw_os_error() {
+            Some(libc::ESRCH | libc::ENOENT) => Ok(None),
+            Some(libc::EPERM | libc::EACCES) => Err(approx_err),
+            _ => Ok(None),
+        };
+    }
+    if approx_bytes == 0 {
+        return Ok(Some(Vec::new()));
+    }
+
+    let fd_size = std::mem::size_of::<libc::proc_fdinfo>();
+    let mut cap = ((approx_bytes as usize) / fd_size)
+        .saturating_add(16)
+        .clamp(32, 262_144);
+
+    for _attempt in 0..5 {
+        let mut fds = vec![
+            libc::proc_fdinfo {
+                proc_fd: 0,
+                proc_fdtype: 0,
+            };
+            cap
+        ];
+        let buf_bytes =
+            libc::c_int::try_from(fds.len().saturating_mul(fd_size)).unwrap_or(libc::c_int::MAX);
+        clear_errno();
+        let actual_bytes = unsafe {
+            libc::proc_pidinfo(
+                pid_int,
+                libc::PROC_PIDLISTFDS,
+                0,
+                fds.as_mut_ptr().cast::<libc::c_void>(),
+                buf_bytes,
+            )
+        };
+        let err = io::Error::last_os_error();
+        if actual_bytes < 0
+            || (actual_bytes == 0 && err.raw_os_error().is_some_and(|code| code != 0))
+        {
+            return match err.raw_os_error() {
+                Some(libc::ESRCH | libc::ENOENT) => Ok(None),
+                Some(libc::EPERM | libc::EACCES) => Err(err),
+                _ => Ok(None),
+            };
+        }
+        let count = (actual_bytes as usize) / fd_size;
+        if count < fds.len() || cap >= 262_144 {
+            fds.truncate(count);
+            return Ok(Some(fds));
+        }
+        cap = cap.saturating_mul(2).min(262_144);
+    }
+
+    Ok(None)
+}
+
+#[cfg(target_os = "macos")]
+fn is_macos_git_fsmonitor_daemon(
+    pid_int: libc::c_int,
+    bsd: &libc::proc_bsdinfo,
+    exe: Option<&Path>,
+) -> Result<bool, io::Error> {
+    let exe_base = exe.and_then(path_basename_bytes);
+    if exe_base == Some(b"git-fsmonitor--daemon") {
+        return Ok(true);
+    }
+    let name_bytes = c_bytes_until_nul(&bsd.pbi_name);
+    let comm_bytes = c_bytes_until_nul(&bsd.pbi_comm);
+    let maybe_git = exe_base == Some(b"git")
+        || name_bytes == b"git"
+        || comm_bytes == b"git"
+        || name_bytes.starts_with(b"git-fsmonitor--")
+        || comm_bytes.starts_with(b"git-fsmonitor--");
+    if !maybe_git {
+        return Ok(false);
+    }
+
+    let Some(raw) = query_macos_procargs2_raw(pid_int)? else {
+        return Ok(false);
+    };
+    let Some((arg_exec, argv)) = parse_macos_procargs2_argv(&raw) else {
+        return Ok(false);
+    };
+    let effective_exe = exe.or(Some(arg_exec.as_path()));
+    Ok(is_git_fsmonitor_daemon_cmdline(effective_exe, &argv))
+}
+
+#[cfg(target_os = "macos")]
+fn query_macos_exe_path(pid_int: libc::c_int) -> Result<Option<PathBuf>, io::Error> {
+    let mut exe_buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    clear_errno();
+    let exe_rc = unsafe {
+        libc::proc_pidpath(
+            pid_int,
+            exe_buf.as_mut_ptr().cast::<libc::c_void>(),
+            exe_buf.len() as u32,
+        )
+    };
+    if exe_rc > 0 {
+        let len = (exe_rc as usize).min(exe_buf.len());
+        let nul = exe_buf[..len].iter().position(|&b| b == 0).unwrap_or(len);
+        return Ok(Some(PathBuf::from(OsStr::from_bytes(&exe_buf[..nul]))));
+    }
+    let err = io::Error::last_os_error();
+    if is_permission_denied(&err) || err.raw_os_error() == Some(libc::ESRCH) {
+        return Err(err);
+    }
+    // ENOENT occurs legitimately if a running binary was unlinked/updated on disk.
+    Ok(None)
+}
+
+#[cfg(target_os = "macos")]
+fn inspect_macos_pid(
+    pid_int: libc::c_int,
+    euid: libc::uid_t,
+    canonical_target: &Path,
+    collector: &mut ScanCollector,
+) {
+    let pid = pid_int as u32;
+    let bsd_expected = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    let mut bsd: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    clear_errno();
+    let bsd_ret = unsafe {
+        libc::proc_pidinfo(
+            pid_int,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&mut bsd as *mut libc::proc_bsdinfo).cast::<libc::c_void>(),
+            bsd_expected,
+        )
+    };
+    if bsd_ret != bsd_expected {
+        let err = io::Error::last_os_error();
+        if is_permission_denied(&err) {
+            // Re-check PROC_UID_ONLY so a PID reused by another UID mid-scan is ignored,
+            // while genuine same-UID inspection denial fails safe.
+            let still_same_uid = list_same_uid_pids_macos(euid)
+                .map(|fresh| fresh.binary_search(&pid_int).is_ok())
+                .unwrap_or(true);
+            if still_same_uid {
+                collector.record_permission_denied(format!(
+                    "permission denied reading PROC_PIDTBSDINFO for same-UID pid {pid}: {err}"
+                ));
+            }
+        }
+        return;
+    }
+
+    if bsd.pbi_uid != euid || bsd.pbi_status == libc::SZOMB {
+        return;
+    }
+
+    let exe = match query_macos_exe_path(pid_int) {
+        Ok(exe) => exe,
+        Err(err) => {
+            if is_permission_denied(&err) {
+                collector.record_permission_denied(format!(
+                    "permission denied reading proc_pidpath for same-UID pid {pid}: {err}"
+                ));
+            }
+            return;
+        }
+    };
+
+    match is_macos_git_fsmonitor_daemon(pid_int, &bsd, exe.as_deref()) {
+        Ok(true) => return,
+        Ok(false) => {}
+        Err(err) => {
+            collector.record_permission_denied(format!(
+                "permission denied inspecting command arguments for same-UID pid {pid}: {err}"
+            ));
+            return;
+        }
+    }
+
+    if let Some(ref exe_path) = exe {
+        if path_matches_target(exe_path, canonical_target, false) {
+            collector.record_hit(pid, "exe", exe_path.clone());
+        }
+    }
+
+    let vpi_expected = std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
+    let mut vpi: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
+    clear_errno();
+    let vpi_ret = unsafe {
+        libc::proc_pidinfo(
+            pid_int,
+            libc::PROC_PIDVNODEPATHINFO,
+            0,
+            (&mut vpi as *mut libc::proc_vnodepathinfo).cast::<libc::c_void>(),
+            vpi_expected,
+        )
+    };
+    if vpi_ret == vpi_expected {
+        if let Some(cwd_path) = vip_path_to_pathbuf(&vpi.pvi_cdir.vip_path) {
+            if path_matches_target(&cwd_path, canonical_target, false) {
+                collector.record_hit(pid, "cwd", cwd_path);
+            }
+        }
+    } else {
+        let err = io::Error::last_os_error();
+        if matches!(err.raw_os_error(), Some(libc::ESRCH | libc::ENOENT)) {
+            return;
+        }
+        if is_permission_denied(&err) {
+            collector.record_permission_denied(format!(
+                "permission denied reading PROC_PIDVNODEPATHINFO for same-UID pid {pid}: {err}"
+            ));
+            return;
+        }
+    }
+
+    let fds = match list_process_fds_macos(pid_int) {
+        Ok(Some(fds)) => fds,
+        Ok(None) => return,
+        Err(err) => {
+            collector.record_permission_denied(format!(
+                "permission denied reading PROC_PIDLISTFDS for same-UID pid {pid}: {err}"
+            ));
+            return;
+        }
+    };
+
+    let fdv_expected = std::mem::size_of::<VnodeFdInfoWithPath>() as libc::c_int;
+    for fd_info in fds {
+        if fd_info.proc_fdtype != libc::PROX_FDTYPE_VNODE as u32 {
+            continue;
+        }
+        let mut fdv: VnodeFdInfoWithPath = unsafe { std::mem::zeroed() };
+        clear_errno();
+        let frc = unsafe {
+            libc::proc_pidfdinfo(
+                pid_int,
+                fd_info.proc_fd,
+                PROC_PIDFDVNODEPATHINFO,
+                (&mut fdv as *mut VnodeFdInfoWithPath).cast::<libc::c_void>(),
+                fdv_expected,
+            )
+        };
+        if frc == fdv_expected {
+            if let Some(fd_path) = vip_path_to_pathbuf(&fdv.pvip.vip_path) {
+                if path_matches_target(&fd_path, canonical_target, false) {
+                    collector.record_hit(pid, "fd", fd_path);
+                }
+            }
+        } else {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ESRCH) {
+                break;
+            }
+            // On macOS, SIP DataVault and TCC-protected vnodes held by same-UID Apple
+            // agents (e.g., lsd, routined, ScreenTimeAgent, UserEventAgent) return EPERM
+            // from proc_pidfdinfo(PROC_PIDFDVNODEPATHINFO) unless the caller has private
+            // com.apple.rootless.datavault.metadata entitlements. Process-level sandbox
+            // denials already fail PROC_PIDLISTFDS / PROC_PIDVNODEPATHINFO above, and
+            // target_dir access is already verified by canonicalize_target_dir.
+            let _ = err;
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn scan_open_processes_under_canonical(canonical_target: &Path) -> ProcScanResult {
+    let euid = unsafe { libc::geteuid() };
+    let Ok(self_pid) = libc::pid_t::try_from(std::process::id()) else {
+        return ProcScanResult::SameUidPermissionDenied(
+            "current PID exceeds libc::pid_t range".to_string(),
+        );
+    };
+
+    let pids = match list_same_uid_pids_macos(euid) {
+        Ok(pids) => pids,
+        Err(msg) => return ProcScanResult::SameUidPermissionDenied(msg),
+    };
+
+    let mut collector = ScanCollector::default();
+    for pid_int in pids {
+        if pid_int <= 0 || pid_int == self_pid {
+            continue;
+        }
+        inspect_macos_pid(pid_int, euid, canonical_target, &mut collector);
+    }
+
+    collector.finish()
+}
+
+// ---------------------------------------------------------------------------
+// Linux (`/proc/<pid>`)
+// ---------------------------------------------------------------------------
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_linux_cmdline_args(cmdline: &[u8]) -> Vec<&[u8]> {
+    let mut args: Vec<&[u8]> = cmdline.split(|&b| b == 0).collect();
+    while matches!(args.last(), Some(last) if last.is_empty()) {
+        args.pop();
+    }
+    args
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn confirm_same_uid_linux(proc_dir: &Path, euid: u32) -> bool {
+    match fs::metadata(proc_dir) {
+        Ok(meta) => meta.uid() == euid,
+        Err(_) => false,
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn record_linux_perm_if_same_uid(
+    proc_dir: &Path,
+    pid: u32,
+    euid: u32,
+    what: &str,
+    err: &io::Error,
+    collector: &mut ScanCollector,
+) {
+    if confirm_same_uid_linux(proc_dir, euid) {
+        collector.record_permission_denied(format!(
+            "permission denied reading /proc/{pid}/{what} for same-UID process: {err}"
+        ));
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn inspect_linux_proc_dir(
+    proc_dir: &Path,
+    pid: u32,
+    euid: u32,
+    canonical_target: &Path,
+    collector: &mut ScanCollector,
+) {
+    let meta = match fs::metadata(proc_dir) {
+        Ok(m) => m,
+        Err(_) => {
+            // Skip exited processes (ENOENT/ESRCH) or entries whose owner cannot be verified
+            // as same-UID (for example, restricted PID 1 / other-UID entries in containers).
+            return;
+        }
+    };
+    if meta.uid() != euid {
+        return;
+    }
+
+    let exe = match fs::read_link(proc_dir.join("exe")) {
+        Ok(path) => Some(path),
+        Err(err) if is_not_found_or_esrch(&err) => None,
+        Err(err) if is_permission_denied(&err) => {
+            record_linux_perm_if_same_uid(proc_dir, pid, euid, "exe", &err, collector);
+            return;
+        }
+        Err(_) => None,
+    };
+
+    match fs::read(proc_dir.join("cmdline")) {
+        Ok(cmdline) => {
+            let args = parse_linux_cmdline_args(&cmdline);
+            if is_git_fsmonitor_daemon_cmdline(exe.as_deref(), &args) {
+                return;
+            }
+        }
+        Err(err) if is_not_found_or_esrch(&err) => return,
+        Err(err) if is_permission_denied(&err) => {
+            record_linux_perm_if_same_uid(proc_dir, pid, euid, "cmdline", &err, collector);
+            return;
+        }
+        Err(_) => {}
+    }
+
+    if let Some(ref exe_path) = exe {
+        if path_matches_target(exe_path, canonical_target, true) {
+            collector.record_hit(pid, "exe", exe_path.clone());
+        }
+    }
+
+    match fs::read_link(proc_dir.join("cwd")) {
+        Ok(cwd_path) => {
+            if path_matches_target(&cwd_path, canonical_target, true) {
+                collector.record_hit(pid, "cwd", cwd_path);
+            }
+        }
+        Err(err) if is_not_found_or_esrch(&err) => return,
+        Err(err) if is_permission_denied(&err) => {
+            record_linux_perm_if_same_uid(proc_dir, pid, euid, "cwd", &err, collector);
+            return;
+        }
+        Err(_) => {}
+    }
+
+    let fd_entries = match fs::read_dir(proc_dir.join("fd")) {
+        Ok(rd) => rd,
+        Err(err) if is_not_found_or_esrch(&err) => return,
+        Err(err) if is_permission_denied(&err) => {
+            record_linux_perm_if_same_uid(proc_dir, pid, euid, "fd", &err, collector);
+            return;
+        }
+        Err(_) => return,
+    };
+
+    for fd_res in fd_entries {
+        let fd_entry = match fd_res {
+            Ok(e) => e,
+            Err(err) if is_not_found_or_esrch(&err) => continue,
+            Err(err) if is_permission_denied(&err) => {
+                record_linux_perm_if_same_uid(proc_dir, pid, euid, "fd", &err, collector);
+                break;
+            }
+            Err(_) => continue,
+        };
+
+        match fs::read_link(fd_entry.path()) {
+            Ok(fd_path) => {
+                if path_matches_target(&fd_path, canonical_target, true) {
+                    collector.record_hit(pid, "fd", fd_path);
+                }
+            }
+            Err(err) if is_not_found_or_esrch(&err) => continue,
+            Err(err) if is_permission_denied(&err) => {
+                record_linux_perm_if_same_uid(proc_dir, pid, euid, "fd", &err, collector);
+                break;
+            }
+            Err(_) => continue,
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn scan_linux_proc_root(
+    proc_root: &Path,
+    euid: u32,
+    self_pid: u32,
+    canonical_target: &Path,
+) -> ProcScanResult {
+    let entries = match fs::read_dir(proc_root) {
+        Ok(rd) => rd,
+        Err(err) => {
+            return ProcScanResult::SameUidPermissionDenied(format!(
+                "failed to read {} for same-UID process scan: {err}",
+                proc_root.display()
+            ));
+        }
+    };
+
+    let mut collector = ScanCollector::default();
+    for entry_res in entries {
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(err) => {
+                if is_permission_denied(&err) {
+                    collector.record_permission_denied(format!(
+                        "permission denied enumerating {} entries: {err}",
+                        proc_root.display()
+                    ));
+                }
+                continue;
+            }
+        };
+
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if pid == 0 || pid == self_pid {
+            continue;
+        }
+
+        inspect_linux_proc_dir(&entry.path(), pid, euid, canonical_target, &mut collector);
+    }
+
+    collector.finish()
+}
+
+#[cfg(target_os = "linux")]
+fn scan_open_processes_under_canonical(canonical_target: &Path) -> ProcScanResult {
+    let euid: u32 = unsafe { libc::geteuid() };
+    let self_pid = std::process::id();
+    scan_linux_proc_root(Path::new("/proc"), euid, self_pid, canonical_target)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn scan_open_processes_under_canonical(_canonical_target: &Path) -> ProcScanResult {
+    ProcScanResult::SameUidPermissionDenied(
+        "same-UID open-process scanning is unsupported on this OS".to_string(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    use tempfile::TempDir;
+
+    #[test]
+    fn is_git_fsmonitor_daemon_cmdline_matches_all_forms_and_rejects_unrelated() {
+        assert!(is_git_fsmonitor_daemon_cmdline(
+            Some(Path::new("/opt/homebrew/Cellar/git/2.50.0/bin/git")),
+            &[
+                b"/opt/homebrew/opt/git/libexec/git-core/git",
+                b"fsmonitor--daemon",
+                b"run",
+                b"--detach",
+            ],
+        ));
+        assert!(is_git_fsmonitor_daemon_cmdline(
+            Some(Path::new("/usr/bin/git")),
+            &[
+                b"git",
+                b"-C",
+                b"/tmp/wt",
+                b"--no-optional-locks",
+                b"fsmonitor--daemon",
+                b"run",
+            ],
+        ));
+        assert!(is_git_fsmonitor_daemon_cmdline(
+            Some(Path::new("/usr/lib/git-core/git-fsmonitor--daemon")),
+            &[b"git-fsmonitor--daemon", b"run"],
+        ));
+        assert!(!is_git_fsmonitor_daemon_cmdline(
+            Some(Path::new("/usr/bin/git")),
+            &[b"git", b"commit", b"-m", b"fsmonitor--daemon"],
+        ));
+        assert!(!is_git_fsmonitor_daemon_cmdline(
+            Some(Path::new("/bin/sleep")),
+            &[b"sleep", b"fsmonitor--daemon"],
+        ));
+    }
+
+    #[test]
+    fn strip_linux_deleted_suffix_and_prefix_matching() {
+        let target = Path::new("/tmp/repo-wt");
+        assert!(path_matches_target(
+            Path::new("/tmp/repo-wt/file.txt (deleted)"),
+            target,
+            true
+        ));
+        assert!(path_matches_target(
+            Path::new("/tmp/repo-wt (deleted)"),
+            target,
+            true
+        ));
+        assert!(!path_matches_target(
+            Path::new("/tmp/repo-wt-other (deleted)"),
+            target,
+            true
+        ));
+        assert!(!path_matches_target(
+            Path::new("/tmp/repo-wt-other/file.txt"),
+            target,
+            true
+        ));
+        assert_eq!(
+            strip_linux_deleted_suffix(Path::new("/tmp/repo-wt (deleted)")),
+            PathBuf::from("/tmp/repo-wt")
+        );
+    }
+
+    #[test]
+    fn parse_linux_cmdline_args_splits_nuls_and_trims_trailing() {
+        let raw = b"/usr/bin/git\0fsmonitor--daemon\0run\0--detach\0";
+        assert_eq!(
+            parse_linux_cmdline_args(raw),
+            vec![
+                b"/usr/bin/git".as_slice(),
+                b"fsmonitor--daemon".as_slice(),
+                b"run".as_slice(),
+                b"--detach".as_slice(),
+            ]
+        );
+        assert!(parse_linux_cmdline_args(b"").is_empty());
+    }
+
+    #[test]
+    fn parse_macos_procargs2_argv_extracts_exec_and_argv() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&(2 as libc::c_int).to_ne_bytes());
+        buf.extend_from_slice(b"/usr/bin/git\0\0\0");
+        buf.extend_from_slice(b"/usr/bin/git\0fsmonitor--daemon\0HOME=/tmp\0");
+        let (exec_path, argv) = parse_macos_procargs2_argv(&buf).expect("parsed procargs2");
+        assert_eq!(exec_path, PathBuf::from("/usr/bin/git"));
+        assert_eq!(
+            argv,
+            vec![b"/usr/bin/git".as_slice(), b"fsmonitor--daemon".as_slice()]
+        );
+    }
+
+    #[test]
+    fn canonicalize_target_dir_resolves_nonexistent_leaf_under_existing_parent() {
+        let temp = TempDir::new().expect("tempdir");
+        let canonical_parent = fs::canonicalize(temp.path()).expect("canonical tempdir");
+        let non_existent = temp.path().join("missing-subdir").join("nested");
+        let resolved = canonicalize_target_dir(&non_existent).expect("resolve non-existent");
+        assert_eq!(
+            resolved,
+            canonical_parent.join("missing-subdir").join("nested")
+        );
+    }
+
+    #[test]
+    fn synthetic_linux_proc_root_detects_deleted_hits_skips_fsmonitor_and_self() {
+        let temp = TempDir::new().expect("tempdir");
+        let proc_root = temp.path().join("proc");
+        let target = temp.path().join("wt");
+        fs::create_dir_all(&proc_root).expect("proc_root");
+        fs::create_dir_all(&target).expect("target");
+        let canonical_target = fs::canonicalize(&target).expect("canonical target");
+        let euid: u32 = unsafe { libc::geteuid() };
+
+        // Self PID should be skipped even when referencing target.
+        let self_pid = 100u32;
+        let self_dir = proc_root.join(self_pid.to_string());
+        fs::create_dir_all(self_dir.join("fd")).expect("self fd");
+        fs::write(self_dir.join("cmdline"), b"grove\0").expect("self cmdline");
+        symlink(&canonical_target, self_dir.join("cwd")).expect("self cwd");
+
+        // git fsmonitor--daemon should be skipped even when holding cwd/fd inside target.
+        let fsmon_dir = proc_root.join("200");
+        fs::create_dir_all(fsmon_dir.join("fd")).expect("fsmon fd");
+        fs::write(
+            fsmon_dir.join("cmdline"),
+            b"/usr/bin/git\0fsmonitor--daemon\0run\0",
+        )
+        .expect("fsmon cmdline");
+        symlink("/usr/bin/git", fsmon_dir.join("exe")).expect("fsmon exe");
+        symlink(&canonical_target, fsmon_dir.join("cwd")).expect("fsmon cwd");
+
+        // Live same-UID process with deleted fd and deleted cwd under target should hit.
+        let busy_dir = proc_root.join("300");
+        fs::create_dir_all(busy_dir.join("fd")).expect("busy fd");
+        fs::write(busy_dir.join("cmdline"), b"sleep\x0030\0").expect("busy cmdline");
+        symlink("/bin/sleep", busy_dir.join("exe")).expect("busy exe");
+        symlink(
+            PathBuf::from(format!("{} (deleted)", canonical_target.display())),
+            busy_dir.join("cwd"),
+        )
+        .expect("busy cwd");
+        symlink(
+            PathBuf::from(format!("{}/held.txt (deleted)", canonical_target.display())),
+            busy_dir.join("fd/3"),
+        )
+        .expect("busy fd");
+
+        // Other UID simulation via mismatched euid check.
+        let res = scan_linux_proc_root(&proc_root, euid, self_pid, &canonical_target);
+        assert_eq!(
+            res,
+            ProcScanResult::Busy(vec![
+                ActiveProcessHit {
+                    pid: 300,
+                    reason: "cwd".to_string(),
+                    path: PathBuf::from(format!("{} (deleted)", canonical_target.display())),
+                },
+                ActiveProcessHit {
+                    pid: 300,
+                    reason: "fd".to_string(),
+                    path: PathBuf::from(format!(
+                        "{}/held.txt (deleted)",
+                        canonical_target.display()
+                    )),
+                },
+            ])
+        );
+        assert_eq!(
+            scan_linux_proc_root(
+                &proc_root,
+                euid.wrapping_add(1),
+                self_pid,
+                &canonical_target
+            ),
+            ProcScanResult::Clear
+        );
+    }
+
+    #[test]
+    fn synthetic_linux_proc_root_reports_same_uid_permission_denied() {
+        let euid: u32 = unsafe { libc::geteuid() };
+        if euid == 0 {
+            return;
+        }
+        let temp = TempDir::new().expect("tempdir");
+        let proc_root = temp.path().join("proc");
+        let target = temp.path().join("wt");
+        fs::create_dir_all(&target).expect("target");
+        let canonical_target = fs::canonicalize(&target).expect("canonical target");
+
+        let pid_dir = proc_root.join("400");
+        let fd_dir = pid_dir.join("fd");
+        fs::create_dir_all(&fd_dir).expect("fd_dir");
+        fs::write(pid_dir.join("cmdline"), b"sleep\x0030\0").expect("cmdline");
+        symlink("/bin/sleep", pid_dir.join("exe")).expect("exe");
+        symlink("/", pid_dir.join("cwd")).expect("cwd");
+        fs::set_permissions(&fd_dir, fs::Permissions::from_mode(0o000)).expect("chmod 000");
+
+        struct ChmodRestore(PathBuf);
+        impl Drop for ChmodRestore {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+            }
+        }
+        let _restore = ChmodRestore(fd_dir.clone());
+
+        let res = scan_linux_proc_root(&proc_root, euid, 100, &canonical_target);
+        assert!(
+            matches!(res, ProcScanResult::SameUidPermissionDenied(_)),
+            "expected SameUidPermissionDenied, got {res:?}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_vnode_fdinfowithpath_layout_matches_sdk() {
+        assert_eq!(std::mem::size_of::<ProcFileInfo>(), 24);
+        assert_eq!(std::mem::size_of::<VnodeFdInfoWithPath>(), 1200);
+        assert_eq!(std::mem::offset_of!(VnodeFdInfoWithPath, pvip), 24);
+    }
+}

@@ -10,6 +10,7 @@ pub mod hooks;
 pub mod hydrate;
 pub mod locks;
 pub mod ports;
+pub mod proc_scan;
 pub mod safe_fs;
 pub mod trust;
 
