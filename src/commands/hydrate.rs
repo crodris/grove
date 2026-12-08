@@ -54,6 +54,17 @@ pub fn exec(
         return Ok(());
     }
 
+    // Pass-through skip conditions (unborn HEAD, in-progress Git op, trusted primary checkout)
+    // exit 0 immediately on manual CLI as well (§6.3).
+    if outcome.is_pass_through_skip {
+        if !quiet {
+            for warning in &outcome.warnings {
+                eprintln!("grove: {warning}");
+            }
+        }
+        return Ok(());
+    }
+
     // Manual CLI invocation: enforce §5.4 exit codes (10 for trust refusals, 1 for operational/install failures).
     match &outcome.trust_state {
         TrustState::UntrustedPr { .. } => {

@@ -327,6 +327,85 @@ impl SafeRoot {
         Ok(())
     }
 
+    /// Unlinks a single non-directory entry beneath `rel` without following symlinks.
+    pub fn unlink_file_beneath(&self, rel: &Path) -> Result<(), GroveError> {
+        let components = validate_non_empty_rel_path(rel)?;
+        let (parents, leaf) = split_parent_leaf(&components);
+        let parent_fd = self.traverse_dirs(parents, true, rel)?;
+        let leaf_cstr = os_str_to_cstr(leaf)?;
+        let rc = unsafe { libc::unlinkat(parent_fd.as_raw_fd(), leaf_cstr.as_ptr(), 0) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::NotFound {
+                return Err(err.into());
+            }
+        }
+        fsync_dir_fd(parent_fd.as_raw_fd())?;
+        Ok(())
+    }
+
+    /// Descriptor-relatively moves a non-symlink directory `src_rel` beneath `src_root`
+    /// to non-existent `dst_rel` beneath `self` via `renameat`, validating all parent
+    /// components with `O_NOFOLLOW` and mount-boundary confinement (§4.3, §6.3).
+    pub fn rename_dir_from(
+        &self,
+        src_root: &SafeRoot,
+        src_rel: &Path,
+        dst_rel: &Path,
+    ) -> Result<(), GroveError> {
+        let src_comps = validate_non_empty_rel_path(src_rel)?;
+        let (src_parents, src_leaf) = split_parent_leaf(&src_comps);
+        let src_parent_fd = src_root.traverse_dirs(src_parents, true, src_rel)?;
+        let src_leaf_cstr = os_str_to_cstr(src_leaf)?;
+
+        let src_st = lstat_at(src_parent_fd.as_raw_fd(), &src_leaf_cstr)?;
+        let src_kind = src_st.st_mode & libc::S_IFMT;
+        if src_kind == libc::S_IFLNK {
+            return Err(GroveError::SafetyRefusal(format!(
+                "refusing symlinked source directory at {}",
+                src_rel.display()
+            )));
+        }
+        if src_kind != libc::S_IFDIR {
+            return Err(GroveError::SafetyRefusal(format!(
+                "expected directory at {}",
+                src_rel.display()
+            )));
+        }
+
+        let dst_comps = validate_non_empty_rel_path(dst_rel)?;
+        let (dst_parents, dst_leaf) = split_parent_leaf(&dst_comps);
+        let dst_parent_fd = self.ensure_parent_dirs(dst_parents, dst_rel)?;
+        let dst_leaf_cstr = os_str_to_cstr(dst_leaf)?;
+
+        match lstat_at(dst_parent_fd.as_raw_fd(), &dst_leaf_cstr) {
+            Ok(_) => {
+                return Err(GroveError::Io(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("destination already exists at {}", dst_rel.display()),
+                )));
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+
+        let rc = unsafe {
+            libc::renameat(
+                src_parent_fd.as_raw_fd(),
+                src_leaf_cstr.as_ptr(),
+                dst_parent_fd.as_raw_fd(),
+                dst_leaf_cstr.as_ptr(),
+            )
+        };
+        if rc < 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+
+        fsync_dir_fd(src_parent_fd.as_raw_fd())?;
+        fsync_dir_fd(dst_parent_fd.as_raw_fd())?;
+        Ok(())
+    }
+
     /// Reads a symlink target beneath the root without following the leaf symlink itself.
     pub fn read_symlink(&self, rel: &Path) -> Result<PathBuf, GroveError> {
         let components = validate_non_empty_rel_path(rel)?;

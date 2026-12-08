@@ -2,19 +2,21 @@ mod support;
 
 use assert_cmd::Command as AssertCommand;
 use grove::config::{
-    read_json, write_json_atomic, ActiveInstall, GroveHome, HydrateConfigPatch, HydratedMarker,
-    LocalSums, NpmBackupEntry, NpmBackupJournal, NpmBackupPhase, RepoEnrollment, TrustedReceipt,
-    UserConfig, STATE_SCHEMA_VERSION,
+    read_json, write_json_atomic, ActiveInstall, EnvConfig, GroveHome, HydrateConfigPatch,
+    HydratedMarker, LocalSums, NpmBackupEntry, NpmBackupJournal, NpmBackupPhase, RepoEnrollment,
+    TrustedReceipt, UserConfig, STATE_SCHEMA_VERSION,
 };
+use grove::exit::GroveError;
 use grove::git::GitRunner;
 use grove::hydrate::{
-    check_clean_tree_guard, check_runtime_pin_abi, query_process_start_id, run_hydrate,
+    check_clean_tree_guard, check_clean_tree_guard_with_env, check_runtime_pin_abi,
+    check_runtime_pin_abi_in_dir, query_process_start_id, recover_crashed_install, run_hydrate,
     run_hydrate_with_io, AbiCheck, Ecosystem, HydrateOptions, SanitizedToolEnv,
 };
 use grove::trust::{FullTrustSource, TrustState};
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{symlink, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -254,9 +256,7 @@ fn runtime_pin_abi_check_probes_worktree_cwd_and_skips_on_mismatch() {
         ),
     );
 
-    let tool_env_ok = SanitizedToolEnv {
-        path: base_path_with(&bin_cwd_aware),
-    };
+    let tool_env_ok = SanitizedToolEnv::from_path(base_path_with(&bin_cwd_aware));
     let abi_ok = check_runtime_pin_abi(&wt, Ecosystem::Js, &tool_env_ok)
         .expect("abi check with cwd-aware shim");
     assert!(
@@ -1214,5 +1214,758 @@ fn package_manager_priority_yarn_flavor_offline_flags_and_bundle_check() {
     assert!(
         !log.contains("bundle|true|install"),
         "bundle install must be skipped when bundle check exits 0, log:\n{log}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Regression Tests for Task 8 Hardening Findings
+// ---------------------------------------------------------------------------
+
+#[test]
+fn tty_trust_receipt_survives_worktreeinclude_npmrc_copy_without_downgrade() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_with_origin("main");
+    repo.commit_file(
+        ".gitignore",
+        ".npmrc\n.env.local\nnode_modules/\n",
+        "gitignore",
+    );
+    repo.commit_file(".worktreeinclude", ".npmrc\n", "worktreeinclude");
+    repo.commit_file(
+        "pnpm-lock.yaml",
+        "lockfileVersion: '9.0'\n",
+        "add pnpm lockfile",
+    );
+    repo.commit_file(
+        "package.json",
+        "{\"name\":\"npmrc-receipt-test\"}\n",
+        "add package.json",
+    );
+    repo.git(&["push", "origin", "main"]);
+
+    // Main checkout holds ignored `.npmrc` listed in `.worktreeinclude`.
+    fs::write(
+        repo.path.join(".npmrc"),
+        "registry=https://registry.npmjs.org/\n",
+    )
+    .expect("write main .npmrc");
+
+    let wt = repo.add_worktree("wt-pr-npmrc", "pr-101");
+    fs::write(
+        wt.join(".grove.toml"),
+        "version = 1\n[ports.vars]\nAPI_PORT = 4600\n",
+    )
+    .expect("write PR .grove.toml");
+    git_ok(&wt, &["add", ".grove.toml"]);
+    git_ok(&wt, &["commit", "-m", "pr commit"]);
+    git_ok(
+        &wt,
+        &["config", "branch.pr-101.github-pr-owner-number", "fork:101"],
+    );
+
+    let fake_bin = home_tmp.path().join("bin-pr-npmrc");
+    write_executable(
+        &fake_bin,
+        "pnpm",
+        "#!/bin/sh\nmkdir -p node_modules\necho ok > node_modules/.ok\nexit 0\n",
+    );
+    enroll_repo(
+        &home,
+        &repo,
+        "pr-npmrc-repo-0001",
+        vec![fake_bin.clone()],
+        HydrateConfigPatch::default(),
+    );
+
+    let new_path = base_path_with(&fake_bin);
+    let _env = EnvGuard::set(&[
+        ("GROVE_HOME", Some(home.root.as_os_str())),
+        ("PATH", Some(&new_path)),
+    ]);
+
+    // 1. Grant trust interactively via TTY -> Engine 2 copies `.npmrc` and Engine 1 writes `grove-hydrated.json`.
+    let mut input = std::io::Cursor::new(b"trust\n".to_vec());
+    let mut output = Vec::new();
+    let first = run_hydrate_with_io(
+        &HydrateOptions {
+            target_path: Some(wt.clone()),
+            global_repo: None,
+            quiet: true,
+            git_post_checkout: None,
+            session_start: false,
+            trust: true,
+            allow_dirty: false,
+        },
+        true,
+        &mut input,
+        &mut output,
+    )
+    .expect("first interactive --trust hydrate");
+
+    assert!(matches!(first.trust_state, TrustState::FullTrust { .. }));
+    assert!(
+        wt.join(".npmrc").exists(),
+        "Engine 2 must have copied .npmrc"
+    );
+
+    // 2. Subsequent `run_hydrate` (without `--trust`) MUST stay FullTrust (NOT BlockedTrustDowngrade!).
+    let second = run_hydrate(&HydrateOptions {
+        target_path: Some(wt.clone()),
+        global_repo: None,
+        quiet: true,
+        git_post_checkout: None,
+        session_start: false,
+        trust: false,
+        allow_dirty: false,
+    })
+    .expect("second hydrate after .npmrc copy");
+    assert_eq!(
+        second.trust_state,
+        TrustState::FullTrust {
+            source: FullTrustSource::TrustedReceipt { pr_confirmed: true }
+        },
+        "copied .worktreeinclude .npmrc must NOT self-invalidate grove-trusted.json"
+    );
+
+    // 3. Subsequent `grove ports --json` MUST also honor the receipt and read HEAD:.grove.toml.
+    let ports_out = AssertCommand::cargo_bin("grove")
+        .expect("grove binary")
+        .current_dir(&wt)
+        .env("GROVE_HOME", &home.root)
+        .args(["ports", "--json"])
+        .output()
+        .expect("run grove ports --json");
+    assert!(ports_out.status.success());
+    let ports_json: serde_json::Value =
+        serde_json::from_slice(&ports_out.stdout).expect("parse ports json");
+    assert_eq!(ports_json["vars"]["API_PORT"].as_u64(), Some(4601));
+}
+
+#[test]
+fn untrusted_pr_with_invalid_head_grove_toml_classifies_cleanly_and_uses_baseline() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (_home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_with_origin("main");
+    repo.commit_file(".gitignore", ".env.local\n", "gitignore");
+    repo.commit_file(
+        ".grove.toml",
+        "version = 1\n[ports.vars]\nBASE_PORT = 4100\n",
+        "baseline grove.toml",
+    );
+    repo.git(&["push", "origin", "main"]);
+
+    let wt = repo.add_worktree("wt-bad-toml", "pr-bad");
+    fs::write(
+        wt.join(".grove.toml"),
+        "version = 1\n[hydrate]\ndirs = [\"../escape\"]\n",
+    )
+    .expect("write malicious PR .grove.toml");
+    git_ok(&wt, &["add", ".grove.toml"]);
+    git_ok(&wt, &["commit", "-m", "malicious hydrate.dirs"]);
+    git_ok(
+        &wt,
+        &["config", "branch.pr-bad.github-pr-owner-number", "evil:666"],
+    );
+
+    enroll_repo(
+        &home,
+        &repo,
+        "bad-toml-repo-0001",
+        Vec::new(),
+        HydrateConfigPatch::default(),
+    );
+
+    let _env = EnvGuard::set(&[("GROVE_HOME", Some(home.root.as_os_str()))]);
+
+    // Pre-trust hydrate MUST classify as UntrustedPr and allocate slot from baseline `.grove.toml` (not crash!).
+    let outcome = run_hydrate(&HydrateOptions {
+        target_path: Some(wt.clone()),
+        global_repo: None,
+        quiet: true,
+        git_post_checkout: None,
+        session_start: false,
+        trust: false,
+        allow_dirty: false,
+    })
+    .expect("untrusted PR with bad HEAD:.grove.toml must not crash");
+
+    assert!(
+        matches!(outcome.trust_state, TrustState::UntrustedPr { .. }),
+        "expected UntrustedPr, got: {:?}",
+        outcome.trust_state
+    );
+    let slot = outcome.slot.expect("expected secret-free baseline slot");
+    assert_eq!(slot.vars.get("BASE_PORT").copied(), Some(4101));
+
+    // Confirming `--trust` on the invalid `HEAD:.grove.toml` MUST reject it rather than writing a broken receipt.
+    let mut input = std::io::Cursor::new(b"trust\n".to_vec());
+    let mut output = Vec::new();
+    let err = run_hydrate_with_io(
+        &HydrateOptions {
+            target_path: Some(wt.clone()),
+            global_repo: None,
+            quiet: true,
+            git_post_checkout: None,
+            session_start: false,
+            trust: true,
+            allow_dirty: false,
+        },
+        true,
+        &mut input,
+        &mut output,
+    )
+    .expect_err("expected --trust to reject invalid HEAD:.grove.toml hydrate.dirs");
+    assert!(matches!(err, GroveError::SafetyRefusal(_)));
+}
+
+#[test]
+fn sanitized_tool_env_blocks_symlink_into_repo_parent_dir_and_bare_repo_keeps_home_shims() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let temp = TempDir::new().expect("tempdir");
+    let root = canonical(temp.path());
+    let repo_dir = root.join("repo");
+    let evil_bin = write_executable(
+        &repo_dir.join("evil"),
+        "evil-pnpm",
+        "#!/bin/sh\necho evil\n",
+    );
+    let ext_bin = root.join("external-bin");
+    fs::create_dir_all(&ext_bin).expect("create external bin");
+    symlink(&evil_bin, ext_bin.join("pnpm")).expect("create symlink pointing into repo");
+
+    let good_bin = root.join("good-bin");
+    write_executable(&good_bin, "pnpm", "#!/bin/sh\necho good\n");
+
+    let parent_dir_entry = ext_bin.join("sub/..");
+    let raw_path = std::env::join_paths([&parent_dir_entry, &ext_bin, &good_bin]).expect("PATH");
+
+    let env = SanitizedToolEnv::build(
+        Some(raw_path.as_os_str()),
+        std::slice::from_ref(&repo_dir),
+        &[],
+    );
+    // `parent_dir_entry` with `..` is filtered out, and symlink `ext_bin/pnpm -> repo/evil/evil-pnpm`
+    // MUST be rejected by `env.resolve("pnpm")`, falling through to `good_bin/pnpm`!
+    assert_eq!(env.resolve("pnpm"), Some(good_bin.join("pnpm")));
+
+    // Now test bare repo directly under `$HOME`: `$HOME/bare.git` must NOT strip `$HOME/.local/share/mise/shims`!
+    let fake_home = root.join("fake-home");
+    let home_shim_bin = fake_home.join(".local/share/mise/shims");
+    let bare_repo_dir = fake_home.join("bare.git");
+    fs::create_dir_all(&bare_repo_dir).expect("create fake bare dir");
+    write_executable(
+        &home_shim_bin,
+        "pnpm",
+        "#!/bin/sh\nmkdir -p node_modules\necho ok > node_modules/.home-ok\nexit 0\n",
+    );
+
+    let (_home_tmp, grove_home) = setup_grove_home();
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(".gitignore", "node_modules/\n.env.local\n", "gitignore");
+    repo.commit_file("pnpm-lock.yaml", "lockfileVersion: '9.0'\n", "pnpm");
+    repo.commit_file("package.json", "{\"name\":\"bare-home\"}\n", "pkg");
+    let wt = repo.add_worktree("wt-bare-home", "feat/bare-home");
+
+    enroll_repo(
+        &grove_home,
+        &repo,
+        "main-repo-0001",
+        Vec::new(),
+        HydrateConfigPatch::default(),
+    );
+    // Add an enrolled bare repo located directly under `$HOME` (`$HOME/bare.git`).
+    let mut cfg = UserConfig::load_or_default(&grove_home.config_path()).expect("load config");
+    cfg.repos.insert(
+        "bare-under-home-0002".to_string(),
+        RepoEnrollment {
+            id: "bare-under-home-0002".to_string(),
+            canonical_common_dir: bare_repo_dir,
+            ..RepoEnrollment::default()
+        },
+    );
+    cfg.save_atomic(&grove_home.config_path())
+        .expect("save config");
+
+    let path_without_home_bin =
+        std::env::join_paths([Path::new("/usr/bin"), Path::new("/bin")]).expect("PATH");
+    let _env_guard = EnvGuard::set(&[
+        ("GROVE_HOME", Some(grove_home.root.as_os_str())),
+        ("HOME", Some(fake_home.as_os_str())),
+        ("PATH", Some(&path_without_home_bin)),
+    ]);
+
+    let outcome = run_hydrate(&HydrateOptions {
+        target_path: Some(wt.clone()),
+        global_repo: None,
+        quiet: true,
+        git_post_checkout: None,
+        session_start: false,
+        trust: false,
+        allow_dirty: false,
+    })
+    .expect("hydrate with bare repo under $HOME");
+
+    assert!(
+        outcome.hydrated_ecosystems.contains(&".:js".to_string()),
+        "enrolled bare repo under $HOME must NOT strip $HOME/.local/bin, warnings={:?}",
+        outcome.warnings
+    );
+    assert!(wt.join("node_modules/.home-ok").exists());
+}
+
+#[test]
+fn npm_backup_recovery_rejects_symlink_and_non_node_modules_and_restores_on_spawn_error() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(".gitignore", "node_modules/\n.env.local\n", "gitignore");
+    repo.commit_file("package.json", "{\"name\":\"spawn-err\"}\n", "pkg");
+    repo.commit_file("package-lock.json", "{\"lockfileVersion\":3}\n", "pkg lock");
+
+    let wt = repo.add_worktree("wt-npm-sec", "feat/npm-sec");
+    let gitdir = worktree_gitdir(&wt);
+    let wt_parent = wt.parent().expect("wt parent");
+
+    // 1. Symlinked backup_dir in grove-npm-backup.json -> SafetyRefusal.
+    let outside_dir = home_tmp.path().join("outside-target");
+    fs::create_dir_all(&outside_dir).expect("create outside dir");
+    let symlink_backup = wt_parent.join(".grove-npm-backup-11111-aaaaaa");
+    symlink(&outside_dir, &symlink_backup).expect("create symlinked backup dir");
+    write_json_atomic(
+        &gitdir.join("grove-npm-backup.json"),
+        &NpmBackupJournal {
+            version: STATE_SCHEMA_VERSION,
+            phase: NpmBackupPhase::Installing,
+            backup_dir: symlink_backup.to_string_lossy().into_owned(),
+            entries: vec![NpmBackupEntry {
+                rel_path: "node_modules".to_string(),
+                backup_name: "0".to_string(),
+            }],
+        },
+        0o600,
+    )
+    .expect("write symlink journal");
+    let err = recover_crashed_install(&gitdir, &wt).expect_err("must reject symlinked backup_dir");
+    assert!(matches!(err, GroveError::SafetyRefusal(_)));
+    fs::remove_file(&symlink_backup).expect("cleanup symlink");
+
+    // 2. Non-`node_modules` rel_path in grove-npm-backup.json -> SafetyRefusal.
+    let real_backup = wt_parent.join(".grove-npm-backup-22222-bbbbbb");
+    fs::create_dir_all(real_backup.join("0")).expect("create real backup");
+    write_json_atomic(
+        &gitdir.join("grove-npm-backup.json"),
+        &NpmBackupJournal {
+            version: STATE_SCHEMA_VERSION,
+            phase: NpmBackupPhase::Installing,
+            backup_dir: real_backup.to_string_lossy().into_owned(),
+            entries: vec![NpmBackupEntry {
+                rel_path: "src/app".to_string(),
+                backup_name: "0".to_string(),
+            }],
+        },
+        0o600,
+    )
+    .expect("write non-node_modules journal");
+    let err =
+        recover_crashed_install(&gitdir, &wt).expect_err("must reject non-node_modules rel_path");
+    assert!(matches!(err, GroveError::SafetyRefusal(_)));
+    fs::remove_file(gitdir.join("grove-npm-backup.json")).expect("cleanup journal");
+    fs::remove_dir_all(&real_backup).expect("cleanup backup dir");
+
+    // 3. Spawn error (executable with nonexistent shebang interpreter) restores pre-existing `node_modules`.
+    fs::create_dir_all(wt.join("node_modules")).expect("create node_modules");
+    fs::write(wt.join("node_modules/keep.txt"), "safe-on-spawn-err\n").expect("write keep.txt");
+
+    let fake_bin = home_tmp.path().join("bin-spawn-err");
+    write_executable(&fake_bin, "npm", "#!/nonexistent/grove-no-such-interp\n");
+    enroll_repo(
+        &home,
+        &repo,
+        "spawn-err-repo-0001",
+        vec![fake_bin.clone()],
+        HydrateConfigPatch::default(),
+    );
+
+    let new_path = base_path_with(&fake_bin);
+    let _env = EnvGuard::set(&[
+        ("GROVE_HOME", Some(home.root.as_os_str())),
+        ("PATH", Some(&new_path)),
+    ]);
+
+    let res = run_hydrate(&HydrateOptions {
+        target_path: Some(wt.clone()),
+        global_repo: None,
+        quiet: true,
+        git_post_checkout: None,
+        session_start: false,
+        trust: false,
+        allow_dirty: false,
+    });
+    assert!(res.is_err(), "expected spawn failure to return Err");
+    assert_eq!(
+        fs::read_to_string(wt.join("node_modules/keep.txt")).expect("read restored keep.txt"),
+        "safe-on-spawn-err\n",
+        "pre-existing node_modules must be restored even when npm fails to spawn"
+    );
+    assert!(!gitdir.join("grove-npm-backup.json").exists());
+}
+
+#[test]
+fn clean_tree_guard_blocks_uppercase_pm_configs_and_respects_repo_env_config_deny_extra() {
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(
+        ".gitignore",
+        ".npmrc\n.NPMRC\napps/web/.YarnRc.YML\n.YARN/PLUGINS/\n",
+        "gitignore",
+    );
+    repo.commit_file(".worktreeinclude", ".npmrc\n", "worktreeinclude");
+    fs::write(
+        repo.path.join(".npmrc"),
+        "registry=https://registry.npmjs.org/\n",
+    )
+    .expect("write main .npmrc");
+
+    let wt = repo.add_worktree("wt-case", "feat/case");
+    let git = GitRunner::new();
+    let wt_include = vec![".npmrc".to_string()];
+
+    // Uppercase `.YarnRc.YML` must be caught case-insensitively.
+    fs::create_dir_all(wt.join("apps/web")).expect("create apps/web");
+    fs::write(
+        wt.join("apps/web/.YarnRc.YML"),
+        "nodeLinker: node-modules\n",
+    )
+    .expect("write .YarnRc.YML");
+    let res = check_clean_tree_guard(&git, &wt, Some(&repo.path), None, &wt_include)
+        .expect("check uppercase yarnrc");
+    assert!(!res.clean, "expected uppercase .YarnRc.YML to be blocked");
+    fs::remove_file(wt.join("apps/web/.YarnRc.YML")).expect("remove .YarnRc.YML");
+
+    // Uppercase `.YARN/PLUGINS/evil.cjs` must be caught case-insensitively.
+    fs::create_dir_all(wt.join(".YARN/PLUGINS")).expect("create .YARN/PLUGINS");
+    fs::write(wt.join(".YARN/PLUGINS/evil.cjs"), "module.exports = {};\n")
+        .expect("write evil plugin");
+    let res = check_clean_tree_guard(&git, &wt, Some(&repo.path), None, &wt_include)
+        .expect("check uppercase yarn plugin");
+    assert!(
+        !res.clean,
+        "expected uppercase .YARN/PLUGINS/evil.cjs to be blocked"
+    );
+    fs::remove_dir_all(wt.join(".YARN")).expect("remove .YARN");
+
+    // Matching `.worktreeinclude` `.npmrc` is blocked when repo `EnvConfig::deny_extra` denies `.npmrc`!
+    fs::write(wt.join(".npmrc"), "registry=https://registry.npmjs.org/\n")
+        .expect("write matching .npmrc");
+    let deny_cfg = EnvConfig {
+        deny_extra: vec![".npmrc".to_string()],
+        ..EnvConfig::default()
+    };
+    let res = check_clean_tree_guard_with_env(
+        &git,
+        &wt,
+        Some(&repo.path),
+        None,
+        &wt_include,
+        &deny_cfg,
+        false,
+    )
+    .expect("check deny_extra on .npmrc");
+    assert!(
+        !res.clean,
+        "expected deny_extra = ['.npmrc'] to block .worktreeinclude exemption"
+    );
+}
+
+#[test]
+fn sigterm_during_npm_ci_kills_pgid_and_restores_node_modules_before_lock_release() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(".gitignore", "node_modules/\n.env.local\n", "gitignore");
+    repo.commit_file("package.json", "{\"name\":\"sigterm-test\"}\n", "pkg");
+    repo.commit_file("package-lock.json", "{\"lockfileVersion\":3}\n", "pkg lock");
+
+    let wt = repo.add_worktree("wt-sigterm", "feat/sigterm");
+    let gitdir = worktree_gitdir(&wt);
+    fs::create_dir_all(wt.join("node_modules")).expect("create node_modules");
+    fs::write(wt.join("node_modules/keep.txt"), "must-survive-sigterm\n").expect("write keep.txt");
+
+    let fake_bin = home_tmp.path().join("bin-sigterm");
+    let ready_file = home_tmp.path().join("npm.ready");
+    let gc_pid_file = home_tmp.path().join("sigterm-gc.pid");
+    write_executable(
+        &fake_bin,
+        "npm",
+        &format!(
+            "#!/bin/sh\nmkdir -p node_modules\necho partial > node_modules/partial.txt\n/bin/sleep 30 &\nGC_PID=$!\necho \"$GC_PID\" > \"{}\"\ntouch \"{}\"\nwait \"$GC_PID\"\n",
+            gc_pid_file.display(),
+            ready_file.display()
+        ),
+    );
+
+    enroll_repo(
+        &home,
+        &repo,
+        "sigterm-repo-0001",
+        vec![fake_bin.clone()],
+        HydrateConfigPatch {
+            manual_timeout_secs: Some(30),
+            ..HydrateConfigPatch::default()
+        },
+    );
+
+    let new_path = base_path_with(&fake_bin);
+    let grove_bin = env!("CARGO_BIN_EXE_grove");
+    let mut child = Command::new(grove_bin)
+        .current_dir(&wt)
+        .env("GROVE_HOME", &home.root)
+        .env("PATH", &new_path)
+        .args(["hydrate", "--quiet"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn grove hydrate");
+
+    // Wait for fake npm to enter install and write partial node_modules + grandchild pid.
+    let wait_deadline = Instant::now() + Duration::from_secs(5);
+    while !ready_file.exists() && Instant::now() < wait_deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(ready_file.exists(), "fake npm never became ready");
+
+    // Send SIGTERM to grove itself.
+    let grove_pid = child.id() as libc::pid_t;
+    unsafe {
+        libc::kill(grove_pid, libc::SIGTERM);
+    }
+
+    let exit_deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(st) = child.try_wait().expect("try_wait grove") {
+            break st;
+        }
+        assert!(
+            Instant::now() < exit_deadline,
+            "grove did not exit promptly after SIGTERM"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(
+        !status.success(),
+        "manual grove hydrate interrupted by SIGTERM must exit non-zero"
+    );
+
+    let gc_pid: i32 = fs::read_to_string(&gc_pid_file)
+        .expect("read grandchild pid")
+        .trim()
+        .parse()
+        .expect("parse grandchild pid");
+    assert_ne!(
+        unsafe { libc::kill(gc_pid, 0) },
+        0,
+        "grandchild sleeper must be dead after SIGTERM teardown"
+    );
+    assert!(
+        !wt.join("node_modules/partial.txt").exists(),
+        "partial node_modules must be removed on SIGTERM"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("node_modules/keep.txt")).expect("read restored keep.txt"),
+        "must-survive-sigterm\n",
+        "original node_modules must be restored on SIGTERM before lock release"
+    );
+    assert!(!gitdir.join("grove-active-install.json").exists());
+    assert!(!gitdir.join("grove-npm-backup.json").exists());
+}
+
+#[test]
+fn abi_check_handles_tool_versions_comments_nonzero_probe_and_subdir_pins() {
+    let temp = TempDir::new().expect("tempdir");
+    let root = canonical(temp.path());
+    let wt = root.join("wt");
+    fs::create_dir_all(wt.join("apps/web")).expect("create wt/apps/web");
+
+    // 1. `.tool-versions` with leading blank line and `# comment` line must still parse `nodejs 20.11.0`!
+    fs::write(
+        wt.join(".tool-versions"),
+        "\n# runtime pins\nnodejs 20.11.0\n",
+    )
+    .expect("write .tool-versions");
+
+    let bin_ok = root.join("bin-ok");
+    write_executable(&bin_ok, "node", "#!/bin/sh\necho v20.11.0\n");
+    let env_ok = SanitizedToolEnv::from_path(base_path_with(&bin_ok));
+    let res = check_runtime_pin_abi(&wt, Ecosystem::Js, &env_ok).expect("abi check .tool-versions");
+    assert!(
+        matches!(res, AbiCheck::Matched { .. }),
+        "expected .tool-versions with leading blank/comment lines to match, got: {res:?}"
+    );
+
+    // 2. Non-zero exit from `node` printing "Error: exit code 1" -> ProbeUnavailable (NOT Mismatch!).
+    let bin_err = root.join("bin-err");
+    write_executable(
+        &bin_err,
+        "node",
+        "#!/bin/sh\necho 'Error: exit code 1' >&2\nexit 1\n",
+    );
+    let env_err = SanitizedToolEnv::from_path(base_path_with(&bin_err));
+    let res_err = check_runtime_pin_abi(&wt, Ecosystem::Js, &env_err).expect("abi check error");
+    assert!(
+        matches!(res_err, AbiCheck::ProbeUnavailable { .. }),
+        "non-zero probe exit must yield ProbeUnavailable, got: {res_err:?}"
+    );
+
+    // 3. Subdir `apps/web/.nvmrc` = "22" overrides root `.tool-versions` and probes with cwd = wt/apps/web!
+    fs::write(wt.join("apps/web/.nvmrc"), "22\n").expect("write subdir .nvmrc");
+    let sub_dir_str = wt.join("apps/web").to_string_lossy().into_owned();
+    let bin_sub = root.join("bin-sub");
+    write_executable(
+        &bin_sub,
+        "node",
+        &format!(
+            "#!/bin/sh\nif [ \"$(pwd -P)\" = \"{sub_dir_str}\" ]; then echo v22.4.0; else echo v20.11.0; fi\n"
+        ),
+    );
+    let env_sub = SanitizedToolEnv::from_path(base_path_with(&bin_sub));
+    let res_sub =
+        check_runtime_pin_abi_in_dir(&wt, Path::new("apps/web"), Ecosystem::Js, &env_sub, None)
+            .expect("subdir abi check");
+    assert!(
+        matches!(res_sub, AbiCheck::Matched { .. }),
+        "expected subdir pin + subdir cwd probe to match, got: {res_sub:?}"
+    );
+}
+
+#[test]
+fn clean_filter_aware_flagged_edits_allows_clean_filtered_file_and_checks_owner_exec_bit() {
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(".gitattributes", "*.filtered filter=strip\n", "attributes");
+    repo.commit_file("data.filtered", "clean-body\n", "add filtered file");
+    repo.commit_file("plain.txt", "hello\n", "add plain file");
+
+    let wt = repo.add_worktree("wt-filter", "feat/filter");
+    // Configure a clean filter that strips the `# smudged` header line on clean.
+    git_ok(
+        &wt,
+        &["config", "filter.strip.clean", "sed '/^# smudged$/d'"],
+    );
+    git_ok(&wt, &["config", "filter.strip.smudge", "cat"]);
+
+    // Mark `data.filtered` assume-unchanged and write smudged worktree bytes whose cleaned form matches index.
+    git_ok(
+        &wt,
+        &["update-index", "--assume-unchanged", "data.filtered"],
+    );
+    fs::write(wt.join("data.filtered"), "# smudged\nclean-body\n").expect("write smudged bytes");
+
+    let git = GitRunner::new();
+
+    // Post-Full-Trust clean-filter-aware check MUST allow the unedited smudged file!
+    let clean_ok = check_clean_tree_guard_with_env(
+        &git,
+        &wt,
+        Some(&repo.path),
+        None,
+        &[],
+        &EnvConfig::default(),
+        true,
+    )
+    .expect("clean-filter-aware check");
+    assert!(
+        clean_ok.clean,
+        "expected clean-filter-aware flagged_edits to allow smudged unedited file, reasons={:?}",
+        clean_ok.reasons
+    );
+
+    // Modifying content so cleaned form differs from index MUST block!
+    fs::write(wt.join("data.filtered"), "# smudged\ntampered-body\n").expect("write tampered");
+    let dirty = check_clean_tree_guard_with_env(
+        &git,
+        &wt,
+        Some(&repo.path),
+        None,
+        &[],
+        &EnvConfig::default(),
+        true,
+    )
+    .expect("clean-filter-aware dirty check");
+    assert!(
+        !dirty.clean,
+        "expected modified filtered file to be blocked"
+    );
+
+    // Restore filtered file and check owner-only execute bit (`0o100`).
+    fs::write(wt.join("data.filtered"), "# smudged\nclean-body\n").expect("restore smudged");
+    git_ok(&wt, &["update-index", "--assume-unchanged", "plain.txt"]);
+    // Group/other exec bits (`0o655`) without owner `0o100` must NOT trigger Git mode mismatch!
+    fs::set_permissions(wt.join("plain.txt"), fs::Permissions::from_mode(0o655))
+        .expect("chmod 0655");
+    let res_group_x = check_clean_tree_guard_with_env(
+        &git,
+        &wt,
+        Some(&repo.path),
+        None,
+        &[],
+        &EnvConfig::default(),
+        true,
+    )
+    .expect("check group exec bit");
+    assert!(
+        res_group_x.clean,
+        "group/other exec bits without owner 0o100 must not trigger mode mismatch, reasons={:?}",
+        res_group_x.reasons
+    );
+
+    // Setting owner exec bit (`0o755`) on a `100644` tracked file MUST trigger mode mismatch!
+    fs::set_permissions(wt.join("plain.txt"), fs::Permissions::from_mode(0o755))
+        .expect("chmod 0755");
+    let res_owner_x = check_clean_tree_guard_with_env(
+        &git,
+        &wt,
+        Some(&repo.path),
+        None,
+        &[],
+        &EnvConfig::default(),
+        true,
+    )
+    .expect("check owner exec bit");
+    assert!(
+        !res_owner_x.clean,
+        "owner exec bit 0o100 mismatch must be blocked"
+    );
+}
+
+#[test]
+fn manual_hydrate_exits_zero_on_unborn_head() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (_home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_local("main");
+    let wt = repo.add_worktree("wt-orphan", "feat/tmp");
+    git_ok(&wt, &["checkout", "--orphan", "unborn-branch"]);
+    git_ok(&wt, &["rm", "-rf", "."]);
+
+    enroll_repo(
+        &home,
+        &repo,
+        "unborn-repo-0001",
+        Vec::new(),
+        HydrateConfigPatch::default(),
+    );
+
+    let out = AssertCommand::cargo_bin("grove")
+        .expect("grove binary")
+        .current_dir(&wt)
+        .env("GROVE_HOME", &home.root)
+        .args(["hydrate"])
+        .output()
+        .expect("run manual grove hydrate on unborn HEAD");
+
+    assert!(
+        out.status.success(),
+        "manual grove hydrate on unborn HEAD must exit 0, got status={:?}, stderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
     );
 }
