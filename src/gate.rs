@@ -147,13 +147,20 @@ fn discover_repo_pure_rust(
                 }
                 if meta.is_dir() {
                     let canon_gitdir = fs::canonicalize(&dot_git)?;
-                    let canon_common_dir = resolve_commondir_pure_rust(&canon_gitdir)?;
-                    let is_main = canon_gitdir == canon_common_dir;
-                    return Ok(DiscoveredRepo::Found {
-                        common_dir: canon_common_dir,
-                        gitdir: canon_gitdir,
-                        is_main,
-                    });
+                    // A main checkout's `.git/` directory must never delegate via `commondir`
+                    // to an external repository directory (blocks forged `.git/commondir`).
+                    match resolve_commondir_checked(&canon_gitdir)? {
+                        CommondirOutcome::SameDir => {
+                            return Ok(DiscoveredRepo::Found {
+                                common_dir: canon_gitdir.clone(),
+                                gitdir: canon_gitdir,
+                                is_main: true,
+                            });
+                        }
+                        CommondirOutcome::External(_) | CommondirOutcome::Invalid => {
+                            return Ok(DiscoveredRepo::ForgedBacklink);
+                        }
+                    }
                 }
                 if meta.is_file() {
                     return resolve_dot_git_file_pure_rust(dir, config);
@@ -163,11 +170,18 @@ fn discover_repo_pure_rust(
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 if is_bare_git_dir(dir) {
                     let canon = fs::canonicalize(dir)?;
-                    return Ok(DiscoveredRepo::Found {
-                        common_dir: canon.clone(),
-                        gitdir: canon,
-                        is_main: true,
-                    });
+                    match resolve_commondir_checked(&canon)? {
+                        CommondirOutcome::SameDir => {
+                            return Ok(DiscoveredRepo::Found {
+                                common_dir: canon.clone(),
+                                gitdir: canon,
+                                is_main: true,
+                            });
+                        }
+                        CommondirOutcome::External(_) | CommondirOutcome::Invalid => {
+                            return Ok(DiscoveredRepo::ForgedBacklink);
+                        }
+                    }
                 }
             }
             Err(err) => return Err(err.into()),
@@ -207,50 +221,63 @@ fn resolve_dot_git_file_pure_rust(
         return Ok(DiscoveredRepo::None);
     }
 
-    // Verify `<gitdir>/gitdir` back-link strictly points back to `<worktree_dir>/.git`.
-    let expected_dot_git = worktree_dir.join(".git");
-    let backlink_path = canon_gitdir.join("gitdir");
-    match fs::symlink_metadata(&backlink_path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return Ok(DiscoveredRepo::ForgedBacklink);
-            }
-            let gitdir_root = SafeRoot::open(&canon_gitdir)?;
-            let backlink_bytes =
-                match gitdir_root.read_capped(Path::new("gitdir"), MAX_GIT_POINTER_BYTES) {
-                    Ok(b) => b,
-                    Err(GroveError::SafetyRefusal(_)) => return Ok(DiscoveredRepo::ForgedBacklink),
-                    Err(err) => return Err(err),
-                };
-            let target = bytes_to_trimmed_path(&backlink_bytes);
-            if target.as_os_str().is_empty() {
-                return Ok(DiscoveredRepo::ForgedBacklink);
-            }
-            let backlink_abs = if target.is_absolute() {
-                target
-            } else {
-                canon_gitdir.join(target)
-            };
-            let Ok(canon_backlink) = fs::canonicalize(&backlink_abs) else {
-                return Ok(DiscoveredRepo::ForgedBacklink);
-            };
-            if canon_backlink != expected_dot_git {
-                return Ok(DiscoveredRepo::ForgedBacklink);
-            }
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            // A `.git` file pointing directly to a main/bare gitdir (lacking `<gitdir>/gitdir`)
-            // is a forged pointer whenever the target belongs to an enrolled repo.
-            let candidate_common = resolve_commondir_pure_rust(&canon_gitdir)?;
-            if target_looks_enrolled(&candidate_common, config) {
+    // Resolve `commondir` first so we can verify `canon_gitdir` is a genuine registered
+    // worktree admin directory `<canon_common_dir>/worktrees/<wt_name>` (blocking attacker-
+    // controlled gitdirs with forged `gitdir` + `commondir` files).
+    let canon_common_dir = match resolve_commondir_checked(&canon_gitdir)? {
+        CommondirOutcome::SameDir => canon_gitdir.clone(),
+        CommondirOutcome::External(p) => p,
+        CommondirOutcome::Invalid => return Ok(DiscoveredRepo::ForgedBacklink),
+    };
+
+    let expected_worktrees_parent = canon_common_dir.join("worktrees");
+    let wt_name = match (canon_gitdir.parent(), canon_gitdir.file_name()) {
+        (Some(parent), Some(name)) if parent == expected_worktrees_parent => name,
+        _ => {
+            // Outside `<common-dir>/worktrees/<name>`: forged whenever the target belongs to
+            // an enrolled repo OR has a forged `<gitdir>/gitdir` backlink file.
+            if target_looks_enrolled(&canon_common_dir, config)
+                || fs::symlink_metadata(canon_gitdir.join("gitdir")).is_ok()
+            {
                 return Ok(DiscoveredRepo::ForgedBacklink);
             }
             return Ok(DiscoveredRepo::None);
         }
-        Err(err) => return Err(err.into()),
+    };
+
+    // Read `<common-dir>/worktrees/<wt_name>/gitdir` strictly through SafeRoot rooted at
+    // `<canon_common_dir>` so none of `worktrees`, `<wt_name>`, or `gitdir` can be a symlink.
+    let expected_dot_git = worktree_dir.join(".git");
+    let common_root = SafeRoot::open(&canon_common_dir)?;
+    let rel_backlink = Path::new("worktrees").join(wt_name).join("gitdir");
+    let backlink_bytes = match common_root.read_capped(&rel_backlink, MAX_GIT_POINTER_BYTES) {
+        Ok(b) => b,
+        Err(GroveError::SafetyRefusal(_)) => return Ok(DiscoveredRepo::ForgedBacklink),
+        Err(GroveError::Io(err)) if err.kind() == io::ErrorKind::NotFound => {
+            if target_looks_enrolled(&canon_common_dir, config) {
+                return Ok(DiscoveredRepo::ForgedBacklink);
+            }
+            return Ok(DiscoveredRepo::None);
+        }
+        Err(err) => return Err(err),
+    };
+
+    let target = bytes_to_trimmed_path(&backlink_bytes);
+    if target.as_os_str().is_empty() {
+        return Ok(DiscoveredRepo::ForgedBacklink);
+    }
+    let backlink_abs = if target.is_absolute() {
+        target
+    } else {
+        canon_gitdir.join(target)
+    };
+    let Ok(canon_backlink) = fs::canonicalize(&backlink_abs) else {
+        return Ok(DiscoveredRepo::ForgedBacklink);
+    };
+    if canon_backlink != expected_dot_git {
+        return Ok(DiscoveredRepo::ForgedBacklink);
     }
 
-    let canon_common_dir = resolve_commondir_pure_rust(&canon_gitdir)?;
     Ok(DiscoveredRepo::Found {
         common_dir: canon_common_dir,
         gitdir: canon_gitdir,
@@ -269,28 +296,45 @@ fn target_looks_enrolled(common_dir: &Path, config: &UserConfig) -> bool {
     })
 }
 
-fn resolve_commondir_pure_rust(canon_gitdir: &Path) -> Result<PathBuf, GroveError> {
+enum CommondirOutcome {
+    SameDir,
+    External(PathBuf),
+    Invalid,
+}
+
+fn resolve_commondir_checked(canon_gitdir: &Path) -> Result<CommondirOutcome, GroveError> {
     let commondir_file = canon_gitdir.join("commondir");
     match fs::symlink_metadata(&commondir_file) {
         Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {
             let root = SafeRoot::open(canon_gitdir)?;
-            let bytes = root.read_capped(Path::new("commondir"), MAX_GIT_POINTER_BYTES)?;
+            let bytes = match root.read_capped(Path::new("commondir"), MAX_GIT_POINTER_BYTES) {
+                Ok(b) => b,
+                Err(GroveError::SafetyRefusal(_)) => return Ok(CommondirOutcome::Invalid),
+                Err(err) => return Err(err),
+            };
             let rel = bytes_to_trimmed_path(&bytes);
             if rel.as_os_str().is_empty() {
-                return Ok(canon_gitdir.to_path_buf());
+                return Ok(CommondirOutcome::Invalid);
             }
             let joined = if rel.is_absolute() {
                 rel
             } else {
                 canon_gitdir.join(rel)
             };
-            Ok(fs::canonicalize(&joined)?)
+            let Ok(canon_common) = fs::canonicalize(&joined) else {
+                return Ok(CommondirOutcome::Invalid);
+            };
+            if !canon_common.is_dir() {
+                return Ok(CommondirOutcome::Invalid);
+            }
+            if canon_common == canon_gitdir {
+                Ok(CommondirOutcome::SameDir)
+            } else {
+                Ok(CommondirOutcome::External(canon_common))
+            }
         }
-        Ok(_) => Err(GroveError::SafetyRefusal(format!(
-            "refusing non-regular commondir at {}",
-            commondir_file.display()
-        ))),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(canon_gitdir.to_path_buf()),
+        Ok(_) => Ok(CommondirOutcome::Invalid),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(CommondirOutcome::SameDir),
         Err(err) => Err(err.into()),
     }
 }

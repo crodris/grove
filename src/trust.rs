@@ -65,19 +65,28 @@ pub fn evaluate_trust(ctx: &TrustContext) -> Result<TrustState, GroveError> {
         return Ok(TrustState::Unenrolled);
     }
 
-    let Some(head_oid) = resolve_head_oid(ctx)? else {
-        let prior = has_prior_full_trust_hydration(&ctx.gitdir)?;
-        if prior {
-            return Ok(TrustState::BlockedTrustDowngrade {
-                reason: "prior Full-Trust hydrated worktree has unborn HEAD".into(),
+    let (head_oid, head_matches_gitdir_head) = match resolve_target_head_oid(ctx)? {
+        Some(res) => res,
+        None => {
+            let prior = has_prior_full_trust_hydration(&ctx.gitdir)?;
+            if prior {
+                return Ok(TrustState::BlockedTrustDowngrade {
+                    reason: "prior Full-Trust hydrated worktree has unborn HEAD".into(),
+                });
+            }
+            return Ok(TrustState::Unverified {
+                reason: "unborn HEAD".into(),
             });
         }
-        return Ok(TrustState::Unverified {
-            reason: "unborn HEAD".into(),
-        });
     };
 
-    let current_branch = resolve_current_branch(ctx)?;
+    // Only inherit `<gitdir>/HEAD`'s attached branch and `@{upstream}` when evaluating
+    // `<gitdir>/HEAD` itself (never apply a checked-out branch's metadata to a different target OID).
+    let current_branch = if head_matches_gitdir_head {
+        resolve_current_branch(ctx)?
+    } else {
+        None
+    };
     let is_detached = current_branch.is_none();
     let prior_full_trust = has_prior_full_trust_hydration(&ctx.gitdir)?;
 
@@ -116,13 +125,8 @@ pub fn evaluate_trust(ctx: &TrustContext) -> Result<TrustState, GroveError> {
             false
         };
 
-    let mut evaluator = LazyLineageEvaluator::new(
-        ctx,
-        &head_oid,
-        &trusted_remote_oids,
-        raw_receipt.as_ref(),
-        matching_receipt.as_ref(),
-    );
+    let mut evaluator =
+        LazyLineageEvaluator::new(ctx, &head_oid, &trusted_remote_oids, raw_receipt.as_ref());
 
     // -----------------------------------------------------------------------
     // 1. UNTRUSTED_PR (wins unless exact `pr_confirmed` receipt)
@@ -170,7 +174,7 @@ pub fn evaluate_trust(ctx: &TrustContext) -> Result<TrustState, GroveError> {
 
     // (b) trust.remote_branches == true AND named branch whose @{upstream} is a
     //     trusted remote refs/heads/* ref and HEAD is ancestor of it
-    if ctx.trust_config.remote_branches && current_branch.is_some() {
+    if ctx.trust_config.remote_branches && head_matches_gitdir_head && current_branch.is_some() {
         if let Some(upstream_ref) = resolve_upstream_full_ref(ctx)? {
             if let Some(upstream_oid) = trusted_remote_refs.get(&upstream_ref) {
                 if is_ancestor_of_any(
@@ -341,7 +345,21 @@ fn git_pretrust_dir(
     git.run(GitMode::PreTrust, git_dir, &args)
 }
 
-fn resolve_head_oid(ctx: &TrustContext) -> Result<Option<String>, GroveError> {
+fn resolve_gitdir_head_oid(ctx: &TrustContext) -> Result<Option<String>, GroveError> {
+    let out = git_pretrust_dir(
+        &ctx.git,
+        &ctx.gitdir,
+        &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+    )?;
+    if !out.status.success() {
+        return Ok(None);
+    }
+    let resolved = out.stdout_lossy().trim().to_string();
+    Ok((!resolved.is_empty()).then_some(resolved))
+}
+
+/// Resolves the target commit OID to evaluate and whether it matches `<gitdir>/HEAD`.
+fn resolve_target_head_oid(ctx: &TrustContext) -> Result<Option<(String, bool)>, GroveError> {
     if let Some(oid) = &ctx.target_head_oid {
         let out = git_pretrust_dir(
             &ctx.git,
@@ -357,19 +375,15 @@ fn resolve_head_oid(ctx: &TrustContext) -> Result<Option<String>, GroveError> {
             return Ok(None);
         }
         let resolved = out.stdout_lossy().trim().to_string();
-        return Ok((!resolved.is_empty()).then_some(resolved));
+        if resolved.is_empty() {
+            return Ok(None);
+        }
+        let gitdir_head = resolve_gitdir_head_oid(ctx)?;
+        let matches_gitdir_head = gitdir_head.as_deref() == Some(resolved.as_str());
+        return Ok(Some((resolved, matches_gitdir_head)));
     }
 
-    let out = git_pretrust_dir(
-        &ctx.git,
-        &ctx.gitdir,
-        &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
-    )?;
-    if !out.status.success() {
-        return Ok(None);
-    }
-    let resolved = out.stdout_lossy().trim().to_string();
-    Ok((!resolved.is_empty()).then_some(resolved))
+    Ok(resolve_gitdir_head_oid(ctx)?.map(|oid| (oid, true)))
 }
 
 fn resolve_current_branch(ctx: &TrustContext) -> Result<Option<String>, GroveError> {
@@ -763,8 +777,10 @@ struct LineageIndex {
     transitions_by_new: HashMap<String, Vec<ReflogTransition>>,
     head_rebase_segments_by_oid: HashMap<String, Vec<RebaseSegmentAnchor>>,
     branch_rebase_finishes: Vec<BranchRebaseFinish>,
+    branch_rebase_by_oid: HashMap<String, Vec<usize>>,
     direct_anchors: HashSet<String>,
     reachable_anchors: Vec<String>,
+    known_unanchored: HashSet<String>,
 }
 
 struct LazyLineageEvaluator<'a> {
@@ -772,9 +788,12 @@ struct LazyLineageEvaluator<'a> {
     current_head_oid: &'a str,
     trusted_remote_oids: &'a [String],
     raw_receipt: Option<&'a TrustedReceipt>,
-    matching_receipt: Option<&'a TrustedReceipt>,
     index: Option<LineageIndex>,
     memo: HashMap<String, bool>,
+    /// Minimum recursion depth at which `oid` failed solely due to `MAX_TRUST_DEPTH` (no cycle),
+    /// preventing exponential re-exploration on deep merge diamonds.
+    failed_depth: HashMap<String, usize>,
+    reachable_cache: HashMap<String, bool>,
     parents_cache: HashMap<String, Vec<String>>,
     reverted_cache: HashMap<String, Option<String>>,
 }
@@ -782,7 +801,16 @@ struct LazyLineageEvaluator<'a> {
 #[derive(Debug, Clone, Copy)]
 struct EvalOutcome {
     trusted: bool,
-    hit_limit_or_cycle: bool,
+    hit_depth_limit: bool,
+    hit_cycle: bool,
+}
+
+impl EvalOutcome {
+    const TRUSTED: Self = Self {
+        trusted: true,
+        hit_depth_limit: false,
+        hit_cycle: false,
+    };
 }
 
 impl<'a> LazyLineageEvaluator<'a> {
@@ -791,16 +819,16 @@ impl<'a> LazyLineageEvaluator<'a> {
         current_head_oid: &'a str,
         trusted_remote_oids: &'a [String],
         raw_receipt: Option<&'a TrustedReceipt>,
-        matching_receipt: Option<&'a TrustedReceipt>,
     ) -> Self {
         Self {
             ctx,
             current_head_oid,
             trusted_remote_oids,
             raw_receipt,
-            matching_receipt,
             index: None,
             memo: HashMap::new(),
+            failed_depth: HashMap::new(),
+            reachable_cache: HashMap::new(),
             parents_cache: HashMap::new(),
             reverted_cache: HashMap::new(),
         }
@@ -810,13 +838,13 @@ impl<'a> LazyLineageEvaluator<'a> {
         if self.index.is_some() {
             return Ok(());
         }
-        let idx = build_lineage_index(
+        let (idx, prefetched_parents) = build_lineage_index(
             self.ctx,
             self.current_head_oid,
             self.trusted_remote_oids,
             self.raw_receipt,
-            self.matching_receipt,
         )?;
+        self.parents_cache.extend(prefetched_parents);
         self.index = Some(idx);
         Ok(())
     }
@@ -836,13 +864,33 @@ impl<'a> LazyLineageEvaluator<'a> {
         if let Some(&cached) = self.memo.get(oid) {
             return Ok(EvalOutcome {
                 trusted: cached,
-                hit_limit_or_cycle: false,
+                hit_depth_limit: false,
+                hit_cycle: false,
             });
         }
-        if depth >= MAX_TRUST_DEPTH || visiting.contains(oid) {
+        if visiting.contains(oid) {
             return Ok(EvalOutcome {
                 trusted: false,
-                hit_limit_or_cycle: true,
+                hit_depth_limit: false,
+                hit_cycle: true,
+            });
+        }
+        if depth > MAX_TRUST_DEPTH {
+            return Ok(EvalOutcome {
+                trusted: false,
+                hit_depth_limit: true,
+                hit_cycle: false,
+            });
+        }
+        if self
+            .failed_depth
+            .get(oid)
+            .is_some_and(|&min_d| depth >= min_d)
+        {
+            return Ok(EvalOutcome {
+                trusted: false,
+                hit_depth_limit: true,
+                hit_cycle: false,
             });
         }
 
@@ -852,8 +900,15 @@ impl<'a> LazyLineageEvaluator<'a> {
 
         match outcome {
             Ok(res) => {
-                if res.trusted || !res.hit_limit_or_cycle {
-                    self.memo.insert(oid.to_string(), res.trusted);
+                if res.trusted {
+                    self.memo.insert(oid.to_string(), true);
+                } else if !res.hit_depth_limit && !res.hit_cycle {
+                    self.memo.insert(oid.to_string(), false);
+                } else if res.hit_depth_limit && !res.hit_cycle {
+                    self.failed_depth
+                        .entry(oid.to_string())
+                        .and_modify(|d| *d = (*d).min(depth))
+                        .or_insert(depth);
                 }
                 Ok(res)
             }
@@ -861,32 +916,54 @@ impl<'a> LazyLineageEvaluator<'a> {
         }
     }
 
-    /// Evaluates rules 1–5 for `oid`, tracking whether any branch hit a cycle or depth cap.
+    fn is_base_anchor(&mut self, oid: &str) -> Result<bool, GroveError> {
+        {
+            let idx = self.index.as_ref().expect("lineage index initialized");
+            if idx.direct_anchors.contains(oid) {
+                return Ok(true);
+            }
+            if idx.known_unanchored.contains(oid) {
+                return Ok(false);
+            }
+        }
+        if let Some(&cached) = self.reachable_cache.get(oid) {
+            return Ok(cached);
+        }
+        let anchors = self
+            .index
+            .as_ref()
+            .expect("lineage index initialized")
+            .reachable_anchors
+            .clone();
+        let reachable = is_ancestor_of_any(&self.ctx.git, &self.ctx.common_dir, oid, &anchors)?;
+        self.reachable_cache.insert(oid.to_string(), reachable);
+        Ok(reachable)
+    }
+
+    /// Evaluates rules 1–5 for `oid`, tracking depth-cap and cycle hits.
     fn eval_inner(
         &mut self,
         oid: &str,
         depth: usize,
         visiting: &mut HashSet<String>,
     ) -> Result<EvalOutcome, GroveError> {
-        let (is_direct, reachable_anchors) = {
-            let idx = self.index.as_ref().expect("lineage index initialized");
-            (
-                idx.direct_anchors.contains(oid),
-                idx.reachable_anchors.clone(),
-            )
-        };
-
         // Rule 1: Base anchor
-        if is_direct
-            || is_ancestor_of_any(&self.ctx.git, &self.ctx.common_dir, oid, &reachable_anchors)?
-        {
+        if self.is_base_anchor(oid)? {
+            return Ok(EvalOutcome::TRUSTED);
+        }
+
+        // At the depth ceiling itself, only Rule 1 (base anchor) may match; any further
+        // inductive step would exceed MAX_TRUST_DEPTH.
+        if depth == MAX_TRUST_DEPTH {
             return Ok(EvalOutcome {
-                trusted: true,
-                hit_limit_or_cycle: false,
+                trusted: false,
+                hit_depth_limit: true,
+                hit_cycle: false,
             });
         }
 
-        let mut hit_limit_or_cycle = false;
+        let mut hit_depth_limit = false;
+        let mut hit_cycle = false;
 
         let transitions = self
             .index
@@ -913,12 +990,10 @@ impl<'a> LazyLineageEvaluator<'a> {
             {
                 let res = self.all_trusted(&parents, depth + 1, visiting)?;
                 if res.trusted {
-                    return Ok(EvalOutcome {
-                        trusted: true,
-                        hit_limit_or_cycle: false,
-                    });
+                    return Ok(EvalOutcome::TRUSTED);
                 }
-                hit_limit_or_cycle |= res.hit_limit_or_cycle;
+                hit_depth_limit |= res.hit_depth_limit;
+                hit_cycle |= res.hit_cycle;
             }
 
             // Rule 3: Local amend `(old_oid -> C, "commit (amend): ...")` where BOTH
@@ -926,21 +1001,21 @@ impl<'a> LazyLineageEvaluator<'a> {
             if tr.msg.starts_with("commit (amend): ") {
                 if let Some(ref amended_oid) = tr.old_oid {
                     let old_res = self.eval_recursive(amended_oid, depth + 1, visiting)?;
-                    hit_limit_or_cycle |= old_res.hit_limit_or_cycle;
+                    hit_depth_limit |= old_res.hit_depth_limit;
+                    hit_cycle |= old_res.hit_cycle;
                     if old_res.trusted {
                         let par_res = self.all_trusted(&parents, depth + 1, visiting)?;
                         if par_res.trusted {
-                            return Ok(EvalOutcome {
-                                trusted: true,
-                                hit_limit_or_cycle: false,
-                            });
+                            return Ok(EvalOutcome::TRUSTED);
                         }
-                        hit_limit_or_cycle |= par_res.hit_limit_or_cycle;
+                        hit_depth_limit |= par_res.hit_depth_limit;
+                        hit_cycle |= par_res.hit_cycle;
                     }
                 }
             }
 
-            // Rule 4: Trusted merge / pull (`>= 2` parents, merge/pull/commit (merge), all parents trusted).
+            // Rule 4: Trusted merge / pull (`>= 2` parents, genuine local merge-commit
+            // creation — never `: Fast-forward` — and all parents trusted).
             if parents.len() >= 2
                 && is_merge_or_pull_msg(&tr.msg)
                 && tr
@@ -950,12 +1025,10 @@ impl<'a> LazyLineageEvaluator<'a> {
             {
                 let res = self.all_trusted(&parents, depth + 1, visiting)?;
                 if res.trusted {
-                    return Ok(EvalOutcome {
-                        trusted: true,
-                        hit_limit_or_cycle: false,
-                    });
+                    return Ok(EvalOutcome::TRUSTED);
                 }
-                hit_limit_or_cycle |= res.hit_limit_or_cycle;
+                hit_depth_limit |= res.hit_depth_limit;
+                hit_cycle |= res.hit_cycle;
             }
 
             // Rule 5b: Trusted revert (`revert:` whose parent and reverted commit both satisfy is_trusted).
@@ -964,17 +1037,16 @@ impl<'a> LazyLineageEvaluator<'a> {
                 && tr.old_oid.as_deref() == Some(parents[0].as_str())
             {
                 let par_res = self.all_trusted(&parents, depth + 1, visiting)?;
-                hit_limit_or_cycle |= par_res.hit_limit_or_cycle;
+                hit_depth_limit |= par_res.hit_depth_limit;
+                hit_cycle |= par_res.hit_cycle;
                 if par_res.trusted {
                     if let Some(reverted_oid) = self.reverted_commit_oid(oid)? {
                         let rev_res = self.eval_recursive(&reverted_oid, depth + 1, visiting)?;
                         if rev_res.trusted {
-                            return Ok(EvalOutcome {
-                                trusted: true,
-                                hit_limit_or_cycle: false,
-                            });
+                            return Ok(EvalOutcome::TRUSTED);
                         }
-                        hit_limit_or_cycle |= rev_res.hit_limit_or_cycle;
+                        hit_depth_limit |= rev_res.hit_depth_limit;
+                        hit_cycle |= rev_res.hit_cycle;
                     }
                 }
             }
@@ -993,65 +1065,51 @@ impl<'a> LazyLineageEvaluator<'a> {
 
         for seg in &head_segments {
             let pre_res = self.eval_recursive(&seg.pre_rebase_tip, depth + 1, visiting)?;
-            hit_limit_or_cycle |= pre_res.hit_limit_or_cycle;
+            hit_depth_limit |= pre_res.hit_depth_limit;
+            hit_cycle |= pre_res.hit_cycle;
             if pre_res.trusted {
                 let onto_res = self.eval_recursive(&seg.onto_oid, depth + 1, visiting)?;
                 if onto_res.trusted {
-                    return Ok(EvalOutcome {
-                        trusted: true,
-                        hit_limit_or_cycle: false,
-                    });
+                    return Ok(EvalOutcome::TRUSTED);
                 }
-                hit_limit_or_cycle |= onto_res.hit_limit_or_cycle;
+                hit_depth_limit |= onto_res.hit_depth_limit;
+                hit_cycle |= onto_res.hit_cycle;
             }
         }
 
-        // Rule 5a (ii): Shared branch reflog `(finish): refs/heads/... onto <onto_oid>` transitions.
-        let branch_finishes = self
-            .index
-            .as_ref()
-            .expect("lineage index initialized")
-            .branch_rebase_finishes
-            .clone();
+        // Rule 5a (ii): Shared branch reflog `(finish): refs/heads/... onto <onto_oid>` transitions
+        // (pre-indexed by OID via `--ancestry-path` and filtered against broken HEAD rebases).
+        let matching_finishes: Vec<BranchRebaseFinish> = {
+            let idx = self.index.as_ref().expect("lineage index initialized");
+            idx.branch_rebase_by_oid
+                .get(oid)
+                .map(|indices| {
+                    indices
+                        .iter()
+                        .map(|&i| idx.branch_rebase_finishes[i].clone())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
 
-        for fin in &branch_finishes {
-            let matches_finish = if oid == fin.post_rebase_tip {
-                true
-            } else {
-                oid != fin.onto_oid
-                    && is_ancestor_of_any(
-                        &self.ctx.git,
-                        &self.ctx.common_dir,
-                        &fin.onto_oid,
-                        &[oid.to_string()],
-                    )?
-                    && is_ancestor_of_any(
-                        &self.ctx.git,
-                        &self.ctx.common_dir,
-                        oid,
-                        std::slice::from_ref(&fin.post_rebase_tip),
-                    )?
-            };
-
-            if matches_finish {
-                let pre_res = self.eval_recursive(&fin.pre_rebase_tip, depth + 1, visiting)?;
-                hit_limit_or_cycle |= pre_res.hit_limit_or_cycle;
-                if pre_res.trusted {
-                    let onto_res = self.eval_recursive(&fin.onto_oid, depth + 1, visiting)?;
-                    if onto_res.trusted {
-                        return Ok(EvalOutcome {
-                            trusted: true,
-                            hit_limit_or_cycle: false,
-                        });
-                    }
-                    hit_limit_or_cycle |= onto_res.hit_limit_or_cycle;
+        for fin in &matching_finishes {
+            let pre_res = self.eval_recursive(&fin.pre_rebase_tip, depth + 1, visiting)?;
+            hit_depth_limit |= pre_res.hit_depth_limit;
+            hit_cycle |= pre_res.hit_cycle;
+            if pre_res.trusted {
+                let onto_res = self.eval_recursive(&fin.onto_oid, depth + 1, visiting)?;
+                if onto_res.trusted {
+                    return Ok(EvalOutcome::TRUSTED);
                 }
+                hit_depth_limit |= onto_res.hit_depth_limit;
+                hit_cycle |= onto_res.hit_cycle;
             }
         }
 
         Ok(EvalOutcome {
             trusted: false,
-            hit_limit_or_cycle,
+            hit_depth_limit,
+            hit_cycle,
         })
     }
 
@@ -1061,21 +1119,21 @@ impl<'a> LazyLineageEvaluator<'a> {
         depth: usize,
         visiting: &mut HashSet<String>,
     ) -> Result<EvalOutcome, GroveError> {
-        let mut hit_limit_or_cycle = false;
+        let mut hit_depth_limit = false;
+        let mut hit_cycle = false;
         for o in oids {
             let res = self.eval_recursive(o, depth, visiting)?;
-            hit_limit_or_cycle |= res.hit_limit_or_cycle;
+            hit_depth_limit |= res.hit_depth_limit;
+            hit_cycle |= res.hit_cycle;
             if !res.trusted {
                 return Ok(EvalOutcome {
                     trusted: false,
-                    hit_limit_or_cycle,
+                    hit_depth_limit,
+                    hit_cycle,
                 });
             }
         }
-        Ok(EvalOutcome {
-            trusted: true,
-            hit_limit_or_cycle: false,
-        })
+        Ok(EvalOutcome::TRUSTED)
     }
 
     fn commit_parents(&mut self, oid: &str) -> Result<Vec<String>, GroveError> {
@@ -1129,20 +1187,20 @@ fn build_lineage_index(
     current_head_oid: &str,
     trusted_remote_oids: &[String],
     raw_receipt: Option<&TrustedReceipt>,
-    matching_receipt: Option<&TrustedReceipt>,
-) -> Result<LineageIndex, GroveError> {
+) -> Result<(LineageIndex, HashMap<String, Vec<String>>), GroveError> {
     let mut transitions_by_new: HashMap<String, Vec<ReflogTransition>> = HashMap::new();
     let mut head_rebase_segments_by_oid: HashMap<String, Vec<RebaseSegmentAnchor>> = HashMap::new();
+    let mut broken_head_rebase_tips: HashSet<String> = HashSet::new();
     let mut branch_rebase_finishes: Vec<BranchRebaseFinish> = Vec::new();
     let mut direct_anchors: HashSet<String> = HashSet::new();
 
     direct_anchors.insert(ctx.baseline.oid.clone());
 
-    // TTY-confirmed receipt serves as base anchor (Rule 1). For the current HEAD commit itself,
-    // require a hash-matching receipt so mismatched manifest/config hashes cannot bypass Condition (d).
-    if let Some(receipt) = matching_receipt {
-        direct_anchors.insert(receipt.head_sha.clone());
-    } else if let Some(receipt) = raw_receipt {
+    // Never insert `current_head_oid` into `direct_anchors` from `grove-trusted.json`:
+    // `UNTRUSTED_PR` (`pr_confirmed`) and Condition (d) handle `current_head_oid` directly.
+    // Only historical non-PR receipts anchor descendant commits built on top of them.
+    let receipt_governs_current_head = raw_receipt.is_some_and(|r| r.head_sha == current_head_oid);
+    if let Some(receipt) = raw_receipt {
         if !receipt.pr_confirmed && receipt.head_sha != current_head_oid {
             direct_anchors.insert(receipt.head_sha.clone());
         }
@@ -1151,18 +1209,26 @@ fn build_lineage_index(
     // Collect worktree gitdirs (main common_dir + all <common_dir>/worktrees/* + ctx.gitdir).
     let worktree_gitdirs = collect_worktree_gitdirs(&ctx.common_dir, &ctx.gitdir);
     for wt_gitdir in &worktree_gitdirs {
-        // Load TTY-confirmed start_sha base anchor from grove-start.json (Rule 1).
+        // Load TTY-confirmed start_sha base anchor from grove-start.json (Rule 1),
+        // without overriding a governing `grove-trusted.json` receipt for `current_head_oid`.
         if let Ok(Some(marker)) =
             load_optional_json::<StartMarker>(&wt_gitdir.join("grove-start.json"))
         {
-            if marker.start_trusted && !marker.start_sha.is_empty() {
+            if marker.start_trusted
+                && !marker.start_sha.is_empty()
+                && !(receipt_governs_current_head && marker.start_sha == current_head_oid)
+            {
                 direct_anchors.insert(marker.start_sha);
             }
         }
 
         let entries = read_reflog_chronological(&ctx.git, wt_gitdir, "HEAD")?;
         record_transitions(&entries, &mut transitions_by_new);
-        record_head_rebase_segments(&entries, &mut head_rebase_segments_by_oid);
+        record_head_rebase_segments(
+            &entries,
+            &mut head_rebase_segments_by_oid,
+            &mut broken_head_rebase_tips,
+        );
     }
 
     // Collect shared branch reflogs across all `refs/heads/*`.
@@ -1170,21 +1236,140 @@ fn build_lineage_index(
     for branch_ref in branch_refs {
         let entries = read_reflog_chronological(&ctx.git, &ctx.common_dir, &branch_ref)?;
         record_transitions(&entries, &mut transitions_by_new);
-        record_branch_rebase_finishes(&entries, &mut branch_rebase_finishes);
+        record_branch_rebase_finishes(
+            &entries,
+            &broken_head_rebase_tips,
+            &mut branch_rebase_finishes,
+        );
     }
+
+    // Pre-index shared branch rebase finishes by OID via `--ancestry-path` once per finish
+    // so Rule 5a (ii) performs O(1) lookups without per-commit subprocess fanout.
+    let branch_rebase_by_oid =
+        index_branch_rebase_finishes(&ctx.git, &ctx.common_dir, &branch_rebase_finishes)?;
 
     let mut reachable_anchors = vec![ctx.baseline.oid.clone()];
     if ctx.trust_config.remote_branches {
         reachable_anchors.extend(trusted_remote_oids.iter().cloned());
     }
 
-    Ok(LineageIndex {
-        transitions_by_new,
-        head_rebase_segments_by_oid,
-        branch_rebase_finishes,
-        direct_anchors,
-        reachable_anchors,
+    // Batch-prefetch commits ahead of `reachable_anchors` and their parent lists in one
+    // Git call so long local branches avoid per-commit `rev-list` subprocess fanout.
+    let prefetched = prefetch_unanchored_and_parents(
+        &ctx.git,
+        &ctx.common_dir,
+        current_head_oid,
+        &reachable_anchors,
+    )?;
+
+    Ok((
+        LineageIndex {
+            transitions_by_new,
+            head_rebase_segments_by_oid,
+            branch_rebase_finishes,
+            branch_rebase_by_oid,
+            direct_anchors,
+            reachable_anchors,
+            known_unanchored: prefetched.known_unanchored,
+        },
+        prefetched.parents,
+    ))
+}
+
+struct PrefetchedAncestry {
+    known_unanchored: HashSet<String>,
+    parents: HashMap<String, Vec<String>>,
+}
+
+fn prefetch_unanchored_and_parents(
+    git: &GitRunner,
+    common_dir: &Path,
+    head_oid: &str,
+    reachable_anchors: &[String],
+) -> Result<PrefetchedAncestry, GroveError> {
+    let mut known_unanchored = HashSet::new();
+    let mut parents = HashMap::new();
+    if reachable_anchors.is_empty() || reachable_anchors.len() > ANCESTOR_BATCH_SIZE {
+        return Ok(PrefetchedAncestry {
+            known_unanchored,
+            parents,
+        });
+    }
+
+    let max_count = format!("--max-count={}", MAX_TRUST_DEPTH + 5);
+    let mut args: Vec<&OsStr> = Vec::with_capacity(reachable_anchors.len() + 8);
+    args.push(OsStr::new("--no-replace-objects"));
+    args.push(OsStr::new("--git-dir"));
+    args.push(common_dir.as_os_str());
+    args.push(OsStr::new("rev-list"));
+    args.push(OsStr::new("--parents"));
+    args.push(OsStr::new(&max_count));
+    args.push(OsStr::new(head_oid));
+    args.push(OsStr::new("--not"));
+    for anchor in reachable_anchors {
+        args.push(OsStr::new(anchor.as_str()));
+    }
+
+    let out = git.run(GitMode::PreTrust, common_dir, &args)?;
+    if !out.status.success() {
+        return Ok(PrefetchedAncestry {
+            known_unanchored,
+            parents,
+        });
+    }
+
+    for line in out.stdout_lossy().lines() {
+        let mut parts = line.split_whitespace();
+        let Some(oid) = parts.next() else {
+            continue;
+        };
+        if !is_valid_hex_oid(oid) {
+            continue;
+        }
+        known_unanchored.insert(oid.to_string());
+        parents.insert(oid.to_string(), parts.map(ToString::to_string).collect());
+    }
+
+    Ok(PrefetchedAncestry {
+        known_unanchored,
+        parents,
     })
+}
+
+fn index_branch_rebase_finishes(
+    git: &GitRunner,
+    common_dir: &Path,
+    finishes: &[BranchRebaseFinish],
+) -> Result<HashMap<String, Vec<usize>>, GroveError> {
+    let mut by_oid: HashMap<String, Vec<usize>> = HashMap::new();
+    let max_count = format!("--max-count={}", MAX_TRUST_DEPTH + 5);
+
+    for (idx, fin) in finishes.iter().enumerate() {
+        by_oid
+            .entry(fin.post_rebase_tip.clone())
+            .or_default()
+            .push(idx);
+        if fin.post_rebase_tip == fin.onto_oid {
+            continue;
+        }
+        let range = format!("{}..{}", fin.onto_oid, fin.post_rebase_tip);
+        let out = git_pretrust_dir(
+            git,
+            common_dir,
+            &["rev-list", "--ancestry-path", &max_count, &range, "--"],
+        )?;
+        if !out.status.success() {
+            continue;
+        }
+        for line in out.stdout_lossy().lines() {
+            let oid = line.trim();
+            if is_valid_hex_oid(oid) && oid != fin.post_rebase_tip {
+                by_oid.entry(oid.to_string()).or_default().push(idx);
+            }
+        }
+    }
+
+    Ok(by_oid)
 }
 
 fn collect_worktree_gitdirs(common_dir: &Path, target_gitdir: &Path) -> Vec<PathBuf> {
@@ -1280,10 +1465,12 @@ fn record_transitions(
 }
 
 /// Extracts contiguous `rebase (start)`…`(finish)` (and `pull ... (start)`…`(finish)`)
-/// segments from a worktree's chronological `HEAD` reflog.
+/// segments from a worktree's chronological `HEAD` reflog, recording any `rebase (finish)`
+/// tips whose segment was broken mid-rebase (e.g., via `cherry-pick` or `reset --hard`).
 fn record_head_rebase_segments(
     chronological: &[(String, String)],
     segments_by_oid: &mut HashMap<String, Vec<RebaseSegmentAnchor>>,
+    broken_head_rebase_tips: &mut HashSet<String>,
 ) {
     struct OpenSegment {
         pre_rebase_tip: String,
@@ -1291,54 +1478,76 @@ fn record_head_rebase_segments(
         oids: Vec<String>,
     }
 
-    let mut open: Option<OpenSegment> = None;
+    enum RebaseState {
+        Idle,
+        Active(OpenSegment),
+        Broken,
+    }
+
+    let mut state = RebaseState::Idle;
 
     for (idx, (oid, msg)) in chronological.iter().enumerate() {
         if is_rebase_start_msg(msg) {
-            if idx > 0 {
-                open = Some(OpenSegment {
+            state = if idx > 0 {
+                RebaseState::Active(OpenSegment {
                     pre_rebase_tip: chronological[idx - 1].0.clone(),
                     onto_oid: oid.clone(),
                     oids: Vec::new(),
-                });
+                })
             } else {
-                open = None;
-            }
+                RebaseState::Idle
+            };
             continue;
         }
 
-        if let Some(ref mut seg) = open {
-            if is_rebase_finish_msg(msg) {
-                seg.oids.push(oid.clone());
-                let anchor = RebaseSegmentAnchor {
-                    pre_rebase_tip: seg.pre_rebase_tip.clone(),
-                    onto_oid: seg.onto_oid.clone(),
-                };
-                for produced in &seg.oids {
-                    segments_by_oid
-                        .entry(produced.clone())
-                        .or_default()
-                        .push(anchor.clone());
+        match state {
+            RebaseState::Idle => {}
+            RebaseState::Active(ref mut seg) => {
+                if is_rebase_finish_msg(msg) {
+                    seg.oids.push(oid.clone());
+                    let anchor = RebaseSegmentAnchor {
+                        pre_rebase_tip: seg.pre_rebase_tip.clone(),
+                        onto_oid: seg.onto_oid.clone(),
+                    };
+                    for produced in &seg.oids {
+                        segments_by_oid
+                            .entry(produced.clone())
+                            .or_default()
+                            .push(anchor.clone());
+                    }
+                    state = RebaseState::Idle;
+                } else if is_rebase_abort_msg(msg) {
+                    state = RebaseState::Idle;
+                } else if is_rebase_step_msg(msg) {
+                    seg.oids.push(oid.clone());
+                } else {
+                    // Non-rebase operation (e.g., cherry-pick, checkout FETCH_HEAD, reset)
+                    // breaks contiguity so any subsequent finish must not be trusted.
+                    state = RebaseState::Broken;
                 }
-                open = None;
-            } else if is_rebase_step_msg(msg) {
-                seg.oids.push(oid.clone());
-            } else {
-                // Non-rebase operation (e.g., abort, checkout FETCH_HEAD, reset) breaks contiguity.
-                open = None;
+            }
+            RebaseState::Broken => {
+                if is_rebase_finish_msg(msg) {
+                    broken_head_rebase_tips.insert(oid.clone());
+                    state = RebaseState::Idle;
+                } else if is_rebase_abort_msg(msg) {
+                    state = RebaseState::Idle;
+                }
             }
         }
     }
 }
 
 /// Extracts `<rebase|pull> (finish): refs/heads/... onto <onto_oid>` transitions from
-/// shared `refs/heads/*` reflogs so rebased branches stay trusted after worktree removal.
+/// shared `refs/heads/*` reflogs so rebased branches stay trusted after worktree removal,
+/// skipping any tip observed as a broken `HEAD` rebase segment.
 fn record_branch_rebase_finishes(
     chronological: &[(String, String)],
+    broken_head_rebase_tips: &HashSet<String>,
     finishes: &mut Vec<BranchRebaseFinish>,
 ) {
     for (idx, (new_oid, msg)) in chronological.iter().enumerate() {
-        if idx == 0 || !is_rebase_finish_msg(msg) {
+        if idx == 0 || !is_rebase_finish_msg(msg) || broken_head_rebase_tips.contains(new_oid) {
             continue;
         }
         let Some(onto_oid) = parse_rebase_finish_onto(msg) else {
@@ -1368,6 +1577,13 @@ fn is_rebase_start_msg(msg: &str) -> bool {
 
 fn is_rebase_finish_msg(msg: &str) -> bool {
     let Some((prefix, _)) = msg.split_once(" (finish):") else {
+        return false;
+    };
+    is_rebase_action_prefix(prefix)
+}
+
+fn is_rebase_abort_msg(msg: &str) -> bool {
+    let Some((prefix, _)) = msg.split_once(" (abort):") else {
         return false;
     };
     is_rebase_action_prefix(prefix)
@@ -1408,18 +1624,21 @@ fn parse_rebase_finish_onto(msg: &str) -> Option<String> {
     }
 }
 
+/// Matches genuine local merge-commit creation reflog messages ONLY.
+/// Explicitly excludes `: Fast-forward` so fast-forwarding to an attacker-crafted
+/// merge commit whose parents happen to be trusted never passes Rule 4.
 fn is_merge_or_pull_msg(msg: &str) -> bool {
-    if msg.starts_with("merge ") || msg.starts_with("merge:") || msg.starts_with("commit (merge): ")
-    {
+    if msg.starts_with("commit (merge): ") {
         return true;
     }
-    if (msg.starts_with("pull ") || msg.starts_with("pull:"))
-        && !msg.contains(" (start):")
-        && !msg.contains(" (abort):")
-    {
-        return true;
+    let is_merge_or_pull_prefix = msg.starts_with("merge ")
+        || msg.starts_with("merge:")
+        || msg.starts_with("pull ")
+        || msg.starts_with("pull:");
+    if !is_merge_or_pull_prefix || msg.contains(": Fast-forward") {
+        return false;
     }
-    false
+    msg.contains(": Merge made by ") || msg.contains(": In-index merge")
 }
 
 fn extract_reverted_oid(commit_body: &str) -> Option<String> {

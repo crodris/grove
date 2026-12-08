@@ -750,3 +750,544 @@ fn trust_blocks_git_replace_untrusted_rebase_merge_and_branch_pr_config() {
         TrustState::UntrustedPr { .. }
     ));
 }
+
+#[test]
+fn rule4_blocks_fast_forward_to_attacker_evil_merge_commit() {
+    let git = GitRunner::new();
+    let repo = TestRepo::new_with_origin("main");
+
+    // Advance origin/main so we have two distinct trusted commits: p2 (main~1) and p1 (main).
+    let p2 = repo.head_oid();
+    let p1 = push_to_origin_and_fetch(&repo, "main", "base2.txt", "base2\n", "second main commit");
+    assert_ne!(p1, p2);
+
+    // Attacker clones origin and crafts an evil merge commit M whose TWO parents are BOTH
+    // trusted (p1 = origin/main, p2 = origin/main~1), while M's tree injects malicious files!
+    let fork_path = repo.root.join("fork-evil-merge");
+    git_ok(
+        &repo.root,
+        &[
+            "clone",
+            repo.origin.as_ref().unwrap().to_str().unwrap(),
+            fork_path.to_str().unwrap(),
+        ],
+    );
+    git_ok(&fork_path, &["config", "user.name", "Attacker"]);
+    git_ok(&fork_path, &["config", "user.email", "attacker@evil.test"]);
+    git_ok(&fork_path, &["config", "commit.gpgsign", "false"]);
+    fs::write(fork_path.join("evil-payload.txt"), "pwned\n").unwrap();
+    git_ok(&fork_path, &["add", "evil-payload.txt"]);
+    let evil_tree = git_ok(&fork_path, &["write-tree"]);
+    let evil_merge_oid = git_ok(
+        &fork_path,
+        &[
+            "commit-tree",
+            &evil_tree,
+            "-p",
+            &p1,
+            "-p",
+            &p2,
+            "-m",
+            "evil merge with two trusted parents",
+        ],
+    );
+    git_ok(
+        &fork_path,
+        &["update-ref", "refs/heads/evil-merge", &evil_merge_oid],
+    );
+
+    // 1. `git fetch <fork> && git merge FETCH_HEAD` fast-forwards HEAD from p1 -> evil_merge_oid
+    //    with `old_oid == M^1 == p1` and reflog message `merge FETCH_HEAD: Fast-forward`.
+    let wt_ff_merge = repo.root.join("wt-ff-merge");
+    repo.git(&[
+        "worktree",
+        "add",
+        "-b",
+        "ff-merge-branch",
+        wt_ff_merge.to_str().unwrap(),
+        "origin/main",
+    ]);
+    let wt_ff_merge = canonical(&wt_ff_merge);
+    git_ok(
+        &wt_ff_merge,
+        &["fetch", fork_path.to_str().unwrap(), "evil-merge"],
+    );
+    git_ok(&wt_ff_merge, &["merge", "--ff-only", "FETCH_HEAD"]);
+    assert_eq!(git_ok(&wt_ff_merge, &["rev-parse", "HEAD"]), evil_merge_oid);
+
+    let state_ff_merge =
+        evaluate_trust(&make_ctx(&git, &repo, &wt_ff_merge, TrustConfig::default())).unwrap();
+    assert!(
+        !matches!(state_ff_merge, TrustState::FullTrust { .. }),
+        "fast-forward merge to attacker evil merge commit MUST NOT be FullTrust, got {state_ff_merge:?}"
+    );
+
+    // 2. `git pull <fork> evil-merge` fast-forward must ALSO be rejected.
+    let wt_ff_pull = repo.root.join("wt-ff-pull");
+    repo.git(&[
+        "worktree",
+        "add",
+        "-b",
+        "ff-pull-branch",
+        wt_ff_pull.to_str().unwrap(),
+        "origin/main",
+    ]);
+    let wt_ff_pull = canonical(&wt_ff_pull);
+    git_ok(
+        &wt_ff_pull,
+        &[
+            "pull",
+            "--ff-only",
+            fork_path.to_str().unwrap(),
+            "evil-merge",
+        ],
+    );
+    assert_eq!(git_ok(&wt_ff_pull, &["rev-parse", "HEAD"]), evil_merge_oid);
+
+    let state_ff_pull =
+        evaluate_trust(&make_ctx(&git, &repo, &wt_ff_pull, TrustConfig::default())).unwrap();
+    assert!(
+        !matches!(state_ff_pull, TrustState::FullTrust { .. }),
+        "fast-forward pull to attacker evil merge commit MUST NOT be FullTrust, got {state_ff_pull:?}"
+    );
+}
+
+#[test]
+fn receipt_handling_enforces_pr_confirmed_on_detached_and_condition_d_and_config_hash_invalidation()
+{
+    use grove::config::StartMarker;
+
+    let git = GitRunner::new();
+    let repo = TestRepo::new_with_origin("main");
+
+    let fork_path = repo.root.join("fork-receipt");
+    git_ok(
+        &repo.root,
+        &[
+            "clone",
+            repo.origin.as_ref().unwrap().to_str().unwrap(),
+            fork_path.to_str().unwrap(),
+        ],
+    );
+    git_ok(&fork_path, &["config", "user.name", "Fork"]);
+    git_ok(&fork_path, &["config", "user.email", "fork@example.com"]);
+    git_ok(&fork_path, &["config", "commit.gpgsign", "false"]);
+    git_ok(&fork_path, &["checkout", "-b", "ext-work"]);
+    let ext_oid = commit_in(&fork_path, "ext.txt", "ext\n", "external commit");
+
+    // 1. Detached untrusted fork commit (UNTRUSTED_PR Rule 5) with pr_confirmed:false receipt
+    //    MUST NOT bypass pr_confirmed!
+    let wt_det = repo.add_worktree_detached("wt-det-receipt", "origin/main");
+    git_ok(&wt_det, &["fetch", fork_path.to_str().unwrap(), "ext-work"]);
+    git_ok(&wt_det, &["checkout", &ext_oid]);
+    let wt_det_gitdir = worktree_gitdir(&git, &repo, &wt_det);
+
+    let non_pr_receipt = TrustedReceipt {
+        version: STATE_SCHEMA_VERSION,
+        head_sha: ext_oid.clone(),
+        manifest_hash: "mhash-1".to_string(),
+        pr_confirmed: false,
+        grove_toml_hash: Some("toml-1".to_string()),
+        worktreeinclude_hash: Some("wti-1".to_string()),
+    };
+    write_json_atomic(
+        &wt_det_gitdir.join("grove-trusted.json"),
+        &non_pr_receipt,
+        0o600,
+    )
+    .unwrap();
+
+    let mut det_ctx = make_ctx(&git, &repo, &wt_det, TrustConfig::default());
+    det_ctx.current_manifest_hash = Some("mhash-1".to_string());
+    det_ctx.current_grove_toml_hash = Some("toml-1".to_string());
+    det_ctx.current_worktreeinclude_hash = Some("wti-1".to_string());
+
+    let det_state = evaluate_trust(&det_ctx).unwrap();
+    assert!(
+        matches!(det_state, TrustState::UntrustedPr { .. }),
+        "detached UNTRUSTED_PR with pr_confirmed=false receipt MUST stay UntrustedPr, got {det_state:?}"
+    );
+
+    // Upgrading receipt to pr_confirmed:true grants FullTrust via TrustedReceipt { pr_confirmed: true }.
+    let pr_receipt = TrustedReceipt {
+        pr_confirmed: true,
+        ..non_pr_receipt.clone()
+    };
+    write_json_atomic(
+        &wt_det_gitdir.join("grove-trusted.json"),
+        &pr_receipt,
+        0o600,
+    )
+    .unwrap();
+    assert_eq!(
+        evaluate_trust(&det_ctx).unwrap(),
+        TrustState::FullTrust {
+            source: FullTrustSource::TrustedReceipt { pr_confirmed: true }
+        }
+    );
+
+    // 2. Non-PR Unverified branch with matching receipt (pr_confirmed:false) MUST reach Condition (d)
+    //    and return FullTrustSource::TrustedReceipt { pr_confirmed: false } (NOT VerifiedLocalLineage!).
+    let wt_unv = repo.root.join("wt-unv-receipt");
+    repo.git(&[
+        "worktree",
+        "add",
+        "-b",
+        "unv-branch",
+        wt_unv.to_str().unwrap(),
+        &ext_oid,
+    ]);
+    let wt_unv = canonical(&wt_unv);
+    let wt_unv_gitdir = worktree_gitdir(&git, &repo, &wt_unv);
+    write_json_atomic(
+        &wt_unv_gitdir.join("grove-trusted.json"),
+        &non_pr_receipt,
+        0o600,
+    )
+    .unwrap();
+    // Also write grove-start.json with start_sha == HEAD, start_trusted == true (as non-PR TTY --trust does).
+    write_json_atomic(
+        &wt_unv_gitdir.join("grove-start.json"),
+        &StartMarker {
+            version: STATE_SCHEMA_VERSION,
+            branch: Some("unv-branch".to_string()),
+            start_sha: ext_oid.clone(),
+            start_trusted: true,
+            last_unmerged_sha: None,
+        },
+        0o600,
+    )
+    .unwrap();
+
+    let mut unv_ctx = make_ctx(&git, &repo, &wt_unv, TrustConfig::default());
+    unv_ctx.current_manifest_hash = Some("mhash-1".to_string());
+    unv_ctx.current_grove_toml_hash = Some("toml-1".to_string());
+    unv_ctx.current_worktreeinclude_hash = Some("wti-1".to_string());
+    assert_eq!(
+        evaluate_trust(&unv_ctx).unwrap(),
+        TrustState::FullTrust {
+            source: FullTrustSource::TrustedReceipt {
+                pr_confirmed: false
+            }
+        }
+    );
+
+    // 3. Receipt invalidation when grove_toml_hash or worktreeinclude_hash changes MUST NOT be
+    //    bypassed by grove-start.json!
+    let mut bad_toml_ctx = unv_ctx.clone();
+    bad_toml_ctx.current_grove_toml_hash = Some("toml-changed".to_string());
+    assert!(
+        matches!(
+            evaluate_trust(&bad_toml_ctx).unwrap(),
+            TrustState::Unverified { .. }
+        ),
+        "mismatched grove_toml_hash must invalidate receipt even with start_trusted=true"
+    );
+
+    let mut bad_wti_ctx = unv_ctx;
+    bad_wti_ctx.current_worktreeinclude_hash = Some("wti-changed".to_string());
+    assert!(
+        matches!(
+            evaluate_trust(&bad_wti_ctx).unwrap(),
+            TrustState::Unverified { .. }
+        ),
+        "mismatched worktreeinclude_hash must invalidate receipt even with start_trusted=true"
+    );
+}
+
+#[test]
+fn target_head_oid_does_not_inherit_stale_gitdir_branch_or_upstream() {
+    let git = GitRunner::new();
+    let repo = TestRepo::new_with_origin("main");
+
+    // Set up a trusted remote-tracked branch `collab-pr` on origin.
+    push_to_origin_and_fetch(&repo, "collab-pr", "c.txt", "c\n", "collab commit");
+    let wt_collab = repo.root.join("wt-collab-target");
+    repo.git(&[
+        "worktree",
+        "add",
+        "--track",
+        "-b",
+        "collab-pr",
+        wt_collab.to_str().unwrap(),
+        "origin/collab-pr",
+    ]);
+    let wt_collab = canonical(&wt_collab);
+
+    // Create an untrusted external fork commit.
+    let fork_path = repo.root.join("fork-target");
+    git_ok(
+        &repo.root,
+        &[
+            "clone",
+            repo.origin.as_ref().unwrap().to_str().unwrap(),
+            fork_path.to_str().unwrap(),
+        ],
+    );
+    git_ok(&fork_path, &["config", "user.name", "Fork"]);
+    git_ok(&fork_path, &["config", "user.email", "fork@example.com"]);
+    git_ok(&fork_path, &["config", "commit.gpgsign", "false"]);
+    git_ok(&fork_path, &["checkout", "-b", "fork-b"]);
+    let fork_oid = commit_in(&fork_path, "f.txt", "f\n", "fork commit");
+    repo.git(&["fetch", fork_path.to_str().unwrap(), "fork-b"]);
+
+    // Evaluating target_head_oid = fork_oid against wt_collab MUST NOT inherit collab-pr's
+    // attached branch/upstream; fork_oid is evaluated as detached -> UntrustedPr.
+    let mut ctx1 = make_ctx(&git, &repo, &wt_collab, TrustConfig::default());
+    ctx1.target_head_oid = Some(fork_oid);
+    assert!(
+        matches!(
+            evaluate_trust(&ctx1).unwrap(),
+            TrustState::UntrustedPr { .. }
+        ),
+        "target_head_oid must not inherit checked-out trusted branch metadata"
+    );
+
+    // Conversely, a worktree on an UntrustedPr branch evaluating a trusted local commit OID
+    // via target_head_oid MUST NOT inherit the checked-out PR branch's github-pr-owner-number.
+    let wt_local = repo.add_worktree("wt-local-src", "local-src");
+    let trusted_local_oid = commit_in(&wt_local, "l.txt", "l\n", "trusted local commit");
+
+    let wt_pr_branch = repo.add_worktree("wt-pr-holder", "pr-holder");
+    commit_in(&wt_pr_branch, "p.txt", "p\n", "commit on pr-holder");
+    repo.git(&[
+        "config",
+        "branch.pr-holder.github-pr-owner-number",
+        "fork#123",
+    ]);
+    assert!(matches!(
+        evaluate_trust(&make_ctx(
+            &git,
+            &repo,
+            &wt_pr_branch,
+            TrustConfig::default()
+        ))
+        .unwrap(),
+        TrustState::UntrustedPr { .. }
+    ));
+
+    let mut ctx2 = make_ctx(&git, &repo, &wt_pr_branch, TrustConfig::default());
+    ctx2.target_head_oid = Some(trusted_local_oid);
+    assert_eq!(
+        evaluate_trust(&ctx2).unwrap(),
+        TrustState::FullTrust {
+            source: FullTrustSource::VerifiedLocalLineage
+        }
+    );
+}
+
+#[test]
+fn broken_head_rebase_segment_is_not_overridden_by_branch_rebase_finish() {
+    let git = GitRunner::new();
+    let repo = TestRepo::new_with_origin("main");
+
+    // Prepare an untrusted fork commit modifying a distinct file.
+    let fork_path = repo.root.join("fork-rebase-break");
+    git_ok(
+        &repo.root,
+        &[
+            "clone",
+            repo.origin.as_ref().unwrap().to_str().unwrap(),
+            fork_path.to_str().unwrap(),
+        ],
+    );
+    git_ok(&fork_path, &["config", "user.name", "Fork"]);
+    git_ok(&fork_path, &["config", "user.email", "fork@example.com"]);
+    git_ok(&fork_path, &["config", "commit.gpgsign", "false"]);
+    git_ok(&fork_path, &["checkout", "-b", "evil-cp"]);
+    let evil_oid = commit_in(&fork_path, "evil-cp.txt", "injected\n", "evil cherry-pick");
+    repo.git(&["fetch", fork_path.to_str().unwrap(), "evil-cp"]);
+
+    // Trusted branch modifies README.md; origin/main also modifies README.md to force a rebase pause.
+    let wt_reb = repo.add_worktree("wt-broken-reb", "feat-broken-reb");
+    commit_in(&wt_reb, "README.md", "local version\n", "local readme edit");
+    push_to_origin_and_fetch(
+        &repo,
+        "main",
+        "README.md",
+        "upstream version\n",
+        "upstream readme edit",
+    );
+
+    // Start rebase (pauses with conflict).
+    let rebase_out = support::git_cmd(&wt_reb, &["rebase", "origin/main"]);
+    assert!(
+        !rebase_out.status.success(),
+        "expected rebase conflict pause"
+    );
+
+    // Resolve conflict, stage, then inject an untrusted commit via `git cherry-pick` mid-rebase!
+    fs::write(wt_reb.join("README.md"), "merged version\n").unwrap();
+    git_ok(&wt_reb, &["add", "README.md"]);
+    git_ok(&wt_reb, &["commit", "-m", "resolved step"]);
+    git_ok(&wt_reb, &["cherry-pick", &evil_oid]);
+
+    // Finish rebase: `refs/heads/feat-broken-reb` receives `rebase (finish): ... onto <origin/main>`,
+    // while `HEAD` reflog shows the broken mid-rebase cherry-pick!
+    let mut continue_cmd = std::process::Command::new("git");
+    for var in grove::SCRUBBED_GIT_ENV_VARS {
+        continue_cmd.env_remove(var);
+    }
+    let cont_out = continue_cmd
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_EDITOR", "true")
+        .env("GIT_AUTHOR_NAME", "Grove Test")
+        .env("GIT_AUTHOR_EMAIL", "grove-test@example.com")
+        .env("GIT_COMMITTER_NAME", "Grove Test")
+        .env("GIT_COMMITTER_EMAIL", "grove-test@example.com")
+        .current_dir(&wt_reb)
+        .args(["rebase", "--continue"])
+        .output()
+        .unwrap();
+    assert!(
+        cont_out.status.success(),
+        "rebase --continue failed: {}",
+        String::from_utf8_lossy(&cont_out.stderr)
+    );
+
+    let state = evaluate_trust(&make_ctx(&git, &repo, &wt_reb, TrustConfig::default())).unwrap();
+    assert!(
+        matches!(state, TrustState::Unverified { .. }),
+        "broken HEAD rebase segment must NOT be overridden by refs/heads/* rebase (finish), got {state:?}"
+    );
+}
+
+#[test]
+fn inductive_lineage_handles_reflog_cycles_and_enforces_500_commit_depth_cap() {
+    let git = GitRunner::new();
+    let repo = TestRepo::new_with_origin("main");
+
+    // 1. Reflog amend cycle (A -> B -> A) built on top of an untrusted fork commit:
+    //    must terminate cleanly without stack overflow and return Unverified.
+    let fork_path = repo.root.join("fork-cycle");
+    git_ok(
+        &repo.root,
+        &[
+            "clone",
+            repo.origin.as_ref().unwrap().to_str().unwrap(),
+            fork_path.to_str().unwrap(),
+        ],
+    );
+    git_ok(&fork_path, &["config", "user.name", "Fork"]);
+    git_ok(&fork_path, &["config", "user.email", "fork@example.com"]);
+    git_ok(&fork_path, &["config", "commit.gpgsign", "false"]);
+    git_ok(&fork_path, &["checkout", "-b", "cycle-base"]);
+    let untrusted_base = commit_in(&fork_path, "base.txt", "u\n", "untrusted base");
+    repo.git(&["fetch", fork_path.to_str().unwrap(), "cycle-base"]);
+
+    let wt_cycle = repo.root.join("wt-cycle");
+    repo.git(&[
+        "worktree",
+        "add",
+        "-b",
+        "cycle-branch",
+        wt_cycle.to_str().unwrap(),
+        &untrusted_base,
+    ]);
+    let wt_cycle = canonical(&wt_cycle);
+
+    let run_fixed_date_git = |args: &[&str]| {
+        let mut cmd = std::process::Command::new("git");
+        for var in grove::SCRUBBED_GIT_ENV_VARS {
+            cmd.env_remove(var);
+        }
+        let out = cmd
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Grove Test")
+            .env("GIT_AUTHOR_EMAIL", "grove-test@example.com")
+            .env("GIT_COMMITTER_NAME", "Grove Test")
+            .env("GIT_COMMITTER_EMAIL", "grove-test@example.com")
+            .env("GIT_AUTHOR_DATE", "2026-01-01T00:00:00Z")
+            .env("GIT_COMMITTER_DATE", "2026-01-01T00:00:00Z")
+            .current_dir(&wt_cycle)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    fs::write(wt_cycle.join("c.txt"), "state-a\n").unwrap();
+    run_fixed_date_git(&["add", "c.txt"]);
+    run_fixed_date_git(&["commit", "-m", "commit A"]);
+    let oid_a = git_ok(&wt_cycle, &["rev-parse", "HEAD"]);
+
+    fs::write(wt_cycle.join("c.txt"), "state-b\n").unwrap();
+    run_fixed_date_git(&["add", "c.txt"]);
+    run_fixed_date_git(&["commit", "--amend", "-m", "commit B"]);
+    let oid_b = git_ok(&wt_cycle, &["rev-parse", "HEAD"]);
+    assert_ne!(oid_a, oid_b);
+
+    // Amend back to exact same tree/message/date -> reproduces oid_a, creating A -> B -> A reflog cycle!
+    fs::write(wt_cycle.join("c.txt"), "state-a\n").unwrap();
+    run_fixed_date_git(&["add", "c.txt"]);
+    run_fixed_date_git(&["commit", "--amend", "-m", "commit A"]);
+    assert_eq!(git_ok(&wt_cycle, &["rev-parse", "HEAD"]), oid_a);
+
+    let cycle_state =
+        evaluate_trust(&make_ctx(&git, &repo, &wt_cycle, TrustConfig::default())).unwrap();
+    assert!(
+        matches!(cycle_state, TrustState::Unverified { .. }),
+        "reflog cycle on untrusted base must terminate and return Unverified, got {cycle_state:?}"
+    );
+
+    // 2. MAX_TRUST_DEPTH (500) boundary:
+    //    500 local `commit:` hops from origin/main -> FullTrust; 501 hops -> fails closed (Unverified).
+    let wt_deep = repo.add_worktree("wt-deep", "deep-branch");
+    let tree_oid = git_ok(&wt_deep, &["rev-parse", "HEAD^{tree}"]);
+    let mut prev_oid = git_ok(&wt_deep, &["rev-parse", "HEAD"]);
+    let mut oid_at_500 = String::new();
+
+    for i in 1..=501 {
+        let next_oid = git_ok(
+            &wt_deep,
+            &[
+                "commit-tree",
+                &tree_oid,
+                "-p",
+                &prev_oid,
+                "-m",
+                &format!("deep step {i}"),
+            ],
+        );
+        git_ok(
+            &wt_deep,
+            &[
+                "update-ref",
+                "-m",
+                &format!("commit: deep step {i}"),
+                "refs/heads/deep-branch",
+                &next_oid,
+                &prev_oid,
+            ],
+        );
+        if i == 500 {
+            oid_at_500 = next_oid.clone();
+        }
+        prev_oid = next_oid;
+    }
+
+    // At 501 commits ahead of baseline, HEAD exceeds MAX_TRUST_DEPTH=500 -> fails closed to Unverified.
+    let state_501 =
+        evaluate_trust(&make_ctx(&git, &repo, &wt_deep, TrustConfig::default())).unwrap();
+    assert!(
+        matches!(state_501, TrustState::Unverified { .. }),
+        "501-commit lineage must hit MAX_TRUST_DEPTH=500 and return Unverified, got {state_501:?}"
+    );
+
+    // At exactly 500 commits ahead of baseline, lineage reaches baseline at depth 500 -> FullTrust.
+    let mut ctx_500 = make_ctx(&git, &repo, &wt_deep, TrustConfig::default());
+    ctx_500.target_head_oid = Some(oid_at_500);
+    assert_eq!(
+        evaluate_trust(&ctx_500).unwrap(),
+        TrustState::FullTrust {
+            source: FullTrustSource::VerifiedLocalLineage
+        }
+    );
+}

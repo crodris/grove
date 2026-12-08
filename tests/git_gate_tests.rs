@@ -928,3 +928,80 @@ fn gate0_rejects_replaced_repo_at_same_path_and_normalizes_ssh_https_urls() {
         RemotePinStatus::Matched
     );
 }
+
+#[test]
+fn gate0_rejects_forged_commondir_in_dot_git_dir_and_attacker_gitdir() {
+    use grove::config::{RepoEnrollment, UserConfig};
+    use grove::gate::{check_gate0_pure_rust, Gate0Result};
+    use std::os::unix::fs::symlink;
+
+    let repo = TestRepo::new_local("main");
+    let repo_id = "enrolled-commondir-guard-1".to_string();
+    fs::create_dir_all(repo.common_dir().join("grove")).unwrap();
+    fs::write(repo.common_dir().join("grove/id"), &repo_id).unwrap();
+
+    let mut cfg = UserConfig::default();
+    cfg.repos.insert(
+        repo_id.clone(),
+        RepoEnrollment {
+            id: repo_id,
+            canonical_common_dir: repo.common_dir(),
+            ..RepoEnrollment::default()
+        },
+    );
+
+    // Attack 1: `.git/` directory containing a forged `commondir` pointing to enrolled `<repo>/.git`.
+    let evil_dir1 = repo.root.join("evil-commondir-dir");
+    fs::create_dir_all(evil_dir1.join(".git")).unwrap();
+    fs::write(
+        evil_dir1.join(".git/commondir"),
+        format!("{}\n", repo.common_dir().display()),
+    )
+    .unwrap();
+    assert_eq!(
+        check_gate0_pure_rust(&evil_dir1, &cfg).unwrap(),
+        Gate0Result::ForgedBacklink,
+        "forged .git/commondir inside attacker .git/ dir must return ForgedBacklink"
+    );
+
+    // Attack 2: `.git` file pointing to attacker-controlled `.evil-gitdir` with forged
+    // back-link (`gitdir: ../.git`) AND forged `commondir` pointing to enrolled `<repo>/.git`.
+    let evil_dir2 = repo.root.join("evil-self-backlink");
+    let evil_gitdir = evil_dir2.join(".evil-gitdir");
+    fs::create_dir_all(&evil_gitdir).unwrap();
+    fs::write(evil_dir2.join(".git"), "gitdir: ./.evil-gitdir\n").unwrap();
+    fs::write(evil_gitdir.join("gitdir"), "../.git\n").unwrap();
+    fs::write(
+        evil_gitdir.join("commondir"),
+        format!("{}\n", repo.common_dir().display()),
+    )
+    .unwrap();
+    assert_eq!(
+        check_gate0_pure_rust(&evil_dir2, &cfg).unwrap(),
+        Gate0Result::ForgedBacklink,
+        "attacker-controlled gitdir outside <common-dir>/worktrees/ must return ForgedBacklink"
+    );
+
+    // Attack 3: symlink inside `<common-dir>/worktrees/<name>` pointing to attacker gitdir.
+    let worktrees_admin = repo.common_dir().join("worktrees");
+    fs::create_dir_all(&worktrees_admin).unwrap();
+    let symlink_admin = worktrees_admin.join("evil-link");
+    symlink(&evil_gitdir, &symlink_admin).unwrap();
+    let evil_dir3 = repo.root.join("evil-symlink-admin");
+    fs::create_dir_all(&evil_dir3).unwrap();
+    fs::write(
+        evil_dir3.join(".git"),
+        format!("gitdir: {}\n", symlink_admin.display()),
+    )
+    .unwrap();
+    fs::write(
+        evil_gitdir.join("gitdir"),
+        format!("{}\n", evil_dir3.join(".git").display()),
+    )
+    .unwrap();
+    assert_eq!(
+        check_gate0_pure_rust(&evil_dir3, &cfg).unwrap(),
+        Gate0Result::ForgedBacklink,
+        "symlinked worktree admin dir must return ForgedBacklink"
+    );
+}
