@@ -1,6 +1,8 @@
 pub mod cli;
+pub mod config;
 pub mod exit;
 pub mod git;
+pub mod locks;
 pub mod safe_fs;
 
 use crate::cli::{Cli, Command};
