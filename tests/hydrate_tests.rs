@@ -4312,6 +4312,7 @@ fn npm_ci_workspace_resolution_timeout_reports_hydrate_timed_out_outcome() {
             npm_invoked.display()
         ),
     );
+    let mapper_started = home_tmp.path().join("ws-timeout-mapper-started.txt");
     fs::write(
         mw_dir.join("package.json"),
         "{\"name\":\"@npmcli/map-workspaces\",\"main\":\"index.js\"}\n",
@@ -4319,7 +4320,10 @@ fn npm_ci_workspace_resolution_timeout_reports_hydrate_timed_out_outcome() {
     .unwrap();
     fs::write(
         mw_dir.join("index.js"),
-        "module.exports = async () => { await new Promise((r) => setTimeout(r, 30000)); return new Map(); };\n",
+        format!(
+            "const fs = require('fs');\nmodule.exports = async () => {{\n  fs.writeFileSync({}, 'started\\n');\n  await new Promise((r) => setTimeout(r, 15000));\n  return new Map();\n}};\n",
+            serde_json::to_string(&mapper_started.to_string_lossy()).unwrap(),
+        ),
     )
     .unwrap();
 
@@ -4330,7 +4334,7 @@ fn npm_ci_workspace_resolution_timeout_reports_hydrate_timed_out_outcome() {
         "ws-timeout-0001",
         vec![bin_dir.clone(), node_dir.clone()],
         HydrateConfigPatch {
-            manual_timeout_secs: Some(1),
+            manual_timeout_secs: Some(3),
             ..HydrateConfigPatch::default()
         },
     );
@@ -4363,12 +4367,24 @@ fn npm_ci_workspace_resolution_timeout_reports_hydrate_timed_out_outcome() {
     let elapsed = started.elapsed();
 
     assert!(
+        mapper_started.exists(),
+        "workspace mapper must actually have started before hydration timed out"
+    );
+    assert!(
         outcome.timed_out,
         "expected timed_out=true when workspace lookup exceeds hydration deadline"
     );
     assert!(
-        elapsed < std::time::Duration::from_secs(6),
-        "workspace lookup must stop at the 1s hydration deadline, not wait 10s (took {elapsed:?})"
+        outcome
+            .warnings
+            .iter()
+            .any(|w| w.contains("npm workspace resolution") && w.contains("timed out")),
+        "expected warning specifically identifying npm workspace resolution timeout, got: {:?}",
+        outcome.warnings
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(8),
+        "workspace lookup must stop at the 3s hydration deadline, not wait 10s (took {elapsed:?})"
     );
     assert!(
         !npm_invoked.exists(),
@@ -4381,5 +4397,296 @@ fn npm_ci_workspace_resolution_timeout_reports_hydrate_timed_out_outcome() {
     assert_eq!(
         fs::read_to_string(wt.join("node_modules/keep.txt")).unwrap(),
         "root-orig\n"
+    );
+}
+
+#[test]
+fn npm_ci_disables_dry_run_env_and_npmrc_so_dependencies_are_not_discarded() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+
+    // Part 1: Fake npm verifies Grove always passes `--dry-run=false` AND `npm_config_dry_run=false`
+    // even when parent env sets `npm_config_dry_run=true` and `.npmrc` sets `dry-run=true`.
+    let (home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(".gitignore", "node_modules/\n.env.local\n", "gitignore");
+    repo.commit_file(
+        "package.json",
+        "{\"name\":\"dry-check\",\"version\":\"1.0.0\"}\n",
+        "package.json",
+    );
+    repo.commit_file(
+        "package-lock.json",
+        "{\"name\":\"dry-check\",\"lockfileVersion\":3}\n",
+        "package-lock.json",
+    );
+    repo.commit_file(".npmrc", "dry-run=true\n", "npmrc dry-run");
+
+    let wt = repo.add_worktree("wt-dry-fake", "feat/dry-fake");
+    fs::create_dir_all(wt.join("node_modules")).unwrap();
+    fs::write(wt.join("node_modules/old.txt"), "old\n").unwrap();
+
+    let bin_dir = home_tmp.path().join("dry-fake-bin");
+    let captured_args = home_tmp.path().join("dry-fake-args.txt");
+    let captured_env = home_tmp.path().join("dry-fake-env.txt");
+    write_executable(
+        &bin_dir,
+        "npm",
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nprintf '%s' \"$npm_config_dry_run\" > '{}'\nmkdir -p node_modules\necho installed > node_modules/new.txt\nexit 0\n",
+            captured_args.display(),
+            captured_env.display(),
+        ),
+    );
+
+    enroll_repo(
+        &home,
+        &repo,
+        "dry-fake-0001",
+        vec![bin_dir.clone()],
+        HydrateConfigPatch::default(),
+    );
+
+    let new_path =
+        std::env::join_paths([bin_dir.as_path(), Path::new("/usr/bin"), Path::new("/bin")])
+            .expect("join PATH");
+    {
+        let _env = EnvGuard::set(&[
+            ("GROVE_HOME", Some(home.root.as_os_str())),
+            ("PATH", Some(&new_path)),
+            ("npm_config_dry_run", Some(std::ffi::OsStr::new("true"))),
+            ("NPM_CONFIG_DRY_RUN", Some(std::ffi::OsStr::new("true"))),
+        ]);
+
+        let outcome = run_hydrate(&HydrateOptions {
+            target_path: Some(wt.clone()),
+            global_repo: None,
+            quiet: true,
+            git_post_checkout: None,
+            session_start: false,
+            trust: false,
+            allow_dirty: false,
+        })
+        .expect("hydrate with dry-run env and .npmrc");
+        assert_eq!(outcome.hydrated_ecosystems, vec![".:js".to_string()]);
+    }
+
+    let args_text = fs::read_to_string(&captured_args).expect("captured npm args");
+    assert!(
+        args_text.lines().any(|line| line == "--dry-run=false"),
+        "expected `--dry-run=false` in npm ci args, got: {args_text:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(&captured_env).expect("captured npm_config_dry_run"),
+        "false",
+        "expected `npm_config_dry_run=false` in npm ci env"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("node_modules/new.txt")).unwrap(),
+        "installed\n"
+    );
+
+    // Part 2: With real `npm`, verify real `npm ci` overrides `npm_config_dry_run=true`,
+    // `NPM_CONFIG_DRY_RUN=true`, and `.npmrc` `dry-run=true`, actually materializing
+    // `node_modules/@dry/ui` instead of silently discarding dependencies.
+    let Some((real_npm_bin, real_node_bin, _real_npm_pkg_dir)) =
+        find_real_npm_with_map_workspaces()
+    else {
+        return;
+    };
+
+    let (real_home_tmp, real_home) = setup_grove_home();
+    let real_repo = TestRepo::new_local("main");
+    real_repo.commit_file(".gitignore", "node_modules/\n.env.local\n", "gitignore");
+    real_repo.commit_file(
+        "package.json",
+        "{\"name\":\"dry-real\",\"version\":\"1.0.0\",\"private\":true,\"workspaces\":[\"packages/*\"]}\n",
+        "root package.json",
+    );
+    real_repo.commit_file(
+        "packages/ui/package.json",
+        "{\"name\":\"@dry/ui\",\"version\":\"1.0.0\"}\n",
+        "ui package.json",
+    );
+    real_repo.commit_file(".npmrc", "dry-run=true\n", "npmrc dry-run");
+    // Generate a valid v3 package-lock.json offline with zero external dependencies.
+    let lock_out = std::process::Command::new(&real_npm_bin)
+        .current_dir(&real_repo.path)
+        .args(["install", "--package-lock-only", "--dry-run=false"])
+        .output()
+        .expect("generate real package-lock.json");
+    assert!(
+        lock_out.status.success(),
+        "npm install --package-lock-only failed: {}",
+        String::from_utf8_lossy(&lock_out.stderr)
+    );
+    let lock_contents =
+        fs::read_to_string(real_repo.path.join("package-lock.json")).expect("read lockfile");
+    real_repo.commit_file("package-lock.json", &lock_contents, "add lockfile");
+
+    let real_wt = real_repo.add_worktree("wt-dry-real", "feat/dry-real");
+    fs::create_dir_all(real_wt.join("node_modules")).unwrap();
+    fs::write(real_wt.join("node_modules/preexisting.txt"), "old\n").unwrap();
+
+    let npm_dir = real_npm_bin.parent().unwrap().to_path_buf();
+    let node_dir = real_node_bin.parent().unwrap().to_path_buf();
+    enroll_repo(
+        &real_home,
+        &real_repo,
+        "dry-real-0001",
+        vec![npm_dir.clone(), node_dir.clone()],
+        HydrateConfigPatch {
+            offline_only: Some(true),
+            ..HydrateConfigPatch::default()
+        },
+    );
+    let real_path = std::env::join_paths([
+        npm_dir.as_path(),
+        node_dir.as_path(),
+        Path::new("/usr/bin"),
+        Path::new("/bin"),
+    ])
+    .expect("join PATH");
+    let _real_env = EnvGuard::set(&[
+        ("GROVE_HOME", Some(real_home.root.as_os_str())),
+        ("PATH", Some(&real_path)),
+        ("npm_config_dry_run", Some(std::ffi::OsStr::new("true"))),
+        ("NPM_CONFIG_DRY_RUN", Some(std::ffi::OsStr::new("true"))),
+    ]);
+    let _ = real_home_tmp;
+
+    let real_outcome = run_hydrate(&HydrateOptions {
+        target_path: Some(real_wt.clone()),
+        global_repo: None,
+        quiet: true,
+        git_post_checkout: None,
+        session_start: false,
+        trust: false,
+        allow_dirty: false,
+    })
+    .expect("real npm ci must succeed and ignore dry-run");
+    assert_eq!(real_outcome.hydrated_ecosystems, vec![".:js".to_string()]);
+    assert!(
+        real_wt.join("node_modules/@dry/ui").exists(),
+        "real npm ci must materialize workspace link instead of discarding node_modules in dry-run mode"
+    );
+}
+
+#[test]
+fn hydrate_dirs_nested_npm_workspace_backs_up_root_and_siblings_while_standalone_stays_scoped() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(
+        ".gitignore",
+        "node_modules/\npackages/*/node_modules/\napps/*/node_modules/\n.env.local\n",
+        "gitignore",
+    );
+    repo.commit_file(
+        "package.json",
+        "{\"name\":\"ws-root\",\"private\":true,\"workspaces\":[\"packages/*\"]}\n",
+        "root package.json",
+    );
+    repo.commit_file(
+        "packages/ui/package.json",
+        "{\"name\":\"@ws/ui\",\"version\":\"1.0.0\"}\n",
+        "ui package.json",
+    );
+    repo.commit_file(
+        "packages/ui/package-lock.json",
+        "{\"name\":\"@ws/ui\",\"lockfileVersion\":3}\n",
+        "ui lockfile",
+    );
+    repo.commit_file(
+        "packages/api/package.json",
+        "{\"name\":\"@ws/api\",\"version\":\"1.0.0\"}\n",
+        "api package.json",
+    );
+    repo.commit_file(
+        "apps/standalone/package.json",
+        "{\"name\":\"standalone\",\"version\":\"1.0.0\"}\n",
+        "standalone package.json",
+    );
+    repo.commit_file(
+        "apps/standalone/package-lock.json",
+        "{\"name\":\"standalone\",\"lockfileVersion\":3}\n",
+        "standalone lockfile",
+    );
+
+    let wt = repo.add_worktree("wt-nested-ws", "feat/nested-ws");
+    fs::create_dir_all(wt.join("node_modules")).unwrap();
+    fs::create_dir_all(wt.join("packages/ui/node_modules")).unwrap();
+    fs::create_dir_all(wt.join("packages/api/node_modules")).unwrap();
+    fs::create_dir_all(wt.join("apps/standalone/node_modules")).unwrap();
+    fs::write(wt.join("node_modules/keep.txt"), "root-orig\n").unwrap();
+    fs::write(wt.join("packages/ui/node_modules/keep.txt"), "ui-orig\n").unwrap();
+    fs::write(wt.join("packages/api/node_modules/keep.txt"), "api-orig\n").unwrap();
+    fs::write(
+        wt.join("apps/standalone/node_modules/keep.txt"),
+        "standalone-orig\n",
+    )
+    .unwrap();
+
+    let bin_dir = home_tmp.path().join("nested-ws-bin");
+    // Fake npm simulates npm 10.9.4 promoting its prefix from `packages/ui` to the root workspace
+    // and failing mid-install after clearing root + sibling `node_modules`.
+    write_executable(
+        &bin_dir,
+        "npm",
+        &format!(
+            "#!/bin/sh\nset -e\nif [ -e '{wt}/node_modules' ]; then echo 'root nm not backed up' >&2; exit 61; fi\nif [ -e '{wt}/packages/ui/node_modules' ]; then echo 'ui nm not backed up' >&2; exit 62; fi\nif [ -e '{wt}/packages/api/node_modules' ]; then echo 'api sibling nm not backed up' >&2; exit 63; fi\nif [ ! -f '{wt}/apps/standalone/node_modules/keep.txt' ]; then echo 'standalone should not be backed up' >&2; exit 64; fi\nmkdir -p '{wt}/node_modules' '{wt}/packages/api/node_modules'\necho broken > '{wt}/node_modules/keep.txt'\necho broken > '{wt}/packages/api/node_modules/keep.txt'\nexit 1\n",
+            wt = wt.display(),
+        ),
+    );
+
+    enroll_repo(
+        &home,
+        &repo,
+        "nested-ws-0001",
+        vec![bin_dir.clone()],
+        HydrateConfigPatch {
+            dirs: Some(vec!["packages/ui".to_string()]),
+            ..HydrateConfigPatch::default()
+        },
+    );
+
+    let new_path =
+        std::env::join_paths([bin_dir.as_path(), Path::new("/usr/bin"), Path::new("/bin")])
+            .expect("join PATH");
+    let _env = EnvGuard::set(&[
+        ("GROVE_HOME", Some(home.root.as_os_str())),
+        ("PATH", Some(&new_path)),
+    ]);
+
+    let outcome = run_hydrate(&HydrateOptions {
+        target_path: Some(wt.clone()),
+        global_repo: None,
+        quiet: true,
+        git_post_checkout: None,
+        session_start: false,
+        trust: false,
+        allow_dirty: false,
+    })
+    .expect("hydrate with failing nested workspace npm ci");
+    assert_eq!(outcome.failed_ecosystems.len(), 1);
+    assert_eq!(outcome.failed_ecosystems[0].0, "packages/ui:js");
+    assert_eq!(
+        fs::read_to_string(wt.join("node_modules/keep.txt")).unwrap(),
+        "root-orig\n",
+        "root node_modules must be restored after nested workspace npm ci fails"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("packages/ui/node_modules/keep.txt")).unwrap(),
+        "ui-orig\n",
+        "selected workspace node_modules must be restored"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("packages/api/node_modules/keep.txt")).unwrap(),
+        "api-orig\n",
+        "sibling workspace node_modules must be restored"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("apps/standalone/node_modules/keep.txt")).unwrap(),
+        "standalone-orig\n",
+        "unselected standalone app node_modules must remain untouched"
     );
 }
