@@ -492,6 +492,11 @@ pub fn sync_local_files(params: &EnvSyncParams) -> Result<EnvSyncReport, GroveEr
     }
 
     if candidates.is_empty() {
+        let pending_path = params.gitdir.join(PENDING_REFRESH_FILE);
+        if pending_path.exists() {
+            let empty_pending = PendingLocalRefreshes::default();
+            save_pending_refreshes(&params.gitdir, &pending_path, &empty_pending)?;
+        }
         return Ok(EnvSyncReport::default());
     }
 
@@ -567,7 +572,7 @@ pub fn sync_local_files(params: &EnvSyncParams) -> Result<EnvSyncReport, GroveEr
                 {
                     (WriteOutcome::Created, sync_err) => {
                         sums.files.insert(
-                            rel_key,
+                            rel_key.clone(),
                             LocalSumEntry {
                                 normalized_sha256: src_norm_sha,
                                 synthesized: false,
@@ -578,6 +583,9 @@ pub fn sync_local_files(params: &EnvSyncParams) -> Result<EnvSyncReport, GroveEr
                             return Err(err.into());
                         }
                         write_json_atomic(&sums_path, &sums, 0o600)?;
+                        if pending.files.remove(&rel_key).is_some() {
+                            save_pending_refreshes(&params.gitdir, &pending_path, &pending)?;
+                        }
                         report.copied.push(rel.clone());
                     }
                     (WriteOutcome::AlreadyExists, _) => {
@@ -635,6 +643,11 @@ pub fn sync_local_files(params: &EnvSyncParams) -> Result<EnvSyncReport, GroveEr
                 )?;
             }
         }
+    }
+
+    if !pending.files.is_empty() {
+        pending.files.clear();
+        save_pending_refreshes(&params.gitdir, &pending_path, &pending)?;
     }
 
     Ok(report)

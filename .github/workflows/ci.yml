@@ -120,13 +120,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          total=$(($(date +%s) - CI_JOB_START))
+          start="${CI_JOB_START:-$(date +%s)}"
+          total=$(($(date +%s) - start))
           {
-            echo "### Rust (Linux) timings on \`${RUNNER_NAME}\`"
+            echo "### Rust (Linux) timings on \`${RUNNER_NAME:-unknown}\`"
             echo ""
             echo "| Step | Elapsed |"
             echo "| --- | ---: |"
-            if [ -f "$CI_TIMER_FILE" ]; then
+            if [ -n "${CI_TIMER_FILE:-}" ] && [ -f "$CI_TIMER_FILE" ]; then
               while IFS=$'\t' read -r label secs; do
                 printf '| %s | %ss |\n' "$label" "$secs"
               done < "$CI_TIMER_FILE"
@@ -169,15 +170,15 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v4
-        with:
-          version: 9
-
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: 22
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
 
       - name: Run real Next.js, Vite, and Husky v9 smoke test
         shell: bash
@@ -192,13 +193,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          total=$(($(date +%s) - SMOKE_JOB_START))
+          start="${SMOKE_JOB_START:-$(date +%s)}"
+          total=$(($(date +%s) - start))
           {
-            echo "### Framework smoke timings on \`${RUNNER_NAME}\`"
+            echo "### Framework smoke timings on \`${RUNNER_NAME:-unknown}\`"
             echo ""
             echo "| Step | Elapsed |"
             echo "| --- | ---: |"
-            if [ -f "$SMOKE_TIMER_FILE" ]; then
+            if [ -n "${SMOKE_TIMER_FILE:-}" ] && [ -f "$SMOKE_TIMER_FILE" ]; then
               while IFS=$'\t' read -r label secs; do
                 printf '| %s | %ss |\n' "$label" "$secs"
               done < "$SMOKE_TIMER_FILE"

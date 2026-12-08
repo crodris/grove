@@ -14,8 +14,9 @@ use crate::git::{
 };
 use crate::locks::LockManager;
 use crate::ports::{
-    allocate_or_get_slot, get_existing_slot_readonly, patch_worktree_env_files,
-    validate_ports_config, validate_ports_files_against_env_config, SlotAssignment, SlotRequest,
+    allocate_or_get_slot, clear_pending_slot_reservation, get_existing_slot_readonly,
+    patch_worktree_env_files, validate_ports_config, validate_ports_files_against_env_config,
+    SlotAssignment, SlotRequest,
 };
 use crate::safe_fs::{validate_rel_path, SafeRoot};
 use crate::trust::{evaluate_trust, prompt_tty_trust, FullTrustSource, TrustContext, TrustState};
@@ -768,9 +769,12 @@ fn list_live_process_group_members(pgid: u32) -> Option<Vec<SurvivingProcess>> {
 /// inspection failed or lacked permission for any process (callers must fail closed).
 #[cfg(target_os = "linux")]
 fn list_live_process_group_members(pgid: u32) -> Option<Vec<SurvivingProcess>> {
+    use std::os::unix::fs::MetadataExt;
+
     if pgid <= 1 {
         return Some(Vec::new());
     }
+    let my_uid = unsafe { libc::geteuid() };
     let entries = fs::read_dir("/proc").ok()?;
     let mut out = Vec::new();
     for entry in entries.flatten() {
@@ -786,10 +790,23 @@ fn list_live_process_group_members(pgid: u32) -> Option<Vec<SurvivingProcess>> {
             Ok(s) => s,
             Err(err)
                 if err.kind() == io::ErrorKind::NotFound
-                    || err.kind() == io::ErrorKind::PermissionDenied
                     || err.raw_os_error() == Some(libc::ESRCH) =>
             {
                 continue;
+            }
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                // Only skip entries verifiably owned by another UID (e.g. hidepid=1);
+                // fail closed if our own process or metadata is unreadable.
+                match entry.metadata() {
+                    Ok(meta) if meta.uid() != my_uid => continue,
+                    Err(meta_err)
+                        if meta_err.kind() == io::ErrorKind::NotFound
+                            || meta_err.raw_os_error() == Some(libc::ESRCH) =>
+                    {
+                        continue;
+                    }
+                    _ => return None,
+                }
             }
             Err(_) => return None,
         };
@@ -4305,6 +4322,7 @@ pub fn run_hydrate_with_io(
                 &assignment,
                 &effective_config.env,
             )?;
+            clear_pending_slot_reservation(&home, &locks, &gitdir, Some(deadline))?;
             let notice = if matches!(trust_state, TrustState::UntrustedPr { .. }) {
                 "untrusted PR checkout; skipping secrets and auto-install"
             } else {
@@ -4372,6 +4390,7 @@ pub fn run_hydrate_with_io(
         &assignment,
         &effective_config.env,
     )?;
+    clear_pending_slot_reservation(&home, &locks, &gitdir, Some(deadline))?;
 
     let wt_root = SafeRoot::open(&worktree_path)?;
     let detected = detect_ecosystems_in_dirs(&wt_root, &effective_config.hydrate.dirs)?;

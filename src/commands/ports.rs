@@ -50,6 +50,9 @@ pub fn exec(
                 return Err(invalid_err);
             }
             ExistingSlotLookup::Missing => {
+                if let Some(err) = ctx.baseline_error() {
+                    return Err(err);
+                }
                 return Err(GroveError::Operational(format!(
                     "no port slot assigned for worktree {}; run `grove hydrate` or `grove ports --reallocate`",
                     ctx.worktree_path.display()

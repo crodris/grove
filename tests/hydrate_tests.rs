@@ -2612,6 +2612,7 @@ fn npm_ci_zero_exit_terminates_remaining_helpers_before_committing_backup_and_ma
 
     let fake_bin = home_tmp.path().join("bin-zero-helper");
     let helper_pid_file = home_tmp.path().join("helper.pid");
+    let helper_ready_file = home_tmp.path().join("helper.ready");
     let helper_saw_uncommitted = home_tmp.path().join("helper-saw-uncommitted.txt");
     let active_json = gitdir.join("grove-active-install.json");
     let backup_json = gitdir.join("grove-npm-backup.json");
@@ -2624,7 +2625,8 @@ fn npm_ci_zero_exit_terminates_remaining_helpers_before_committing_backup_and_ma
         &fake_bin,
         "npm",
         &format!(
-            "#!/bin/sh\nmkdir -p node_modules\necho fresh > node_modules/fresh.txt\n(\n  trap '' TERM\n  echo $$ > '{helper_pid}'\n  sleep 0.12\n  if [ -f '{active}' ] && [ -f '{backup}' ] && [ ! -e '{hydrated}' ]; then\n    echo held > '{saw}'\n  fi\n  sleep 30\n) &\nwhile [ ! -s '{helper_pid}' ]; do sleep 0.01; done\nexit 0\n",
+            "#!/bin/sh\nmkdir -p node_modules\necho fresh > node_modules/fresh.txt\n(\n  trap '' TERM\n  echo ready > '{helper_ready}'\n  sleep 0.12\n  if [ -f '{active}' ] && [ -f '{backup}' ] && [ ! -e '{hydrated}' ]; then\n    echo held > '{saw}'\n  fi\n  sleep 30\n) &\necho $! > '{helper_pid}'\nwhile [ ! -s '{helper_ready}' ]; do sleep 0.01; done\nexit 0\n",
+            helper_ready = helper_ready_file.display(),
             helper_pid = helper_pid_file.display(),
             active = active_json.display(),
             backup = backup_json.display(),

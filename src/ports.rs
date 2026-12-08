@@ -1696,6 +1696,98 @@ fn save_pending_slots(home: &GroveHome, pending: &PendingSlotsState) -> Result<(
     }
 }
 
+/// Clears any stale pending reallocation reservation for `gitdir` after dotenv files
+/// have been reconciled to the committed `slots.json` assignment (e.g. after `grove hydrate`
+/// recovers from a crashed or partially failed reallocation).
+pub fn clear_pending_slot_reservation(
+    home: &GroveHome,
+    locks: &LockManager,
+    gitdir: &Path,
+    lock_deadline: Option<std::time::Instant>,
+) -> Result<(), GroveError> {
+    let pending_path = pending_slots_path(home);
+    if !pending_path.exists() {
+        return Ok(());
+    }
+    let canon_gitdir = canonicalize_best_effort(gitdir);
+    let gitdir_key = canon_gitdir.to_str().ok_or_else(|| {
+        GroveError::SafetyRefusal(format!("non-UTF-8 gitdir path: {}", canon_gitdir.display()))
+    })?;
+    let _slots_lock = locks.acquire_slots(lock_deadline)?;
+    let mut pending = load_pending_slots(home)?;
+    if pending.entries.remove(gitdir_key).is_some() {
+        save_pending_slots(home, &pending)?;
+    }
+    Ok(())
+}
+
+/// Read-only conflict check for `grove run`'s read-only `$GROVE_HOME` fallback path.
+///
+/// Verifies that a recomputed assignment does not collide with sibling reservations in
+/// either `slots.json` or `slots-pending.json`, slot-0 base ports, own `previous_ports`,
+/// or `RESTRICTED_PORTS`.
+pub(crate) fn check_recomputed_slot_against_saved_reservations(
+    home: &GroveHome,
+    req: &SlotRequest,
+    assignment: &SlotAssignment,
+    readonly_err: &GroveError,
+) -> Result<(), GroveError> {
+    let canon_gitdir = canonicalize_best_effort(&req.gitdir);
+    let self_gitdir_key = canon_gitdir.to_str().ok_or_else(|| {
+        GroveError::SafetyRefusal(format!("non-UTF-8 gitdir path: {}", canon_gitdir.display()))
+    })?;
+    let slots = read_json_optional::<SlotsState>(&home.slots_path())?.unwrap_or_default();
+    let pending = load_pending_slots(home)?;
+
+    let mut reserved: HashSet<u16> = RESTRICTED_PORTS.iter().copied().collect();
+    reserved.extend(req.ports_config.vars.values().copied());
+    reserved.extend(assignment.previous_ports.iter().copied());
+
+    let mut repo_slot_taken = false;
+    for (k, entry) in &slots.entries {
+        if k == self_gitdir_key {
+            continue;
+        }
+        if entry.repo_id == req.repo_id && entry.slot == assignment.slot {
+            repo_slot_taken = true;
+        }
+        reserved.extend(entry.ports.iter().copied());
+        reserved.extend(entry.previous_ports.iter().copied());
+    }
+    for (k, entry) in &pending.entries {
+        if k == self_gitdir_key {
+            continue;
+        }
+        if entry.repo_id == req.repo_id && entry.slot == assignment.slot {
+            repo_slot_taken = true;
+        }
+        reserved.extend(entry.ports.iter().copied());
+    }
+
+    let overlapping_ports: Vec<String> = assignment
+        .ports
+        .iter()
+        .filter(|p| reserved.contains(p))
+        .map(u16::to_string)
+        .collect();
+
+    if !overlapping_ports.is_empty() {
+        return Err(GroveError::Operational(format!(
+            "recomputed port assignment for slot {} overlaps reserved port(s) ({}) and requires a writable GROVE_HOME to repair slots.json: {readonly_err}",
+            assignment.slot,
+            overlapping_ports.join(", ")
+        )));
+    }
+    if repo_slot_taken {
+        return Err(GroveError::Operational(format!(
+            "recomputed slot {} conflicts with another saved worktree slot in repository '{}' and requires a writable GROVE_HOME to repair slots.json: {readonly_err}",
+            assignment.slot, req.repo_id
+        )));
+    }
+
+    Ok(())
+}
+
 fn prune_stale_pending_slots(
     home: &GroveHome,
     pending: &mut PendingSlotsState,
