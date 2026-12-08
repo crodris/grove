@@ -15,8 +15,9 @@ use grove::hooks::{
 use grove::hydrate::{
     check_clean_tree_guard, check_clean_tree_guard_with_env, check_runtime_pin_abi,
     check_runtime_pin_abi_in_dir, is_process_active, is_process_instance_active,
-    query_process_start_id, recover_crashed_install, run_hydrate, run_hydrate_with_io, AbiCheck,
-    Ecosystem, HydrateOptions, SanitizedToolEnv,
+    query_process_start_id, recover_crashed_install, run_hydrate, run_hydrate_with_io,
+    run_hydrate_with_overrides, AbiCheck, Ecosystem, HydrateOptions, HydrateRunOverrides,
+    SanitizedToolEnv,
 };
 use grove::locks::LockManager;
 use grove::trust::{FullTrustSource, TrustState};
@@ -3789,6 +3790,161 @@ fn npm_ci_backup_matches_real_npm_double_bang_exclusion_override() {
 }
 
 #[test]
+fn npm_ci_backup_and_rollback_double_bang_exclusion_override_without_real_npm() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+
+    // Unconditional backup-and-rollback regression for double-bang exclusion-override
+    // workspaces (`["packages/**", "!packages/b/**", "!!packages/b/a"]`) that NEVER depends
+    // on real `npm`, real `node`, or an installed `@npmcli/map-workspaces` on `PATH`.
+    let (home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(".gitignore", "node_modules/\n.env.local\n", "gitignore");
+    repo.commit_file(
+        "package.json",
+        r#"{
+  "name": "excl-override-uncond-root",
+  "private": true,
+  "workspaces": [
+    "packages/**",
+    "!packages/b/**",
+    "!!packages/b/a"
+  ]
+}
+"#,
+        "root package.json with exclusion overridden by !!packages/b/a",
+    );
+    repo.commit_file(
+        "package-lock.json",
+        "{\"name\":\"excl-override-uncond-root\",\"lockfileVersion\":3}\n",
+        "root lockfile",
+    );
+    let resolved_pkgs = [
+        ("packages/a", "@excl/a", "a-orig\n"),
+        ("packages/b/a", "@excl/ba", "ba-orig\n"),
+        ("packages/b/c", "@excl/bc", "bc-orig\n"),
+    ];
+    for (dir, pkg_name, _) in resolved_pkgs {
+        repo.commit_file(
+            &format!("{dir}/package.json"),
+            &format!("{{\"name\":\"{pkg_name}\",\"version\":\"1.0.0\"}}\n"),
+            &format!("add {dir}"),
+        );
+    }
+    repo.commit_file(
+        "packages/unmatched/package.json",
+        "{\"name\":\"@excl/unmatched\",\"version\":\"1.0.0\"}\n",
+        "add unmatched package",
+    );
+
+    let wt = repo.add_worktree("wt-excl-uncond", "feat/excl-uncond");
+    let canon_wt = canonical(&wt);
+
+    for (rel, sentinel) in [
+        ("node_modules/keep.txt", "root-orig\n"),
+        ("packages/a/node_modules/keep.txt", "a-orig\n"),
+        ("packages/b/a/node_modules/keep.txt", "ba-orig\n"),
+        ("packages/b/c/node_modules/keep.txt", "bc-orig\n"),
+        (
+            "packages/unmatched/node_modules/keep.txt",
+            "unmatched-orig\n",
+        ),
+    ] {
+        let p = wt.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, sentinel).unwrap();
+    }
+
+    // Self-contained fake prefix providing `<prefix>/bin/npm`, `<prefix>/bin/node`, and
+    // `<prefix>/lib/node_modules/npm/node_modules/@npmcli/map-workspaces/package.json`.
+    let fake_prefix = home_tmp.path().join("prefix-excl-uncond");
+    let fake_bin = fake_prefix.join("bin");
+    let fake_mw_dir = fake_prefix.join("lib/node_modules/npm/node_modules/@npmcli/map-workspaces");
+    fs::create_dir_all(&fake_bin).unwrap();
+    fs::create_dir_all(&fake_mw_dir).unwrap();
+    fs::write(
+        fake_mw_dir.join("package.json"),
+        "{\"name\":\"@npmcli/map-workspaces\",\"version\":\"1.0.0\"}\n",
+    )
+    .unwrap();
+
+    // Fake `node` returns the resolved workspace JSON array for this worktree root
+    // (`$5` is the canonicalized `npm_root` passed after `-e <script> -- <mw_dir> <cwd>`).
+    write_executable(
+        &fake_bin,
+        "node",
+        &format!(
+            "#!/bin/sh\nif [ \"$5\" = '{}' ]; then\n  printf '%s\\n' '[\"packages/a\",\"packages/b/a\",\"packages/b/c\"]'\nelse\n  printf '[]\\n'\nfi\n",
+            canon_wt.display()
+        ),
+    );
+
+    let verified_marker = home_tmp.path().join("excl-uncond-verified.txt");
+    write_executable(
+        &fake_bin,
+        "npm",
+        &format!(
+            "#!/bin/sh\nif [ ! -e node_modules ] && [ ! -e packages/a/node_modules ] && [ ! -e packages/b/a/node_modules ] && [ ! -e packages/b/c/node_modules ] && [ -f packages/unmatched/node_modules/keep.txt ]; then\n  echo ok > '{}'\nfi\nmkdir -p node_modules packages/a/node_modules packages/b/a/node_modules packages/b/c/node_modules\necho partial > node_modules/partial.txt\necho partial > packages/a/node_modules/partial.txt\necho partial > packages/b/a/node_modules/partial.txt\necho partial > packages/b/c/node_modules/partial.txt\nexit 1\n",
+            verified_marker.display()
+        ),
+    );
+
+    enroll_repo(
+        &home,
+        &repo,
+        "excl-uncond-0001",
+        vec![fake_bin.clone()],
+        HydrateConfigPatch::default(),
+    );
+
+    let new_path = base_path_with(&fake_bin);
+    let _env = EnvGuard::set(&[
+        ("GROVE_HOME", Some(home.root.as_os_str())),
+        ("PATH", Some(&new_path)),
+    ]);
+
+    let outcome = run_hydrate(&HydrateOptions {
+        target_path: Some(wt.clone()),
+        global_repo: None,
+        quiet: true,
+        git_post_checkout: None,
+        session_start: false,
+        trust: false,
+        allow_dirty: false,
+    })
+    .expect("run_hydrate with self-contained double-bang exclusion override resolver");
+
+    assert!(
+        outcome.failed_ecosystems.iter().any(|(k, _)| k == ".:js"),
+        "expected root .:js failure, got: {:?}",
+        outcome.failed_ecosystems
+    );
+    assert!(
+        verified_marker.exists(),
+        "Grove must back up root and all resolved workspaces (packages/a, packages/b/a, packages/b/c) before npm ci runs while leaving packages/unmatched untouched"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("node_modules/keep.txt")).unwrap(),
+        "root-orig\n"
+    );
+    assert!(!wt.join("node_modules/partial.txt").exists());
+    for (dir, _, orig) in resolved_pkgs {
+        assert_eq!(
+            fs::read_to_string(wt.join(dir).join("node_modules/keep.txt")).unwrap(),
+            orig,
+            "expected {dir}/node_modules to be restored on npm ci failure"
+        );
+        assert!(
+            !wt.join(dir).join("node_modules/partial.txt").exists(),
+            "expected clobbered partial.txt in {dir}/node_modules to be rolled back"
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(wt.join("packages/unmatched/node_modules/keep.txt")).unwrap(),
+        "unmatched-orig\n"
+    );
+}
+
+#[test]
 fn npm_ci_backup_supports_real_npm_extglob_workspaces() {
     let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let Some((real_npm_bin, real_node_bin, _real_npm_pkg_dir)) =
@@ -4270,11 +4426,6 @@ fn npm_ci_committed_install_succeeds_when_lifecycle_mutates_package_json_over_si
 #[test]
 fn npm_ci_workspace_resolution_timeout_reports_hydrate_timed_out_outcome() {
     let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-    let Some((_real_npm_bin, real_node_bin, _real_npm_pkg_dir)) =
-        find_real_npm_with_map_workspaces()
-    else {
-        return;
-    };
 
     let (home_tmp, home) = setup_grove_home();
     let repo = TestRepo::new_local("main");
@@ -4318,54 +4469,71 @@ fn npm_ci_workspace_resolution_timeout_reports_hydrate_timed_out_outcome() {
         "{\"name\":\"@npmcli/map-workspaces\",\"main\":\"index.js\"}\n",
     )
     .unwrap();
-    fs::write(
-        mw_dir.join("index.js"),
-        format!(
-            "const fs = require('fs');\nmodule.exports = async () => {{\n  fs.writeFileSync({}, 'started\\n');\n  await new Promise((r) => setTimeout(r, 15000));\n  return new Map();\n}};\n",
-            serde_json::to_string(&mapper_started.to_string_lossy()).unwrap(),
+    // Self-contained fake `node` starts immediately (no V8 startup lag or host Node dependency),
+    // records the start marker, and sleeps long enough to exceed the post-preflight workspace
+    // resolution deadline.
+    write_executable(
+        &bin_dir,
+        "node",
+        &format!(
+            "#!/bin/sh\necho started > '{}'\nexec /bin/sleep 15\n",
+            mapper_started.display()
         ),
-    )
-    .unwrap();
+    );
 
-    let node_dir = real_node_bin.parent().unwrap().to_path_buf();
+    // Give preflight a generous 30s budget so even on a heavily loaded CI runner, preflight
+    // cannot consume the deadline before workspace resolution begins.
     enroll_repo(
         &home,
         &repo,
         "ws-timeout-0001",
-        vec![bin_dir.clone(), node_dir.clone()],
+        vec![bin_dir.clone()],
         HydrateConfigPatch {
-            manual_timeout_secs: Some(3),
+            manual_timeout_secs: Some(30),
             ..HydrateConfigPatch::default()
         },
     );
 
-    let new_path = std::env::join_paths([
-        bin_dir.as_path(),
-        node_dir.as_path(),
-        Path::new("/usr/bin"),
-        Path::new("/bin"),
-    ])
-    .expect("join PATH");
-    let _env = EnvGuard::set(&[
-        ("GROVE_HOME", Some(home.root.as_os_str())),
-        ("PATH", Some(&new_path)),
-    ]);
+    let new_path = base_path_with(&bin_dir);
+    let mut before_resolve_called = false;
+    let mut resolve_started: Option<Instant> = None;
+    let mut tighten_deadline_for_workspace_resolve = |deadline: &mut Instant| {
+        before_resolve_called = true;
+        let now = Instant::now();
+        resolve_started = Some(now);
+        *deadline = now + Duration::from_millis(1000);
+    };
 
-    let started = std::time::Instant::now();
-    let outcome = run_hydrate(&HydrateOptions {
-        target_path: Some(wt.clone()),
-        global_repo: None,
-        quiet: true,
-        git_post_checkout: None,
-        session_start: false,
-        trust: false,
-        allow_dirty: false,
-    })
+    let mut stdin = std::io::Cursor::new(Vec::<u8>::new());
+    let mut stderr = Vec::<u8>::new();
+    let outcome = run_hydrate_with_overrides(
+        &HydrateOptions {
+            target_path: Some(wt.clone()),
+            global_repo: None,
+            quiet: true,
+            git_post_checkout: None,
+            session_start: false,
+            trust: false,
+            allow_dirty: false,
+        },
+        false,
+        &mut stdin,
+        &mut stderr,
+        HydrateRunOverrides {
+            grove_home: Some(home.root.as_path()),
+            path_env: Some(new_path.as_os_str()),
+            before_npm_workspace_resolve: Some(&mut tighten_deadline_for_workspace_resolve),
+            after_install: None,
+        },
+    )
     .expect(
         "workspace resolution deadline expiry must return Ok(timed_out), not Operational error",
     );
-    let elapsed = started.elapsed();
+    let resolve_elapsed = resolve_started
+        .expect("before_npm_workspace_resolve hook must have executed")
+        .elapsed();
 
+    assert!(before_resolve_called);
     assert!(
         mapper_started.exists(),
         "workspace mapper must actually have started before hydration timed out"
@@ -4383,8 +4551,8 @@ fn npm_ci_workspace_resolution_timeout_reports_hydrate_timed_out_outcome() {
         outcome.warnings
     );
     assert!(
-        elapsed < std::time::Duration::from_secs(8),
-        "workspace lookup must stop at the 3s hydration deadline, not wait 10s (took {elapsed:?})"
+        resolve_elapsed < Duration::from_secs(5),
+        "workspace lookup must stop at the 1s post-preflight deadline, not wait 15s (took {resolve_elapsed:?})"
     );
     assert!(
         !npm_invoked.exists(),

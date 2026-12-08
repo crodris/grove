@@ -554,6 +554,7 @@ fn is_false(v: &bool) -> bool {
 
 const INSTALL_GROUP_LOCK_NAME: &str = "grove-install-group.lock";
 const ACTIVE_INSTALL_PRE_SPAWN_SENTINEL: &str = "grove-active-install.pre-spawn";
+const GROVE_ACTIVE_INSTALL_TOKEN_ENV: &str = "GROVE_ACTIVE_INSTALL_TOKEN";
 
 /// Internal read/write representation of `<gitdir>/grove-active-install.json`.
 ///
@@ -567,6 +568,11 @@ const ACTIVE_INSTALL_PRE_SPAWN_SENTINEL: &str = "grove-active-install.pre-spawn"
 /// `flock` file (`grove-install-group.lock`) inherited by the spawned installer so
 /// recovery can detect surviving descendants that retain the lock descriptor even if
 /// Grove crashes before `surviving_members` or `grove-active-install.json` is updated.
+/// `install_token` is a random 128-bit hex ownership token generated before spawn,
+/// persisted in `grove-active-install.json`, and passed to the child via
+/// `GROVE_ACTIVE_INSTALL_TOKEN` so recovery can verify and terminate surviving helpers in
+/// the original PGID even if Grove crashes after the leader exits and is reaped before
+/// `surviving_members` is written.
 ///
 /// POSIX limitation: PGID checks and an inherited `flock` only detect processes that
 /// remain in the original process group or retain the inherited lock descriptor; a
@@ -586,6 +592,8 @@ struct ActiveInstallRecord {
     surviving_members: Vec<SurvivingProcess>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     lock_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    install_token: Option<String>,
 }
 
 impl VersionedState for ActiveInstallRecord {
@@ -963,6 +971,228 @@ fn list_live_process_group_members(pgid: u32) -> Option<Vec<SurvivingProcess>> {
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn list_live_process_group_members(_pgid: u32) -> Option<Vec<SurvivingProcess>> {
     None
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EnvTokenCheck {
+    Matched,
+    NotMatched,
+    Uninspectable,
+}
+
+fn generate_install_token() -> Result<String, GroveError> {
+    let mut bytes = [0u8; 16];
+    let mut rng = fs::File::open("/dev/urandom").map_err(|err| {
+        GroveError::Operational(format!(
+            "failed to open /dev/urandom for active-install ownership token: {err}"
+        ))
+    })?;
+    rng.read_exact(&mut bytes).map_err(|err| {
+        GroveError::Operational(format!(
+            "failed to read random bytes for active-install ownership token: {err}"
+        ))
+    })?;
+    let mut hex = String::with_capacity(32);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
+fn parse_macos_start_pair(s: &str) -> Option<(u64, u64)> {
+    let (sec, usec) = s.split_once(':')?;
+    Some((sec.parse::<u64>().ok()?, usec.parse::<u64>().ok()?))
+}
+
+fn process_started_at_or_after(member_start: &str, leader_start: &str) -> bool {
+    if leader_start.is_empty() || member_start.is_empty() {
+        return true;
+    }
+    if let (Ok(m_ticks), Ok(l_ticks)) = (member_start.parse::<u64>(), leader_start.parse::<u64>()) {
+        return m_ticks >= l_ticks;
+    }
+    if let (Some((m_sec, m_usec)), Some((l_sec, l_usec))) = (
+        parse_macos_start_pair(member_start),
+        parse_macos_start_pair(leader_start),
+    ) {
+        return (m_sec, m_usec) >= (l_sec, l_usec);
+    }
+    true
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_linux_proc_environ_has_token(environ_bytes: &[u8], expected_entry: &[u8]) -> bool {
+    environ_bytes
+        .split(|&b| b == 0)
+        .any(|entry| entry == expected_entry)
+}
+
+#[cfg(target_os = "linux")]
+const MAX_PROC_ENVIRON_BYTES: usize = 1024 * 1024;
+
+#[cfg(target_os = "linux")]
+fn check_process_env_token(pid: u32, expected_token: &str) -> EnvTokenCheck {
+    if pid <= 1 || expected_token.is_empty() {
+        return EnvTokenCheck::NotMatched;
+    }
+    let path = format!("/proc/{pid}/environ");
+    let file = match fs::File::open(&path) {
+        Ok(f) => f,
+        Err(err)
+            if err.kind() == io::ErrorKind::NotFound || err.raw_os_error() == Some(libc::ESRCH) =>
+        {
+            return EnvTokenCheck::NotMatched;
+        }
+        Err(_) => return EnvTokenCheck::Uninspectable,
+    };
+    let mut buf = Vec::new();
+    let mut reader = file.take((MAX_PROC_ENVIRON_BYTES + 1) as u64);
+    match reader.read_to_end(&mut buf) {
+        Ok(_) => {}
+        Err(err)
+            if err.kind() == io::ErrorKind::NotFound || err.raw_os_error() == Some(libc::ESRCH) =>
+        {
+            return EnvTokenCheck::NotMatched;
+        }
+        Err(_) => return EnvTokenCheck::Uninspectable,
+    }
+    let expected = format!("{GROVE_ACTIVE_INSTALL_TOKEN_ENV}={expected_token}");
+    if parse_linux_proc_environ_has_token(&buf, expected.as_bytes()) {
+        EnvTokenCheck::Matched
+    } else if buf.len() > MAX_PROC_ENVIRON_BYTES {
+        EnvTokenCheck::Uninspectable
+    } else {
+        EnvTokenCheck::NotMatched
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_procargs2_has_token(buf: &[u8], expected_entry: &[u8]) -> Option<bool> {
+    let int_size = std::mem::size_of::<libc::c_int>();
+    if buf.len() < int_size {
+        return None;
+    }
+    let mut argc_bytes = [0u8; std::mem::size_of::<libc::c_int>()];
+    argc_bytes.copy_from_slice(&buf[..int_size]);
+    let argc = libc::c_int::from_ne_bytes(argc_bytes);
+    if argc < 0 {
+        return None;
+    }
+    let mut pos = int_size;
+    // Skip `exec_path` up to its terminating NUL.
+    let exec_end = buf[pos..].iter().position(|&b| b == 0)?;
+    pos += exec_end + 1;
+    // Skip consecutive NUL padding bytes between `exec_path` and `argv[0]`.
+    while pos < buf.len() && buf[pos] == 0 {
+        pos += 1;
+    }
+    // Skip `argc` NUL-terminated `argv` strings so command-line arguments cannot spoof `envp`.
+    for _ in 0..argc {
+        let arg_end = buf[pos..].iter().position(|&b| b == 0)?;
+        pos += arg_end + 1;
+    }
+    // Remaining NUL-terminated strings are `envp` entries. On macOS with SIP, `KERN_PROCARGS2`
+    // strips all `envp` bytes for Apple-signed system binaries (leaving no non-empty entries
+    // after `argv`); treat an absent `envp` section as uninspectable (`None`) rather than
+    // falsely reporting `NotMatched`.
+    let mut saw_env_entry = false;
+    for entry in buf[pos..].split(|&b| b == 0) {
+        if entry.is_empty() {
+            continue;
+        }
+        saw_env_entry = true;
+        if entry == expected_entry {
+            return Some(true);
+        }
+    }
+    if saw_env_entry {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+const MAX_MACOS_PROCARGS2_BYTES: usize = 2 * 1024 * 1024;
+
+#[cfg(target_os = "macos")]
+fn check_process_env_token(pid: u32, expected_token: &str) -> EnvTokenCheck {
+    if pid <= 1 || expected_token.is_empty() {
+        return EnvTokenCheck::NotMatched;
+    }
+    let Ok(pid_int) = libc::c_int::try_from(pid) else {
+        return EnvTokenCheck::NotMatched;
+    };
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid_int];
+    for _attempt in 0..2 {
+        let mut size: libc::size_t = 0;
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as libc::c_uint,
+                std::ptr::null_mut(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            return match err.raw_os_error() {
+                Some(libc::ESRCH) => EnvTokenCheck::NotMatched,
+                Some(libc::EINVAL) => match lookup_process_identity(pid) {
+                    ProcessLookup::NotActive => EnvTokenCheck::NotMatched,
+                    ProcessLookup::Found(id) if id.is_zombie => EnvTokenCheck::NotMatched,
+                    _ => EnvTokenCheck::Uninspectable,
+                },
+                _ => EnvTokenCheck::Uninspectable,
+            };
+        }
+        if size == 0 || size > MAX_MACOS_PROCARGS2_BYTES {
+            return EnvTokenCheck::Uninspectable;
+        }
+        let mut buf = vec![0u8; size];
+        let mut actual_size = size;
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as libc::c_uint,
+                buf.as_mut_ptr().cast::<libc::c_void>(),
+                &mut actual_size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc == 0 {
+            buf.truncate(actual_size);
+            let expected = format!("{GROVE_ACTIVE_INSTALL_TOKEN_ENV}={expected_token}");
+            return match parse_macos_procargs2_has_token(&buf, expected.as_bytes()) {
+                Some(true) => EnvTokenCheck::Matched,
+                Some(false) => EnvTokenCheck::NotMatched,
+                None => EnvTokenCheck::Uninspectable,
+            };
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ENOMEM) {
+            continue;
+        }
+        return match err.raw_os_error() {
+            Some(libc::ESRCH) => EnvTokenCheck::NotMatched,
+            Some(libc::EINVAL) => match lookup_process_identity(pid) {
+                ProcessLookup::NotActive => EnvTokenCheck::NotMatched,
+                ProcessLookup::Found(id) if id.is_zombie => EnvTokenCheck::NotMatched,
+                _ => EnvTokenCheck::Uninspectable,
+            },
+            _ => EnvTokenCheck::Uninspectable,
+        };
+    }
+    EnvTokenCheck::Uninspectable
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn check_process_env_token(_pid: u32, _expected_token: &str) -> EnvTokenCheck {
+    EnvTokenCheck::Uninspectable
 }
 
 fn pgid_has_active_processes(pgid: u32) -> bool {
@@ -3321,6 +3551,7 @@ struct RecoveryProcessOps<'a> {
     lookup: &'a mut dyn FnMut(u32) -> ProcessLookup,
     pgid_alive: &'a mut dyn FnMut(u32) -> bool,
     list_group: &'a mut dyn FnMut(u32) -> Option<Vec<SurvivingProcess>>,
+    check_env_token: &'a mut dyn FnMut(u32, &str) -> EnvTokenCheck,
     terminate_group: &'a mut dyn FnMut(u32, &[SurvivingProcess]),
     terminate_pid: &'a mut dyn FnMut(u32, &str),
 }
@@ -3334,6 +3565,7 @@ fn recover_active_install_record(
     let mut lookup = lookup_process_identity;
     let mut pgid_alive = pgid_is_alive;
     let mut list_group = list_live_process_group_members;
+    let mut check_env_token = check_process_env_token;
     let mut terminate_group = |pgid: u32, verified: &[SurvivingProcess]| {
         terminate_process_group(pgid, None, verified);
     };
@@ -3342,6 +3574,7 @@ fn recover_active_install_record(
         lookup: &mut lookup,
         pgid_alive: &mut pgid_alive,
         list_group: &mut list_group,
+        check_env_token: &mut check_env_token,
         terminate_group: &mut terminate_group,
         terminate_pid: &mut terminate_pid,
     };
@@ -3457,6 +3690,12 @@ fn recover_active_install_record_with(
     // While our leader or a verified helper is confirmed in `pgid`, snapshot any sibling live
     // members in `pgid` so termination and post-termination verification stay tied to the same
     // group even if the leader exits first.
+    //
+    // If Grove crashed after the leader exited and was reaped BEFORE `surviving_members` was
+    // written, neither the leader nor any recorded helper is verified yet. In that case, verify
+    // uncovered live members in `pgid` via the per-install `GROVE_ACTIVE_INSTALL_TOKEN` inherited
+    // from birth (never adopting or signaling non-matching/uninspectable processes).
+    let mut token_verified_members: Vec<SurvivingProcess> = Vec::new();
     if !verified_group_identities.is_empty() || leader_matches_pgid {
         if let Some(members) = (ops.list_group)(pgid) {
             let scan_tied_to_ours =
@@ -3469,6 +3708,51 @@ fn recover_active_install_record_with(
                         ));
             if scan_tied_to_ours {
                 merge_surviving_members(&mut verified_group_identities, &members);
+            }
+        }
+    } else if !leader_pid_reused && pgid > 1 {
+        if let Some(token) = active.install_token.as_deref().filter(|t| !t.is_empty()) {
+            if (ops.pgid_alive)(pgid) {
+                if let Some(members) = (ops.list_group)(pgid) {
+                    for member in &members {
+                        if member.started_at_os.is_empty()
+                            || !process_started_at_or_after(
+                                &member.started_at_os,
+                                &active.started_at_os,
+                            )
+                        {
+                            continue;
+                        }
+                        match (ops.check_env_token)(member.pid, token) {
+                            EnvTokenCheck::Matched => {
+                                // Re-verify process identity after inspecting env to guard against
+                                // PID-reuse TOCTOU before adopting into `verified_group_identities`.
+                                if matches!(
+                                    (ops.lookup)(member.pid),
+                                    ProcessLookup::Found(actual)
+                                        if !actual.is_zombie
+                                            && actual.started_at_os == member.started_at_os
+                                            && actual.pgid == pgid
+                                ) {
+                                    merge_surviving_members(
+                                        &mut token_verified_members,
+                                        std::slice::from_ref(member),
+                                    );
+                                }
+                            }
+                            EnvTokenCheck::NotMatched | EnvTokenCheck::Uninspectable => {}
+                        }
+                    }
+                    if !token_verified_members.is_empty() {
+                        merge_surviving_members(
+                            &mut verified_group_identities,
+                            &token_verified_members,
+                        );
+                        if scan_contains_verified_member(&members, &verified_group_identities) {
+                            merge_surviving_members(&mut verified_group_identities, &members);
+                        }
+                    }
+                }
             }
         }
     }
@@ -3509,7 +3793,9 @@ fn recover_active_install_record_with(
     let mut verified_post_live_in_pgid: Vec<SurvivingProcess> = Vec::new();
     let mut inspection_uncertain = post_leader_uninspectable;
 
-    for member in &active.surviving_members {
+    let mut members_to_recheck = active.surviving_members.clone();
+    merge_surviving_members(&mut members_to_recheck, &token_verified_members);
+    for member in &members_to_recheck {
         if member.started_at_os.is_empty() {
             continue;
         }
@@ -3557,8 +3843,20 @@ fn recover_active_install_record_with(
     };
 
     // Probe inherited advisory flock (`grove-install-group.lock`) when recorded.
+    // When we just terminated our verified group, allow a brief settle window for the kernel
+    // to finish closing the exiting process's file descriptors.
     let lock_state = match lock_path.as_deref() {
-        Some(lp) => probe_install_group_lock(lp)?,
+        Some(lp) => {
+            let mut state = probe_install_group_lock(lp)?;
+            if group_verified_ours && state == InstallGroupLockState::Held {
+                let wait_end = Instant::now() + Duration::from_millis(50);
+                while state == InstallGroupLockState::Held && Instant::now() < wait_end {
+                    std::thread::sleep(Duration::from_millis(10));
+                    state = probe_install_group_lock(lp)?;
+                }
+            }
+            state
+        }
         None => InstallGroupLockState::NotHeld,
     };
     let lock_blocks_recovery = matches!(
@@ -3582,9 +3880,14 @@ fn recover_active_install_record_with(
             refreshed.sort_by_key(|p| p.pid);
             active.helpers_survived = true;
             active.surviving_members = refreshed;
-            let _ = write_json_atomic(active_path, &active, 0o600);
+            let write_note = match write_json_atomic(active_path, &active, 0o600) {
+                Ok(()) => String::new(),
+                Err(err) => {
+                    format!("; additionally failed to update active-install journal ({err})")
+                }
+            };
             return Err(GroveError::Operational(format!(
-                "surviving installer process group {pgid} did not terminate during recovery; retaining active-install and backup journals"
+                "surviving installer process group {pgid} did not terminate during recovery; retaining active-install and backup journals{write_note}"
             )));
         }
     }
@@ -3593,14 +3896,17 @@ fn recover_active_install_record_with(
         retained_members.sort_by_key(|p| p.pid);
         active.helpers_survived = true;
         active.surviving_members = retained_members;
-        let _ = write_json_atomic(active_path, &active, 0o600);
+        let write_note = match write_json_atomic(active_path, &active, 0o600) {
+            Ok(()) => String::new(),
+            Err(err) => format!("; additionally failed to update active-install journal ({err})"),
+        };
         let detail = if inspection_uncertain {
             format!(
-                "cannot inspect recorded surviving installer helper process(es) for group {pgid} during recovery; retaining active-install and backup journals"
+                "cannot inspect recorded surviving installer helper process(es) for group {pgid} during recovery; retaining active-install and backup journals{write_note}"
             )
         } else {
             format!(
-                "surviving installer helper process(es) for group {pgid} did not terminate during recovery; retaining active-install and backup journals"
+                "surviving installer helper process(es) for group {pgid} did not terminate during recovery; retaining active-install and backup journals{write_note}"
             )
         };
         return Err(GroveError::Operational(detail));
@@ -5336,10 +5642,13 @@ fn run_ecosystem_install_inner(
             write_active_record,
         )?;
         if matches!(check_res.outcome, InstallOutcome::HelpersSurvived) {
-            return Err(GroveError::Operational(
-                "installer helper processes or installer lock remained active; preserving recovery state and backup"
-                    .to_string(),
-            ));
+            let detail = match check_res.sentinel_cleanup_err {
+                Some(err) => format!(
+                    "installer helper processes or installer lock remained active; preserving recovery state and backup ({err})"
+                ),
+                None => "installer helper processes or installer lock remained active; preserving recovery state and backup".to_string(),
+            };
+            return Err(GroveError::Operational(detail));
         }
         if let Some(sentinel_err) = check_res.sentinel_cleanup_err {
             return Err(sentinel_err);
@@ -5560,10 +5869,13 @@ fn run_ecosystem_install_inner(
             }
         },
         (InstallOutcome::HelpersSurvived, _) => {
-            return Err(GroveError::Operational(
-                "installer helper processes or installer lock remained active; preserving recovery state and backup"
-                    .to_string(),
-            ));
+            let detail = match sentinel_cleanup_err {
+                Some(err) => format!(
+                    "installer helper processes or installer lock remained active; preserving recovery state and backup ({err})"
+                ),
+                None => "installer helper processes or installer lock remained active; preserving recovery state and backup".to_string(),
+            };
+            return Err(GroveError::Operational(detail));
         }
         (_, None) => Vec::new(),
     };
@@ -5580,6 +5892,7 @@ fn run_ecosystem_install_inner(
     })
 }
 
+#[derive(Debug)]
 enum SubprocessOutcome {
     Exited {
         status: ExitStatus,
@@ -5594,6 +5907,7 @@ enum SubprocessOutcome {
 struct SubprocessRunResult {
     outcome: SubprocessOutcome,
     sentinel_cleanup_err: Option<GroveError>,
+    helper_persist_err: Option<GroveError>,
 }
 
 struct SpawnCommandResult {
@@ -5602,17 +5916,17 @@ struct SpawnCommandResult {
 }
 
 type HelpersDetectedCallback<'a> =
-    dyn FnMut(&Path, &mut ActiveInstallRecord, &[SurvivingProcess]) + 'a;
+    dyn FnMut(&Path, &mut ActiveInstallRecord, &[SurvivingProcess]) -> Result<(), GroveError> + 'a;
 
 fn persist_surviving_helpers(
     active_path: &Path,
     record: &mut ActiveInstallRecord,
     helpers: &[SurvivingProcess],
-) {
+) -> Result<(), GroveError> {
     record.helpers_survived = true;
     merge_surviving_members(&mut record.surviving_members, helpers);
     record.surviving_members.sort_by_key(|p| p.pid);
-    let _ = write_json_atomic(active_path, record, 0o600);
+    write_json_atomic(active_path, record, 0o600)
 }
 
 fn install_group_lock_still_held(lock_path: Option<&Path>) -> bool {
@@ -5657,6 +5971,9 @@ fn run_pgid_subprocess(
         on_helpers_detected,
         &mut default_writer,
     )?;
+    if let Some(err) = res.helper_persist_err {
+        return Err(err);
+    }
     if let Some(err) = res.sentinel_cleanup_err {
         return Err(err);
     }
@@ -5707,12 +6024,14 @@ fn run_pgid_subprocess_with_hooks(
         return Ok(SubprocessRunResult {
             outcome: SubprocessOutcome::Interrupted(sig),
             sentinel_cleanup_err: None,
+            helper_persist_err: None,
         });
     }
     if Instant::now() >= deadline {
         return Ok(SubprocessRunResult {
             outcome: SubprocessOutcome::TimedOut,
             sentinel_cleanup_err: None,
+            helper_persist_err: None,
         });
     }
 
@@ -5737,6 +6056,11 @@ fn run_pgid_subprocess_with_hooks(
     let pre_spawn_sentinel_path =
         active_install_gitdir.map(|gd| gd.join(ACTIVE_INSTALL_PRE_SPAWN_SENTINEL));
     let lock_path = active_install_gitdir.map(|gd| gd.join(INSTALL_GROUP_LOCK_NAME));
+    let install_token = if active_path.is_some() {
+        Some(generate_install_token()?)
+    } else {
+        None
+    };
     let parent_lock_file = match lock_path.as_deref() {
         Some(lp) => Some(acquire_install_group_lock(lp)?),
         None => None,
@@ -5777,6 +6101,7 @@ fn run_pgid_subprocess_with_hooks(
             helpers_survived: false,
             surviving_members: Vec::new(),
             lock_file: Some(INSTALL_GROUP_LOCK_NAME.to_string()),
+            install_token: install_token.clone(),
         };
         if let Err(err) = write_active_record(path, &pre_spawn_record) {
             drop(parent_lock_file);
@@ -5801,6 +6126,11 @@ fn run_pgid_subprocess_with_hooks(
 
     for (k, v) in extra_env {
         cmd.env(k, v);
+    }
+    if let Some(ref token) = install_token {
+        cmd.env(GROVE_ACTIVE_INSTALL_TOKEN_ENV, token);
+    } else {
+        cmd.env_remove(GROVE_ACTIVE_INSTALL_TOKEN_ENV);
     }
 
     unsafe {
@@ -5842,6 +6172,7 @@ fn run_pgid_subprocess_with_hooks(
             return Ok(SubprocessRunResult {
                 outcome: SubprocessOutcome::SpawnFailed(err),
                 sentinel_cleanup_err: None,
+                helper_persist_err: None,
             });
         }
     };
@@ -5859,6 +6190,7 @@ fn run_pgid_subprocess_with_hooks(
             helpers_survived: false,
             surviving_members: Vec::new(),
             lock_file: Some(INSTALL_GROUP_LOCK_NAME.to_string()),
+            install_token: install_token.clone(),
         };
         if let Err(err) = write_active_record(path, &record) {
             let verified = verified_identities_for_unreaped_child(pgid, &leader_start);
@@ -5873,6 +6205,7 @@ fn run_pgid_subprocess_with_hooks(
                 return Ok(SubprocessRunResult {
                     outcome: SubprocessOutcome::HelpersSurvived,
                     sentinel_cleanup_err: None,
+                    helper_persist_err: None,
                 });
             }
             let _ = fs::remove_file(path);
@@ -5903,19 +6236,22 @@ fn run_pgid_subprocess_with_hooks(
 
     let mut record_helpers = |active_path: Option<&Path>,
                               active_record: &mut Option<ActiveInstallRecord>,
-                              helpers: &[SurvivingProcess]| {
+                              helpers: &[SurvivingProcess]|
+     -> Result<(), GroveError> {
         if helpers.is_empty() {
-            return;
+            return Ok(());
         }
         if let (Some(path), Some(record)) = (active_path, active_record.as_mut()) {
             if let Some(cb) = on_helpers_detected.as_deref_mut() {
-                cb(path, record, helpers);
+                cb(path, record, helpers)?;
             } else {
-                persist_surviving_helpers(path, record, helpers);
+                persist_surviving_helpers(path, record, helpers)?;
             }
         }
+        Ok(())
     };
 
+    let mut helper_persist_err: Option<GroveError> = None;
     let result = loop {
         if child_exited_without_reaping(pgid)? {
             // Leader exited, but is STILL UNREAPED (`WNOWAIT`): the kernel cannot recycle its
@@ -5933,7 +6269,9 @@ fn run_pgid_subprocess_with_hooks(
             helpers.sort_by_key(|m| m.pid);
             helpers.dedup_by_key(|m| m.pid);
 
-            record_helpers(active_path.as_deref(), &mut active_record, &helpers);
+            if let Err(err) = record_helpers(active_path.as_deref(), &mut active_record, &helpers) {
+                helper_persist_err = Some(err);
+            }
 
             let status = child.wait()?;
 
@@ -5956,7 +6294,9 @@ fn run_pgid_subprocess_with_hooks(
             let verified = verified_identities_for_unreaped_child(pgid, &leader_start);
             let helpers: Vec<SurvivingProcess> =
                 verified.iter().filter(|m| m.pid != pgid).cloned().collect();
-            record_helpers(active_path.as_deref(), &mut active_record, &helpers);
+            if let Err(err) = record_helpers(active_path.as_deref(), &mut active_record, &helpers) {
+                helper_persist_err = Some(err);
+            }
             terminate_process_group(pgid, Some(&mut child), &verified);
             if (pgid > 1 && pgid_has_active_processes(pgid))
                 || install_group_lock_still_held(lock_path.as_deref())
@@ -5971,7 +6311,9 @@ fn run_pgid_subprocess_with_hooks(
             let verified = verified_identities_for_unreaped_child(pgid, &leader_start);
             let helpers: Vec<SurvivingProcess> =
                 verified.iter().filter(|m| m.pid != pgid).cloned().collect();
-            record_helpers(active_path.as_deref(), &mut active_record, &helpers);
+            if let Err(err) = record_helpers(active_path.as_deref(), &mut active_record, &helpers) {
+                helper_persist_err = Some(err);
+            }
             terminate_process_group(pgid, Some(&mut child), &verified);
             if (pgid > 1 && pgid_has_active_processes(pgid))
                 || install_group_lock_still_held(lock_path.as_deref())
@@ -6005,7 +6347,11 @@ fn run_pgid_subprocess_with_hooks(
                     record.surviving_members.sort_by_key(|p| p.pid);
                 }
             }
-            let _ = write_json_atomic(path, &record, 0o600);
+            if let Err(err) = write_json_atomic(path, &record, 0o600) {
+                if helper_persist_err.is_none() {
+                    helper_persist_err = Some(err);
+                }
+            }
         }
     } else {
         if let Some(path) = active_path {
@@ -6030,6 +6376,7 @@ fn run_pgid_subprocess_with_hooks(
     Ok(SubprocessRunResult {
         outcome: result,
         sentinel_cleanup_err,
+        helper_persist_err,
     })
 }
 
@@ -6046,7 +6393,7 @@ fn spawn_pgid_command_with_active_writer(
 ) -> Result<SpawnCommandResult, GroveError> {
     let mut persist_cb =
         |active_path: &Path, record: &mut ActiveInstallRecord, helpers: &[SurvivingProcess]| {
-            persist_surviving_helpers(active_path, record, helpers);
+            persist_surviving_helpers(active_path, record, helpers)
         };
     let run_res = run_pgid_subprocess_with_active_writer(
         bin,
@@ -6059,6 +6406,29 @@ fn spawn_pgid_command_with_active_writer(
         Some(&mut persist_cb),
         write_active_record,
     )?;
+    if matches!(run_res.outcome, SubprocessOutcome::HelpersSurvived) {
+        let combined_err = match (run_res.helper_persist_err, run_res.sentinel_cleanup_err) {
+            (Some(persist_err), Some(sentinel_err)) => Some(GroveError::Operational(format!(
+                "failed to persist surviving helpers ({persist_err}); additionally {sentinel_err}"
+            ))),
+            (Some(persist_err), None) => Some(GroveError::Operational(format!(
+                "failed to persist surviving helpers ({persist_err})"
+            ))),
+            (None, sentinel_err) => sentinel_err,
+        };
+        return Ok(SpawnCommandResult {
+            outcome: InstallOutcome::HelpersSurvived,
+            sentinel_cleanup_err: combined_err,
+        });
+    }
+    if let Some(persist_err) = run_res.helper_persist_err {
+        return Err(match run_res.sentinel_cleanup_err {
+            Some(sentinel_err) => GroveError::Operational(format!(
+                "failed to persist surviving helpers ({persist_err}); additionally {sentinel_err}"
+            )),
+            None => persist_err,
+        });
+    }
     let outcome = match run_res.outcome {
         SubprocessOutcome::Exited { status, .. } if status.success() => InstallOutcome::Success,
         SubprocessOutcome::Exited { status, log_tail } => {
@@ -6312,10 +6682,13 @@ pub fn run_hydrate(opts: &HydrateOptions) -> Result<HydrateOutcome, GroveError> 
     run_hydrate_with_io(opts, is_tty, &mut stdin_lock, &mut stderr)
 }
 
-struct HydrateRunOverrides<'a> {
-    grove_home: Option<&'a Path>,
-    path_env: Option<&'a OsStr>,
-    after_install: Option<&'a mut dyn FnMut(&mut Instant)>,
+#[doc(hidden)]
+#[derive(Default)]
+pub struct HydrateRunOverrides<'a> {
+    pub grove_home: Option<&'a Path>,
+    pub path_env: Option<&'a OsStr>,
+    pub before_npm_workspace_resolve: Option<&'a mut dyn FnMut(&mut Instant)>,
+    pub after_install: Option<&'a mut dyn FnMut(&mut Instant)>,
 }
 
 /// Testable entrypoint for [`run_hydrate`] accepting explicit TTY state and I/O streams
@@ -6327,6 +6700,17 @@ pub fn run_hydrate_with_io(
     output: &mut dyn Write,
 ) -> Result<HydrateOutcome, GroveError> {
     run_hydrate_with_io_inner(opts, is_tty, input, output, None)
+}
+
+#[doc(hidden)]
+pub fn run_hydrate_with_overrides(
+    opts: &HydrateOptions,
+    is_tty: bool,
+    input: &mut dyn BufRead,
+    output: &mut dyn Write,
+    overrides: HydrateRunOverrides<'_>,
+) -> Result<HydrateOutcome, GroveError> {
+    run_hydrate_with_io_inner(opts, is_tty, input, output, Some(overrides))
 }
 
 fn run_hydrate_with_io_inner(
@@ -6932,6 +7316,12 @@ fn run_hydrate_with_io_inner(
     // that can install, so a nested target promoted to an ancestor workspace root fingerprints
     // the governing root files for its initial cache decision. Actual installs still re-resolve
     // immediately before backup creation so edits from earlier targets' lifecycle scripts are seen.
+    if let Some(hook) = overrides
+        .as_mut()
+        .and_then(|o| o.before_npm_workspace_resolve.as_deref_mut())
+    {
+        hook(&mut deadline);
+    }
     let npm_bin_for_resolve = tool_env.resolve("npm");
     let mut npm_preflight_roots: HashMap<usize, PathBuf> = HashMap::new();
     let mut npm_preflight_errors: HashSet<usize> = HashSet::new();
@@ -8159,6 +8549,7 @@ mod tests {
                 },
             ],
             lock_file: None,
+            install_token: None,
         };
         write_json_atomic(&active_path, &active, 0o600).unwrap();
 
@@ -8182,6 +8573,7 @@ mod tests {
         };
         let mut pgid_alive = |_pgid: u32| false;
         let mut list_group = |_pgid: u32| Some(Vec::new());
+        let mut check_env_token = |_pid: u32, _token: &str| EnvTokenCheck::NotMatched;
         let mut terminate_group = |pgid: u32, _: &[SurvivingProcess]| {
             signaled_groups.push(pgid);
         };
@@ -8192,6 +8584,7 @@ mod tests {
             lookup: &mut lookup,
             pgid_alive: &mut pgid_alive,
             list_group: &mut list_group,
+            check_env_token: &mut check_env_token,
             terminate_group: &mut terminate_group,
             terminate_pid: &mut terminate_pid,
         };
@@ -8230,6 +8623,7 @@ mod tests {
                 started_at_os: "orig-helper".to_string(),
             }],
             lock_file: None,
+            install_token: None,
         };
         write_json_atomic(&active_path, &active, 0o600).unwrap();
 
@@ -8275,6 +8669,7 @@ mod tests {
                 }])
             }
         };
+        let mut check_env_token = |_pid: u32, _token: &str| EnvTokenCheck::NotMatched;
         let mut terminate_group = |_pgid: u32, verified: &[SurvivingProcess]| {
             assert_eq!(verified.len(), 1);
             assert_eq!(verified[0].pid, 6001);
@@ -8285,6 +8680,7 @@ mod tests {
             lookup: &mut lookup,
             pgid_alive: &mut pgid_alive,
             list_group: &mut list_group,
+            check_env_token: &mut check_env_token,
             terminate_group: &mut terminate_group,
             terminate_pid: &mut terminate_pid,
         };
@@ -8326,13 +8722,15 @@ mod tests {
         let mut leader_was_unreaped_in_cb = false;
         let mut cb = |active_path: &Path,
                       record: &mut ActiveInstallRecord,
-                      helpers: &[SurvivingProcess]| {
+                      helpers: &[SurvivingProcess]|
+         -> Result<(), GroveError> {
             callback_called = true;
             // Verify the leader is STILL unreaped (waitid with WNOWAIT still reports it exited).
             leader_was_unreaped_in_cb = child_exited_without_reaping(record.pgid).unwrap_or(false);
-            persist_surviving_helpers(active_path, record, helpers);
+            persist_surviving_helpers(active_path, record, helpers)?;
             let on_disk: ActiveInstallRecord = read_json(active_path).unwrap();
             persisted_helper_pids = on_disk.surviving_members.iter().map(|m| m.pid).collect();
+            Ok(())
         };
 
         let outcome = run_pgid_subprocess(
@@ -8364,6 +8762,412 @@ mod tests {
         );
         assert!(!gitdir.join("grove-active-install.json").exists());
         assert!(!gitdir.join(INSTALL_GROUP_LOCK_NAME).exists());
+    }
+
+    #[test]
+    fn parse_linux_proc_environ_and_macos_procargs2_token_parsers() {
+        let expected = b"GROVE_ACTIVE_INSTALL_TOKEN=0123456789abcdef0123456789abcdef";
+
+        // Linux `/proc/<pid>/environ` parsing:
+        assert!(parse_linux_proc_environ_has_token(
+            b"PATH=/usr/bin\0GROVE_ACTIVE_INSTALL_TOKEN=0123456789abcdef0123456789abcdef\0HOME=/tmp\0",
+            expected
+        ));
+        assert!(!parse_linux_proc_environ_has_token(
+            b"PATH=/usr/bin\0GROVE_ACTIVE_INSTALL_TOKEN=different\0",
+            expected
+        ));
+        assert!(!parse_linux_proc_environ_has_token(
+            b"PREFIX_GROVE_ACTIVE_INSTALL_TOKEN=0123456789abcdef0123456789abcdef\0",
+            expected
+        ));
+
+        // macOS `KERN_PROCARGS2` parsing:
+        let build_procargs2 = |argc: libc::c_int, exec: &[u8], argv: &[&[u8]], envp: &[&[u8]]| {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(&argc.to_ne_bytes());
+            buf.extend_from_slice(exec);
+            buf.extend_from_slice(b"\0\0\0");
+            for arg in argv {
+                buf.extend_from_slice(arg);
+                buf.push(0);
+            }
+            for env in envp {
+                buf.extend_from_slice(env);
+                buf.push(0);
+            }
+            buf
+        };
+
+        let matched = build_procargs2(
+            2,
+            b"/bin/sleep",
+            &[b"/bin/sleep", b"30"],
+            &[b"PATH=/usr/bin", expected, b"HOME=/tmp"],
+        );
+        assert_eq!(
+            parse_macos_procargs2_has_token(&matched, expected),
+            Some(true)
+        );
+
+        // Token in `argv` MUST NOT spoof `envp`:
+        let spoofed_argv = build_procargs2(
+            2,
+            b"/bin/sleep",
+            &[b"/bin/sleep", expected],
+            &[b"PATH=/usr/bin"],
+        );
+        assert_eq!(
+            parse_macos_procargs2_has_token(&spoofed_argv, expected),
+            Some(false)
+        );
+
+        // Negative argc, truncated buffer, or SIP-stripped empty `envp` fails closed (`None`):
+        assert_eq!(
+            parse_macos_procargs2_has_token(&(-1 as libc::c_int).to_ne_bytes(), expected),
+            None
+        );
+        assert_eq!(parse_macos_procargs2_has_token(b"\x01\x00", expected), None);
+        let sip_stripped = build_procargs2(2, b"/bin/sleep", &[b"/bin/sleep", b"30"], &[]);
+        assert_eq!(
+            parse_macos_procargs2_has_token(&sip_stripped, expected),
+            None
+        );
+    }
+
+    #[test]
+    #[ignore = "helper subprocess invoked by recover_active_install_verifies_and_terminates_live_helper_via_install_token_after_crash"]
+    fn grove_test_sleep_helper() {
+        if std::env::var_os("GROVE_TEST_SLEEP_HELPER").is_none() {
+            return;
+        }
+        if let Some(pid_path) = std::env::var_os("GROVE_TEST_HELPER_PID_FILE") {
+            let _ = fs::write(&pid_path, format!("{}\n", std::process::id()));
+        }
+        if let Some(ready_path) = std::env::var_os("GROVE_TEST_HELPER_READY_FILE") {
+            let _ = fs::write(&ready_path, "ready\n");
+        }
+        std::thread::sleep(Duration::from_secs(30));
+    }
+
+    #[test]
+    fn recover_active_install_verifies_and_terminates_live_helper_via_install_token_after_crash() {
+        struct HelperGuard(u32);
+        impl Drop for HelperGuard {
+            fn drop(&mut self) {
+                if self.0 > 1 {
+                    let _ = unsafe { libc::kill(self.0 as libc::pid_t, libc::SIGKILL) };
+                }
+            }
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let wt = tmp.path().join("wt");
+        let gitdir = tmp.path().join("gitdir");
+        fs::create_dir_all(&wt).unwrap();
+        fs::create_dir_all(&gitdir).unwrap();
+
+        // Prepare a pre-existing npm backup journal + backup dir to verify full rollback succeeds.
+        let backup_dir = tmp.path().join(".grove-npm-backup-token-crash-test");
+        fs::create_dir_all(backup_dir.join("0")).unwrap();
+        fs::write(backup_dir.join("0/keep.txt"), "restored-after-crash\n").unwrap();
+        fs::create_dir_all(wt.join("node_modules")).unwrap();
+        fs::write(wt.join("node_modules/partial.txt"), "clobbered\n").unwrap();
+        let backup_journal = NpmBackupJournal {
+            version: STATE_SCHEMA_VERSION,
+            phase: NpmBackupPhase::Installing,
+            backup_dir: backup_dir.to_string_lossy().to_string(),
+            entries: vec![NpmBackupEntry {
+                rel_path: "node_modules".to_string(),
+                backup_name: "0".to_string(),
+            }],
+        };
+        write_json_atomic(
+            &gitdir.join("grove-npm-backup.json"),
+            &backup_journal,
+            0o600,
+        )
+        .unwrap();
+
+        // Spawn a leader process in its own PGID with `GROVE_ACTIVE_INSTALL_TOKEN=<token>` that
+        // spawns a non-SIP live helper (our own test binary running `grove_test_sleep_helper`) in
+        // the same PGID and exits immediately. Using `current_exe()` guarantees full `envp`
+        // visibility via `KERN_PROCARGS2` on macOS (unlike SIP-protected `/bin/sleep`) and
+        // `/proc/<pid>/environ` on Linux with zero external tool dependencies.
+        let token = generate_install_token().unwrap();
+        let helper_pid_file = tmp.path().join("helper.pid");
+        let helper_ready = tmp.path().join("helper.ready");
+        let current_exe = std::env::current_exe().expect("current_exe");
+        let script = format!(
+            "GROVE_TEST_SLEEP_HELPER=1 GROVE_TEST_HELPER_PID_FILE='{}' GROVE_TEST_HELPER_READY_FILE='{}' '{}' --exact hydrate::tests::grove_test_sleep_helper --ignored --nocapture >/dev/null 2>&1 &\nexit 0\n",
+            helper_pid_file.display(),
+            helper_ready.display(),
+            current_exe.display(),
+        );
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", &script])
+            .env(GROVE_ACTIVE_INSTALL_TOKEN_ENV, &token)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setpgid(0, 0) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut leader = cmd.spawn().expect("spawn leader");
+        let pgid = leader.id();
+        let leader_start = query_process_start_id(pgid).unwrap_or_default();
+
+        // Completely reap the leader while `grove-active-install.json` has ONLY the leader +
+        // `install_token` and `surviving_members: []` (simulating Grove crashing before
+        // `persist_surviving_helpers` could run!).
+        let status = leader.wait().expect("reap leader");
+        assert!(status.success());
+
+        let wait_ready_end = Instant::now() + Duration::from_secs(10);
+        while !helper_ready.exists() && Instant::now() < wait_ready_end {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(helper_ready.exists(), "helper must have started");
+        let helper_pid: u32 = fs::read_to_string(&helper_pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let _guard = HelperGuard(helper_pid);
+        assert!(
+            is_process_active(helper_pid),
+            "helper pid {helper_pid} must be alive before recovery"
+        );
+        assert_eq!(
+            check_process_env_token(helper_pid, &token),
+            EnvTokenCheck::Matched,
+            "live helper must carry the inherited GROVE_ACTIVE_INSTALL_TOKEN"
+        );
+
+        let active = ActiveInstallRecord {
+            version: STATE_SCHEMA_VERSION,
+            pgid,
+            started_at_os: leader_start,
+            pre_spawn: false,
+            helpers_survived: false,
+            surviving_members: Vec::new(),
+            lock_file: None,
+            install_token: Some(token),
+        };
+        let active_path = gitdir.join("grove-active-install.json");
+        write_json_atomic(&active_path, &active, 0o600).unwrap();
+
+        let notes = recover_crashed_install(&gitdir, &wt)
+            .expect("recovery must verify live helper via install_token, terminate it, and restore npm backup");
+
+        assert!(
+            !is_process_active(helper_pid),
+            "live helper pid {helper_pid} must be terminated during crash recovery"
+        );
+        assert!(
+            !active_path.exists(),
+            "grove-active-install.json must be removed after terminating verified helper"
+        );
+        assert!(
+            !gitdir.join("grove-npm-backup.json").exists(),
+            "grove-npm-backup.json must be removed after rollback"
+        );
+        assert_eq!(
+            fs::read_to_string(wt.join("node_modules/keep.txt")).unwrap(),
+            "restored-after-crash\n"
+        );
+        assert!(!wt.join("node_modules/partial.txt").exists());
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("terminated surviving installer process group")),
+            "expected termination note, got: {notes:?}"
+        );
+    }
+
+    #[test]
+    fn recover_active_install_install_token_ignores_non_matching_and_defers_uninspectable() {
+        for (label, env_result) in [
+            (
+                "non-matching replacement process",
+                EnvTokenCheck::NotMatched,
+            ),
+            ("uninspectable process", EnvTokenCheck::Uninspectable),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let gitdir = tmp.path();
+            let active_path = gitdir.join("grove-active-install.json");
+            let active = ActiveInstallRecord {
+                version: STATE_SCHEMA_VERSION,
+                pgid: 7100,
+                started_at_os: "100".to_string(),
+                pre_spawn: false,
+                helpers_survived: false,
+                surviving_members: Vec::new(),
+                lock_file: None,
+                install_token: Some("deadbeefdeadbeefdeadbeefdeadbeef".to_string()),
+            };
+            write_json_atomic(&active_path, &active, 0o600).unwrap();
+
+            let mut signaled_groups = Vec::new();
+            let mut signaled_pids = Vec::new();
+            let mut lookup = |pid: u32| match pid {
+                7101 => ProcessLookup::Found(ProcessIdentity {
+                    pgid: 7100,
+                    started_at_os: "200".to_string(),
+                    is_zombie: false,
+                }),
+                _ => ProcessLookup::NotActive,
+            };
+            let mut pgid_alive = |pgid: u32| pgid == 7100;
+            let mut list_group = |pgid: u32| {
+                if pgid == 7100 {
+                    Some(vec![SurvivingProcess {
+                        pid: 7101,
+                        started_at_os: "200".to_string(),
+                    }])
+                } else {
+                    Some(Vec::new())
+                }
+            };
+            let mut check_env_token = |_pid: u32, _token: &str| env_result;
+            let mut terminate_group = |pgid: u32, _: &[SurvivingProcess]| {
+                signaled_groups.push(pgid);
+            };
+            let mut terminate_pid = |pid: u32, _: &str| {
+                signaled_pids.push(pid);
+            };
+            let mut ops = RecoveryProcessOps {
+                lookup: &mut lookup,
+                pgid_alive: &mut pgid_alive,
+                list_group: &mut list_group,
+                check_env_token: &mut check_env_token,
+                terminate_group: &mut terminate_group,
+                terminate_pid: &mut terminate_pid,
+            };
+            let mut notes = Vec::new();
+            let err = recover_active_install_record_with(
+                gitdir,
+                &active_path,
+                active,
+                &mut notes,
+                &mut ops,
+            )
+            .expect_err(
+                "must defer rollback when pgid member cannot be verified via install_token",
+            );
+            assert!(
+                matches!(err, GroveError::Operational(_)),
+                "{label}: expected Operational error, got {err:?}"
+            );
+            assert!(
+                signaled_groups.is_empty() && signaled_pids.is_empty(),
+                "{label}: must NEVER signal unverified process"
+            );
+            assert!(active_path.exists(), "{label}: journal must be retained");
+            let saved: ActiveInstallRecord = read_json(&active_path).unwrap();
+            assert!(
+                saved.surviving_members.is_empty(),
+                "{label}: must NOT adopt unverified member into surviving_members, got: {:?}",
+                saved.surviving_members
+            );
+        }
+    }
+
+    #[test]
+    fn persist_surviving_helpers_surfaces_write_errors() {
+        let tmp = TempDir::new().unwrap();
+        // 1. Direct unit check: writing to a nonexistent parent directory returns `Err`.
+        let bad_active_path = tmp.path().join("missing-dir/grove-active-install.json");
+        let mut rec = ActiveInstallRecord {
+            version: STATE_SCHEMA_VERSION,
+            pgid: 9001,
+            started_at_os: "100".to_string(),
+            pre_spawn: false,
+            helpers_survived: false,
+            surviving_members: Vec::new(),
+            lock_file: None,
+            install_token: Some("0123456789abcdef0123456789abcdef".to_string()),
+        };
+        let err = persist_surviving_helpers(
+            &bad_active_path,
+            &mut rec,
+            &[SurvivingProcess {
+                pid: 9002,
+                started_at_os: "101".to_string(),
+            }],
+        )
+        .expect_err("persist_surviving_helpers must return write errors instead of ignoring them");
+        assert!(
+            matches!(err, GroveError::Io(_) | GroveError::Operational(_)),
+            "expected Io or Operational error, got: {err:?}"
+        );
+
+        // 2. End-to-end check via `run_pgid_subprocess`: if persisting helpers fails when a
+        //    helper outlives the leader, `run_pgid_subprocess` terminates the helper and
+        //    surfaces the write error instead of silently returning `Ok(...)`.
+        struct HelperGuard(PathBuf);
+        impl Drop for HelperGuard {
+            fn drop(&mut self) {
+                if let Ok(text) = fs::read_to_string(&self.0) {
+                    if let Ok(pid) = text.trim().parse::<u32>() {
+                        if pid > 1 {
+                            let _ = unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+                        }
+                    }
+                }
+            }
+        }
+        let gitdir = tmp.path().join("gitdir");
+        fs::create_dir_all(&gitdir).unwrap();
+        let helper_pid_file = tmp.path().join("persist_err_helper.pid");
+        let _guard = HelperGuard(helper_pid_file.clone());
+        let script = format!(
+            "/bin/sleep 30 &\necho $! > '{}'\nexit 0\n",
+            helper_pid_file.display()
+        );
+        let tool_env = SanitizedToolEnv {
+            path: OsString::from("/usr/bin:/bin"),
+            normalized_roots: Vec::new(),
+        };
+        let mut failing_cb = |_active_path: &Path,
+                              _record: &mut ActiveInstallRecord,
+                              _helpers: &[SurvivingProcess]|
+         -> Result<(), GroveError> {
+            Err(GroveError::Operational(
+                "injected persist_surviving_helpers write failure".to_string(),
+            ))
+        };
+        let err = run_pgid_subprocess(
+            Path::new("/bin/sh"),
+            &["-c", &script],
+            &[],
+            tmp.path(),
+            &tool_env,
+            Instant::now() + Duration::from_secs(10),
+            Some(&gitdir),
+            Some(&mut failing_cb),
+        )
+        .expect_err("run_pgid_subprocess must propagate persist_surviving_helpers write error");
+        assert!(
+            err.to_string()
+                .contains("injected persist_surviving_helpers write failure"),
+            "unexpected error: {err}"
+        );
+        let helper_pid: u32 = fs::read_to_string(&helper_pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            !is_process_active(helper_pid),
+            "helper pid {helper_pid} must still be terminated even when persist_surviving_helpers fails"
+        );
     }
 
     #[test]
@@ -9881,6 +10685,7 @@ mod tests {
             Some(HydrateRunOverrides {
                 grove_home: Some(home.root.as_path()),
                 path_env: Some(test_path.as_os_str()),
+                before_npm_workspace_resolve: None,
                 after_install: None,
             }),
         )
@@ -9917,6 +10722,7 @@ mod tests {
             Some(HydrateRunOverrides {
                 grove_home: Some(home.root.as_path()),
                 path_env: Some(test_path.as_os_str()),
+                before_npm_workspace_resolve: None,
                 after_install: Some(&mut expire_after_install),
             }),
         )
@@ -9962,6 +10768,7 @@ mod tests {
             Some(HydrateRunOverrides {
                 grove_home: Some(home.root.as_path()),
                 path_env: Some(test_path.as_os_str()),
+                before_npm_workspace_resolve: None,
                 after_install: None,
             }),
         )
