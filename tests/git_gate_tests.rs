@@ -510,13 +510,23 @@ fn git_runner_scrubs_contaminated_git_env_vars_on_child_process() {
     fs::set_permissions(&fake_git, fs::Permissions::from_mode(0o755)).unwrap();
 
     let runner = GitRunner::with_binary(&fake_git);
-    let out = runner
-        .run(
+    let mut attempts = 0;
+    let out = loop {
+        match runner.run(
             GitMode::ReadOnly,
             tmp.path(),
             &[OsStr::new("status"), OsStr::new("--porcelain")],
-        )
-        .unwrap();
+        ) {
+            Ok(out) => break out,
+            Err(grove::exit::GroveError::Io(ref err))
+                if err.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 10 =>
+            {
+                attempts += 1;
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(err) => panic!("unexpected git runner error: {err:?}"),
+        }
+    };
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("OPT=0\n"), "stdout: {stdout}");

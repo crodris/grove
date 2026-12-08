@@ -553,6 +553,7 @@ fn is_false(v: &bool) -> bool {
 }
 
 const INSTALL_GROUP_LOCK_NAME: &str = "grove-install-group.lock";
+const ACTIVE_INSTALL_PRE_SPAWN_SENTINEL: &str = "grove-active-install.pre-spawn";
 
 /// Internal read/write representation of `<gitdir>/grove-active-install.json`.
 ///
@@ -3098,6 +3099,35 @@ pub fn recover_crashed_install(
 ) -> Result<Vec<String>, GroveError> {
     let mut notes = Vec::new();
 
+    // 0. If the separate pre-spawn sentinel file is still present, a previous installer either
+    //    crashed before recording its PGID or encountered an ambiguous post-spawn journal write
+    //    failure (such as a post-rename directory `fsync` error that replaced
+    //    `grove-active-install.json` with `pre_spawn: false` without helper identities).
+    //    Always fail closed and retain backups/journals until manually verified and cleared.
+    let pre_spawn_sentinel_path = gitdir.join(ACTIVE_INSTALL_PRE_SPAWN_SENTINEL);
+    if fs::symlink_metadata(&pre_spawn_sentinel_path).is_ok() {
+        let fixed_lock_path = gitdir.join(INSTALL_GROUP_LOCK_NAME);
+        return match probe_install_group_lock(&fixed_lock_path)? {
+            InstallGroupLockState::Held => Err(GroveError::Operational(format!(
+                "previous installer crashed or failed to record its PGID after spawning (sentinel {}) and installer lock {} is still held; retaining active-install and backup journals; wait for the installer to exit or verify no installer processes remain, then remove {} and grove-active-install.json before re-running `grove hydrate` (manual recovery required)",
+                pre_spawn_sentinel_path.display(),
+                fixed_lock_path.display(),
+                pre_spawn_sentinel_path.display(),
+            ))),
+            InstallGroupLockState::Uninspectable => Err(GroveError::Operational(format!(
+                "previous installer crashed or failed to record its PGID after spawning (sentinel {}) and cannot inspect installer lock {}; retaining active-install and backup journals; verify no installer processes remain, then remove {} and grove-active-install.json before re-running `grove hydrate` (manual recovery required)",
+                pre_spawn_sentinel_path.display(),
+                fixed_lock_path.display(),
+                pre_spawn_sentinel_path.display(),
+            ))),
+            InstallGroupLockState::NotHeld => Err(GroveError::Operational(format!(
+                "previous installer crashed or failed to record its PGID after spawning (sentinel {}); group termination cannot be proven from the lock alone; retaining active-install and backup journals; verify no installer processes remain, then remove {} and grove-active-install.json before re-running `grove hydrate` (manual recovery required)",
+                pre_spawn_sentinel_path.display(),
+                pre_spawn_sentinel_path.display(),
+            ))),
+        };
+    }
+
     // 1. Verify/terminate surviving installer processes recorded in `grove-active-install.json`
     //    BEFORE touching `grove-npm-backup.json`.
     let active_path = gitdir.join("grove-active-install.json");
@@ -3237,7 +3267,8 @@ fn recover_active_install_record_with(
                 lock_to_probe.display()
             ))),
             InstallGroupLockState::NotHeld => Err(GroveError::Operational(format!(
-                "previous installer crashed or failed to record its PGID after spawning ({}); group termination cannot be proven from the lock alone; retaining active-install and backup journals; manual verification and cleanup is required before restoring node_modules",
+                "previous installer crashed or failed to record its PGID after spawning ({}); group termination cannot be proven from the lock alone; retaining active-install and backup journals; verify no installer processes remain, then remove {} before re-running `grove hydrate` (manual verification and cleanup required before restoring node_modules)",
+                active_path.display(),
                 active_path.display()
             ))),
         };
@@ -3815,6 +3846,7 @@ impl ResolvedNpmWorkspaces {
 }
 
 fn parse_npm_workspace_patterns_from_str(text: &str) -> Result<Vec<String>, String> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let val = serde_json::from_str::<serde_json::Value>(text)
         .map_err(|err| format!("invalid JSON: {err}"))?;
     let obj = val
@@ -4296,10 +4328,10 @@ fn is_owned_js_node_modules(
     if !is_strict_descendant_dir(dir_rel, nm_parent) {
         return false;
     }
-    if is_inside_independent_nested_js_root(wt_root, dir_rel, nm_path, all_detected) {
-        return false;
-    }
     if let Some(workspaces) = npm_workspaces {
+        // For npm installs, workspace selection by npm itself determines cleanup ownership:
+        // npm clears `node_modules` inside every selected workspace even if that workspace
+        // also contains its own lockfile, while leaving unselected nested apps untouched.
         let sub_rel = if dir_rel.as_os_str().is_empty() {
             nm_parent
         } else {
@@ -4311,7 +4343,7 @@ fn is_owned_js_node_modules(
         return workspaces.is_member(sub_rel)
             && file_exists_regular(wt_root, &join_rel(nm_parent, "package.json"));
     }
-    true
+    !is_inside_independent_nested_js_root(wt_root, dir_rel, nm_path, all_detected)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4381,8 +4413,29 @@ fn discover_existing_node_modules(
                 return true;
             }
         }
-        if is_independent_nested_js_root(wt_root, dir_rel, rel, all_detected) {
+        if npm_workspaces.is_none()
+            && is_independent_nested_js_root(wt_root, dir_rel, rel, all_detected)
+        {
             return true;
+        }
+        if let Some(ResolvedNpmWorkspaces::ExactSet(members)) = npm_workspaces.as_ref() {
+            let rel_within_root = if dir_rel.as_os_str().is_empty() {
+                Some(rel)
+            } else {
+                rel.strip_prefix(dir_rel).ok()
+            };
+            if let Some(sub_rel) = rel_within_root {
+                if !sub_rel.as_os_str().is_empty() {
+                    let is_relevant = members.iter().any(|member| {
+                        member == sub_rel
+                            || member.starts_with(sub_rel)
+                            || sub_rel == member.join("node_modules")
+                    });
+                    if !is_relevant {
+                        return true;
+                    }
+                }
+            }
         }
         // Do not descend *inside* a `node_modules` directory, but allow visiting `node_modules` itself.
         rel.parent().is_some_and(|p| {
@@ -4722,6 +4775,8 @@ fn run_pgid_subprocess_with_active_writer(
     // file descriptors (e.g. Python `subprocess.Popen(..., start_new_session=True, close_fds=True)`)
     // is neither in `pgid` nor holding this lock.
     let active_path = active_install_gitdir.map(|gd| gd.join("grove-active-install.json"));
+    let pre_spawn_sentinel_path =
+        active_install_gitdir.map(|gd| gd.join(ACTIVE_INSTALL_PRE_SPAWN_SENTINEL));
     let lock_path = active_install_gitdir.map(|gd| gd.join(INSTALL_GROUP_LOCK_NAME));
     let parent_lock_file = match lock_path.as_deref() {
         Some(lp) => Some(acquire_install_group_lock(lp)?),
@@ -4729,12 +4784,31 @@ fn run_pgid_subprocess_with_active_writer(
     };
     let child_lock_fd = parent_lock_file.as_ref().map(AsRawFd::as_raw_fd);
 
-    // Persist a durable `pre_spawn: true` sentinel in `grove-active-install.json` BEFORE
-    // spawning the installer subprocess. If this pre-spawn write fails, the installer has
-    // not spawned yet so returning the error lets callers restore any npm backup safely.
-    // If Grove crashes or the post-spawn update fails after `spawn()`, this sentinel
-    // remains on disk so crash recovery fails closed even if a surviving helper closed
-    // its inherited `grove-install-group.lock` descriptor.
+    // Persist BOTH a separate durable pre-spawn sentinel file (`grove-active-install.pre-spawn`)
+    // AND a `pre_spawn: true` record in `grove-active-install.json` BEFORE spawning the installer.
+    // The separate sentinel is unlinked ONLY after the post-spawn `grove-active-install.json`
+    // write returns `Ok(())` (both `renameat` and directory `fsync` succeeded). If the post-spawn
+    // write returns `Err` for ANY reason (including a post-rename directory `fsync` failure that
+    // already replaced `grove-active-install.json` with `pre_spawn: false`), the separate sentinel
+    // remains on disk so crash recovery still fails closed.
+    if let Some(ref sentinel_path) = pre_spawn_sentinel_path {
+        if let Some(gd) = active_install_gitdir {
+            let gd_root = SafeRoot::open(gd)?;
+            if let Err(err) = gd_root.write_atomic_replace(
+                Path::new(ACTIVE_INSTALL_PRE_SPAWN_SENTINEL),
+                b"1\n",
+                0o600,
+                true,
+            ) {
+                drop(parent_lock_file);
+                let _ = fs::remove_file(sentinel_path);
+                if let Some(ref lp) = lock_path {
+                    let _ = fs::remove_file(lp);
+                }
+                return Err(err);
+            }
+        }
+    }
     if let Some(ref path) = active_path {
         let pre_spawn_record = ActiveInstallRecord {
             version: STATE_SCHEMA_VERSION,
@@ -4748,6 +4822,9 @@ fn run_pgid_subprocess_with_active_writer(
         if let Err(err) = write_active_record(path, &pre_spawn_record) {
             drop(parent_lock_file);
             let _ = fs::remove_file(path);
+            if let Some(ref sp) = pre_spawn_sentinel_path {
+                let _ = fs::remove_file(sp);
+            }
             if let Some(ref lp) = lock_path {
                 let _ = fs::remove_file(lp);
             }
@@ -4797,6 +4874,9 @@ fn run_pgid_subprocess_with_active_writer(
             if let Some(ref path) = active_path {
                 let _ = fs::remove_file(path);
             }
+            if let Some(ref sp) = pre_spawn_sentinel_path {
+                let _ = fs::remove_file(sp);
+            }
             if let Some(ref lp) = lock_path {
                 let _ = fs::remove_file(lp);
             }
@@ -4823,15 +4903,23 @@ fn run_pgid_subprocess_with_active_writer(
             let group_still_active = pgid > 1 && pgid_has_active_processes(pgid);
             let lock_still_held = install_group_lock_still_held(lock_path.as_deref());
             if group_still_active || lock_still_held {
-                // Leave the pre-spawn `grove-active-install.json` sentinel on disk so
-                // recovery fails closed even if a surviving helper closed its lock FD.
+                // Retain the separate `grove-active-install.pre-spawn` sentinel on disk so
+                // recovery fails closed even if `write_active_record` replaced
+                // `grove-active-install.json` with `pre_spawn: false` before returning a
+                // post-publication sync error AND a surviving helper closed its lock FD.
                 return Ok(SubprocessOutcome::HelpersSurvived);
             }
             let _ = fs::remove_file(path);
+            if let Some(ref sp) = pre_spawn_sentinel_path {
+                let _ = fs::remove_file(sp);
+            }
             if let Some(ref lp) = lock_path {
                 let _ = fs::remove_file(lp);
             }
             return Err(err);
+        }
+        if let Some(ref sp) = pre_spawn_sentinel_path {
+            let _ = fs::remove_file(sp);
         }
         active_record = Some(record);
     }
@@ -7102,6 +7190,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         fs::remove_file(&active_path).unwrap();
+        let _ = fs::remove_file(gitdir.join(ACTIVE_INSTALL_PRE_SPAWN_SENTINEL));
 
         let notes = recover_crashed_install(&gitdir, &wt)
             .expect("recovery restores backup once user removes verified pre_spawn sentinel");
@@ -7219,5 +7308,239 @@ mod tests {
         );
         assert!(!gitdir.join("grove-npm-backup.json").exists());
         assert!(!gitdir.join(INSTALL_GROUP_LOCK_NAME).exists());
+        assert!(!gitdir.join(ACTIVE_INSTALL_PRE_SPAWN_SENTINEL).exists());
+    }
+
+    #[test]
+    fn npm_selected_workspace_with_own_lockfile_is_backed_up_and_bom_manifest_parses() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path().join("wt");
+        fs::create_dir_all(wt.join("node_modules")).unwrap();
+        fs::create_dir_all(wt.join("packages/ui/node_modules")).unwrap();
+        fs::create_dir_all(wt.join("apps/independent/node_modules")).unwrap();
+
+        // Include a UTF-8 BOM in root package.json (which npm accepts).
+        fs::write(
+            wt.join("package.json"),
+            "\u{feff}{\"name\":\"root\",\"workspaces\":[\"packages/*\"]}\n",
+        )
+        .unwrap();
+        fs::write(wt.join("package-lock.json"), "{}\n").unwrap();
+        fs::write(
+            wt.join("packages/ui/package.json"),
+            "{\"name\":\"@t/ui\"}\n",
+        )
+        .unwrap();
+        // Selected npm workspace ALSO has its own package-lock.json!
+        fs::write(wt.join("packages/ui/package-lock.json"), "{}\n").unwrap();
+        fs::write(
+            wt.join("apps/independent/package.json"),
+            "{\"name\":\"@t/ind\"}\n",
+        )
+        .unwrap();
+        fs::write(wt.join("apps/independent/package-lock.json"), "{}\n").unwrap();
+
+        let wt_root = SafeRoot::open(&wt).unwrap();
+        let all_detected = vec![
+            DetectedEcosystem {
+                dir_key: ".".to_string(),
+                dir_rel: PathBuf::new(),
+                ecosystem: Ecosystem::Js,
+                pm: PackageManager::Npm,
+            },
+            DetectedEcosystem {
+                dir_key: "packages/ui".to_string(),
+                dir_rel: PathBuf::from("packages/ui"),
+                ecosystem: Ecosystem::Js,
+                pm: PackageManager::Npm,
+            },
+            DetectedEcosystem {
+                dir_key: "apps/independent".to_string(),
+                dir_rel: PathBuf::from("apps/independent"),
+                ecosystem: Ecosystem::Js,
+                pm: PackageManager::Npm,
+            },
+        ];
+
+        let recorded = vec![
+            "node_modules".to_string(),
+            "packages/ui/node_modules".to_string(),
+            "apps/independent/node_modules".to_string(),
+        ];
+        let dirs = discover_existing_node_modules(
+            &wt_root,
+            &wt,
+            Path::new(""),
+            PackageManager::Npm,
+            None,
+            None,
+            Some(&recorded),
+            &all_detected,
+        )
+        .expect("discover_existing_node_modules with BOM and workspace lockfile");
+
+        assert!(dirs.iter().any(|d| d == "node_modules"), "got: {dirs:?}");
+        assert!(
+            dirs.iter().any(|d| d == "packages/ui/node_modules"),
+            "selected npm workspace with its own lockfile must be backed up, got: {dirs:?}"
+        );
+        assert!(
+            !dirs.iter().any(|d| d == "apps/independent/node_modules"),
+            "unselected independent nested app must stay excluded, got: {dirs:?}"
+        );
+    }
+
+    #[test]
+    fn post_publication_active_write_sync_failure_retains_pre_spawn_sentinel_and_fails_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path().join("wt");
+        let gitdir = tmp.path().join("gitdir");
+        fs::create_dir_all(wt.join("node_modules")).unwrap();
+        fs::create_dir_all(&gitdir).unwrap();
+        fs::write(wt.join("package.json"), "{\"name\":\"post-pub\"}\n").unwrap();
+        fs::write(wt.join("package-lock.json"), "{}\n").unwrap();
+        fs::write(wt.join("node_modules/keep.txt"), "original-nm\n").unwrap();
+
+        let helper_pid_file = tmp.path().join("helper.pid");
+        let helper_close_gate = tmp.path().join("close.gate");
+        let helper_closed_marker = tmp.path().join("closed.marker");
+        let fake_npm = tmp.path().join("fake-npm-postpub");
+        let script = format!(
+            "#!/bin/sh\npython3 -c 'import os, sys, time, signal\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\npid = os.fork()\nif pid == 0:\n    os.setsid()\n    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n    open(sys.argv[1], \"w\").write(str(os.getpid()))\n    while not os.path.exists(sys.argv[2]):\n        time.sleep(0.02)\n    max_fd = os.sysconf(\"SC_OPEN_MAX\")\n    if max_fd < 0 or max_fd > 4096:\n        max_fd = 4096\n    for fd in range(3, max_fd):\n        try:\n            os.close(fd)\n        except OSError:\n            pass\n    open(sys.argv[3], \"w\").write(\"closed\")\n    time.sleep(30)\n    os._exit(0)\nwhile not os.path.exists(sys.argv[1]):\n    time.sleep(0.01)\ntime.sleep(30)\n' '{}' '{}' '{}'\n",
+            helper_pid_file.display(),
+            helper_close_gate.display(),
+            helper_closed_marker.display(),
+        );
+        fs::write(&fake_npm, script).unwrap();
+        fs::set_permissions(&fake_npm, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let tool_env = SanitizedToolEnv {
+            path: OsString::from("/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"),
+            normalized_roots: Vec::new(),
+        };
+        let target = DetectedEcosystem {
+            dir_key: ".".to_string(),
+            dir_rel: PathBuf::new(),
+            ecosystem: Ecosystem::Js,
+            pm: PackageManager::Npm,
+        };
+        let all_detected = vec![target.clone()];
+
+        // Simulate a post-publication directory `fsync` error on the post-spawn write AFTER the
+        // detached helper has spawned: `grove-active-install.json` IS replaced on disk with
+        // `pre_spawn: false`, yet `write_active_record` returns `Err`.
+        let helper_pid_wait = helper_pid_file.clone();
+        let mut post_pub_sync_err_writer =
+            move |path: &Path, record: &ActiveInstallRecord| -> Result<(), GroveError> {
+                if !record.pre_spawn {
+                    let wait_deadline = Instant::now() + Duration::from_secs(5);
+                    while !helper_pid_wait.exists() && Instant::now() < wait_deadline {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    assert!(
+                        helper_pid_wait.exists(),
+                        "detached helper must spawn before simulated post-spawn sync error"
+                    );
+                }
+                write_json_atomic(path, record, 0o600)?;
+                if !record.pre_spawn {
+                    return Err(GroveError::Io(io::Error::other(
+                        "simulated post-rename dir fsync failure",
+                    )));
+                }
+                Ok(())
+            };
+
+        struct KillGuard(Option<u32>);
+        impl Drop for KillGuard {
+            fn drop(&mut self) {
+                if let Some(pid) = self.0.take() {
+                    let _ = unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+                }
+            }
+        }
+        let mut helper_guard = KillGuard(None);
+
+        let outcome_err = run_ecosystem_install_with_active_writer(
+            &target,
+            &all_detected,
+            &fake_npm,
+            &wt,
+            &gitdir,
+            &tool_env,
+            true,
+            Instant::now() + Duration::from_secs(15),
+            None,
+            &mut post_pub_sync_err_writer,
+        )
+        .err()
+        .expect("post-publication sync error with surviving helper must return Operational error");
+
+        let helper_pid: u32 = fs::read_to_string(&helper_pid_file)
+            .expect("helper pid")
+            .trim()
+            .parse()
+            .expect("parse pid");
+        helper_guard.0 = Some(helper_pid);
+        let helper_start = query_process_start_id(helper_pid).expect("helper start");
+
+        assert!(
+            matches!(outcome_err, GroveError::Operational(_)),
+            "expected Operational error preserving backup, got: {outcome_err:?}"
+        );
+        assert!(!wt.join("node_modules").exists());
+        assert!(gitdir.join("grove-npm-backup.json").exists());
+
+        // Confirm `grove-active-install.json` was indeed replaced with `pre_spawn: false`,
+        // AND the separate `grove-active-install.pre-spawn` sentinel was retained!
+        let active_on_disk: ActiveInstallRecord =
+            read_json(&gitdir.join("grove-active-install.json")).unwrap();
+        assert!(!active_on_disk.pre_spawn);
+        assert!(gitdir.join(ACTIVE_INSTALL_PRE_SPAWN_SENTINEL).exists());
+
+        // Have the detached helper close its inherited lock FD so the lock becomes free.
+        fs::write(&helper_close_gate, "go").unwrap();
+        let close_deadline = Instant::now() + Duration::from_secs(5);
+        while !helper_closed_marker.exists() && Instant::now() < close_deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(helper_closed_marker.exists());
+        assert_eq!(
+            probe_install_group_lock(&gitdir.join(INSTALL_GROUP_LOCK_NAME)).unwrap(),
+            InstallGroupLockState::NotHeld
+        );
+
+        // Even though `grove-active-install.json` has `pre_spawn: false` AND the lock is free,
+        // `recover_crashed_install` MUST still fail closed because of `grove-active-install.pre-spawn`!
+        let err = recover_crashed_install(&gitdir, &wt)
+            .expect_err("recovery must fail closed when pre-spawn sentinel remains on disk");
+        assert!(
+            err.to_string().contains(ACTIVE_INSTALL_PRE_SPAWN_SENTINEL),
+            "expected error naming {ACTIVE_INSTALL_PRE_SPAWN_SENTINEL}, got: {err}"
+        );
+        assert!(!wt.join("node_modules").exists());
+        assert!(gitdir.join("grove-npm-backup.json").exists());
+
+        // Cleanup helper and remove both sentinels -> recovery succeeds.
+        if let Some(pid) = helper_guard.0.take() {
+            let _ = unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+        }
+        let stop_deadline = Instant::now() + Duration::from_secs(2);
+        while is_process_instance_active(helper_pid, &helper_start)
+            && Instant::now() < stop_deadline
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        fs::remove_file(gitdir.join(ACTIVE_INSTALL_PRE_SPAWN_SENTINEL)).unwrap();
+        fs::remove_file(gitdir.join("grove-active-install.json")).unwrap();
+
+        let notes = recover_crashed_install(&gitdir, &wt).expect("recovery after manual cleanup");
+        assert!(notes
+            .iter()
+            .any(|n| n.contains("restored pre-existing node_modules")));
+        assert_eq!(
+            fs::read_to_string(wt.join("node_modules/keep.txt")).unwrap(),
+            "original-nm\n"
+        );
     }
 }

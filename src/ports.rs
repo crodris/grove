@@ -2967,19 +2967,35 @@ fn plan_worktree_env_patch(
             continue;
         }
         let old_rel = PathBuf::from(old_key);
-        if validate_ports_file_path(&old_rel, Some(env_config)).is_err() {
-            continue;
-        }
-        if is_tracked_in_worktree(git, worktree_path, &old_rel)? {
-            continue;
-        }
-        if !is_gitignored_in_worktree(git, worktree_path, &old_rel)? {
-            continue;
-        }
         let Some(entry) = wt_root.lstat(&old_rel)? else {
             continue;
         };
-        if entry.is_symlink || entry.is_dir {
+        let cleanup_blocked_reason = if entry.is_symlink {
+            Some("target is now a symlink")
+        } else if entry.is_dir {
+            Some("target is now a directory")
+        } else if validate_ports_file_path(&old_rel, Some(env_config)).is_err() {
+            Some("target is now blocked by denylist or invalid path")
+        } else if is_tracked_in_worktree(git, worktree_path, &old_rel)? {
+            Some("target is now tracked in Git")
+        } else if !is_gitignored_in_worktree(git, worktree_path, &old_rel)? {
+            Some("target is no longer gitignored")
+        } else {
+            None
+        };
+        if let Some(reason) = cleanup_blocked_reason {
+            if entry.is_symlink || entry.is_dir {
+                return Err(GroveError::Operational(format!(
+                    "cannot clean formerly managed port target `{old_key}` ({reason}); keeping prior slot reservation until resolved"
+                )));
+            }
+            let current_bytes = wt_root.read_capped(&old_rel, MAX_ENV_FILE_BYTES)?;
+            let (_, has_managed_block) = strip_managed_port_blocks(&current_bytes);
+            if has_managed_block {
+                return Err(GroveError::Operational(format!(
+                    "cannot clean formerly managed port target `{old_key}` ({reason}) while it still contains a Grove managed port block; untrack/ignore or remove the managed block before releasing the old slot"
+                )));
+            }
             continue;
         }
         let item =
@@ -6099,5 +6115,149 @@ mod tests {
         assert_eq!(fs::read_to_string(dir_a.join(".env.local")).unwrap(), pre_a);
         assert_eq!(fs::read_to_string(dir_b.join(".env.local")).unwrap(), pre_b);
         assert!(!gd1.join(PORT_PATCH_RECOVERY_FILE).exists());
+    }
+
+    #[test]
+    fn reallocate_refuses_to_release_old_slot_when_formerly_managed_target_is_staged_with_managed_block(
+    ) {
+        use crate::canonicalize_best_effort;
+        use crate::git::GitMode;
+        use crate::ports::reallocate_slot;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = GroveHome::ensure_initialized_at(tmp.path().join("grove-home")).unwrap();
+        let locks = LockManager::from_home(&home);
+        let git = GitRunner::default();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let out = git.run_strs(GitMode::Mutating, cwd, args).unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                out.stderr_lossy()
+            );
+        };
+        run_git(&repo, &["init", "-b", "main"]);
+        run_git(&repo, &["config", "user.email", "t@example.com"]);
+        run_git(&repo, &["config", "user.name", "Test"]);
+        fs::write(repo.join(".gitignore"), ".env.local\n**/.env.local\n").unwrap();
+        fs::write(repo.join("README.md"), "hi\n").unwrap();
+        run_git(&repo, &["add", ".gitignore", "README.md"]);
+        run_git(&repo, &["commit", "-m", "init"]);
+
+        let wt1 = tmp.path().join("wt1");
+        let wt2 = tmp.path().join("wt2");
+        run_git(
+            &repo,
+            &["worktree", "add", "-b", "b1", wt1.to_str().unwrap()],
+        );
+        run_git(
+            &repo,
+            &["worktree", "add", "-b", "b2", wt2.to_str().unwrap()],
+        );
+        let gd1 = canonicalize_best_effort(&PathBuf::from(
+            git.run_strs(GitMode::ReadOnly, &wt1, &["rev-parse", "--git-dir"])
+                .unwrap()
+                .stdout_lossy()
+                .trim(),
+        ));
+        let gd2 = canonicalize_best_effort(&PathBuf::from(
+            git.run_strs(GitMode::ReadOnly, &wt2, &["rev-parse", "--git-dir"])
+                .unwrap()
+                .stdout_lossy()
+                .trim(),
+        ));
+
+        fs::create_dir_all(wt1.join("a")).unwrap();
+        fs::create_dir_all(wt1.join("b")).unwrap();
+        let env_cfg = EnvConfig::default();
+
+        let cfg_both = PortsConfig {
+            base_stride: 10,
+            vars: BTreeMap::new(),
+            files: BTreeMap::from([
+                (
+                    "a/.env.local".to_string(),
+                    BTreeMap::from([(
+                        "DB_SCHEMA".to_string(),
+                        "schema_{{GROVE_SLOT}}".to_string(),
+                    )]),
+                ),
+                (
+                    "b/.env.local".to_string(),
+                    BTreeMap::from([(
+                        "DB_SCHEMA".to_string(),
+                        "schema_{{GROVE_SLOT}}".to_string(),
+                    )]),
+                ),
+            ]),
+        };
+        let req_both = SlotRequest {
+            repo_id: "repo-staged-retired".to_string(),
+            gitdir: gd1.clone(),
+            worktree_path: wt1.clone(),
+            ports_config: cfg_both,
+            is_primary: false,
+            lock_deadline: None,
+        };
+        let a1 = allocate_or_get_slot(&home, &locks, &req_both).unwrap();
+        assert_eq!(a1.slot, 1);
+        patch_worktree_env_files(&git, &wt1, &gd1, &a1, &env_cfg).unwrap();
+        assert!(fs::read_to_string(wt1.join("a/.env.local"))
+            .unwrap()
+            .contains("DB_SCHEMA=schema_1"));
+
+        // User force-stages `a/.env.local` while it still contains the Grove managed block
+        // (`DB_SCHEMA=schema_1`), then removes `a/.env.local` from config and reallocates.
+        run_git(&wt1, &["add", "-f", "a/.env.local"]);
+
+        let cfg_b_only = PortsConfig {
+            base_stride: 10,
+            vars: BTreeMap::new(),
+            files: BTreeMap::from([(
+                "b/.env.local".to_string(),
+                BTreeMap::from([("DB_SCHEMA".to_string(), "schema_{{GROVE_SLOT}}".to_string())]),
+            )]),
+        };
+        let req_b = SlotRequest {
+            ports_config: cfg_b_only,
+            ..req_both
+        };
+
+        let err = reallocate_slot(&home, &locks, &git, &req_b, &env_cfg)
+            .expect_err("must refuse reallocation when staged formerly-managed target still holds managed block");
+        assert!(
+            err.to_string().contains("a/.env.local") && err.to_string().contains("tracked"),
+            "unexpected error: {err}"
+        );
+
+        // Slot 1 MUST remain reserved for wt1 (sibling wt2 cannot claim slot 1!).
+        let sib = allocate_or_get_slot(
+            &home,
+            &locks,
+            &SlotRequest {
+                repo_id: "repo-staged-retired".to_string(),
+                gitdir: gd2,
+                worktree_path: wt2,
+                ports_config: PortsConfig {
+                    base_stride: 10,
+                    vars: BTreeMap::new(),
+                    files: BTreeMap::new(),
+                },
+                is_primary: false,
+                lock_deadline: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(sib.slot, 2, "sibling must not claim wt1's retained slot 1");
+
+        // Once the user removes the managed block from the tracked file, reallocation succeeds
+        // and releases slot 1 cleanly.
+        fs::write(wt1.join("a/.env.local"), "USER_ONLY=1\n").unwrap();
+        let moved = reallocate_slot(&home, &locks, &git, &req_b, &env_cfg)
+            .expect("reallocation succeeds once tracked file no longer has managed block");
+        assert_ne!(moved.slot, 1);
     }
 }
