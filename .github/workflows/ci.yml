@@ -72,6 +72,9 @@ jobs:
           ./target/release/grove --grove-v2 --version
           ./target/release/git-grove --grove-v2 --version
 
-      - name: Verify Grove v2 sandbox doctor
+      - name: Verify Grove v2 sandbox doctor and drive
         shell: bash
-        run: .claude/skills/verify-grove/scripts/sandbox.sh doctor
+        run: |
+          set -euo pipefail
+          .claude/skills/verify-grove/scripts/sandbox.sh doctor
+          .claude/skills/verify-grove/scripts/sandbox.sh drive
