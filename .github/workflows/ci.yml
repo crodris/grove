@@ -136,7 +136,7 @@ jobs:
           } | tee -a "$GITHUB_STEP_SUMMARY"
 
   framework-smoke:
-    name: Real Next.js + Vite + Husky v9 smoke (Linux)
+    name: JS compatibility fixture smoke (Linux)
     runs-on: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || (github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association))) && vars.RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 15
 
@@ -180,7 +180,7 @@ jobs:
         with:
           version: 9
 
-      - name: Run real Next.js, Vite, and Husky v9 smoke test
+      - name: Run JS compatibility fixture smoke test
         shell: bash
         run: |
           set -euo pipefail
