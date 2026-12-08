@@ -435,3 +435,179 @@ fn patch_managed_env_file_preserves_grove_markers_inside_multiline_quoted_values
         initial.as_bytes()
     );
 }
+
+#[test]
+fn grove_ports_shell_rejects_overlapping_recomputed_slot_and_allows_matching_and_non_overlapping() {
+    let (_home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(
+        ".grove.toml",
+        "version = 1\n[ports]\nbase_stride = 100\n[ports.vars]\nPORT = 47000\n",
+        "base=47000 stride=100",
+    );
+    enroll_repo(&home, &repo, "ports-shell-overlap-repo");
+
+    let wt_a = repo.add_worktree("wt-a", "feat/ports-a");
+    let wt_b = repo.add_worktree("wt-b", "feat/ports-b");
+    let gd_a = worktree_gitdir(&wt_a);
+    let gd_b = worktree_gitdir(&wt_b);
+    let locks = LockManager::from_home(&home);
+    let base_cfg = PortsConfig {
+        base_stride: 100,
+        vars: BTreeMap::from([("PORT".to_string(), 47000)]),
+        files: BTreeMap::new(),
+    };
+
+    // Allocate A at slot 1 (47100) and B at slot 2 (47200).
+    let a = allocate_or_get_slot(
+        &home,
+        &locks,
+        &SlotRequest {
+            repo_id: "ports-shell-overlap-repo".to_string(),
+            gitdir: gd_a,
+            worktree_path: wt_a.clone(),
+            ports_config: base_cfg.clone(),
+            is_primary: false,
+            lock_deadline: None,
+        },
+    )
+    .expect("alloc A");
+    let b = allocate_or_get_slot(
+        &home,
+        &locks,
+        &SlotRequest {
+            repo_id: "ports-shell-overlap-repo".to_string(),
+            gitdir: gd_b.clone(),
+            worktree_path: wt_b.clone(),
+            ports_config: base_cfg,
+            is_primary: false,
+            lock_deadline: None,
+        },
+    )
+    .expect("alloc B");
+    assert_eq!(a.slot, 1);
+    assert_eq!(a.vars["PORT"], 47100);
+    assert_eq!(b.slot, 2);
+    assert_eq!(b.vars["PORT"], 47200);
+
+    // 1. Matching saved assignment succeeds and exports A's saved port.
+    let match_out = Command::cargo_bin("grove")
+        .unwrap()
+        .current_dir(&wt_a)
+        .env("GROVE_HOME", &home.root)
+        .args(["ports", "--shell"])
+        .output()
+        .expect("run grove ports --shell on matching assignment");
+    assert!(
+        match_out.status.success(),
+        "matching saved assignment must succeed: {}",
+        String::from_utf8_lossy(&match_out.stderr)
+    );
+    let match_stdout = String::from_utf8_lossy(&match_out.stdout);
+    assert!(
+        match_stdout.contains("export PORT='47100'\n"),
+        "expected PORT='47100', got:\n{match_stdout}"
+    );
+
+    // 2. Overlapping recomputed assignment against sibling B in slots.json:
+    // A changes base to 47100 with stride 100 -> recomputed slot 1 port is 47200 (B's reserved port).
+    fs::write(
+        wt_a.join(".grove.toml"),
+        "version = 1\n[ports]\nbase_stride = 100\n[ports.vars]\nPORT = 47100\n",
+    )
+    .expect("update wt_a base to 47100");
+    git_ok(&wt_a, &["add", ".grove.toml"]);
+    git_ok(&wt_a, &["commit", "-m", "shift base to overlap sibling B"]);
+
+    let overlap_out = Command::cargo_bin("grove")
+        .unwrap()
+        .current_dir(&wt_a)
+        .env("GROVE_HOME", &home.root)
+        .args(["ports", "--shell"])
+        .output()
+        .expect("run grove ports --shell on overlapping recomputed slot");
+    assert!(
+        !overlap_out.status.success(),
+        "grove ports --shell must reject recomputed slot overlapping sibling B (47200); stdout={}",
+        String::from_utf8_lossy(&overlap_out.stdout)
+    );
+    let overlap_stderr = String::from_utf8_lossy(&overlap_out.stderr);
+    assert!(
+        overlap_stderr.contains("47200"),
+        "expected overlap error mentioning 47200, got: {overlap_stderr}"
+    );
+    assert!(
+        !String::from_utf8_lossy(&overlap_out.stdout).contains("47200"),
+        "must not export sibling port 47200"
+    );
+
+    // 3. Overlapping recomputed assignment against a sibling pending reservation in slots-pending.json:
+    // Seed a pending reservation for sibling B holding port 47600.
+    let pending_json = serde_json::json!({
+        "version": 1,
+        "entries": {
+            gd_b.to_string_lossy().as_ref(): {
+                "repo_id": "ports-shell-overlap-repo",
+                "worktree_path": wt_b.to_string_lossy().as_ref(),
+                "slot": 2,
+                "ports": [47600]
+            }
+        }
+    });
+    fs::write(
+        home.root.join("slots-pending.json"),
+        serde_json::to_vec_pretty(&pending_json).expect("serialize pending slots"),
+    )
+    .expect("write slots-pending.json");
+
+    fs::write(
+        wt_a.join(".grove.toml"),
+        "version = 1\n[ports]\nbase_stride = 100\n[ports.vars]\nPORT = 47000\nAPI_PORT = 47500\n",
+    )
+    .expect("update wt_a to overlap pending port 47600");
+    git_ok(&wt_a, &["add", ".grove.toml"]);
+    git_ok(&wt_a, &["commit", "-m", "add API_PORT overlapping pending"]);
+
+    let pending_overlap_out = Command::cargo_bin("grove")
+        .unwrap()
+        .current_dir(&wt_a)
+        .env("GROVE_HOME", &home.root)
+        .args(["ports", "--shell"])
+        .output()
+        .expect("run grove ports --shell on pending overlap");
+    assert!(
+        !pending_overlap_out.status.success(),
+        "grove ports --shell must reject recomputed slot overlapping slots-pending.json (47600); stdout={}",
+        String::from_utf8_lossy(&pending_overlap_out.stdout)
+    );
+    let pending_stderr = String::from_utf8_lossy(&pending_overlap_out.stderr);
+    assert!(
+        pending_stderr.contains("47600"),
+        "expected overlap error mentioning pending port 47600, got: {pending_stderr}"
+    );
+
+    // 4. Non-overlapping recomputed assignment succeeds once pending reservation no longer overlaps.
+    fs::remove_file(home.root.join("slots-pending.json")).expect("remove slots-pending.json");
+
+    let ok_out = Command::cargo_bin("grove")
+        .unwrap()
+        .current_dir(&wt_a)
+        .env("GROVE_HOME", &home.root)
+        .args(["ports", "--shell"])
+        .output()
+        .expect("run grove ports --shell on non-overlapping recomputation");
+    assert!(
+        ok_out.status.success(),
+        "grove ports --shell must allow non-overlapping recomputed assignment: {}",
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    let ok_stdout = String::from_utf8_lossy(&ok_out.stdout);
+    assert!(
+        ok_stdout.contains("export PORT='47100'\n"),
+        "expected PORT='47100', got:\n{ok_stdout}"
+    );
+    assert!(
+        ok_stdout.contains("export API_PORT='47600'\n"),
+        "expected API_PORT='47600', got:\n{ok_stdout}"
+    );
+}

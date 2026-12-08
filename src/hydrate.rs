@@ -35,6 +35,7 @@ use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::io::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -551,12 +552,16 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
+const INSTALL_GROUP_LOCK_NAME: &str = "grove-install-group.lock";
+
 /// Internal read/write representation of `<gitdir>/grove-active-install.json`.
 ///
 /// Backward-compatible with [`crate::config::ActiveInstall`]: normal active installs
 /// omit `helpers_survived` and `surviving_members`, while `HelpersSurvived` persists
 /// verified live member identities so recovery can prove the group stopped without
-/// signaling a potentially reused PGID.
+/// signaling a potentially reused PGID. `lock_file` names the advisory `flock` file
+/// inherited by the installer process tree for crash-safe liveness proof even if Grove
+/// crashes before `surviving_members` is written and the leader is reaped.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct ActiveInstallRecord {
     version: u32,
@@ -566,6 +571,8 @@ struct ActiveInstallRecord {
     helpers_survived: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     surviving_members: Vec<SurvivingProcess>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lock_file: Option<String>,
 }
 
 impl VersionedState for ActiveInstallRecord {
@@ -623,20 +630,20 @@ impl HydratedMarkerRecord {
     }
 }
 
-#[cfg(target_os = "macos")]
-enum MacOsProcLookup {
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProcessLookup {
     Found(ProcessIdentity),
     NotActive,
     Uninspectable,
 }
 
 #[cfg(target_os = "macos")]
-fn lookup_process_identity_macos(pid: u32) -> MacOsProcLookup {
+fn lookup_process_identity(pid: u32) -> ProcessLookup {
     if pid == 0 {
-        return MacOsProcLookup::NotActive;
+        return ProcessLookup::NotActive;
     }
     let Ok(pid_int) = libc::c_int::try_from(pid) else {
-        return MacOsProcLookup::NotActive;
+        return ProcessLookup::NotActive;
     };
     let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
     let expected = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
@@ -650,56 +657,144 @@ fn lookup_process_identity_macos(pid: u32) -> MacOsProcLookup {
         )
     };
     if ret == expected {
-        MacOsProcLookup::Found(ProcessIdentity {
+        ProcessLookup::Found(ProcessIdentity {
             pgid: info.pbi_pgid,
             started_at_os: format!("{}:{}", info.pbi_start_tvsec, info.pbi_start_tvusec),
             is_zombie: info.pbi_status == libc::SZOMB,
         })
     } else if ret <= 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
         // XNU's `proc_find` returns `ESRCH` for both nonexistent PIDs and unreaped zombies.
-        MacOsProcLookup::NotActive
+        ProcessLookup::NotActive
     } else {
-        MacOsProcLookup::Uninspectable
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn query_process_identity(pid: u32) -> Option<ProcessIdentity> {
-    match lookup_process_identity_macos(pid) {
-        MacOsProcLookup::Found(id) => Some(id),
-        MacOsProcLookup::NotActive | MacOsProcLookup::Uninspectable => None,
+        ProcessLookup::Uninspectable
     }
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn parse_linux_proc_stat(stat: &str) -> Option<ProcessIdentity> {
-    let after_comm = stat.rsplit_once(") ")?.1;
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LinuxProcStat {
+    pgid: u32,
+    started_at_os: String,
+    is_zombie_state: bool,
+    num_threads: u32,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_linux_proc_stat_bytes(stat: &[u8]) -> Option<LinuxProcStat> {
+    // Linux writes `comm` as arbitrary raw bytes inside `(...)`, which may contain
+    // spaces, parentheses, and non-UTF-8 bytes. Locate the LAST `") "` in the raw
+    // byte slice and parse only the ASCII fields that follow `comm`.
+    let split_idx = stat.windows(2).rposition(|w| w == b") ")?;
+    let after_comm = std::str::from_utf8(&stat[split_idx + 2..]).ok()?;
     let parts: Vec<&str> = after_comm.split_whitespace().collect();
+    // 0-based indices after `") "` (field 3 = parts[0]):
+    //   parts[0]  -> field 3  (state)
+    //   parts[2]  -> field 5  (pgrp)
+    //   parts[17] -> field 20 (num_threads)
+    //   parts[19] -> field 22 (starttime)
     let state = *parts.first()?;
     let pgid = parts.get(2)?.parse::<u32>().ok()?;
+    let num_threads = parts.get(17)?.parse::<u32>().ok()?;
     let starttime = *parts.get(19)?;
     if starttime.is_empty() || !starttime.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    Some(ProcessIdentity {
+    Some(LinuxProcStat {
         pgid,
         started_at_os: starttime.to_string(),
-        is_zombie: matches!(state, "Z" | "X" | "x"),
+        is_zombie_state: matches!(state, "Z" | "X" | "x"),
+        num_threads,
     })
 }
 
-#[cfg(target_os = "linux")]
-fn query_process_identity(pid: u32) -> Option<ProcessIdentity> {
-    if pid == 0 {
-        return None;
+/// Checks process-wide liveness for a Linux `/proc/<pid>` entry whose main thread
+/// reports a zombie/dead state (`Z`, `X`, or `x`).
+///
+/// On Linux, a multithreaded process can have a zombie main thread while worker
+/// threads continue executing. Returns `true` ONLY when `num_threads <= 1` AND
+/// `<proc_pid_dir>/task` confirms no non-zombie tasks remain. Fails closed (returns
+/// `false`, treating the process as still live) if reading `task` or any task's
+/// `stat` fails with an error other than `NotFound`/`ESRCH`.
+#[cfg(any(target_os = "linux", test))]
+fn linux_proc_stat_is_true_zombie(proc_pid_dir: &Path, stat: &LinuxProcStat) -> bool {
+    if !stat.is_zombie_state {
+        return false;
     }
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    parse_linux_proc_stat(&stat)
+    if stat.num_threads > 1 {
+        return false;
+    }
+    let task_dir = proc_pid_dir.join("task");
+    let entries = match fs::read_dir(&task_dir) {
+        Ok(rd) => rd,
+        Err(err)
+            if err.kind() == io::ErrorKind::NotFound || err.raw_os_error() == Some(libc::ESRCH) =>
+        {
+            return true;
+        }
+        Err(_) => return false,
+    };
+    for entry_res in entries {
+        let Ok(entry) = entry_res else {
+            return false;
+        };
+        let tid_stat_path = entry.path().join("stat");
+        let bytes = match fs::read(&tid_stat_path) {
+            Ok(b) => b,
+            Err(err)
+                if err.kind() == io::ErrorKind::NotFound
+                    || err.raw_os_error() == Some(libc::ESRCH) =>
+            {
+                continue;
+            }
+            Err(_) => return false,
+        };
+        let Some(tid_stat) = parse_linux_proc_stat_bytes(&bytes) else {
+            return false;
+        };
+        if !tid_stat.is_zombie_state {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(target_os = "linux")]
+fn lookup_process_identity(pid: u32) -> ProcessLookup {
+    if pid == 0 {
+        return ProcessLookup::NotActive;
+    }
+    let proc_pid_dir = PathBuf::from(format!("/proc/{pid}"));
+    let stat_path = proc_pid_dir.join("stat");
+    let bytes = match fs::read(&stat_path) {
+        Ok(b) => b,
+        Err(err)
+            if err.kind() == io::ErrorKind::NotFound || err.raw_os_error() == Some(libc::ESRCH) =>
+        {
+            return ProcessLookup::NotActive;
+        }
+        Err(_) => return ProcessLookup::Uninspectable,
+    };
+    let Some(stat) = parse_linux_proc_stat_bytes(&bytes) else {
+        return ProcessLookup::Uninspectable;
+    };
+    let is_zombie = linux_proc_stat_is_true_zombie(&proc_pid_dir, &stat);
+    ProcessLookup::Found(ProcessIdentity {
+        pgid: stat.pgid,
+        started_at_os: stat.started_at_os,
+        is_zombie,
+    })
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn query_process_identity(_pid: u32) -> Option<ProcessIdentity> {
-    None
+fn lookup_process_identity(_pid: u32) -> ProcessLookup {
+    ProcessLookup::Uninspectable
+}
+
+fn query_process_identity(pid: u32) -> Option<ProcessIdentity> {
+    match lookup_process_identity(pid) {
+        ProcessLookup::Found(id) => Some(id),
+        ProcessLookup::NotActive | ProcessLookup::Uninspectable => None,
+    }
 }
 
 /// Queries the platform-native process start identifier for `pid` (§5.2):
@@ -709,6 +804,27 @@ fn query_process_identity(_pid: u32) -> Option<ProcessIdentity> {
 /// Returns `None` if `pid` does not exist or cannot be inspected.
 pub fn query_process_start_id(pid: u32) -> Option<String> {
     query_process_identity(pid).map(|id| id.started_at_os)
+}
+
+/// Returns `true` if `pid` is still running (or cannot be inspected), and `false` if
+/// `pid` has exited (`NotActive`) or is a confirmed stopped zombie.
+pub fn is_process_active(pid: u32) -> bool {
+    match lookup_process_identity(pid) {
+        ProcessLookup::NotActive => false,
+        ProcessLookup::Found(id) => !id.is_zombie,
+        ProcessLookup::Uninspectable => true,
+    }
+}
+
+/// Returns `true` if the specific process `(pid, expected_start)` is still active
+/// (non-zombie with matching `started_at_os`, or uninspectable), and `false` if it
+/// has exited, is a confirmed stopped zombie, or its PID has been reused.
+pub fn is_process_instance_active(pid: u32, expected_start: &str) -> bool {
+    match lookup_process_identity(pid) {
+        ProcessLookup::NotActive => false,
+        ProcessLookup::Found(id) => !id.is_zombie && id.started_at_os == expected_start,
+        ProcessLookup::Uninspectable => true,
+    }
 }
 
 /// Enumerates live (non-zombie) members of process group `pgid`.
@@ -745,8 +861,8 @@ fn list_live_process_group_members(pgid: u32) -> Option<Vec<SurvivingProcess>> {
             continue;
         }
         let pid = raw_pid as u32;
-        match lookup_process_identity_macos(pid) {
-            MacOsProcLookup::Found(id) => {
+        match lookup_process_identity(pid) {
+            ProcessLookup::Found(id) => {
                 if id.pgid == pgid && !id.is_zombie {
                     out.push(SurvivingProcess {
                         pid,
@@ -754,8 +870,8 @@ fn list_live_process_group_members(pgid: u32) -> Option<Vec<SurvivingProcess>> {
                     });
                 }
             }
-            MacOsProcLookup::NotActive => {}
-            MacOsProcLookup::Uninspectable => return None,
+            ProcessLookup::NotActive => {}
+            ProcessLookup::Uninspectable => return None,
         }
     }
     out.sort_by_key(|p| p.pid);
@@ -777,7 +893,10 @@ fn list_live_process_group_members(pgid: u32) -> Option<Vec<SurvivingProcess>> {
     let my_uid = unsafe { libc::geteuid() };
     let entries = fs::read_dir("/proc").ok()?;
     let mut out = Vec::new();
-    for entry in entries.flatten() {
+    for entry_res in entries {
+        let Ok(entry) = entry_res else {
+            return None;
+        };
         let Some(pid) = entry
             .file_name()
             .to_str()
@@ -785,9 +904,10 @@ fn list_live_process_group_members(pgid: u32) -> Option<Vec<SurvivingProcess>> {
         else {
             continue;
         };
-        let stat_path = format!("/proc/{pid}/stat");
-        let stat = match fs::read_to_string(&stat_path) {
-            Ok(s) => s,
+        let proc_pid_dir = entry.path();
+        let stat_path = proc_pid_dir.join("stat");
+        let stat_bytes = match fs::read(&stat_path) {
+            Ok(b) => b,
             Err(err)
                 if err.kind() == io::ErrorKind::NotFound
                     || err.raw_os_error() == Some(libc::ESRCH) =>
@@ -810,13 +930,16 @@ fn list_live_process_group_members(pgid: u32) -> Option<Vec<SurvivingProcess>> {
             }
             Err(_) => return None,
         };
-        let id = parse_linux_proc_stat(&stat)?;
-        if id.pgid != pgid || id.is_zombie {
+        let stat = parse_linux_proc_stat_bytes(&stat_bytes)?;
+        if stat.pgid != pgid {
+            continue;
+        }
+        if linux_proc_stat_is_true_zombie(&proc_pid_dir, &stat) {
             continue;
         }
         out.push(SurvivingProcess {
             pid,
-            started_at_os: id.started_at_os,
+            started_at_os: stat.started_at_os,
         });
     }
     out.sort_by_key(|p| p.pid);
@@ -850,8 +973,10 @@ fn terminate_verified_pid(pid: u32, expected_start: &str) {
         return;
     };
     let still_matches = || {
-        query_process_identity(pid)
-            .is_some_and(|id| !id.is_zombie && id.started_at_os == expected_start)
+        matches!(
+            lookup_process_identity(pid),
+            ProcessLookup::Found(id) if !id.is_zombie && id.started_at_os == expected_start
+        )
     };
     if !still_matches() {
         return;
@@ -888,17 +1013,211 @@ fn pgid_is_alive(pgid: u32) -> bool {
     err.raw_os_error() != Some(libc::ESRCH)
 }
 
+fn scan_contains_verified_member(
+    members: &[SurvivingProcess],
+    verified: &[SurvivingProcess],
+) -> bool {
+    members.iter().any(|m| {
+        verified.iter().any(|v| {
+            v.pid == m.pid && !v.started_at_os.is_empty() && v.started_at_os == m.started_at_os
+        })
+    })
+}
+
+fn has_verified_live_member_in_pgid(pgid: u32, verified: &[SurvivingProcess]) -> bool {
+    verified.iter().any(|m| {
+        !m.started_at_os.is_empty()
+            && matches!(
+                lookup_process_identity(m.pid),
+                ProcessLookup::Found(id)
+                    if id.pgid == pgid && id.started_at_os == m.started_at_os && !id.is_zombie
+            )
+    })
+}
+
+fn merge_surviving_members(dst: &mut Vec<SurvivingProcess>, src: &[SurvivingProcess]) {
+    for m in src {
+        if m.started_at_os.is_empty() {
+            continue;
+        }
+        if !dst
+            .iter()
+            .any(|existing| existing.pid == m.pid && existing.started_at_os == m.started_at_os)
+        {
+            dst.push(m.clone());
+        }
+    }
+}
+
+/// Builds verified identities for a child that has NOT yet been reaped.
+/// Because the child is unreaped, the kernel cannot recycle its PID or PGID.
+fn verified_identities_for_unreaped_child(pgid: u32, leader_start: &str) -> Vec<SurvivingProcess> {
+    let mut out = Vec::new();
+    if !leader_start.is_empty() {
+        out.push(SurvivingProcess {
+            pid: pgid,
+            started_at_os: leader_start.to_string(),
+        });
+    }
+    if let Some(members) = list_live_process_group_members(pgid) {
+        merge_surviving_members(&mut out, &members);
+    }
+    out.sort_by_key(|p| p.pid);
+    out
+}
+
+/// Checks via POSIX `waitid(..., WEXITED | WNOHANG | WNOWAIT)` whether `pid` has
+/// exited WITHOUT reaping it, keeping its PID and PGID pinned in the kernel until
+/// the caller finishes persisting any surviving helpers and reaps the child.
+fn child_exited_without_reaping(pid: u32) -> io::Result<bool> {
+    let mut siginfo: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    loop {
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut siginfo,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if rc == 0 {
+            let exited_pid = unsafe { siginfo.si_pid() };
+            return Ok(exited_pid != 0);
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        return Err(err);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InstallGroupLockState {
+    Held,
+    NotHeld,
+    Uninspectable,
+}
+
+fn acquire_install_group_lock(lock_path: &Path) -> Result<fs::File, GroveError> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(lock_path)?;
+    loop {
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return Ok(file);
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        if err.kind() == io::ErrorKind::WouldBlock || err.raw_os_error() == Some(libc::EWOULDBLOCK)
+        {
+            return Err(GroveError::Operational(format!(
+                "cannot start install while a previous installer process still holds {}",
+                lock_path.display()
+            )));
+        }
+        return Err(GroveError::Io(err));
+    }
+}
+
+fn probe_install_group_lock(lock_path: &Path) -> Result<InstallGroupLockState, GroveError> {
+    match fs::symlink_metadata(lock_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || meta.is_dir() {
+                return Err(GroveError::SafetyRefusal(format!(
+                    "refusing symlinked or directory install lock file: {}",
+                    lock_path.display()
+                )));
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Ok(InstallGroupLockState::NotHeld);
+        }
+        Err(_) => return Ok(InstallGroupLockState::Uninspectable),
+    }
+
+    let file = match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(lock_path)
+    {
+        Ok(f) => f,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Ok(InstallGroupLockState::NotHeld);
+        }
+        Err(_) => return Ok(InstallGroupLockState::Uninspectable),
+    };
+
+    loop {
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return Ok(InstallGroupLockState::NotHeld);
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        if err.kind() == io::ErrorKind::WouldBlock || err.raw_os_error() == Some(libc::EWOULDBLOCK)
+        {
+            return Ok(InstallGroupLockState::Held);
+        }
+        return Ok(InstallGroupLockState::Uninspectable);
+    }
+}
+
 /// Sends `SIGTERM` → brief grace → `SIGKILL` to process group `-pgid`, reaping `child`
-/// if provided, until all processes in the group exit or the bounded wait expires.
-fn terminate_process_group(pgid: u32, mut child: Option<&mut Child>) {
-    if pgid <= 1 {
+/// if provided, binding BOTH `SIGTERM` and `SIGKILL` to `verified_identities` so a
+/// numeric PGID reused by an unrelated process group is never signaled.
+fn terminate_process_group(
+    pgid: u32,
+    mut child: Option<&mut Child>,
+    verified_identities: &[SurvivingProcess],
+) {
+    if pgid <= 1 || verified_identities.is_empty() {
+        if let Some(ref mut ch) = child {
+            let _ = ch.try_wait();
+        }
         return;
     }
+    let mut tracked: Vec<SurvivingProcess> = verified_identities
+        .iter()
+        .filter(|m| !m.started_at_os.is_empty())
+        .cloned()
+        .collect();
+    if tracked.is_empty() || !has_verified_live_member_in_pgid(pgid, &tracked) {
+        if let Some(ref mut ch) = child {
+            let _ = ch.try_wait();
+        }
+        return;
+    }
+
+    // Snapshot any sibling helpers currently in the same verified group before SIGTERM so
+    // if the leader exits on SIGTERM while a helper traps SIGTERM, SIGKILL remains bound
+    // to that verified helper identity.
+    if let Some(members) = list_live_process_group_members(pgid) {
+        if scan_contains_verified_member(&members, &tracked) {
+            merge_surviving_members(&mut tracked, &members);
+        }
+    }
+
     let neg_pgid = -(pgid as libc::pid_t);
     let _ = unsafe { libc::kill(neg_pgid, libc::SIGTERM) };
 
     let grace_end = Instant::now() + PGID_SIGTERM_GRACE;
     while Instant::now() < grace_end {
+        if let Some(members) = list_live_process_group_members(pgid) {
+            if scan_contains_verified_member(&members, &tracked) {
+                merge_surviving_members(&mut tracked, &members);
+            }
+        }
         if let Some(ref mut ch) = child {
             let _ = ch.try_wait();
         }
@@ -908,7 +1227,10 @@ fn terminate_process_group(pgid: u32, mut child: Option<&mut Child>) {
         std::thread::sleep(INSTALL_POLL_INTERVAL);
     }
 
-    if pgid_has_active_processes(pgid) {
+    // Re-verify BEFORE escalating to SIGKILL: if no verified identity still belongs to
+    // `pgid`, the original group exited and `pgid` may have been reused by an unrelated
+    // process group, so we MUST NOT send SIGKILL to `-pgid`.
+    if pgid_has_active_processes(pgid) && has_verified_live_member_in_pgid(pgid, &tracked) {
         let _ = unsafe { libc::kill(neg_pgid, libc::SIGKILL) };
         let kill_end = Instant::now() + PGID_SIGKILL_WAIT;
         while Instant::now() < kill_end {
@@ -1765,7 +2087,7 @@ fn probe_runtime_version(
         ("npm_config_manage_package_manager_versions", "false"),
         ("COREPACK_ENABLE_DOWNLOAD_PROMPT", "0"),
     ];
-    match run_pgid_subprocess(bin, args, &extra_env, cwd, tool_env, deadline, None)? {
+    match run_pgid_subprocess(bin, args, &extra_env, cwd, tool_env, deadline, None, None)? {
         SubprocessOutcome::Exited { status, log_tail } if status.success() => {
             Ok(ProbeOutput::Ok(log_tail))
         }
@@ -2770,7 +3092,7 @@ pub fn recover_crashed_install(
     if let Ok(meta) = fs::symlink_metadata(&active_path) {
         if !meta.is_dir() {
             let active: ActiveInstallRecord = read_json(&active_path)?;
-            recover_active_install_record(&active_path, active, &mut notes)?;
+            recover_active_install_record(gitdir, &active_path, active, &mut notes)?;
         }
     }
 
@@ -2807,100 +3129,292 @@ pub fn recover_crashed_install(
     Ok(notes)
 }
 
+struct RecoveryProcessOps<'a> {
+    lookup: &'a mut dyn FnMut(u32) -> ProcessLookup,
+    pgid_alive: &'a mut dyn FnMut(u32) -> bool,
+    list_group: &'a mut dyn FnMut(u32) -> Option<Vec<SurvivingProcess>>,
+    terminate_group: &'a mut dyn FnMut(u32, &[SurvivingProcess]),
+    terminate_pid: &'a mut dyn FnMut(u32, &str),
+}
+
 fn recover_active_install_record(
+    gitdir: &Path,
+    active_path: &Path,
+    active: ActiveInstallRecord,
+    notes: &mut Vec<String>,
+) -> Result<(), GroveError> {
+    let mut lookup = lookup_process_identity;
+    let mut pgid_alive = pgid_is_alive;
+    let mut list_group = list_live_process_group_members;
+    let mut terminate_group = |pgid: u32, verified: &[SurvivingProcess]| {
+        terminate_process_group(pgid, None, verified);
+    };
+    let mut terminate_pid = terminate_verified_pid;
+    let mut ops = RecoveryProcessOps {
+        lookup: &mut lookup,
+        pgid_alive: &mut pgid_alive,
+        list_group: &mut list_group,
+        terminate_group: &mut terminate_group,
+        terminate_pid: &mut terminate_pid,
+    };
+    recover_active_install_record_with(gitdir, active_path, active, notes, &mut ops)
+}
+
+fn recover_active_install_record_with(
+    gitdir: &Path,
     active_path: &Path,
     mut active: ActiveInstallRecord,
     notes: &mut Vec<String>,
+    ops: &mut RecoveryProcessOps<'_>,
 ) -> Result<(), GroveError> {
     let pgid = active.pgid;
 
-    // 1. Check whether the recorded leader PID is still alive with matching identity and PGID.
-    let leader_identity = query_process_identity(pgid);
-    let leader_matches = !active.started_at_os.is_empty()
-        && leader_identity
-            .as_ref()
-            .is_some_and(|id| id.started_at_os == active.started_at_os && id.pgid == pgid);
-    let leader_pid_reused = !active.started_at_os.is_empty()
-        && leader_identity
-            .as_ref()
-            .is_some_and(|id| id.started_at_os != active.started_at_os);
+    let lock_path = match active.lock_file.as_deref() {
+        Some(name) => {
+            if name != INSTALL_GROUP_LOCK_NAME {
+                return Err(GroveError::SafetyRefusal(format!(
+                    "refusing unexpected active-install lock_file '{name}'"
+                )));
+            }
+            Some(gitdir.join(name))
+        }
+        None => None,
+    };
 
-    // 2. Check whether any recorded surviving helper member is still alive with matching identity.
+    // 1. Scan 1 (before termination): check whether the recorded leader PID is still present
+    //    with matching identity and PGID, distinguishing `Uninspectable` from confirmed exit.
+    let leader_lookup = if pgid > 1 {
+        (ops.lookup)(pgid)
+    } else {
+        ProcessLookup::NotActive
+    };
+    let leader_matches_pgid = !active.started_at_os.is_empty()
+        && matches!(
+            &leader_lookup,
+            ProcessLookup::Found(id) if id.started_at_os == active.started_at_os && id.pgid == pgid
+        );
+    let leader_live_in_pgid = !active.started_at_os.is_empty()
+        && matches!(
+            &leader_lookup,
+            ProcessLookup::Found(id)
+                if !id.is_zombie && id.started_at_os == active.started_at_os && id.pgid == pgid
+        );
+    let leader_pid_reused = !active.started_at_os.is_empty()
+        && matches!(
+            &leader_lookup,
+            ProcessLookup::Found(id) if id.started_at_os != active.started_at_os
+        );
+
+    // 2. Scan 1 for recorded surviving helper members: distinguish inspection failures from
+    //    confirmed exit, zombie state, or PID reuse. Never signal uninspectable processes.
     let mut verified_live_members: Vec<(SurvivingProcess, ProcessIdentity)> = Vec::new();
+    let mut scan1_uninspectable_members: Vec<SurvivingProcess> = Vec::new();
     for member in &active.surviving_members {
         if member.started_at_os.is_empty() {
             continue;
         }
-        if let Some(actual) = query_process_identity(member.pid) {
-            if actual.started_at_os == member.started_at_os {
-                verified_live_members.push((member.clone(), actual));
+        match (ops.lookup)(member.pid) {
+            ProcessLookup::Found(actual) => {
+                if !actual.is_zombie && actual.started_at_os == member.started_at_os {
+                    verified_live_members.push((member.clone(), actual));
+                }
+            }
+            ProcessLookup::NotActive => {}
+            ProcessLookup::Uninspectable => {
+                scan1_uninspectable_members.push(member.clone());
             }
         }
     }
 
-    let group_verified_ours = leader_matches
-        || verified_live_members
-            .iter()
-            .any(|(_, actual)| actual.pgid == pgid);
+    // Collect verified live members currently belonging to `pgid` to bind both SIGTERM and SIGKILL.
+    let mut verified_group_identities: Vec<SurvivingProcess> = Vec::new();
+    if leader_live_in_pgid {
+        verified_group_identities.push(SurvivingProcess {
+            pid: pgid,
+            started_at_os: active.started_at_os.clone(),
+        });
+    }
+    for (member, actual) in &verified_live_members {
+        if actual.pgid == pgid {
+            merge_surviving_members(&mut verified_group_identities, std::slice::from_ref(member));
+        }
+    }
+    // While our leader or a verified helper is confirmed in `pgid`, snapshot any sibling live
+    // members in `pgid` so termination and post-termination verification stay tied to the same
+    // group even if the leader exits first.
+    if !verified_group_identities.is_empty() || leader_matches_pgid {
+        if let Some(members) = (ops.list_group)(pgid) {
+            let scan_tied_to_ours =
+                scan_contains_verified_member(&members, &verified_group_identities)
+                    || (leader_matches_pgid
+                        && matches!(
+                            (ops.lookup)(pgid),
+                            ProcessLookup::Found(id)
+                                if id.started_at_os == active.started_at_os && id.pgid == pgid
+                        ));
+            if scan_tied_to_ours {
+                merge_surviving_members(&mut verified_group_identities, &members);
+            }
+        }
+    }
+    let group_verified_ours = !verified_group_identities.is_empty();
 
-    // 3. Terminate ONLY verified processes / process groups (never signal an unverified PGID).
-    if group_verified_ours {
-        terminate_process_group(pgid, None);
+    // 3. Terminate ONLY verified processes / process groups (never signal an unverified PGID
+    //    or an uninspectable PID).
+    if !verified_group_identities.is_empty() {
+        (ops.terminate_group)(pgid, &verified_group_identities);
     }
     for (member, actual) in &verified_live_members {
         if actual.pgid != pgid {
-            terminate_verified_pid(member.pid, &member.started_at_os);
+            (ops.terminate_pid)(member.pid, &member.started_at_os);
         }
     }
 
-    // 4. Re-verify after termination attempts.
-    let mut still_live_members: Vec<SurvivingProcess> = Vec::new();
+    // 4. Scan 2 (after termination): re-verify leader and every recorded helper, retaining any
+    //    still-live verified helper OR any `Uninspectable` helper so rollback is deferred.
+    let post_leader_lookup = if pgid > 1 {
+        (ops.lookup)(pgid)
+    } else {
+        ProcessLookup::NotActive
+    };
+    let post_leader_uninspectable = matches!(post_leader_lookup, ProcessLookup::Uninspectable);
+    let post_leader_pid_reused = !active.started_at_os.is_empty()
+        && matches!(
+            &post_leader_lookup,
+            ProcessLookup::Found(id) if id.started_at_os != active.started_at_os
+        );
+    let post_leader_matches_live_in_pgid = !active.started_at_os.is_empty()
+        && matches!(
+            &post_leader_lookup,
+            ProcessLookup::Found(id)
+                if !id.is_zombie && id.started_at_os == active.started_at_os && id.pgid == pgid
+        );
+
+    let mut retained_members: Vec<SurvivingProcess> = Vec::new();
+    let mut verified_post_live_in_pgid: Vec<SurvivingProcess> = Vec::new();
+    let mut inspection_uncertain = post_leader_uninspectable;
+
     for member in &active.surviving_members {
         if member.started_at_os.is_empty() {
             continue;
         }
-        if let Some(actual) = query_process_identity(member.pid) {
-            if !actual.is_zombie && actual.started_at_os == member.started_at_os {
-                still_live_members.push(member.clone());
+        match (ops.lookup)(member.pid) {
+            ProcessLookup::Found(actual) => {
+                if !actual.is_zombie && actual.started_at_os == member.started_at_os {
+                    merge_surviving_members(&mut retained_members, std::slice::from_ref(member));
+                    if actual.pgid == pgid {
+                        merge_surviving_members(
+                            &mut verified_post_live_in_pgid,
+                            std::slice::from_ref(member),
+                        );
+                    }
+                }
+            }
+            ProcessLookup::NotActive => {}
+            ProcessLookup::Uninspectable => {
+                merge_surviving_members(&mut retained_members, std::slice::from_ref(member));
+                inspection_uncertain = true;
             }
         }
     }
+    let _ = &scan1_uninspectable_members;
 
-    let pgid_alive = pgid > 1 && pgid_has_active_processes(pgid);
-    if pgid_alive && group_verified_ours {
-        let mut refreshed = list_live_process_group_members(pgid).unwrap_or_default();
-        for m in still_live_members {
-            if !refreshed.iter().any(|r| r.pid == m.pid) {
-                refreshed.push(m);
+    let mut known_group_identities = verified_group_identities.clone();
+    if post_leader_matches_live_in_pgid {
+        merge_surviving_members(
+            &mut known_group_identities,
+            &[SurvivingProcess {
+                pid: pgid,
+                started_at_os: active.started_at_os.clone(),
+            }],
+        );
+    }
+    merge_surviving_members(&mut known_group_identities, &verified_post_live_in_pgid);
+
+    let pgid_members_scan = if pgid > 1 && (ops.pgid_alive)(pgid) {
+        (ops.list_group)(pgid)
+    } else {
+        Some(Vec::new())
+    };
+    let pgid_alive = match &pgid_members_scan {
+        Some(members) => !members.is_empty(),
+        None => true,
+    };
+
+    // Probe inherited advisory flock (`grove-install-group.lock`) when recorded.
+    let lock_state = match lock_path.as_deref() {
+        Some(lp) => probe_install_group_lock(lp)?,
+        None => InstallGroupLockState::NotHeld,
+    };
+    let lock_blocks_recovery = matches!(
+        lock_state,
+        InstallGroupLockState::Held | InstallGroupLockState::Uninspectable
+    );
+
+    if pgid_alive {
+        // Only adopt newly observed members from `pgid_members_scan` when THAT SAME fresh scan
+        // ALSO contains at least one previously verified identity proving `pgid` is still our
+        // original installer group (never adopt a replacement group's members into the journal).
+        let fresh_scan_verified_ours = pgid_members_scan
+            .as_ref()
+            .is_some_and(|members| scan_contains_verified_member(members, &known_group_identities));
+
+        if fresh_scan_verified_ours {
+            let mut refreshed = retained_members;
+            if let Some(members) = pgid_members_scan {
+                merge_surviving_members(&mut refreshed, &members);
             }
+            refreshed.sort_by_key(|p| p.pid);
+            active.helpers_survived = true;
+            active.surviving_members = refreshed;
+            let _ = write_json_atomic(active_path, &active, 0o600);
+            return Err(GroveError::Operational(format!(
+                "surviving installer process group {pgid} did not terminate during recovery; retaining active-install and backup journals"
+            )));
         }
-        refreshed.sort_by_key(|p| p.pid);
+    }
+
+    if !retained_members.is_empty() {
+        retained_members.sort_by_key(|p| p.pid);
         active.helpers_survived = true;
-        active.surviving_members = refreshed;
+        active.surviving_members = retained_members;
         let _ = write_json_atomic(active_path, &active, 0o600);
+        let detail = if inspection_uncertain {
+            format!(
+                "cannot inspect recorded surviving installer helper process(es) for group {pgid} during recovery; retaining active-install and backup journals"
+            )
+        } else {
+            format!(
+                "surviving installer helper process(es) for group {pgid} did not terminate during recovery; retaining active-install and backup journals"
+            )
+        };
+        return Err(GroveError::Operational(detail));
+    }
+
+    if inspection_uncertain {
         return Err(GroveError::Operational(format!(
-            "surviving installer process group {pgid} did not terminate during recovery; retaining active-install and backup journals"
+            "cannot inspect installer process identity for group {pgid} during recovery; retaining active-install and backup journals"
         )));
     }
 
-    if !still_live_members.is_empty() {
-        active.helpers_survived = true;
-        active.surviving_members = still_live_members;
-        let _ = write_json_atomic(active_path, &active, 0o600);
+    if lock_blocks_recovery {
         return Err(GroveError::Operational(format!(
-            "surviving installer helper process(es) for group {pgid} did not terminate during recovery; retaining active-install and backup journals"
+            "installer process group lock for group {pgid} is still held during recovery; retaining active-install and backup journals"
         )));
     }
 
-    // 5. No verified leader or recorded member is alive; confirm the process group is gone before
-    //    allowing journal removal or npm backup rollback.
+    // 5. No verified leader or recorded member is alive and lock is not held; confirm the
+    //    process group is gone before allowing journal removal or npm backup rollback.
     if pgid_alive {
         // Under POSIX (Linux & macOS), PID `pgid` cannot be reallocated to a new process while any
         // member still belongs to process group `pgid`. For a normal (non-`helpers_survived`)
-        // active-install journal, a different process now occupying PID `pgid` proves the old
-        // installer group exited completely. Never signal `-pgid`.
-        if leader_pid_reused && !active.helpers_survived {
+        // active-install journal with no held install-group lock, a different process now occupying
+        // PID `pgid` proves the old installer group exited completely. Never signal `-pgid`.
+        if (leader_pid_reused || post_leader_pid_reused) && !active.helpers_survived {
             let _ = fs::remove_file(active_path);
+            if let Some(ref lp) = lock_path {
+                let _ = fs::remove_file(lp);
+            }
             return Ok(());
         }
         return Err(GroveError::Operational(format!(
@@ -2908,7 +3422,7 @@ fn recover_active_install_record(
         )));
     }
 
-    // 6. Group is proven gone (`ESRCH` and all verified members exited).
+    // 6. Group is proven gone (`ESRCH`, lock not held, and all verified members exited).
     if group_verified_ours || !verified_live_members.is_empty() {
         notes.push(format!(
             "terminated surviving installer process group {pgid}"
@@ -2919,6 +3433,9 @@ fn recover_active_install_record(
         ));
     }
     let _ = fs::remove_file(active_path);
+    if let Some(ref lp) = lock_path {
+        let _ = fs::remove_file(lp);
+    }
     Ok(())
 }
 
@@ -3203,10 +3720,12 @@ impl NpmWorkspaceMatcher {
             if trimmed.is_empty() {
                 continue;
             }
-            let (negated, pat_body) = match trimmed.strip_prefix('!') {
-                Some(rest) => (true, rest.trim()),
-                None => (false, trimmed),
-            };
+            // Match npm's `@npmcli/map-workspaces` leading-`!` parity rule: an odd number of
+            // leading `!` negates the pattern (`!packages/ui`, `!!!packages/ui`), whereas an
+            // even number (`!!packages/ui`) is a positive workspace pattern.
+            let bang_count = trimmed.bytes().take_while(|&b| b == b'!').count();
+            let negated = bang_count % 2 == 1;
+            let pat_body = trimmed[bang_count..].trim();
             let normalized = normalize_workspace_glob(pat_body);
             if normalized.is_empty() {
                 continue;
@@ -3586,6 +4105,39 @@ enum SubprocessOutcome {
     HelpersSurvived,
 }
 
+type HelpersDetectedCallback<'a> =
+    dyn FnMut(&Path, &mut ActiveInstallRecord, &[SurvivingProcess]) + 'a;
+
+fn persist_surviving_helpers(
+    active_path: &Path,
+    record: &mut ActiveInstallRecord,
+    helpers: &[SurvivingProcess],
+) {
+    record.helpers_survived = true;
+    merge_surviving_members(&mut record.surviving_members, helpers);
+    record.surviving_members.sort_by_key(|p| p.pid);
+    let _ = write_json_atomic(active_path, record, 0o600);
+}
+
+fn install_group_lock_still_held(lock_path: Option<&Path>) -> bool {
+    let Some(lp) = lock_path else {
+        return false;
+    };
+    let wait_end = Instant::now() + Duration::from_millis(50);
+    loop {
+        match probe_install_group_lock(lp) {
+            Ok(InstallGroupLockState::NotHeld) => return false,
+            Ok(InstallGroupLockState::Held) if Instant::now() < wait_end => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok(InstallGroupLockState::Held | InstallGroupLockState::Uninspectable) | Err(_) => {
+                return true;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_pgid_subprocess(
     bin: &Path,
     args: &[&str],
@@ -3594,6 +4146,7 @@ fn run_pgid_subprocess(
     tool_env: &SanitizedToolEnv,
     deadline: Instant,
     active_install_gitdir: Option<&Path>,
+    mut on_helpers_detected: Option<&mut HelpersDetectedCallback<'_>>,
 ) -> Result<SubprocessOutcome, GroveError> {
     if let Some(sig) = SignalTrapGuard::take_signal() {
         return Ok(SubprocessOutcome::Interrupted(sig));
@@ -3608,6 +4161,18 @@ fn run_pgid_subprocess(
     let stdout_stdio = log_guard.dup_stdio()?;
     let stderr_stdio = log_guard.dup_stdio()?;
 
+    // Acquire an inherited advisory `flock` on `<gitdir>/grove-install-group.lock` when tracking
+    // an active install. `FD_CLOEXEC` is cleared ONLY in the child's `pre_exec` hook, and the
+    // parent closes its copy immediately after `spawn()`, so the kernel holds the lock for the
+    // exact lifetime of the installer process tree even if Grove crashes before writing
+    // `surviving_members` and the leader is reaped.
+    let lock_path = active_install_gitdir.map(|gd| gd.join(INSTALL_GROUP_LOCK_NAME));
+    let parent_lock_file = match lock_path.as_deref() {
+        Some(lp) => Some(acquire_install_group_lock(lp)?),
+        None => None,
+    };
+    let child_lock_fd = parent_lock_file.as_ref().map(AsRawFd::as_raw_fd);
+
     let mut cmd = Command::new(bin);
     cmd.args(args)
         .current_dir(cwd)
@@ -3621,84 +4186,176 @@ fn run_pgid_subprocess(
     }
 
     unsafe {
-        cmd.pre_exec(|| {
+        cmd.pre_exec(move || {
             if libc::setpgid(0, 0) != 0 {
                 return Err(io::Error::last_os_error());
+            }
+            if let Some(fd) = child_lock_fd {
+                let flags = libc::fcntl(fd, libc::F_GETFD);
+                if flags < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
             }
             Ok(())
         });
     }
 
     let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(err) => return Ok(SubprocessOutcome::SpawnFailed(err)),
+        Ok(c) => {
+            // Release parent handle immediately so ONLY the spawned installer tree holds the flock.
+            drop(parent_lock_file);
+            c
+        }
+        Err(err) => {
+            drop(parent_lock_file);
+            if let Some(ref lp) = lock_path {
+                let _ = fs::remove_file(lp);
+            }
+            return Ok(SubprocessOutcome::SpawnFailed(err));
+        }
     };
     let pgid = child.id();
+    let leader_start = query_process_start_id(pgid).unwrap_or_default();
 
     let active_path = active_install_gitdir.map(|gd| gd.join("grove-active-install.json"));
     let mut active_record: Option<ActiveInstallRecord> = None;
     if let Some(ref path) = active_path {
-        let started_at_os = query_process_start_id(pgid).unwrap_or_default();
         let record = ActiveInstallRecord {
             version: STATE_SCHEMA_VERSION,
             pgid,
-            started_at_os,
+            started_at_os: leader_start.clone(),
             helpers_survived: false,
             surviving_members: Vec::new(),
+            lock_file: Some(INSTALL_GROUP_LOCK_NAME.to_string()),
         };
         if let Err(err) = write_json_atomic(path, &record, 0o600) {
-            terminate_process_group(pgid, Some(&mut child));
+            let verified = verified_identities_for_unreaped_child(pgid, &leader_start);
+            terminate_process_group(pgid, Some(&mut child), &verified);
+            if !install_group_lock_still_held(lock_path.as_deref()) {
+                if let Some(ref lp) = lock_path {
+                    let _ = fs::remove_file(lp);
+                }
+            }
             return Err(err);
         }
         active_record = Some(record);
     }
 
-    let result = loop {
-        match child.try_wait()? {
-            Some(status) => {
-                // Check for remaining helper processes in the installer's process group on ALL
-                // exits (including exit 0) before committing/deleting npm backups or recording
-                // the install as current. When no helpers remain, `pgid_is_alive` immediately
-                // returns `false` (ESRCH) and preserves the normal success path.
-                if pgid > 1 && pgid_has_active_processes(pgid) {
-                    terminate_process_group(pgid, None);
-                    if pgid_has_active_processes(pgid) {
-                        break SubprocessOutcome::HelpersSurvived;
-                    }
-                }
-                let log_tail = log_guard.read_tail(MAX_INSTALL_LOG_TAIL_BYTES);
-                break SubprocessOutcome::Exited { status, log_tail };
-            }
-            None => {
-                if let Some(sig) = SignalTrapGuard::take_signal() {
-                    terminate_process_group(pgid, Some(&mut child));
-                    if pgid > 1 && pgid_has_active_processes(pgid) {
-                        break SubprocessOutcome::HelpersSurvived;
-                    }
-                    break SubprocessOutcome::Interrupted(sig);
-                }
-                let now = Instant::now();
-                if now >= deadline {
-                    terminate_process_group(pgid, Some(&mut child));
-                    if pgid > 1 && pgid_has_active_processes(pgid) {
-                        break SubprocessOutcome::HelpersSurvived;
-                    }
-                    break SubprocessOutcome::TimedOut;
-                }
-                let remaining = deadline.saturating_duration_since(now);
-                std::thread::sleep(INSTALL_POLL_INTERVAL.min(remaining));
+    let mut record_helpers = |active_path: Option<&Path>,
+                              active_record: &mut Option<ActiveInstallRecord>,
+                              helpers: &[SurvivingProcess]| {
+        if helpers.is_empty() {
+            return;
+        }
+        if let (Some(path), Some(record)) = (active_path, active_record.as_mut()) {
+            if let Some(cb) = on_helpers_detected.as_deref_mut() {
+                cb(path, record, helpers);
+            } else {
+                persist_surviving_helpers(path, record, helpers);
             }
         }
+    };
+
+    let result = loop {
+        if child_exited_without_reaping(pgid)? {
+            // Leader exited, but is STILL UNREAPED (`WNOWAIT`): the kernel cannot recycle its
+            // PID or PGID yet. Snapshot live helpers in `pgid` and persist their identities
+            // into `grove-active-install.json` BEFORE reaping `child` and BEFORE signaling `-pgid`.
+            let mut helpers: Vec<SurvivingProcess> = if pgid > 1 {
+                list_live_process_group_members(pgid)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|m| m.pid != pgid)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            helpers.sort_by_key(|m| m.pid);
+            helpers.dedup_by_key(|m| m.pid);
+
+            record_helpers(active_path.as_deref(), &mut active_record, &helpers);
+
+            let status = child.wait()?;
+
+            let mut group_still_active = false;
+            if !helpers.is_empty() {
+                terminate_process_group(pgid, None, &helpers);
+                group_still_active = pgid > 1 && pgid_has_active_processes(pgid);
+            } else if pgid > 1 && pgid_has_active_processes(pgid) {
+                group_still_active = true;
+            }
+
+            if group_still_active || install_group_lock_still_held(lock_path.as_deref()) {
+                break SubprocessOutcome::HelpersSurvived;
+            }
+            let log_tail = log_guard.read_tail(MAX_INSTALL_LOG_TAIL_BYTES);
+            break SubprocessOutcome::Exited { status, log_tail };
+        }
+
+        if let Some(sig) = SignalTrapGuard::take_signal() {
+            let verified = verified_identities_for_unreaped_child(pgid, &leader_start);
+            let helpers: Vec<SurvivingProcess> =
+                verified.iter().filter(|m| m.pid != pgid).cloned().collect();
+            record_helpers(active_path.as_deref(), &mut active_record, &helpers);
+            terminate_process_group(pgid, Some(&mut child), &verified);
+            if (pgid > 1 && pgid_has_active_processes(pgid))
+                || install_group_lock_still_held(lock_path.as_deref())
+            {
+                break SubprocessOutcome::HelpersSurvived;
+            }
+            break SubprocessOutcome::Interrupted(sig);
+        }
+
+        let now = Instant::now();
+        if now >= deadline {
+            let verified = verified_identities_for_unreaped_child(pgid, &leader_start);
+            let helpers: Vec<SurvivingProcess> =
+                verified.iter().filter(|m| m.pid != pgid).cloned().collect();
+            record_helpers(active_path.as_deref(), &mut active_record, &helpers);
+            terminate_process_group(pgid, Some(&mut child), &verified);
+            if (pgid > 1 && pgid_has_active_processes(pgid))
+                || install_group_lock_still_held(lock_path.as_deref())
+            {
+                break SubprocessOutcome::HelpersSurvived;
+            }
+            break SubprocessOutcome::TimedOut;
+        }
+
+        let remaining = deadline.saturating_duration_since(now);
+        std::thread::sleep(INSTALL_POLL_INTERVAL.min(remaining));
     };
 
     if matches!(result, SubprocessOutcome::HelpersSurvived) {
         if let (Some(ref path), Some(mut record)) = (active_path, active_record) {
             record.helpers_survived = true;
-            record.surviving_members = list_live_process_group_members(pgid).unwrap_or_default();
+            let mut known = record.surviving_members.clone();
+            if !leader_start.is_empty() {
+                merge_surviving_members(
+                    &mut known,
+                    &[SurvivingProcess {
+                        pid: pgid,
+                        started_at_os: leader_start.clone(),
+                    }],
+                );
+            }
+            if let Some(members) = list_live_process_group_members(pgid) {
+                if scan_contains_verified_member(&members, &known) {
+                    merge_surviving_members(&mut record.surviving_members, &members);
+                    record.surviving_members.sort_by_key(|p| p.pid);
+                }
+            }
             let _ = write_json_atomic(path, &record, 0o600);
         }
-    } else if let Some(path) = active_path {
-        let _ = fs::remove_file(path);
+    } else {
+        if let Some(path) = active_path {
+            let _ = fs::remove_file(path);
+        }
+        if let Some(lp) = lock_path {
+            let _ = fs::remove_file(lp);
+        }
     }
     Ok(result)
 }
@@ -3712,7 +4369,20 @@ fn spawn_pgid_command(
     tool_env: &SanitizedToolEnv,
     deadline: Instant,
 ) -> Result<InstallOutcome, GroveError> {
-    match run_pgid_subprocess(bin, args, extra_env, cwd, tool_env, deadline, Some(gitdir))? {
+    let mut persist_cb =
+        |active_path: &Path, record: &mut ActiveInstallRecord, helpers: &[SurvivingProcess]| {
+            persist_surviving_helpers(active_path, record, helpers);
+        };
+    match run_pgid_subprocess(
+        bin,
+        args,
+        extra_env,
+        cwd,
+        tool_env,
+        deadline,
+        Some(gitdir),
+        Some(&mut persist_cb),
+    )? {
         SubprocessOutcome::Exited { status, .. } if status.success() => Ok(InstallOutcome::Success),
         SubprocessOutcome::Exited { status, log_tail } => {
             let msg = if log_tail.is_empty() {
@@ -5004,6 +5674,7 @@ fn rel_path_key(rel: &Path) -> Result<String, GroveError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::TempDir;
 
     #[test]
     fn npm_workspace_matcher_supports_array_object_negation_and_literal_separator() {
@@ -5029,28 +5700,360 @@ mod tests {
     }
 
     #[test]
-    fn parse_linux_proc_stat_extracts_pgid_starttime_and_zombie_state() {
+    fn npm_workspace_matcher_matches_leading_bang_parity_rules() {
+        // Standalone `!!packages/ui` is a positive pattern (even bang count).
+        let standalone = NpmWorkspaceMatcher::from_json_str(
+            r#"{"name":"root","workspaces":["!!packages/ui","!packages/excluded"]}"#,
+        );
+        assert!(standalone.is_member(Path::new("packages/ui")));
+        assert!(!standalone.is_member(Path::new("packages/excluded")));
+
+        // Parity across `!`, `!!`, and `!!!`: odd = negative, even = positive.
+        let parity = NpmWorkspaceMatcher::from_json_str(
+            r#"{"name":"root","workspaces":["packages/*","!packages/excluded","!packages/ui","!!packages/ui","!!!packages/triple"]}"#,
+        );
+        assert!(parity.is_member(Path::new("packages/a")));
+        assert!(!parity.is_member(Path::new("packages/excluded")));
+        assert!(parity.is_member(Path::new("packages/ui")));
+        assert!(!parity.is_member(Path::new("packages/triple")));
+    }
+
+    #[test]
+    fn parse_linux_proc_stat_bytes_handles_non_utf8_comm_and_extracts_fields() {
         // Real Linux `/proc/<pid>/stat` format including spaces and parens in comm:
-        // fields: 1(pid) 2(comm) 3(state) 4(ppid) 5(pgrp) ... 22(starttime)
-        let live = "4321 (npm (ci) worker) S 1 4300 4300 0 -1 4194304 100 0 0 0 1 2 0 0 20 0 1 0 987654321 1000 50";
+        // fields: 1(pid) 2(comm) 3(state) 4(ppid) 5(pgrp) ... 20(num_threads) ... 22(starttime)
+        let live = b"4321 (npm (ci) worker) S 1 4300 4300 0 -1 4194304 100 0 0 0 1 2 0 0 20 0 3 0 987654321 1000 50";
         assert_eq!(
-            parse_linux_proc_stat(live),
-            Some(ProcessIdentity {
+            parse_linux_proc_stat_bytes(live),
+            Some(LinuxProcStat {
                 pgid: 4300,
                 started_at_os: "987654321".to_string(),
-                is_zombie: false,
+                is_zombie_state: false,
+                num_threads: 3,
             })
         );
 
         let zombie =
-            "4322 (sleep) Z 100 4300 4300 0 -1 4194304 10 0 0 0 0 0 0 0 20 0 1 0 123456 0 0";
+            b"4322 (sleep) Z 100 4300 4300 0 -1 4194304 10 0 0 0 0 0 0 0 20 0 1 0 123456 0 0";
         assert_eq!(
-            parse_linux_proc_stat(zombie),
-            Some(ProcessIdentity {
+            parse_linux_proc_stat_bytes(zombie),
+            Some(LinuxProcStat {
                 pgid: 4300,
                 started_at_os: "123456".to_string(),
-                is_zombie: true,
+                is_zombie_state: true,
+                num_threads: 1,
             })
         );
+
+        // Non-UTF-8 raw bytes and embedded ") " inside `comm` must still parse cleanly!
+        let mut non_utf8 = Vec::new();
+        non_utf8.extend_from_slice(b"4323 (bad-\xff-\xfe) (comm) S 1 4300 4300 0 -1 4194304 10 0 0 0 0 0 0 0 20 0 1 0 555666 0 0");
+        assert_eq!(
+            parse_linux_proc_stat_bytes(&non_utf8),
+            Some(LinuxProcStat {
+                pgid: 4300,
+                started_at_os: "555666".to_string(),
+                is_zombie_state: false,
+                num_threads: 1,
+            })
+        );
+    }
+
+    #[test]
+    fn linux_zombie_liveness_retains_multithreaded_and_live_worker_tasks() {
+        let tmp = TempDir::new().unwrap();
+
+        // 1. Multi-threaded zombie main thread (`num_threads > 1`): must be treated as LIVE.
+        let mt_dir = tmp.path().join("mt");
+        fs::create_dir_all(mt_dir.join("task/4322")).unwrap();
+        let mt_stat = parse_linux_proc_stat_bytes(
+            b"4322 (worker) Z 100 4300 4300 0 -1 4194304 10 0 0 0 0 0 0 0 20 0 2 0 123456 0 0",
+        )
+        .unwrap();
+        assert!(
+            !linux_proc_stat_is_true_zombie(&mt_dir, &mt_stat),
+            "multithreaded zombie main thread (num_threads=2) must be treated as live"
+        );
+
+        // 2. `num_threads == 1` in main stat, but a live worker task exists under `task/<tid>/stat`:
+        //    must be treated as LIVE.
+        let live_task_dir = tmp.path().join("live_task");
+        fs::create_dir_all(live_task_dir.join("task/4322")).unwrap();
+        fs::create_dir_all(live_task_dir.join("task/4323")).unwrap();
+        fs::write(
+            live_task_dir.join("task/4322/stat"),
+            b"4322 (main) Z 100 4300 4300 0 -1 4194304 10 0 0 0 0 0 0 0 20 0 1 0 123456 0 0",
+        )
+        .unwrap();
+        fs::write(
+            live_task_dir.join("task/4323/stat"),
+            b"4323 (bg) S 100 4300 4300 0 -1 4194304 10 0 0 0 0 0 0 0 20 0 1 0 123457 0 0",
+        )
+        .unwrap();
+        let single_z_stat = parse_linux_proc_stat_bytes(
+            b"4322 (main) Z 100 4300 4300 0 -1 4194304 10 0 0 0 0 0 0 0 20 0 1 0 123456 0 0",
+        )
+        .unwrap();
+        assert!(
+            !linux_proc_stat_is_true_zombie(&live_task_dir, &single_z_stat),
+            "zombie main thread with a live worker task must be treated as live"
+        );
+
+        // 3. True single-thread zombie (`num_threads == 1` and only zombie task): ignored as zombie.
+        let true_z_dir = tmp.path().join("true_z");
+        fs::create_dir_all(true_z_dir.join("task/4322")).unwrap();
+        fs::write(
+            true_z_dir.join("task/4322/stat"),
+            b"4322 (main) Z 100 4300 4300 0 -1 4194304 10 0 0 0 0 0 0 0 20 0 1 0 123456 0 0",
+        )
+        .unwrap();
+        assert!(
+            linux_proc_stat_is_true_zombie(&true_z_dir, &single_z_stat),
+            "true single-thread zombie must be ignored as zombie"
+        );
+
+        // 4. Unreadable/corrupt task stat fails closed (treated as live).
+        let bad_task_dir = tmp.path().join("bad_task");
+        fs::create_dir_all(bad_task_dir.join("task/4322")).unwrap();
+        fs::write(bad_task_dir.join("task/4322/stat"), b"corrupt").unwrap();
+        assert!(
+            !linux_proc_stat_is_true_zombie(&bad_task_dir, &single_z_stat),
+            "unparseable task stat must fail closed (treat as live)"
+        );
+    }
+
+    #[test]
+    fn recover_active_install_retains_uninspectable_helper_and_defers_rollback() {
+        let tmp = TempDir::new().unwrap();
+        let gitdir = tmp.path();
+        let active_path = gitdir.join("grove-active-install.json");
+        let active = ActiveInstallRecord {
+            version: STATE_SCHEMA_VERSION,
+            pgid: 5000,
+            started_at_os: "leader-start".to_string(),
+            helpers_survived: true,
+            surviving_members: vec![
+                SurvivingProcess {
+                    pid: 5001,
+                    started_at_os: "helper-uninspectable".to_string(),
+                },
+                SurvivingProcess {
+                    pid: 5002,
+                    started_at_os: "helper-exited".to_string(),
+                },
+                SurvivingProcess {
+                    pid: 5003,
+                    started_at_os: "helper-reused".to_string(),
+                },
+                SurvivingProcess {
+                    pid: 5004,
+                    started_at_os: "helper-zombie".to_string(),
+                },
+            ],
+            lock_file: None,
+        };
+        write_json_atomic(&active_path, &active, 0o600).unwrap();
+
+        let mut signaled_groups = Vec::new();
+        let mut signaled_pids = Vec::new();
+        let mut lookup = |pid: u32| match pid {
+            5000 => ProcessLookup::NotActive,
+            5001 => ProcessLookup::Uninspectable,
+            5002 => ProcessLookup::NotActive,
+            5003 => ProcessLookup::Found(ProcessIdentity {
+                pgid: 9999,
+                started_at_os: "different-start".to_string(),
+                is_zombie: false,
+            }),
+            5004 => ProcessLookup::Found(ProcessIdentity {
+                pgid: 5000,
+                started_at_os: "helper-zombie".to_string(),
+                is_zombie: true,
+            }),
+            _ => ProcessLookup::NotActive,
+        };
+        let mut pgid_alive = |_pgid: u32| false;
+        let mut list_group = |_pgid: u32| Some(Vec::new());
+        let mut terminate_group = |pgid: u32, _: &[SurvivingProcess]| {
+            signaled_groups.push(pgid);
+        };
+        let mut terminate_pid = |pid: u32, _: &str| {
+            signaled_pids.push(pid);
+        };
+        let mut ops = RecoveryProcessOps {
+            lookup: &mut lookup,
+            pgid_alive: &mut pgid_alive,
+            list_group: &mut list_group,
+            terminate_group: &mut terminate_group,
+            terminate_pid: &mut terminate_pid,
+        };
+        let mut notes = Vec::new();
+        let err =
+            recover_active_install_record_with(gitdir, &active_path, active, &mut notes, &mut ops)
+                .expect_err("uninspectable helper must defer rollback");
+        assert!(matches!(err, GroveError::Operational(_)));
+        assert!(signaled_groups.is_empty());
+        assert!(signaled_pids.is_empty());
+        assert!(active_path.exists(), "journal must be retained");
+        let saved: ActiveInstallRecord = read_json(&active_path).unwrap();
+        assert_eq!(
+            saved.surviving_members,
+            vec![SurvivingProcess {
+                pid: 5001,
+                started_at_os: "helper-uninspectable".to_string(),
+            }],
+            "only the uninspectable helper should be retained; exited/reused/zombie helpers dropped"
+        );
+    }
+
+    #[test]
+    fn recover_active_install_does_not_adopt_replacement_group_members() {
+        let tmp = TempDir::new().unwrap();
+        let gitdir = tmp.path();
+        let active_path = gitdir.join("grove-active-install.json");
+        let active = ActiveInstallRecord {
+            version: STATE_SCHEMA_VERSION,
+            pgid: 6000,
+            started_at_os: "orig-leader".to_string(),
+            helpers_survived: true,
+            surviving_members: vec![SurvivingProcess {
+                pid: 6001,
+                started_at_os: "orig-helper".to_string(),
+            }],
+            lock_file: None,
+        };
+        write_json_atomic(&active_path, &active, 0o600).unwrap();
+
+        // Simulate: before termination our helper (6001) is verified in pgid 6000; during
+        // termination our group exits and an unrelated replacement group (pid 7777) reuses
+        // pgid 6000. Post-termination scan MUST NOT adopt pid 7777 into the journal!
+        let terminated = std::cell::Cell::new(false);
+        let mut lookup = |pid: u32| {
+            if !terminated.get() {
+                match pid {
+                    6001 => ProcessLookup::Found(ProcessIdentity {
+                        pgid: 6000,
+                        started_at_os: "orig-helper".to_string(),
+                        is_zombie: false,
+                    }),
+                    _ => ProcessLookup::NotActive,
+                }
+            } else {
+                match pid {
+                    7777 => ProcessLookup::Found(ProcessIdentity {
+                        pgid: 6000,
+                        started_at_os: "unrelated-replacement".to_string(),
+                        is_zombie: false,
+                    }),
+                    _ => ProcessLookup::NotActive,
+                }
+            }
+        };
+        let mut pgid_alive = |pgid: u32| pgid == 6000;
+        let mut list_group = |pgid: u32| {
+            if pgid != 6000 {
+                return Some(Vec::new());
+            }
+            if !terminated.get() {
+                Some(vec![SurvivingProcess {
+                    pid: 6001,
+                    started_at_os: "orig-helper".to_string(),
+                }])
+            } else {
+                Some(vec![SurvivingProcess {
+                    pid: 7777,
+                    started_at_os: "unrelated-replacement".to_string(),
+                }])
+            }
+        };
+        let mut terminate_group = |_pgid: u32, verified: &[SurvivingProcess]| {
+            assert_eq!(verified.len(), 1);
+            assert_eq!(verified[0].pid, 6001);
+            terminated.set(true);
+        };
+        let mut terminate_pid = |_pid: u32, _: &str| {};
+        let mut ops = RecoveryProcessOps {
+            lookup: &mut lookup,
+            pgid_alive: &mut pgid_alive,
+            list_group: &mut list_group,
+            terminate_group: &mut terminate_group,
+            terminate_pid: &mut terminate_pid,
+        };
+        let mut notes = Vec::new();
+        let err =
+            recover_active_install_record_with(gitdir, &active_path, active, &mut notes, &mut ops)
+                .expect_err(
+                    "uncertain replacement group must defer rollback without adopting members",
+                );
+        assert!(matches!(err, GroveError::Operational(_)));
+        assert!(active_path.exists());
+        let saved: ActiveInstallRecord = read_json(&active_path).unwrap();
+        assert!(
+            !saved.surviving_members.iter().any(|m| m.pid == 7777),
+            "replacement group member 7777 must NEVER be adopted into grove-active-install.json, got: {:?}",
+            saved.surviving_members
+        );
+    }
+
+    #[test]
+    fn run_pgid_subprocess_persists_helpers_before_reaping_leader() {
+        let tmp = TempDir::new().unwrap();
+        let gitdir = tmp.path().join("gitdir");
+        fs::create_dir_all(&gitdir).unwrap();
+        let helper_pid_file = tmp.path().join("helper.pid");
+        let helper_ready = tmp.path().join("helper.ready");
+        let script = format!(
+            "/bin/sleep 30 &\necho $! > '{}'\necho ready > '{}'\nexit 0\n",
+            helper_pid_file.display(),
+            helper_ready.display()
+        );
+        let tool_env = SanitizedToolEnv {
+            path: OsString::from("/usr/bin:/bin"),
+            normalized_roots: Vec::new(),
+        };
+
+        let mut callback_called = false;
+        let mut persisted_helper_pids = Vec::new();
+        let mut leader_was_unreaped_in_cb = false;
+        let mut cb = |active_path: &Path,
+                      record: &mut ActiveInstallRecord,
+                      helpers: &[SurvivingProcess]| {
+            callback_called = true;
+            // Verify the leader is STILL unreaped (waitid with WNOWAIT still reports it exited).
+            leader_was_unreaped_in_cb = child_exited_without_reaping(record.pgid).unwrap_or(false);
+            persist_surviving_helpers(active_path, record, helpers);
+            let on_disk: ActiveInstallRecord = read_json(active_path).unwrap();
+            persisted_helper_pids = on_disk.surviving_members.iter().map(|m| m.pid).collect();
+        };
+
+        let outcome = run_pgid_subprocess(
+            Path::new("/bin/sh"),
+            &["-c", &script],
+            &[],
+            tmp.path(),
+            &tool_env,
+            Instant::now() + Duration::from_secs(10),
+            Some(&gitdir),
+            Some(&mut cb),
+        )
+        .expect("run_pgid_subprocess");
+
+        assert!(matches!(outcome, SubprocessOutcome::Exited { status, .. } if status.success()));
+        let expected_helper: u32 = fs::read_to_string(&helper_pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(callback_called, "on_helpers_detected callback must run");
+        assert!(
+            leader_was_unreaped_in_cb,
+            "leader must still be unreaped when helper identity is persisted"
+        );
+        assert!(
+            persisted_helper_pids.contains(&expected_helper),
+            "helper pid {expected_helper} must be persisted into grove-active-install.json before reaping leader, got {persisted_helper_pids:?}"
+        );
+        assert!(!gitdir.join("grove-active-install.json").exists());
+        assert!(!gitdir.join(INSTALL_GROUP_LOCK_NAME).exists());
     }
 }

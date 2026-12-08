@@ -12,7 +12,7 @@ use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::ffi::{CStr, CString, OsStr};
 use std::fs::{self, DirBuilder};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
@@ -174,6 +174,19 @@ pub fn install_claude_session_start(
     settings_path: &Path,
     home: &GroveHome,
 ) -> Result<(), GroveError> {
+    install_claude_session_start_with_hooks(settings_path, home, || {}, || {})
+}
+
+fn install_claude_session_start_with_hooks<F1, F2>(
+    settings_path: &Path,
+    home: &GroveHome,
+    mut after_open_before_lock: F1,
+    mut before_commit: F2,
+) -> Result<(), GroveError>
+where
+    F1: FnMut(),
+    F2: FnMut(),
+{
     let _write_guard = SETTINGS_WRITE_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -186,10 +199,18 @@ pub fn install_claude_session_start(
             fs::create_dir_all(parent)?;
         }
         let dir_fd = open_dir_fd(parent)?;
+        after_open_before_lock();
         let _dir_lock = acquire_dir_flock_exclusive(&dir_fd)?;
+        if !configured_path_resolves_to_dir(settings_path, &dir_fd, file_name)? {
+            continue;
+        }
 
-        let existing_mode = existing_file_mode(&target_path).unwrap_or(0o644);
-        let before = read_file_snapshot(&target_path)?;
+        let existing_mode = existing_file_mode_in_dir(&dir_fd, file_name).unwrap_or(0o644);
+        let before = match read_file_snapshot_in_dir(&dir_fd, file_name)? {
+            DirSnapshot::Missing => None,
+            DirSnapshot::File(snap, raw) => Some((snap, raw)),
+            DirSnapshot::Symlink => continue,
+        };
         let before_snap = before.as_ref().map(|(s, _)| s.clone());
 
         let mut root_val =
@@ -241,8 +262,11 @@ pub fn install_claude_session_start(
         }
         *session_start_arr = updated;
 
+        before_commit();
+
         if write_json_value_atomic_if_unchanged_in_dir(
             &dir_fd,
+            settings_path,
             &target_path,
             file_name,
             &root_val,
@@ -269,6 +293,18 @@ pub fn install_claude_session_start(
 ///
 /// Returns `Ok(true)` if an entry was removed, `Ok(false)` if none existed.
 pub fn remove_claude_session_start(settings_path: &Path) -> Result<bool, GroveError> {
+    remove_claude_session_start_with_hooks(settings_path, || {}, || {})
+}
+
+fn remove_claude_session_start_with_hooks<F1, F2>(
+    settings_path: &Path,
+    mut after_open_before_lock: F1,
+    mut before_commit: F2,
+) -> Result<bool, GroveError>
+where
+    F1: FnMut(),
+    F2: FnMut(),
+{
     let _write_guard = SETTINGS_WRITE_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -284,12 +320,18 @@ pub fn remove_claude_session_start(settings_path: &Path) -> Result<bool, GroveEr
             Err(GroveError::Io(err)) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
             Err(err) => return Err(err),
         };
+        after_open_before_lock();
         let _dir_lock = acquire_dir_flock_exclusive(&dir_fd)?;
+        if !configured_path_resolves_to_dir(settings_path, &dir_fd, file_name)? {
+            continue;
+        }
 
-        let Some((before_snap, raw)) = read_file_snapshot(&target_path)? else {
-            return Ok(false);
+        let (before_snap, raw) = match read_file_snapshot_in_dir(&dir_fd, file_name)? {
+            DirSnapshot::File(snap, raw) => (snap, raw),
+            DirSnapshot::Missing => return Ok(false),
+            DirSnapshot::Symlink => continue,
         };
-        let existing_mode = existing_file_mode(&target_path).unwrap_or(0o644);
+        let existing_mode = existing_file_mode_in_dir(&dir_fd, file_name).unwrap_or(0o644);
 
         let mut root_val = parse_json_object_or_empty(&target_path, Some(&raw))?;
         let Some(root_obj) = root_val.as_object_mut() else {
@@ -334,8 +376,11 @@ pub fn remove_claude_session_start(settings_path: &Path) -> Result<bool, GroveEr
 
         *session_arr = kept;
 
+        before_commit();
+
         if write_json_value_atomic_if_unchanged_in_dir(
             &dir_fd,
+            settings_path,
             &target_path,
             file_name,
             &root_val,
@@ -1203,24 +1248,95 @@ fn resolve_symlink_target(path: &Path) -> Result<PathBuf, GroveError> {
     )))
 }
 
-fn existing_file_mode(path: &Path) -> Option<u32> {
-    fs::symlink_metadata(path)
-        .ok()
-        .filter(|m| m.is_file())
-        .map(|m| m.permissions().mode() & 0o777)
+enum DirSnapshot {
+    Missing,
+    File(FileSnapshot, Vec<u8>),
+    Symlink,
 }
 
-fn read_file_snapshot(path: &Path) -> Result<Option<(FileSnapshot, Vec<u8>)>, GroveError> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err.into()),
+#[allow(clippy::unnecessary_cast)]
+fn stat_mode_u32(st: &libc::stat) -> u32 {
+    st.st_mode as u32
+}
+
+#[allow(clippy::unnecessary_cast)]
+fn stat_dev_u64(st: &libc::stat) -> u64 {
+    st.st_dev as u64
+}
+
+#[allow(clippy::unnecessary_cast)]
+fn stat_ino_u64(st: &libc::stat) -> u64 {
+    st.st_ino as u64
+}
+
+fn fstatat_nofollow_in_dir(
+    dir_fd: &OwnedFd,
+    leaf_cstr: &CStr,
+) -> Result<Option<libc::stat>, GroveError> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::fstatat(
+            dir_fd.as_raw_fd(),
+            leaf_cstr.as_ptr(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
     };
-    let raw = match fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err.into()),
+    if rc == 0 {
+        return Ok(Some(st));
+    }
+    let err = io::Error::last_os_error();
+    if err.kind() == io::ErrorKind::NotFound {
+        Ok(None)
+    } else {
+        Err(err.into())
+    }
+}
+
+fn existing_file_mode_in_dir(dir_fd: &OwnedFd, file_name: &OsStr) -> Option<u32> {
+    let leaf_cstr = os_str_to_cstring(file_name).ok()?;
+    let st = fstatat_nofollow_in_dir(dir_fd, &leaf_cstr).ok()??;
+    if (st.st_mode & libc::S_IFMT) == libc::S_IFREG {
+        Some(stat_mode_u32(&st) & 0o777)
+    } else {
+        None
+    }
+}
+
+fn read_file_snapshot_in_dir(
+    dir_fd: &OwnedFd,
+    file_name: &OsStr,
+) -> Result<DirSnapshot, GroveError> {
+    let leaf_cstr = os_str_to_cstring(file_name)?;
+    let raw_fd = loop {
+        let fd = unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                leaf_cstr.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd >= 0 {
+            break fd;
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        if err.kind() == io::ErrorKind::NotFound {
+            return Ok(DirSnapshot::Missing);
+        }
+        if err.raw_os_error() == Some(libc::ELOOP) {
+            return Ok(DirSnapshot::Symlink);
+        }
+        return Err(err.into());
     };
+
+    let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    let mut file = fs::File::from(owned);
+    let meta = file.metadata()?;
+    let mut raw = Vec::new();
+    file.read_to_end(&mut raw)?;
     let snap = FileSnapshot {
         dev: meta.dev(),
         ino: meta.ino(),
@@ -1229,7 +1345,55 @@ fn read_file_snapshot(path: &Path) -> Result<Option<(FileSnapshot, Vec<u8>)>, Gr
         mtime_nsec: meta.mtime_nsec(),
         content_sha256: sha256_hex(&raw),
     };
-    Ok(Some((snap, raw)))
+    Ok(DirSnapshot::File(snap, raw))
+}
+
+fn dir_fd_identity(dir_fd: &OwnedFd) -> Result<(u64, u64), GroveError> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::fstat(dir_fd.as_raw_fd(), &mut st) };
+    if rc < 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    Ok((stat_dev_u64(&st), stat_ino_u64(&st)))
+}
+
+fn path_dir_identity(dir: &Path) -> Result<Option<(u64, u64)>, GroveError> {
+    let effective_dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    let dir_cstr = os_str_to_cstring(effective_dir.as_os_str())?;
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::stat(dir_cstr.as_ptr(), &mut st) };
+    if rc < 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::NotFound || err.raw_os_error() == Some(libc::ENOTDIR) {
+            return Ok(None);
+        }
+        return Err(err.into());
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        return Ok(None);
+    }
+    Ok(Some((stat_dev_u64(&st), stat_ino_u64(&st))))
+}
+
+fn configured_path_resolves_to_dir(
+    configured_settings_path: &Path,
+    dir_fd: &OwnedFd,
+    expected_file_name: &OsStr,
+) -> Result<bool, GroveError> {
+    let resolved = resolve_symlink_target(configured_settings_path)?;
+    let (parent, file_name) = split_target_parent_and_name(&resolved)?;
+    if file_name != expected_file_name {
+        return Ok(false);
+    }
+    let expected_id = dir_fd_identity(dir_fd)?;
+    let Some(current_id) = path_dir_identity(parent)? else {
+        return Ok(false);
+    };
+    Ok(current_id == expected_id)
 }
 
 fn parse_json_object_or_empty(path: &Path, raw: Option<&[u8]>) -> Result<Value, GroveError> {
@@ -1569,14 +1733,18 @@ fn linkat_unlink_noreplace(dir_fd: RawFd, src: &CStr, dst: &CStr) -> Result<bool
     }
 }
 
-/// Atomically replaces `file_name` inside `dir_fd` after a best-effort snapshot check.
+/// Atomically replaces `file_name` inside `dir_fd` after a best-effort snapshot check
+/// relative to `dir_fd` and a directory-identity check against `configured_settings_path`.
 ///
 /// Concurrent Grove writers are serialized by the caller's directory `flock`; the
 /// pre-rename snapshot comparison additionally catches edits made by external writers
-/// before the check, though POSIX `renameat` cannot make that check atomic against a
-/// non-participating external save landing immediately before `renameat`.
+/// before the check, and the `(st_dev, st_ino)` directory check ensures that a moved or
+/// replaced settings directory triggers a retry from path resolution instead of writing
+/// into a stale directory descriptor. POSIX `renameat` still cannot make these checks
+/// atomic against a non-participating external mutation landing immediately before `renameat`.
 fn write_json_value_atomic_if_unchanged_in_dir(
     dir_fd: &OwnedFd,
+    configured_settings_path: &Path,
     target_path: &Path,
     file_name: &OsStr,
     value: &Value,
@@ -1594,9 +1762,18 @@ fn write_json_value_atomic_if_unchanged_in_dir(
     let leaf_cstr = os_str_to_cstring(file_name)?;
     let tmp_cstr = stage_temp_file_in_dir(dir_fd, file_name, &bytes, mode)?;
 
-    // Best-effort check for external writers that do not take Grove's directory flock.
-    let current_snap = match read_file_snapshot(target_path) {
-        Ok(opt) => opt.map(|(s, _)| s),
+    // Best-effort check for external writers that do not take Grove's directory flock,
+    // read strictly relative to `dir_fd` so a snapshot from another directory can never
+    // authorize a rename into `dir_fd`.
+    let current_snap = match read_file_snapshot_in_dir(dir_fd, file_name) {
+        Ok(DirSnapshot::Missing) => None,
+        Ok(DirSnapshot::File(s, _)) => Some(s),
+        Ok(DirSnapshot::Symlink) => {
+            unsafe {
+                libc::unlinkat(dir_fd.as_raw_fd(), tmp_cstr.as_ptr(), 0);
+            }
+            return Ok(false);
+        }
         Err(err) => {
             unsafe {
                 libc::unlinkat(dir_fd.as_raw_fd(), tmp_cstr.as_ptr(), 0);
@@ -1609,6 +1786,24 @@ fn write_json_value_atomic_if_unchanged_in_dir(
             libc::unlinkat(dir_fd.as_raw_fd(), tmp_cstr.as_ptr(), 0);
         }
         return Ok(false);
+    }
+
+    // Immediately before publishing via `renameat`, confirm the configured settings path
+    // still resolves to the exact same `(st_dev, st_ino)` directory and leaf name as `dir_fd`.
+    match configured_path_resolves_to_dir(configured_settings_path, dir_fd, file_name) {
+        Ok(true) => {}
+        Ok(false) => {
+            unsafe {
+                libc::unlinkat(dir_fd.as_raw_fd(), tmp_cstr.as_ptr(), 0);
+            }
+            return Ok(false);
+        }
+        Err(err) => {
+            unsafe {
+                libc::unlinkat(dir_fd.as_raw_fd(), tmp_cstr.as_ptr(), 0);
+            }
+            return Err(err);
+        }
     }
 
     let rename_rc = unsafe {
@@ -1694,9 +1889,12 @@ fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        acquire_dir_flock_exclusive, install_post_checkout_with_backup_hooks, open_dir_fd,
-        read_file_snapshot, write_json_value_atomic_if_unchanged_in_dir, GROVE_HOOK_SENTINEL,
+        acquire_dir_flock_exclusive, has_claude_session_start,
+        install_claude_session_start_with_hooks, install_post_checkout_with_backup_hooks,
+        open_dir_fd, read_file_snapshot_in_dir, remove_claude_session_start_with_hooks,
+        write_json_value_atomic_if_unchanged_in_dir, DirSnapshot, GROVE_HOOK_SENTINEL,
     };
+    use crate::config::GroveHome;
     use serde_json::json;
     use std::ffi::OsStr;
     use std::fs;
@@ -1851,15 +2049,20 @@ mod tests {
         let settings_path = temp.path().join("settings.json");
         fs::write(&settings_path, "{\"theme\":\"light\"}\n").unwrap();
 
-        let (before_snap, _) = read_file_snapshot(&settings_path).unwrap().unwrap();
+        let dir_fd = open_dir_fd(temp.path()).unwrap();
+        let before_snap =
+            match read_file_snapshot_in_dir(&dir_fd, OsStr::new("settings.json")).unwrap() {
+                DirSnapshot::File(snap, _) => snap,
+                _ => panic!("expected regular file snapshot"),
+            };
 
         // Simulate an external editor saving settings.json before our commit check.
         let external_body = "{\"theme\":\"dark\",\"editor\":\"external\"}\n";
         fs::write(&settings_path, external_body).unwrap();
 
-        let dir_fd = open_dir_fd(temp.path()).unwrap();
         let committed = write_json_value_atomic_if_unchanged_in_dir(
             &dir_fd,
+            &settings_path,
             &settings_path,
             OsStr::new("settings.json"),
             &json!({"theme": "light", "hooks": {}}),
@@ -1874,5 +2077,162 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(&settings_path).unwrap(), external_body);
         assert!(list_temp_files(temp.path()).is_empty());
+    }
+
+    #[test]
+    fn settings_dir_replacement_aborts_stale_dir_fd_and_retries_from_path_resolution() {
+        let temp = TempDir::new().unwrap();
+        let claude_dir = temp.path().join("claude");
+        let old_dir = temp.path().join("claude-old");
+        fs::create_dir_all(&claude_dir).unwrap();
+
+        let settings_path = claude_dir.join("settings.json");
+        let old_body = "{\"dir\":\"old\",\"theme\":\"light\"}\n";
+        let new_body = "{\"dir\":\"new\",\"theme\":\"dark\"}\n";
+        fs::write(&settings_path, old_body).unwrap();
+
+        // 1. Direct write_json_value_atomic_if_unchanged_in_dir check:
+        //    Even though `dir_fd`'s own file still matches `before_snap`, replacing
+        //    `claude_dir` must cause publication to abort and clean up its temp file.
+        let stale_dir_fd = open_dir_fd(&claude_dir).unwrap();
+        let before_snap =
+            match read_file_snapshot_in_dir(&stale_dir_fd, OsStr::new("settings.json")).unwrap() {
+                DirSnapshot::File(snap, _) => snap,
+                _ => panic!("expected regular file snapshot in old dir"),
+            };
+
+        fs::rename(&claude_dir, &old_dir).unwrap();
+        fs::create_dir_all(&claude_dir).unwrap();
+        fs::write(&settings_path, new_body).unwrap();
+
+        let committed = write_json_value_atomic_if_unchanged_in_dir(
+            &stale_dir_fd,
+            &settings_path,
+            &settings_path,
+            OsStr::new("settings.json"),
+            &json!({"dir": "old", "theme": "light", "hooks": {}}),
+            0o644,
+            Some(&before_snap),
+        )
+        .unwrap();
+
+        assert!(
+            !committed,
+            "directory replacement must abort rename into stale dir_fd and request retry"
+        );
+        assert_eq!(
+            fs::read_to_string(old_dir.join("settings.json")).unwrap(),
+            old_body,
+            "old directory settings.json must remain untouched"
+        );
+        assert_eq!(
+            fs::read_to_string(&settings_path).unwrap(),
+            new_body,
+            "new directory settings.json must remain untouched"
+        );
+        assert!(list_temp_files(&old_dir).is_empty());
+        assert!(list_temp_files(&claude_dir).is_empty());
+        drop(stale_dir_fd);
+
+        // 2. End-to-end CAS retry when settings directory is replaced right before commit:
+        let grove_home = GroveHome::ensure_initialized_at(temp.path().join("grove-home")).unwrap();
+        let old_dir_2 = temp.path().join("claude-old-2");
+        let new_body_2 = "{\"dir\":\"replaced-before-commit\",\"keep\":true}\n";
+        let mut swapped_before_commit = false;
+
+        install_claude_session_start_with_hooks(
+            &settings_path,
+            &grove_home,
+            || {},
+            || {
+                if !swapped_before_commit {
+                    swapped_before_commit = true;
+                    fs::rename(&claude_dir, &old_dir_2).unwrap();
+                    fs::create_dir_all(&claude_dir).unwrap();
+                    fs::write(&settings_path, new_body_2).unwrap();
+                }
+            },
+        )
+        .expect("install must retry from path resolution and succeed in new dir");
+
+        assert!(swapped_before_commit);
+        assert_eq!(
+            fs::read_to_string(old_dir_2.join("settings.json")).unwrap(),
+            new_body,
+            "replaced old directory must never receive hook write"
+        );
+        assert!(list_temp_files(&old_dir_2).is_empty());
+
+        let installed_val: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+        assert_eq!(installed_val["dir"], "replaced-before-commit");
+        assert_eq!(installed_val["keep"], true);
+        assert!(has_claude_session_start(&settings_path));
+
+        // 3. End-to-end CAS retry when settings directory is replaced while waiting for lock
+        //    (after open_dir_fd, before flock):
+        let old_dir_3 = temp.path().join("claude-old-3");
+        let new_body_3 = "{\"dir\":\"replaced-before-lock\",\"preserve\":42}\n";
+        let mut swapped_before_lock = false;
+
+        install_claude_session_start_with_hooks(
+            &settings_path,
+            &grove_home,
+            || {
+                if !swapped_before_lock {
+                    swapped_before_lock = true;
+                    fs::rename(&claude_dir, &old_dir_3).unwrap();
+                    fs::create_dir_all(&claude_dir).unwrap();
+                    fs::write(&settings_path, new_body_3).unwrap();
+                }
+            },
+            || {},
+        )
+        .expect("install must detect directory replacement after lock acquisition and retry");
+
+        assert!(swapped_before_lock);
+        assert!(list_temp_files(&old_dir_3).is_empty());
+        let old_3_val: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(old_dir_3.join("settings.json")).unwrap())
+                .unwrap();
+        assert_eq!(old_3_val["dir"], "replaced-before-commit");
+
+        let new_3_val: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+        assert_eq!(new_3_val["dir"], "replaced-before-lock");
+        assert_eq!(new_3_val["preserve"], 42);
+        assert!(has_claude_session_start(&settings_path));
+
+        // 4. End-to-end CAS retry on remove_claude_session_start when directory is replaced:
+        let old_dir_4 = temp.path().join("claude-old-4");
+        let before_remove_snapshot = fs::read_to_string(&settings_path).unwrap();
+        let mut swapped_on_remove = false;
+
+        let removed = remove_claude_session_start_with_hooks(
+            &settings_path,
+            || {},
+            || {
+                if !swapped_on_remove {
+                    swapped_on_remove = true;
+                    fs::rename(&claude_dir, &old_dir_4).unwrap();
+                    fs::create_dir_all(&claude_dir).unwrap();
+                    fs::write(&settings_path, &before_remove_snapshot).unwrap();
+                }
+            },
+        )
+        .expect("remove must retry from path resolution and succeed in new dir");
+
+        assert!(swapped_on_remove);
+        assert!(removed);
+        assert!(
+            has_claude_session_start(&old_dir_4.join("settings.json")),
+            "old directory settings.json must not have its hook removed"
+        );
+        assert!(
+            !has_claude_session_start(&settings_path),
+            "new directory settings.json must have its hook removed"
+        );
+        assert!(list_temp_files(&old_dir_4).is_empty());
+        assert!(list_temp_files(&claude_dir).is_empty());
     }
 }

@@ -4,8 +4,9 @@ use crate::exit::GroveError;
 use crate::git::GitRunner;
 use crate::locks::LockManager;
 use crate::ports::{
-    check_external_conflicts, format_shell_exports, lookup_existing_slot_status, reallocate_slot,
-    ConflictsReport, ExistingSlotLookup,
+    check_external_conflicts, check_recomputed_slot_against_saved_reservations,
+    format_shell_exports, lookup_existing_slot_status, reallocate_slot, ConflictsReport,
+    ExistingSlotLookup,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -40,6 +41,18 @@ pub fn exec(
             ExistingSlotLookup::Valid(found) => {
                 if let Some(err) = ctx.baseline_error() {
                     return Err(err);
+                }
+                if !found.stored_vars_match {
+                    let reason = GroveError::Operational(
+                        "recomputed slot conflicts with saved reservations; run `grove hydrate` or `grove ports --reallocate`"
+                            .into(),
+                    );
+                    check_recomputed_slot_against_saved_reservations(
+                        &ctx.home,
+                        &req,
+                        &found.assignment,
+                        &reason,
+                    )?;
                 }
                 found.assignment
             }
