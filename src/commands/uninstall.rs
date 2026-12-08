@@ -190,7 +190,9 @@ fn find_repo_id_to_remove(
                     }
                 }
                 Ok(_) => {}
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err)
+                    if err.kind() == io::ErrorKind::NotFound
+                        || err.raw_os_error() == Some(libc::ENOTDIR) => {}
                 Err(err) => return Err(err.into()),
             }
             // Original directory is gone (moved repo): safe to unenroll.

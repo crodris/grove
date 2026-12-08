@@ -2178,6 +2178,33 @@ fn patch_managed_env_file_preserves_multiline_quoted_values_and_refuses_unclosed
         fs::read_to_string(root_path.join(".env.unclosed")).unwrap(),
         broken
     );
+
+    // Unquoted values containing apostrophes or interior quotes must NOT open multiline quotes,
+    // and trailing comments after a closing quote must NOT open a new multiline quote.
+    let unquoted_cases = [
+        ("APP_NAME=Bob's App\nPORT=3000\n", ".env.bobs"),
+        ("SECRET=ab\"cd\nPORT=3000\n", ".env.midquote"),
+        ("A=Bob's\nPORT=3000\nB=Al's\n", ".env.two_apos"),
+        (
+            "SINGLE=\"hello\" # Bob's comment\nPORT=3000\n",
+            ".env.trailcomment",
+        ),
+    ];
+    for (input, fname) in unquoted_cases {
+        fs::write(root_path.join(fname), input).expect("write unquoted case");
+        patch_managed_env_file(&root, Path::new(fname), &vars, 0o600)
+            .unwrap_or_else(|e| panic!("expected {fname} to patch cleanly, got {e:?}"));
+        let got = fs::read_to_string(root_path.join(fname)).expect("read patched unquoted case");
+        assert!(
+            got.contains("# [grove-shadowed] PORT=3000\n"),
+            "PORT=3000 must be shadowed in {fname}, got:\n{got}"
+        );
+        assert_eq!(
+            grove::env_sync::normalize_env_bytes(got.as_bytes()),
+            input.as_bytes(),
+            "normalize_env_bytes must restore original bytes for {fname}"
+        );
+    }
 }
 
 #[test]

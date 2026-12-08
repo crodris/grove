@@ -261,8 +261,8 @@ pub fn exec(
     }
 
     match &outcome.trust_state {
-        TrustState::FullTrust { .. } if !outcome.is_pass_through_skip => {
-            // Chain preserved `post-checkout.grove-orig` ONLY after FullTrust (§6.2).
+        TrustState::FullTrust { .. } if outcome.trust_evaluated => {
+            // Chain preserved `post-checkout.grove-orig` ONLY after evaluated FullTrust (§6.2).
             let hook_args = [
                 "0000000000000000000000000000000000000000".to_string(),
                 target_head_oid,

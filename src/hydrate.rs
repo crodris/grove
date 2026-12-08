@@ -491,6 +491,7 @@ impl HydrateOptions {
 #[derive(Debug, Clone)]
 pub struct HydrateOutcome {
     pub trust_state: TrustState,
+    pub trust_evaluated: bool,
     pub slot: Option<SlotAssignment>,
     pub warnings: Vec<String>,
     pub is_pass_through_skip: bool,
@@ -509,6 +510,7 @@ impl HydrateOutcome {
     fn pass_through(trust_state: TrustState, common_dir: Option<PathBuf>) -> Self {
         Self {
             trust_state,
+            trust_evaluated: false,
             slot: None,
             warnings: Vec::new(),
             is_pass_through_skip: true,
@@ -3478,6 +3480,7 @@ pub fn run_hydrate_with_io(
                         is_pass_through_skip: bool,
                         effective_config: EffectiveConfig| HydrateOutcome {
         trust_state,
+        trust_evaluated: true,
         slot,
         warnings,
         is_pass_through_skip,
@@ -3508,7 +3511,7 @@ pub fn run_hydrate_with_io(
         Some(oid) => oid,
         None => {
             warnings.push("skipping hydration on unborn HEAD".to_string());
-            return Ok(make_outcome(
+            let mut out = make_outcome(
                 TrustState::Unverified {
                     reason: "unborn HEAD".to_string(),
                 },
@@ -3516,7 +3519,9 @@ pub fn run_hydrate_with_io(
                 warnings,
                 true,
                 prelim_effective,
-            ));
+            );
+            out.trust_evaluated = false;
+            return Ok(out);
         }
     };
 
@@ -3599,6 +3604,7 @@ pub fn run_hydrate_with_io(
                 false,
                 prelim_effective,
             );
+            out.trust_evaluated = false;
             out.timed_out = true;
             return Ok(out);
         }
@@ -3643,7 +3649,7 @@ pub fn run_hydrate_with_io(
         Some(oid) => oid,
         None => {
             warnings.push("skipping hydration on unborn HEAD".to_string());
-            return Ok(make_outcome(
+            let mut out = make_outcome(
                 TrustState::Unverified {
                     reason: "unborn HEAD".to_string(),
                 },
@@ -3651,7 +3657,9 @@ pub fn run_hydrate_with_io(
                 warnings,
                 true,
                 prelim_effective,
-            ));
+            );
+            out.trust_evaluated = false;
+            return Ok(out);
         }
     };
 

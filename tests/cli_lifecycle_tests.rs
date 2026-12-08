@@ -629,6 +629,7 @@ fn session_start_writes_claude_env_file_and_valid_json_without_trust_hints() {
         trust_state: TrustState::Unverified {
             reason: "test --trust injection".into(),
         },
+        trust_evaluated: true,
         slot: None,
         warnings: vec!["🚀 ".repeat(1200) + " do not run --trust"],
         is_pass_through_skip: false,
@@ -657,6 +658,7 @@ fn session_start_writes_claude_env_file_and_valid_json_without_trust_hints() {
         trust_state: TrustState::Unverified {
             reason: "short reason".into(),
         },
+        trust_evaluated: true,
         slot: None,
         warnings: vec!["prefix warning: avoid --trust flag; suffix remains".into()],
         is_pass_through_skip: false,
@@ -1451,6 +1453,7 @@ fn session_start_skips_git_for_unenrolled_dedups_blocked_downgrade_and_guards_sh
     husky_repo.git(&["config", "core.hooksPath", ".husky/_"]);
     let unenrolled = HydrateOutcome {
         trust_state: TrustState::Unenrolled,
+        trust_evaluated: false,
         slot: None,
         warnings: Vec::new(),
         is_pass_through_skip: true,
@@ -1477,6 +1480,7 @@ fn session_start_skips_git_for_unenrolled_dedups_blocked_downgrade_and_guards_sh
         trust_state: TrustState::BlockedTrustDowngrade {
             reason: "unverified HEAD commit".to_string(),
         },
+        trust_evaluated: true,
         slot: None,
         warnings: vec![
             "BLOCKED_TRUST_DOWNGRADE (unverified HEAD commit): existing .env* files remain on disk; review untrusted branches/PRs in a fresh secret-free worktree".to_string(),

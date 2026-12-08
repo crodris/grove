@@ -285,35 +285,39 @@ pub(crate) fn parse_env_assignment(line: &[u8]) -> Option<(&str, &[u8])> {
 }
 
 /// Advances multiline dotenv quote state (`"`, `'`, `` ` ``) across `bytes`:
-/// - Inside `"` and `` ` ``, `\` escapes the next byte.
-/// - Inside `'`, all characters are literal until the next `'`.
-/// - Outside quotes, unquoted `#` stops scanning for the remainder of the line,
-///   and `\` escapes the next byte.
+/// - When `*in_quote` is `None`, `bytes` is the raw value part after `KEY=`. Dotenv only opens
+///   a quoted value if the first non-blank byte is `"`, `'`, or `` ` ``; quotes appearing inside
+///   an unquoted value (such as `APP_NAME=Bob's App` or `SECRET=ab"cd`) are literal characters.
+/// - Inside `"` and `` ` ``, `\` escapes the next byte. Inside `'`, all characters are literal.
+/// - Once the matching closing quote is reached, `*in_quote` becomes `None` and scanning stops
+///   so trailing comments or punctuation on that line never open a new multiline quote.
 pub(crate) fn advance_dotenv_quote_state(bytes: &[u8], in_quote: &mut Option<u8>) {
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        match *in_quote {
-            None => match b {
-                b'#' => break,
-                b'\\' => {
-                    i += 2;
-                    continue;
-                }
-                b'"' | b'\'' | b'`' => {
-                    *in_quote = Some(b);
-                }
-                _ => {}
-            },
-            Some(q) => {
-                if q != b'\'' && b == b'\\' {
-                    i += 2;
-                    continue;
-                }
-                if b == q {
-                    *in_quote = None;
-                }
+    let (q, scan) = match *in_quote {
+        Some(q) => (q, bytes),
+        None => {
+            let trimmed = trim_ascii_hspace_start(bytes);
+            let Some(&first) = trimmed.first() else {
+                return;
+            };
+            if matches!(first, b'"' | b'\'' | b'`') {
+                *in_quote = Some(first);
+                (first, &trimmed[1..])
+            } else {
+                return;
             }
+        }
+    };
+
+    let mut i = 0;
+    while i < scan.len() {
+        let b = scan[i];
+        if q != b'\'' && b == b'\\' {
+            i += 2;
+            continue;
+        }
+        if b == q {
+            *in_quote = None;
+            return;
         }
         i += 1;
     }

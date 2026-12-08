@@ -1052,4 +1052,19 @@ fn normalize_env_bytes_respects_multiline_quoted_dotenv_values() {
         "# [grove-shadowed] PORT=3000\n",
     );
     assert_eq!(normalize_env_bytes(patched.as_bytes()), original.as_bytes());
+
+    // Unquoted apostrophe before a shadowed assignment must still restore the shadowed line.
+    let unquoted_orig = "A=Bob's\nPORT=3000\nB=Al's\n";
+    let unquoted_patched = concat!(
+        "# >>> grove managed ports >>>\n",
+        "PORT=3001\n",
+        "# <<< grove managed ports <<<\n\n",
+        "A=Bob's\n",
+        "# [grove-shadowed] PORT=3000\n",
+        "B=Al's\n",
+    );
+    assert_eq!(
+        normalize_env_bytes(unquoted_patched.as_bytes()),
+        unquoted_orig.as_bytes()
+    );
 }
