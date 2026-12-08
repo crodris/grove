@@ -1,15 +1,15 @@
-use crate::config::{read_json, write_json_atomic, EnvConfig, LocalSumEntry, LocalSums};
+use crate::config::{read_json_optional, write_json_atomic, EnvConfig, LocalSumEntry, LocalSums};
 use crate::exit::GroveError;
-use crate::git::{list_worktrees, GitMode, GitRunner};
+use crate::git::{list_worktrees, parse_nul_paths, GitMode, GitRunner};
 use crate::safe_fs::{SafeRoot, WriteOutcome};
 use crate::trust::TrustState;
+use crate::{canonicalize_best_effort, digest_to_hex, trim_line_endings};
 use globset::GlobBuilder;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs;
-use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use unicode_normalization::UnicodeNormalization;
@@ -201,67 +201,72 @@ pub fn check_denylist(rel_path: &Path, env_cfg: &EnvConfig) -> DenylistVerdict {
     DenylistVerdict::Allowed
 }
 
-/// Normalizes `.env*` bytes for checksum comparison (§6.4, §6.5):
-/// - Strips `# >>> grove managed ports >>>` ... `# <<< grove managed ports <<<` blocks
-///   (and a single separator newline immediately following the end marker).
-/// - Restores lines shadowed with `# [grove-shadowed] `.
-/// - Trims empty-block newlines so synthesized port-only files normalize to `b""` (`sha256("")`).
-pub fn normalize_env_bytes(bytes: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut in_managed_block = false;
+/// Strips `# >>> grove managed ports >>>` ... `# <<< grove managed ports <<<` blocks
+/// (and a single blank separator line after each end marker), returning the remaining
+/// line slices and whether any managed block was stripped.
+pub(crate) fn strip_managed_port_blocks(bytes: &[u8]) -> (Vec<&[u8]>, bool) {
+    let mut out = Vec::new();
+    let mut in_block = false;
     let mut just_exited_block = false;
-    let mut stripped_any_block = false;
-    let mut pending_block: Vec<&[u8]> = Vec::new();
+    let mut stripped_any = false;
+    let mut pending: Vec<&[u8]> = Vec::new();
 
     for line in bytes.split_inclusive(|&b| b == b'\n') {
-        let trimmed = trim_eol(line);
-
-        if !in_managed_block && trimmed == PORT_BLOCK_START {
-            in_managed_block = true;
-            pending_block.push(line);
+        let trimmed = trim_line_endings(line);
+        if !in_block && trimmed == PORT_BLOCK_START {
+            in_block = true;
+            pending.push(line);
             continue;
         }
-
-        if in_managed_block {
+        if in_block {
             if trimmed == PORT_BLOCK_END {
-                pending_block.clear();
-                in_managed_block = false;
+                pending.clear();
+                in_block = false;
                 just_exited_block = true;
-                stripped_any_block = true;
+                stripped_any = true;
             } else {
-                pending_block.push(line);
+                pending.push(line);
             }
             continue;
         }
-
         if just_exited_block {
             just_exited_block = false;
             if trimmed.is_empty() {
                 continue;
             }
         }
+        out.push(line);
+    }
 
+    if in_block {
+        out.extend(pending);
+    }
+
+    if stripped_any && out.iter().all(|l| trim_line_endings(l).is_empty()) {
+        out.clear();
+    }
+
+    (out, stripped_any)
+}
+
+/// Normalizes `.env*` bytes for checksum comparison (§6.4, §6.5):
+/// - Strips `# >>> grove managed ports >>>` ... `# <<< grove managed ports <<<` blocks
+///   (and a single separator newline immediately following the end marker).
+/// - Restores lines shadowed with `# [grove-shadowed] `.
+/// - Trims empty-block newlines so synthesized port-only files normalize to `b""` (`sha256("")`).
+pub fn normalize_env_bytes(bytes: &[u8]) -> Vec<u8> {
+    let (lines, stripped_any) = strip_managed_port_blocks(bytes);
+    let mut out = Vec::with_capacity(bytes.len());
+    for line in lines {
         if let Some(rest) = line.strip_prefix(SHADOWED_LINE_PREFIX) {
             out.extend_from_slice(rest);
         } else {
             out.extend_from_slice(line);
         }
     }
-
-    if in_managed_block {
-        for line in pending_block {
-            if let Some(rest) = line.strip_prefix(SHADOWED_LINE_PREFIX) {
-                out.extend_from_slice(rest);
-            } else {
-                out.extend_from_slice(line);
-            }
-        }
-    }
-
-    if stripped_any_block && out.iter().all(|&b| b == b'\n' || b == b'\r') {
+    if stripped_any && out.iter().all(|&b| b == b'\n' || b == b'\r') {
         out.clear();
     }
-
     out
 }
 
@@ -286,8 +291,8 @@ pub fn sync_local_files(params: &EnvSyncParams) -> Result<EnvSyncReport, GroveEr
         return Ok(EnvSyncReport::default());
     };
 
-    let env_source_canon = canonicalize_or_self(env_source_raw);
-    let target_canon = canonicalize_or_self(&params.worktree_path);
+    let env_source_canon = canonicalize_best_effort(env_source_raw);
+    let target_canon = canonicalize_best_effort(&params.worktree_path);
     if env_source_canon == target_canon {
         return Ok(EnvSyncReport::default());
     }
@@ -325,7 +330,7 @@ pub fn sync_local_files(params: &EnvSyncParams) -> Result<EnvSyncReport, GroveEr
     let tracked_in_target = batch_tracked_files(&params.git, &target_canon, &candidate_paths)?;
 
     let sums_path = params.gitdir.join("grove-local-sums.json");
-    let mut sums = load_optional_sums(&sums_path)?;
+    let mut sums = read_json_optional::<LocalSums>(&sums_path)?.unwrap_or_default();
     let mut sums_dirty = false;
     let mut report = EnvSyncReport::default();
 
@@ -576,24 +581,13 @@ fn normalize_pattern_nfc_lower(pat: &str) -> String {
     trimmed.nfc().collect::<String>().to_lowercase()
 }
 
-fn trim_eol(line: &[u8]) -> &[u8] {
-    let line = line.strip_suffix(b"\n").unwrap_or(line);
-    line.strip_suffix(b"\r").unwrap_or(line)
-}
-
 fn normalized_sha256_hex(rel: &Path, bytes: &[u8]) -> String {
-    let digest = if is_dotenv_file(rel) {
+    if is_dotenv_file(rel) {
         let normalized = normalize_env_bytes(bytes);
-        Sha256::digest(&normalized)
+        digest_to_hex(Sha256::digest(&normalized))
     } else {
-        Sha256::digest(bytes)
-    };
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{byte:02x}");
+        digest_to_hex(Sha256::digest(bytes))
     }
-    hex
 }
 
 // ---------------------------------------------------------------------------
@@ -667,7 +661,7 @@ fn collect_nested_worktree_rels(
         if wt.is_bare || wt.is_prunable {
             continue;
         }
-        let wt_canon = canonicalize_or_self(&wt.path);
+        let wt_canon = canonicalize_best_effort(&wt.path);
         if wt_canon != env_source_canon {
             if let Ok(rel) = wt_canon.strip_prefix(env_source_canon) {
                 if !rel.as_os_str().is_empty() {
@@ -902,32 +896,8 @@ fn batch_tracked_files(
     Ok(tracked)
 }
 
-fn parse_nul_paths(stdout: &[u8]) -> HashSet<PathBuf> {
-    stdout
-        .split(|&b| b == 0)
-        .filter(|slice| !slice.is_empty())
-        .map(|slice| PathBuf::from(OsStr::from_bytes(slice)))
-        .collect()
-}
-
-// ---------------------------------------------------------------------------
-// State & Path Helpers
-// ---------------------------------------------------------------------------
-
-fn load_optional_sums(path: &Path) -> Result<LocalSums, GroveError> {
-    match fs::symlink_metadata(path) {
-        Ok(_) => read_json::<LocalSums>(path),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(LocalSums::default()),
-        Err(err) => Err(err.into()),
-    }
-}
-
 fn rel_path_key(rel: &Path) -> Result<String, GroveError> {
     rel.to_str()
         .map(ToString::to_string)
         .ok_or_else(|| GroveError::SafetyRefusal("non-UTF-8 relative path in env sync".into()))
-}
-
-fn canonicalize_or_self(path: &Path) -> PathBuf {
-    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }

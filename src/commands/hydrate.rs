@@ -2,6 +2,7 @@ use crate::exit::GroveError;
 use crate::hooks;
 use crate::hydrate::{run_hydrate, HydrateOptions};
 use crate::trust::TrustState;
+use crate::{resolve_target_dir, stdin_is_tty};
 use std::path::{Path, PathBuf};
 
 /// Executes `grove hydrate [path] [--quiet] [--git-post-checkout <prev> <new> <flag>] [--session-start] [--trust] [--allow-dirty]` (§6.2, §6.3).
@@ -64,7 +65,7 @@ pub fn exec(
                 eprintln!("grove: {warning}");
             }
         }
-        let target_dir = resolve_target_dir(path, global_repo);
+        let target_dir = resolve_target_dir(path.or(global_repo)).ok();
         let common_dir = outcome.common_dir.clone().or_else(|| {
             target_dir
                 .as_deref()
@@ -121,8 +122,7 @@ pub fn exec(
             )));
         }
         TrustState::Unverified { reason } => {
-            let is_tty = unsafe { libc::isatty(libc::STDIN_FILENO) != 0 };
-            if is_tty {
+            if stdin_is_tty() {
                 return Err(GroveError::TrustRefusal(format!(
                     "unverified checkout ({reason}); skipping secrets and auto-install. Push your branch or run `grove hydrate --trust` on an interactive terminal"
                 )));
@@ -176,14 +176,4 @@ pub fn exec(
     }
 
     Ok(())
-}
-
-fn resolve_target_dir(path: Option<&Path>, global_repo: Option<&Path>) -> Option<PathBuf> {
-    let cwd = std::env::current_dir().ok()?;
-    let explicit = path.or(global_repo);
-    Some(match explicit {
-        Some(p) if p.is_absolute() => p.to_path_buf(),
-        Some(p) => cwd.join(p),
-        None => cwd,
-    })
 }

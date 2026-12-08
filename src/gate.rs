@@ -1,7 +1,8 @@
 use crate::config::{RepoEnrollment, UserConfig};
 use crate::exit::GroveError;
-use crate::git::{GitMode, GitRunner};
+use crate::git::{split_remote_ref, GitMode, GitRunner};
 use crate::safe_fs::SafeRoot;
+use crate::{canonicalize_best_effort, trim_line_endings};
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
@@ -91,31 +92,19 @@ pub fn check_gate0_pure_rust(cwd: &Path, config: &UserConfig) -> Result<Gate0Res
     };
 
     // Read `<common-dir>/grove/id` via SafeRoot (refusing symlinks inside `<common-dir>/grove`).
-    let common_root = SafeRoot::open(&common_dir)?;
-    let raw_id = match common_root.read_capped(Path::new("grove/id"), MAX_GROVE_ID_BYTES) {
-        Ok(bytes) => bytes,
-        Err(GroveError::Io(err)) if err.kind() == io::ErrorKind::NotFound => {
-            return Ok(Gate0Result::Unenrolled);
-        }
+    let nonce_id = match read_grove_id(&common_dir) {
+        Ok(Some(id)) => id,
+        Ok(None) => return Ok(Gate0Result::Unenrolled),
         Err(GroveError::SafetyRefusal(_)) => return Ok(Gate0Result::ForgedBacklink),
         Err(err) => return Err(err),
     };
 
-    let Ok(id_str) = std::str::from_utf8(&raw_id) else {
-        return Ok(Gate0Result::Unenrolled);
-    };
-    let nonce_id = id_str.trim();
-    if nonce_id.is_empty() {
-        return Ok(Gate0Result::Unenrolled);
-    }
-
-    let matched = find_enrollment_by_id(config, nonce_id);
+    let matched = find_enrollment_by_id(config, &nonce_id);
     let Some((repo_id, enrollment)) = matched else {
         return Ok(Gate0Result::Unenrolled);
     };
 
-    let expected_canon = fs::canonicalize(&enrollment.canonical_common_dir)
-        .unwrap_or_else(|_| enrollment.canonical_common_dir.clone());
+    let expected_canon = canonicalize_best_effort(&enrollment.canonical_common_dir);
     if expected_canon != common_dir {
         return Ok(Gate0Result::MovedPath {
             repo_id: repo_id.to_string(),
@@ -289,11 +278,10 @@ fn target_looks_enrolled(common_dir: &Path, config: &UserConfig) -> bool {
     if fs::symlink_metadata(common_dir.join("grove").join("id")).is_ok() {
         return true;
     }
-    config.repos.values().any(|e| {
-        let exp = fs::canonicalize(&e.canonical_common_dir)
-            .unwrap_or_else(|_| e.canonical_common_dir.clone());
-        exp == common_dir
-    })
+    config
+        .repos
+        .values()
+        .any(|e| canonicalize_best_effort(&e.canonical_common_dir) == common_dir)
 }
 
 enum CommondirOutcome {
@@ -346,7 +334,21 @@ fn is_bare_git_dir(dir: &Path) -> bool {
     head_ok && objects_ok && config_ok
 }
 
-fn parse_gitdir_pointer(bytes: &[u8]) -> Option<PathBuf> {
+pub(crate) fn read_grove_id(common_dir: &Path) -> Result<Option<String>, GroveError> {
+    let common_root = SafeRoot::open(common_dir)?;
+    let raw_id = match common_root.read_capped(Path::new("grove/id"), MAX_GROVE_ID_BYTES) {
+        Ok(bytes) => bytes,
+        Err(GroveError::Io(err)) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let Ok(id_str) = std::str::from_utf8(&raw_id) else {
+        return Ok(None);
+    };
+    let trimmed = id_str.trim();
+    Ok((!trimmed.is_empty()).then(|| trimmed.to_string()))
+}
+
+pub(crate) fn parse_gitdir_pointer(bytes: &[u8]) -> Option<PathBuf> {
     let first_line = bytes.split(|&b| b == b'\n').next()?;
     let trimmed_line = trim_line_endings(first_line);
     let rest = trimmed_line.strip_prefix(b"gitdir:")?;
@@ -361,7 +363,7 @@ fn parse_gitdir_pointer(bytes: &[u8]) -> Option<PathBuf> {
     Some(PathBuf::from(OsStr::from_bytes(path_bytes)))
 }
 
-fn find_enrollment_by_id<'a>(
+pub(crate) fn find_enrollment_by_id<'a>(
     config: &'a UserConfig,
     nonce_id: &str,
 ) -> Option<(&'a str, &'a RepoEnrollment)> {
@@ -507,27 +509,14 @@ pub fn check_remote_url_pin(
 }
 
 fn baseline_remote_name(enrollment: &RepoEnrollment) -> String {
-    if let Some(ref_name) = enrollment.baseline_ref.as_deref() {
-        if let Some(rest) = ref_name.strip_prefix("refs/remotes/") {
-            if let Some((remote, _)) = rest.split_once('/') {
-                if !remote.is_empty() {
-                    return remote.to_string();
-                }
-            }
-        }
+    if let Some((remote, _)) = enrollment
+        .baseline_ref
+        .as_deref()
+        .and_then(split_remote_ref)
+    {
+        return remote.to_string();
     }
     "origin".to_string()
-}
-
-fn trim_line_endings(mut bytes: &[u8]) -> &[u8] {
-    while let Some(&last) = bytes.last() {
-        if last == b'\n' || last == b'\r' {
-            bytes = &bytes[..bytes.len() - 1];
-        } else {
-            break;
-        }
-    }
-    bytes
 }
 
 fn bytes_to_trimmed_path(bytes: &[u8]) -> PathBuf {

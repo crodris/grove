@@ -1,10 +1,12 @@
 use crate::commands::skill::BUNDLED_SKILL_MD;
 use crate::config::GroveHome;
 use crate::exit::GroveError;
+use crate::gate::parse_gitdir_pointer;
 use crate::git::{GitMode, GitRunner};
 use crate::hydrate::HydrateOutcome;
 use crate::ports::{append_claude_env_file, posix_single_quote};
 use crate::trust::TrustState;
+use crate::{canonicalize_best_effort, home_dir, trim_line_endings};
 use serde_json::{json, Map, Value};
 use std::ffi::OsStr;
 use std::fs::{self, DirBuilder, OpenOptions};
@@ -159,16 +161,7 @@ pub fn install_claude_session_start(
         }
     }
 
-    let mut bytes = serde_json::to_vec_pretty(&root_val).map_err(|err| {
-        GroveError::Operational(format!(
-            "failed to serialize {}: {err}",
-            target_path.display()
-        ))
-    })?;
-    bytes.push(b'\n');
-
-    write_file_atomic_direct(&target_path, &bytes, existing_mode, false)?;
-    Ok(())
+    write_json_value_atomic(&target_path, &root_val, existing_mode)
 }
 
 /// Removes Grove's `SessionStart` hook entry from `settings_path`, preserving symlinks
@@ -228,14 +221,7 @@ pub fn remove_claude_session_start(settings_path: &Path) -> Result<bool, GroveEr
 
     *session_arr = kept;
 
-    let mut bytes = serde_json::to_vec_pretty(&root_val).map_err(|err| {
-        GroveError::Operational(format!(
-            "failed to serialize {}: {err}",
-            target_path.display()
-        ))
-    })?;
-    bytes.push(b'\n');
-    write_file_atomic_direct(&target_path, &bytes, existing_mode, false)?;
+    write_json_value_atomic(&target_path, &root_val, existing_mode)?;
     Ok(true)
 }
 
@@ -313,13 +299,7 @@ pub fn install_post_checkout_hook(
 
     match fs::symlink_metadata(&hook_path) {
         Ok(meta) => {
-            let is_grove_managed = !meta.file_type().is_symlink()
-                && meta.is_file()
-                && fs::read_to_string(&hook_path)
-                    .map(|body| body.contains(GROVE_HOOK_SENTINEL))
-                    .unwrap_or(false);
-
-            if is_grove_managed {
+            if is_grove_managed_hook(&hook_path, &meta) {
                 write_file_atomic_direct(&hook_path, wrapper.as_bytes(), 0o755, false)?;
                 return Ok(HookInstallOutcome::Updated);
             }
@@ -361,13 +341,7 @@ pub fn restore_or_remove_post_checkout_hook(
         Err(err) => return Err(err.into()),
     };
 
-    let is_grove_managed = !meta.file_type().is_symlink()
-        && meta.is_file()
-        && fs::read_to_string(&hook_path)
-            .map(|body| body.contains(GROVE_HOOK_SENTINEL))
-            .unwrap_or(false);
-
-    if !is_grove_managed {
+    if !is_grove_managed_hook(&hook_path, &meta) {
         return Ok(HookUninstallOutcome::SkippedUserHook);
     }
 
@@ -659,23 +633,16 @@ pub fn discover_common_dir_best_effort(cwd: &Path) -> Option<PathBuf> {
             }
             if meta.is_file() && !meta.file_type().is_symlink() {
                 let raw = fs::read(&dot_git).ok()?;
-                let first_line = raw.split(|&b| b == b'\n').next()?;
-                let trimmed = trim_crlf(first_line);
-                let rest = trimmed.strip_prefix(b"gitdir:")?;
-                let mut i = 0;
-                while i < rest.len() && (rest[i] == b' ' || rest[i] == b'\t') {
-                    i += 1;
-                }
-                let gitdir_rel = Path::new(OsStr::from_bytes(&rest[i..]));
+                let gitdir_rel = parse_gitdir_pointer(&raw)?;
                 let gitdir = if gitdir_rel.is_absolute() {
-                    gitdir_rel.to_path_buf()
+                    gitdir_rel
                 } else {
                     dir.join(gitdir_rel)
                 };
                 let canon_gitdir = fs::canonicalize(&gitdir).ok()?;
                 let commondir_file = canon_gitdir.join("commondir");
                 if let Ok(cd_bytes) = fs::read(&commondir_file) {
-                    let cd_path = Path::new(OsStr::from_bytes(trim_crlf(&cd_bytes)));
+                    let cd_path = Path::new(OsStr::from_bytes(trim_line_endings(&cd_bytes)));
                     let resolved = if cd_path.is_absolute() {
                         cd_path.to_path_buf()
                     } else {
@@ -705,12 +672,9 @@ fn build_launcher_probe_list(home: &GroveHome) -> Result<Vec<String>, GroveError
     // 1. User-owned launcher under $GROVE_HOME/bin/grove FIRST (§4.4).
     candidates.push("\"${GROVE_HOME:-$HOME/.grove}/bin/grove\"".to_string());
 
-    let canon_home = fs::canonicalize(&home.root).unwrap_or_else(|_| home.root.clone());
+    let canon_home = canonicalize_best_effort(&home.root);
     let explicit_launcher = canon_home.join("bin").join("grove");
-    let default_grove_home = std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .map(|h| PathBuf::from(h).join(".grove"))
-        .map(|p| fs::canonicalize(&p).unwrap_or(p));
+    let default_grove_home = home_dir().map(|h| canonicalize_best_effort(&h.join(".grove")));
     if default_grove_home.as_deref() != Some(canon_home.as_path()) {
         candidates.push(posix_single_quote(path_to_utf8(&explicit_launcher)?));
     }
@@ -922,20 +886,28 @@ fn write_file_atomic_direct(
     })))
 }
 
+fn is_grove_managed_hook(hook_path: &Path, meta: &fs::Metadata) -> bool {
+    !meta.file_type().is_symlink()
+        && meta.is_file()
+        && fs::read_to_string(hook_path)
+            .map(|body| body.contains(GROVE_HOOK_SENTINEL))
+            .unwrap_or(false)
+}
+
+fn write_json_value_atomic(target_path: &Path, value: &Value, mode: u32) -> Result<(), GroveError> {
+    let mut bytes = serde_json::to_vec_pretty(value).map_err(|err| {
+        GroveError::Operational(format!(
+            "failed to serialize {}: {err}",
+            target_path.display()
+        ))
+    })?;
+    bytes.push(b'\n');
+    write_file_atomic_direct(target_path, &bytes, mode, false)
+}
+
 fn path_to_utf8(path: &Path) -> Result<&str, GroveError> {
     path.to_str()
         .ok_or_else(|| GroveError::SafetyRefusal(format!("non-UTF-8 path: {}", path.display())))
-}
-
-fn trim_crlf(mut bytes: &[u8]) -> &[u8] {
-    while let Some(&last) = bytes.last() {
-        if last == b'\n' || last == b'\r' {
-            bytes = &bytes[..bytes.len() - 1];
-        } else {
-            break;
-        }
-    }
-    bytes
 }
 
 fn sanitize_context_piece(s: &str) -> String {
@@ -958,25 +930,18 @@ fn sanitize_context_piece(s: &str) -> String {
 /// Belt-and-suspenders filter guaranteeing `SessionStart` `additionalContext`
 /// NEVER emits `--trust` hints (§6.1, §6.4).
 fn strip_trust_flag_hints(s: &str) -> String {
-    if !s.to_ascii_lowercase().contains("--trust") {
+    let lower = s.to_ascii_lowercase();
+    if !lower.contains("--trust") {
         return s.to_string();
     }
     let mut out = String::with_capacity(s.len());
-    let bytes = s.as_bytes();
-    let lower = s.to_ascii_lowercase();
-    let lower_bytes = lower.as_bytes();
-    let needle = b"--trust";
-    let mut i = 0;
-    while i < bytes.len() {
-        if i + needle.len() <= lower_bytes.len() && &lower_bytes[i..i + needle.len()] == needle {
-            out.push_str("[redacted]");
-            i += needle.len();
-        } else {
-            let ch = s[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-        }
+    let mut last = 0;
+    for (idx, _) in lower.match_indices("--trust") {
+        out.push_str(&s[last..idx]);
+        out.push_str("[redacted]");
+        last = idx + "--trust".len();
     }
+    out.push_str(&s[last..]);
     out
 }
 

@@ -1,15 +1,17 @@
-use crate::commands::canonicalize_best_effort;
 use crate::config::{CliOverrides, EffectiveConfig, GroveHome, RepoGroveToml, UserConfig};
 use crate::env_sync::{check_denylist, DenylistVerdict};
 use crate::exit::GroveError;
 use crate::gate::{check_gate0_pure_rust, check_remote_url_pin, Gate0Result, RemotePinStatus};
-use crate::git::{list_worktrees, GitMode, GitRunner, WorktreeInfo};
+use crate::git::{
+    discover_repo_pretrust, list_worktrees, parse_nul_paths, GitMode, GitRunner, WorktreeInfo,
+};
 use crate::hooks::{
     detect_legacy_worktree_setup, has_claude_session_start, query_core_hooks_path,
     GROVE_HOOK_SENTINEL,
 };
 use crate::hydrate::SanitizedToolEnv;
 use crate::safe_fs::SafeRoot;
+use crate::{canonicalize_best_effort, home_dir, resolve_target_dir};
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::{CString, OsStr};
 use std::fs;
@@ -122,12 +124,7 @@ pub fn run_doctor_to_writer(
     scan: bool,
     out: &mut dyn Write,
 ) -> Result<(), GroveError> {
-    let caller_cwd = std::env::current_dir()?;
-    let target_dir = match global_repo {
-        Some(p) if p.is_absolute() => p.to_path_buf(),
-        Some(p) => caller_cwd.join(p),
-        None => caller_cwd,
-    };
+    let target_dir = resolve_target_dir(global_repo)?;
 
     if !target_dir.exists() {
         return Err(GroveError::Operational(format!(
@@ -162,10 +159,7 @@ pub fn run_doctor_to_writer(
         )?;
     }
 
-    if let Some(home_dir) = std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-    {
+    if let Some(home_dir) = home_dir() {
         let settings_path = home_dir.join(".claude/settings.json");
         if has_claude_session_start(&settings_path) {
             writeln!(
@@ -208,7 +202,7 @@ pub fn run_doctor_to_writer(
     }
 
     // Discover repo (read-only / pre-trust)
-    let repo_info = discover_repo_readonly(&git, &target_dir)?;
+    let repo_info = discover_repo_pretrust(&git, &target_dir)?;
     let Some((common_dir, worktree_root)) = repo_info else {
         if scan {
             return Err(GroveError::Operational(format!(
@@ -619,53 +613,6 @@ pub fn run_doctor_to_writer(
     Ok(())
 }
 
-fn discover_repo_readonly(
-    git: &GitRunner,
-    target_dir: &Path,
-) -> Result<Option<(PathBuf, PathBuf)>, GroveError> {
-    let common_out = git.run(
-        GitMode::PreTrust,
-        target_dir,
-        &[
-            OsStr::new("rev-parse"),
-            OsStr::new("--path-format=absolute"),
-            OsStr::new("--git-common-dir"),
-        ],
-    )?;
-    if !common_out.status.success() {
-        return Ok(None);
-    }
-    let common_raw = common_out.stdout_lossy();
-    let common_trimmed = common_raw.trim_end_matches(['\r', '\n']);
-    if common_trimmed.is_empty() {
-        return Ok(None);
-    }
-    let common_dir = canonicalize_best_effort(Path::new(common_trimmed));
-
-    let top_out = git.run(
-        GitMode::PreTrust,
-        target_dir,
-        &[
-            OsStr::new("rev-parse"),
-            OsStr::new("--path-format=absolute"),
-            OsStr::new("--show-toplevel"),
-        ],
-    )?;
-    let wt_root = if top_out.status.success() {
-        let s = top_out.stdout_lossy();
-        let t = s.trim_end_matches(['\r', '\n']);
-        if !t.is_empty() {
-            canonicalize_best_effort(Path::new(t))
-        } else {
-            canonicalize_best_effort(target_dir)
-        }
-    } else {
-        canonicalize_best_effort(target_dir)
-    };
-
-    Ok(Some((common_dir, wt_root)))
-}
-
 fn load_head_grove_toml_readonly(
     git: &GitRunner,
     common_dir: &Path,
@@ -695,15 +642,11 @@ fn collect_tracked_files_pretrust(
     wt: &Path,
 ) -> Result<HashSet<PathBuf>, GroveError> {
     let out = git.run_strs(GitMode::PreTrust, wt, &["ls-files", "-z"])?;
-    let mut tracked = HashSet::new();
     if out.status.success() {
-        for raw in out.stdout.split(|&b| b == 0) {
-            if !raw.is_empty() {
-                tracked.insert(PathBuf::from(OsStr::from_bytes(raw)));
-            }
-        }
+        Ok(parse_nul_paths(&out.stdout))
+    } else {
+        Ok(HashSet::new())
     }
-    Ok(tracked)
 }
 
 fn is_gitignored_pretrust(git: &GitRunner, wt: &Path, rel: &Path) -> bool {

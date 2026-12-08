@@ -144,16 +144,14 @@ impl GroveHome {
     }
 }
 
-fn resolve_grove_home_path() -> Result<PathBuf, GroveError> {
+pub(crate) fn resolve_grove_home_path() -> Result<PathBuf, GroveError> {
     if let Some(val) = std::env::var_os("GROVE_HOME") {
         if !val.is_empty() {
             return Ok(PathBuf::from(val));
         }
     }
-    if let Some(home) = std::env::var_os("HOME") {
-        if !home.is_empty() {
-            return Ok(PathBuf::from(home).join(".grove"));
-        }
+    if let Some(home) = crate::home_dir() {
+        return Ok(home.join(".grove"));
     }
     Err(GroveError::Operational(
         "unable to resolve GROVE_HOME or HOME environment variable".into(),
@@ -234,16 +232,8 @@ fn ensure_private_dir(path: &Path) -> Result<(), GroveError> {
     }
 }
 
-fn is_access_or_rofs(err: &io::Error) -> bool {
-    err.kind() == io::ErrorKind::PermissionDenied
-        || matches!(
-            err.raw_os_error(),
-            Some(libc::EACCES | libc::EPERM | libc::EROFS)
-        )
-}
-
 fn map_io_err_for_path(action: &str, path: &Path, err: io::Error) -> GroveError {
-    if is_access_or_rofs(&err) {
+    if crate::is_access_or_rofs(&err) {
         GroveError::Operational(format!("{action} {}: {err}", path.display()))
     } else {
         GroveError::Io(err)
@@ -498,7 +488,7 @@ impl RepoGroveToml {
             let val = &root[key];
             match key.as_str() {
                 "version" => {
-                    let v = parse_u32_field("version", val)?;
+                    let v: u32 = parse_uint_field("version", val)?;
                     if v != CONFIG_SCHEMA_VERSION {
                         return Err(GroveError::Operational(format!(
                             "unsupported .grove.toml schema version {v} (expected {CONFIG_SCHEMA_VERSION})"
@@ -532,7 +522,7 @@ impl RepoGroveToml {
                         match sub_key.as_str() {
                             "base_stride" => {
                                 out.ports.base_stride =
-                                    Some(parse_u16_field("ports.base_stride", sub_val)?);
+                                    Some(parse_uint_field("ports.base_stride", sub_val)?);
                             }
                             "vars" => {
                                 out.ports.vars = Some(parse_port_vars("ports.vars", sub_val)?);
@@ -597,22 +587,11 @@ fn expect_table<'a>(field: &str, val: &'a toml::Value) -> Result<&'a toml::Table
     })
 }
 
-fn parse_u32_field(field: &str, val: &toml::Value) -> Result<u32, GroveError> {
+fn parse_uint_field<T: TryFrom<i64>>(field: &str, val: &toml::Value) -> Result<T, GroveError> {
     let raw = val.as_integer().ok_or_else(|| {
         GroveError::Operational(format!("invalid .grove.toml: `{field}` must be an integer"))
     })?;
-    u32::try_from(raw).map_err(|_| {
-        GroveError::Operational(format!(
-            "invalid .grove.toml: `{field}` out of range: {raw}"
-        ))
-    })
-}
-
-fn parse_u16_field(field: &str, val: &toml::Value) -> Result<u16, GroveError> {
-    let raw = val.as_integer().ok_or_else(|| {
-        GroveError::Operational(format!("invalid .grove.toml: `{field}` must be an integer"))
-    })?;
-    u16::try_from(raw).map_err(|_| {
+    T::try_from(raw).map_err(|_| {
         GroveError::Operational(format!(
             "invalid .grove.toml: `{field}` out of range: {raw}"
         ))
@@ -639,7 +618,7 @@ fn parse_port_vars(field: &str, val: &toml::Value) -> Result<BTreeMap<String, u1
     let tbl = expect_table(field, val)?;
     let mut out = BTreeMap::new();
     for (k, v) in tbl {
-        let port = parse_u16_field(&format!("{field}.{k}"), v)?;
+        let port = parse_uint_field(&format!("{field}.{k}"), v)?;
         out.insert(k.clone(), port);
     }
     Ok(out)
@@ -996,112 +975,72 @@ impl EffectiveConfig {
     }
 }
 
+macro_rules! apply_opt {
+    ($dst:expr, $src:expr, copy: [$($cf:ident),* $(,)?], clone: [$($clf:ident),* $(,)?]) => {
+        $(if let Some(v) = $src.$cf { $dst.$cf = v; })*
+        $(if let Some(v) = &$src.$clf { $dst.$clf = v.clone(); })*
+    };
+}
+
 fn apply_trust_patch(dst: &mut TrustConfig, src: &TrustConfigPatch) {
-    if let Some(v) = &src.trusted_remotes {
-        dst.trusted_remotes = v.clone();
-    }
-    if let Some(v) = src.remote_branches {
-        dst.remote_branches = v;
-    }
+    apply_opt!(dst, src, copy: [remote_branches], clone: [trusted_remotes]);
 }
 
 fn apply_env_patch(dst: &mut EnvConfig, src: &EnvConfigPatch) {
-    if let Some(v) = &src.allow {
-        dst.allow = v.clone();
-    }
-    if let Some(v) = &src.deny_extra {
-        dst.deny_extra = v.clone();
-    }
-    if let Some(v) = &src.allow_external_symlink_roots {
-        dst.allow_external_symlink_roots = v.clone();
-    }
-    if let Some(v) = &src.secret_mode {
-        dst.secret_mode = v.clone();
-    }
+    apply_opt!(
+        dst,
+        src,
+        copy: [],
+        clone: [allow, deny_extra, allow_external_symlink_roots, secret_mode]
+    );
 }
 
 fn apply_hooks_patch(dst: &mut HooksConfig, src: &HooksConfigPatch) {
-    if let Some(v) = src.chain_untrusted_orig {
-        dst.chain_untrusted_orig = v;
-    }
+    apply_opt!(dst, src, copy: [chain_untrusted_orig], clone: []);
 }
 
 fn apply_hydrate_patch(dst: &mut HydrateConfig, src: &HydrateConfigPatch) {
-    if let Some(v) = src.on_switch {
-        dst.on_switch = v;
-    }
-    if let Some(v) = src.offline_only {
-        dst.offline_only = v;
-    }
-    if let Some(v) = src.post_checkout_timeout_secs {
-        dst.post_checkout_timeout_secs = v;
-    }
-    if let Some(v) = src.session_start_timeout_secs {
-        dst.session_start_timeout_secs = v;
-    }
-    if let Some(v) = src.manual_timeout_secs {
-        dst.manual_timeout_secs = v;
-    }
-    if let Some(v) = &src.dirs {
-        dst.dirs = v.clone();
-    }
+    apply_opt!(
+        dst,
+        src,
+        copy: [
+            on_switch,
+            offline_only,
+            post_checkout_timeout_secs,
+            session_start_timeout_secs,
+            manual_timeout_secs
+        ],
+        clone: [dirs]
+    );
 }
 
 fn apply_sync_patch(dst: &mut SyncConfig, src: &SyncConfigPatch) {
-    if let Some(v) = src.cross_harness {
-        dst.cross_harness = v;
-    }
-    if let Some(v) = src.include_manual {
-        dst.include_manual = v;
-    }
-    if let Some(v) = &src.protected_branches {
-        dst.protected_branches = v.clone();
-    }
-    if let Some(v) = src.background_fetch {
-        dst.background_fetch = v;
-    }
-    if let Some(v) = src.manual_idle_minutes {
-        dst.manual_idle_minutes = v;
-    }
-    if let Some(v) = src.background_idle_minutes {
-        dst.background_idle_minutes = v;
-    }
-    if let Some(v) = src.harness_idle_hours {
-        dst.harness_idle_hours = v;
-    }
-    if let Some(v) = src.orphan_idle_hours {
-        dst.orphan_idle_hours = v;
-    }
-    if let Some(v) = src.stale_empty_hours {
-        dst.stale_empty_hours = v;
-    }
-    if let Some(v) = src.prune_expire_days {
-        dst.prune_expire_days = v;
-    }
-    if let Some(v) = &src.ghes_hosts {
-        dst.ghes_hosts = v.clone();
-    }
-    if let Some(v) = &src.exclude_paths {
-        dst.exclude_paths = v.clone();
-    }
-    if let Some(v) = src.auto_sync_interval_minutes {
-        dst.auto_sync_interval_minutes = v;
-    }
+    apply_opt!(
+        dst,
+        src,
+        copy: [
+            cross_harness,
+            include_manual,
+            background_fetch,
+            manual_idle_minutes,
+            background_idle_minutes,
+            harness_idle_hours,
+            orphan_idle_hours,
+            stale_empty_hours,
+            prune_expire_days,
+            auto_sync_interval_minutes
+        ],
+        clone: [protected_branches, ghes_hosts, exclude_paths]
+    );
 }
 
 fn apply_cleanup_patch(dst: &mut CleanupConfig, src: &CleanupConfigPatch) {
-    if let Some(v) = &src.disposable_paths {
-        dst.disposable_paths = v.clone();
-    }
-    if let Some(v) = &src.ignore_protected_leaves {
-        dst.ignore_protected_leaves = v.clone();
-    }
-    if let Some(v) = &src.archive_on_sync {
-        dst.archive_on_sync = v.clone();
-    }
-    if let Some(v) = src.max_rescue_mib {
-        dst.max_rescue_mib = v;
-    }
+    apply_opt!(
+        dst,
+        src,
+        copy: [max_rescue_mib],
+        clone: [disposable_paths, ignore_protected_leaves, archive_on_sync]
+    );
 }
 
 fn apply_ports_patch(
@@ -1130,21 +1069,11 @@ fn apply_ports_patch(
 }
 
 fn apply_pool_patch(dst: &mut PoolConfig, src: &PoolConfigPatch) {
-    if let Some(v) = src.enabled {
-        dst.enabled = v;
-    }
-    if let Some(v) = src.pool_size {
-        dst.pool_size = v;
-    }
+    apply_opt!(dst, src, copy: [enabled, pool_size], clone: []);
 }
 
 fn apply_caches_patch(dst: &mut CachesConfig, src: &CachesConfigPatch) {
-    if let Some(v) = src.enabled {
-        dst.enabled = v;
-    }
-    if let Some(v) = &src.cow {
-        dst.cow = v.clone();
-    }
+    apply_opt!(dst, src, copy: [enabled], clone: [cow]);
 }
 
 // ---------------------------------------------------------------------------
@@ -1156,6 +1085,19 @@ pub trait VersionedState: Serialize + DeserializeOwned {
     const EXPECTED_VERSION: u32 = STATE_SCHEMA_VERSION;
     const SCHEMA_NAME: &'static str;
     fn schema_version(&self) -> u32;
+}
+
+macro_rules! impl_versioned_state {
+    ($($ty:ty => $name:literal),* $(,)?) => {
+        $(
+            impl VersionedState for $ty {
+                const SCHEMA_NAME: &'static str = $name;
+                fn schema_version(&self) -> u32 {
+                    self.version
+                }
+            }
+        )*
+    };
 }
 
 /// `$GROVE_HOME/slots.json` (§5.2).
@@ -1172,13 +1114,6 @@ impl Default for SlotsState {
             version: STATE_SCHEMA_VERSION,
             entries: BTreeMap::new(),
         }
-    }
-}
-
-impl VersionedState for SlotsState {
-    const SCHEMA_NAME: &'static str = "slots.json";
-    fn schema_version(&self) -> u32 {
-        self.version
     }
 }
 
@@ -1206,13 +1141,6 @@ pub struct StartMarker {
     pub last_unmerged_sha: Option<String>,
 }
 
-impl VersionedState for StartMarker {
-    const SCHEMA_NAME: &'static str = "grove-start.json";
-    fn schema_version(&self) -> u32 {
-        self.version
-    }
-}
-
 /// `<gitdir>/grove-hydrated.json` (§5.2).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HydratedMarker {
@@ -1236,13 +1164,6 @@ impl Default for HydratedMarker {
     }
 }
 
-impl VersionedState for HydratedMarker {
-    const SCHEMA_NAME: &'static str = "grove-hydrated.json";
-    fn schema_version(&self) -> u32 {
-        self.version
-    }
-}
-
 /// `<gitdir>/grove-trusted.json` (§5.2).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrustedReceipt {
@@ -1254,13 +1175,6 @@ pub struct TrustedReceipt {
     pub grove_toml_hash: Option<String>,
     #[serde(default)]
     pub worktreeinclude_hash: Option<String>,
-}
-
-impl VersionedState for TrustedReceipt {
-    const SCHEMA_NAME: &'static str = "grove-trusted.json";
-    fn schema_version(&self) -> u32 {
-        self.version
-    }
 }
 
 /// `<gitdir>/grove-local-sums.json` (§5.2).
@@ -1280,13 +1194,6 @@ impl Default for LocalSums {
     }
 }
 
-impl VersionedState for LocalSums {
-    const SCHEMA_NAME: &'static str = "grove-local-sums.json";
-    fn schema_version(&self) -> u32 {
-        self.version
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalSumEntry {
     pub normalized_sha256: String,
@@ -1299,13 +1206,6 @@ pub struct ActiveInstall {
     pub version: u32,
     pub pgid: u32,
     pub started_at_os: String,
-}
-
-impl VersionedState for ActiveInstall {
-    const SCHEMA_NAME: &'static str = "grove-active-install.json";
-    fn schema_version(&self) -> u32 {
-        self.version
-    }
 }
 
 /// Crash-recovery phase for `<gitdir>/grove-npm-backup.json` (§5.2, §6.3).
@@ -1334,12 +1234,15 @@ pub struct NpmBackupJournal {
     pub entries: Vec<NpmBackupEntry>,
 }
 
-impl VersionedState for NpmBackupJournal {
-    const SCHEMA_NAME: &'static str = "grove-npm-backup.json";
-    fn schema_version(&self) -> u32 {
-        self.version
-    }
-}
+impl_versioned_state!(
+    SlotsState => "slots.json",
+    StartMarker => "grove-start.json",
+    HydratedMarker => "grove-hydrated.json",
+    TrustedReceipt => "grove-trusted.json",
+    LocalSums => "grove-local-sums.json",
+    ActiveInstall => "grove-active-install.json",
+    NpmBackupJournal => "grove-npm-backup.json",
+);
 
 // ---------------------------------------------------------------------------
 // Atomic JSON Read / Write Helpers (§5.2)
@@ -1384,6 +1287,15 @@ pub fn read_json<T: VersionedState>(path: &Path) -> Result<T, GroveError> {
         )));
     }
     Ok(value)
+}
+
+/// Reads an optional versioned JSON state file, returning `Ok(None)` when missing.
+pub(crate) fn read_json_optional<T: VersionedState>(path: &Path) -> Result<Option<T>, GroveError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => read_json::<T>(path).map(Some),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err.into()),
+    }
 }
 
 /// Atomically writes a versioned JSON state file via sibling temp file + `fsync` + rename.

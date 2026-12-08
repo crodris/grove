@@ -1,22 +1,22 @@
-use crate::commands::canonicalize_best_effort;
+use crate::commands::{enforce_remote_url_pin, require_enrolled_gate0, EnrolledGate0};
 use crate::config::{
     write_json_atomic, CliOverrides, EffectiveConfig, GroveHome, StartMarker, UserConfig,
     STATE_SCHEMA_VERSION,
 };
 use crate::exit::GroveError;
-use crate::gate::{check_gate0_pure_rust, check_remote_url_pin, Gate0Result, RemotePinStatus};
+use crate::gate::parse_gitdir_pointer;
 use crate::git::{
-    list_worktrees, resolve_baseline, validate_branch_name, GitMode, GitRunner, WorktreeInfo,
+    is_ancestor_pretrust, list_worktrees, resolve_baseline, resolve_head_oid_pretrust,
+    validate_branch_name, GitMode, GitRunner, WorktreeInfo,
 };
 use crate::hooks::maybe_chain_orig_post_checkout_in_dir;
 use crate::hydrate::{run_hydrate, HydrateOptions};
 use crate::locks::LockManager;
 use crate::safe_fs::SafeRoot;
 use crate::trust::{evaluate_trust, TrustContext, TrustState};
-use sha2::{Digest, Sha256};
+use crate::{canonicalize_best_effort, resolve_target_dir, sha256_hex, stdin_is_tty};
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 /// Executes `grove new <branch> [base] [--trust]` (§4.1, §6.2).
@@ -50,70 +50,25 @@ pub fn exec(
         }
     }
 
-    if trust_flag {
-        let is_tty = unsafe { libc::isatty(libc::STDIN_FILENO) != 0 };
-        if !is_tty {
-            return Err(GroveError::TrustRefusal(
-                "refusing `--trust` on non-interactive stdin (interactive TTY required)".into(),
-            ));
-        }
+    if trust_flag && !stdin_is_tty() {
+        return Err(GroveError::TrustRefusal(
+            "refusing `--trust` on non-interactive stdin (interactive TTY required)".into(),
+        ));
     }
 
-    let caller_cwd = std::env::current_dir()?;
-    let target_dir = match global_repo {
-        Some(p) if p.is_absolute() => p.to_path_buf(),
-        Some(p) => caller_cwd.join(p),
-        None => caller_cwd,
-    };
+    let target_dir = resolve_target_dir(global_repo)?;
 
     let home = GroveHome::ensure_initialized()?;
     let user_config = UserConfig::load_or_default(&home.config_path())?;
 
-    let (repo_id, enrollment, common_dir) = match check_gate0_pure_rust(&target_dir, &user_config)?
-    {
-        Gate0Result::Enrolled {
-            repo_id,
-            enrollment,
-            common_dir,
-            ..
-        } => (repo_id, enrollment, common_dir),
-        Gate0Result::Unenrolled => {
-            return Err(GroveError::Operational(format!(
-                "repository at {} is not enrolled with Grove; run `grove init` first",
-                target_dir.display()
-            )));
-        }
-        Gate0Result::MovedPath {
-            expected, actual, ..
-        } => {
-            return Err(GroveError::Operational(format!(
-                "enrolled repository moved from {} to {}; re-run `grove init` to update enrollment",
-                expected.display(),
-                actual.display()
-            )));
-        }
-        Gate0Result::ForgedBacklink => {
-            return Err(GroveError::SafetyRefusal(format!(
-                "refusing forged or symlinked .git metadata at {}",
-                target_dir.display()
-            )));
-        }
-    };
+    let EnrolledGate0 {
+        repo_id,
+        enrollment,
+        common_dir,
+        ..
+    } = require_enrolled_gate0(&target_dir, &user_config)?;
 
-    match check_remote_url_pin(&git, &common_dir, &enrollment)? {
-        RemotePinStatus::Matched => {}
-        RemotePinStatus::AddedRemote { actual } => {
-            eprintln!(
-                "grove: notice: repository added baseline remote `{actual}`; re-run `grove init` to pin it"
-            );
-        }
-        RemotePinStatus::Changed { expected, actual } => {
-            return Err(GroveError::TrustRefusal(format!(
-                "baseline remote URL changed from `{expected}` to `{}`; re-run `grove init` to re-enroll",
-                actual.as_deref().unwrap_or("<none>")
-            )));
-        }
-    }
+    enforce_remote_url_pin(&git, &common_dir, &enrollment)?;
 
     let baseline = resolve_baseline(&git, &common_dir, enrollment.default_branch.as_deref())?;
     let existing_worktrees = list_worktrees(&git, &common_dir)?;
@@ -201,7 +156,12 @@ pub fn exec(
     let target_head_oid = {
         let _wt_lock = locks.acquire_worktree_path(&wt_gitdir, None)?;
 
-        let head_oid = resolve_head_oid(&git, &wt_gitdir)?;
+        let head_oid = resolve_head_oid_pretrust(&git, &wt_gitdir)?.ok_or_else(|| {
+            GroveError::Operational(format!(
+                "failed to resolve HEAD commit in {}",
+                wt_gitdir.display()
+            ))
+        })?;
         let trust_state = evaluate_trust(&TrustContext {
             git: git.clone(),
             enrolled: true,
@@ -217,7 +177,7 @@ pub fn exec(
         })?;
 
         let is_full_trust = matches!(trust_state, TrustState::FullTrust { .. });
-        let head_on_baseline = is_ancestor(&git, &common_dir, &head_oid, &baseline.oid)?;
+        let head_on_baseline = is_ancestor_pretrust(&git, &common_dir, &head_oid, &baseline.oid)?;
 
         // Write `<gitdir>/grove-origin` ("grove") and `<gitdir>/grove-start.json`.
         let gitdir_root = SafeRoot::open(&wt_gitdir)?;
@@ -419,11 +379,8 @@ fn allocate_unique_worktree_path(
         return candidate;
     }
 
-    let digest = Sha256::digest(branch.as_bytes());
-    let short_hash = format!(
-        "{:02x}{:02x}{:02x}{:02x}",
-        digest[0], digest[1], digest[2], digest[3]
-    );
+    let full_hash = sha256_hex(branch.as_bytes());
+    let short_hash = &full_hash[..8];
     candidate = worktrees_dir.join(format!("{slug}-{short_hash}"));
     if !path_collides(&candidate, existing_worktrees) {
         return candidate;
@@ -505,67 +462,18 @@ fn ref_resolves_to_commit(
 fn resolve_worktree_gitdir(wt_path: &Path) -> Result<PathBuf, GroveError> {
     let wt_root = SafeRoot::open(wt_path)?;
     let raw = wt_root.read_capped(Path::new(".git"), 64 * 1024)?;
-    let first_line = raw.split(|&b| b == b'\n').next().unwrap_or(&raw);
-    let trimmed = first_line.strip_suffix(b"\r").unwrap_or(first_line);
-    let rest = trimmed.strip_prefix(b"gitdir:").ok_or_else(|| {
+    let target = parse_gitdir_pointer(&raw).ok_or_else(|| {
         GroveError::Operational(format!(
             "unexpected .git file format in {}",
             wt_path.display()
         ))
     })?;
-    let mut start = 0;
-    while start < rest.len() && (rest[start] == b' ' || rest[start] == b'\t') {
-        start += 1;
-    }
-    let target = Path::new(OsStr::from_bytes(&rest[start..]));
     let resolved = if target.is_absolute() {
-        target.to_path_buf()
+        target
     } else {
         wt_path.join(target)
     };
     Ok(canonicalize_best_effort(&resolved))
-}
-
-fn resolve_head_oid(git: &GitRunner, wt_gitdir: &Path) -> Result<String, GroveError> {
-    let out = git.run_checked(
-        GitMode::PreTrust,
-        wt_gitdir,
-        &[
-            OsStr::new("--no-replace-objects"),
-            OsStr::new("--git-dir"),
-            wt_gitdir.as_os_str(),
-            OsStr::new("rev-parse"),
-            OsStr::new("--verify"),
-            OsStr::new("--quiet"),
-            OsStr::new("HEAD^{commit}"),
-        ],
-    )?;
-    Ok(out.stdout_lossy().trim().to_string())
-}
-
-fn is_ancestor(
-    git: &GitRunner,
-    common_dir: &Path,
-    candidate: &str,
-    ancestor_of: &str,
-) -> Result<bool, GroveError> {
-    if candidate == ancestor_of {
-        return Ok(true);
-    }
-    let out = git.run(
-        GitMode::PreTrust,
-        common_dir,
-        &[
-            OsStr::new("--no-replace-objects"),
-            OsStr::new("--git-dir"),
-            common_dir.as_os_str(),
-            OsStr::new("merge-base"),
-            OsStr::new("--is-ancestor"),
-            OsStr::new(candidate),
-            OsStr::new(ancestor_of),
-        ],
-    )?;
-    Ok(out.status.success())
 }
 
 fn uses_git_lfs(wt_path: &Path) -> bool {

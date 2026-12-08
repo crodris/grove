@@ -1,4 +1,4 @@
-use crate::commands::{canonicalize_best_effort, resolve_worktree_context};
+use crate::commands::resolve_worktree_context;
 use crate::config::GroveHome;
 use crate::exit::GroveError;
 use crate::git::GitRunner;
@@ -8,6 +8,7 @@ use crate::ports::{
     substitute_argv_placeholders, validate_port_env_key, ConflictsReport, SlotAssignment,
     SlotRequest,
 };
+use crate::{canonicalize_best_effort, is_access_or_rofs};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::os::unix::process::CommandExt;
@@ -165,13 +166,7 @@ fn allocate_slot_writable(req: &SlotRequest) -> Result<SlotAssignment, GroveErro
 
 fn is_readonly_grove_home_error(err: &GroveError) -> bool {
     match err {
-        GroveError::Io(io_err) => {
-            io_err.kind() == std::io::ErrorKind::PermissionDenied
-                || matches!(
-                    io_err.raw_os_error(),
-                    Some(libc::EACCES | libc::EPERM | libc::EROFS)
-                )
-        }
+        GroveError::Io(io_err) => is_access_or_rofs(io_err),
         GroveError::Operational(msg) => {
             let lower = msg.to_ascii_lowercase();
             lower.contains("permission denied")

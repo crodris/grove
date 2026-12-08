@@ -15,7 +15,10 @@ pub mod trust;
 use crate::cli::{Cli, Command};
 use crate::exit::{ExitCode, GroveError};
 use clap::Parser;
+use sha2::{Digest, Sha256};
 use std::ffi::OsString;
+use std::fmt::Write as _;
+use std::io;
 use std::path::{Path, PathBuf};
 
 /// Static local-git environment variables scrubbed on startup before any
@@ -47,13 +50,59 @@ fn scrub_git_env() {
     }
 }
 
-fn resolve_grove_home() -> Option<PathBuf> {
-    if let Some(val) = std::env::var_os("GROVE_HOME") {
-        if !val.is_empty() {
-            return Some(PathBuf::from(val));
+pub(crate) fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+pub(crate) fn stdin_is_tty() -> bool {
+    unsafe { libc::isatty(libc::STDIN_FILENO) != 0 }
+}
+
+pub(crate) fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+pub(crate) fn resolve_target_dir(explicit: Option<&Path>) -> Result<PathBuf, GroveError> {
+    let cwd = std::env::current_dir()?;
+    Ok(match explicit {
+        Some(p) if p.is_absolute() => p.to_path_buf(),
+        Some(p) => cwd.join(p),
+        None => cwd,
+    })
+}
+
+pub(crate) fn trim_line_endings(mut bytes: &[u8]) -> &[u8] {
+    while let Some(&last) = bytes.last() {
+        if last == b'\n' || last == b'\r' {
+            bytes = &bytes[..bytes.len() - 1];
+        } else {
+            break;
         }
     }
-    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".grove"))
+    bytes
+}
+
+pub(crate) fn is_access_or_rofs(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::PermissionDenied
+        || matches!(
+            err.raw_os_error(),
+            Some(libc::EACCES | libc::EPERM | libc::EROFS)
+        )
+}
+
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    digest_to_hex(Sha256::digest(bytes))
+}
+
+pub(crate) fn digest_to_hex(digest: impl AsRef<[u8]>) -> String {
+    let bytes = digest.as_ref();
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
 }
 
 /// Top-level v2 directories inside `$GROVE_HOME` skipped during bounded legacy `.asif` scans.
@@ -106,7 +155,7 @@ pub fn count_legacy_asif_files(grove_home: &Path) -> usize {
 }
 
 fn warn_on_legacy_asif() {
-    let Some(grove_home) = resolve_grove_home() else {
+    let Ok(grove_home) = config::resolve_grove_home_path() else {
         return;
     };
     if count_legacy_asif_files(&grove_home) > 0 {

@@ -166,7 +166,7 @@ impl LockManager {
         deadline: Option<Instant>,
     ) -> Result<HeldLock, GroveError> {
         let meta = std::fs::metadata(gitdir).map_err(|err| {
-            if is_access_or_rofs(&err) {
+            if crate::is_access_or_rofs(&err) {
                 GroveError::Operational(format!("cannot stat {}: {err}", gitdir.display()))
             } else {
                 GroveError::Io(err)
@@ -212,24 +212,7 @@ impl LockManager {
         loop {
             match file.try_lock_exclusive() {
                 Ok(()) => {
-                    let token = {
-                        let mut guard = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
-                        match guard.register(rank, worktree_id) {
-                            Ok(token) => token,
-                            Err(err) => {
-                                let _ = file.unlock();
-                                return Err(err);
-                            }
-                        }
-                    };
-                    return Ok(HeldLock {
-                        file,
-                        path: lock_path.to_path_buf(),
-                        rank,
-                        worktree_id,
-                        token,
-                        tracker: Arc::clone(&self.tracker),
-                    });
+                    return self.register_and_wrap(file, lock_path, rank, worktree_id);
                 }
                 Err(err) if is_lock_contended(&err) => {
                     if let Some(dl) = deadline {
@@ -279,32 +262,42 @@ impl LockManager {
         };
 
         match file.try_lock_exclusive() {
-            Ok(()) => {
-                let token = {
-                    let mut guard = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
-                    match guard.register(rank, worktree_id) {
-                        Ok(token) => token,
-                        Err(err) => {
-                            let _ = file.unlock();
-                            return Err(err);
-                        }
-                    }
-                };
-                Ok(Some(HeldLock {
-                    file,
-                    path: lock_path.to_path_buf(),
-                    rank,
-                    worktree_id,
-                    token,
-                    tracker: Arc::clone(&self.tracker),
-                }))
-            }
+            Ok(()) => self
+                .register_and_wrap(file, lock_path, rank, worktree_id)
+                .map(Some),
             Err(err) if is_lock_contended(&err) => Ok(None),
             Err(err) => Err(GroveError::Operational(format!(
                 "failed to lock {}: {err}",
                 lock_path.display()
             ))),
         }
+    }
+
+    fn register_and_wrap(
+        &self,
+        file: File,
+        lock_path: &Path,
+        rank: LockRank,
+        worktree_id: Option<(u64, u64)>,
+    ) -> Result<HeldLock, GroveError> {
+        let token = {
+            let mut guard = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
+            match guard.register(rank, worktree_id) {
+                Ok(token) => token,
+                Err(err) => {
+                    let _ = file.unlock();
+                    return Err(err);
+                }
+            }
+        };
+        Ok(HeldLock {
+            file,
+            path: lock_path.to_path_buf(),
+            rank,
+            worktree_id,
+            token,
+            tracker: Arc::clone(&self.tracker),
+        })
     }
 }
 
@@ -372,7 +365,7 @@ fn open_lock_file(lock_path: &Path, create: bool) -> Result<File, GroveError> {
                 lock_path.display()
             ));
         }
-        if is_access_or_rofs(&err) {
+        if crate::is_access_or_rofs(&err) {
             return GroveError::Operational(format!(
                 "cannot open lockfile {}: {err}",
                 lock_path.display()
@@ -396,12 +389,4 @@ fn is_lock_contended(err: &io::Error) -> bool {
     err.kind() == io::ErrorKind::WouldBlock
         || err.raw_os_error() == Some(libc::EWOULDBLOCK)
         || err.raw_os_error() == Some(libc::EAGAIN)
-}
-
-fn is_access_or_rofs(err: &io::Error) -> bool {
-    err.kind() == io::ErrorKind::PermissionDenied
-        || matches!(
-            err.raw_os_error(),
-            Some(libc::EACCES | libc::EPERM | libc::EROFS)
-        )
 }

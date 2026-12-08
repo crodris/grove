@@ -1,15 +1,16 @@
 use crate::config::{
-    read_json, write_json_atomic, ActiveInstall, CliOverrides, EffectiveConfig, EnvConfig,
-    GroveHome, HydratedMarker, LocalSumEntry, LocalSums, NpmBackupEntry, NpmBackupJournal,
-    NpmBackupPhase, PortsConfig, RepoGroveToml, StartMarker, TrustedReceipt, UserConfig,
-    STATE_SCHEMA_VERSION,
+    read_json, read_json_optional, write_json_atomic, ActiveInstall, CliOverrides, EffectiveConfig,
+    EnvConfig, GroveHome, HydratedMarker, LocalSumEntry, LocalSums, NpmBackupEntry,
+    NpmBackupJournal, NpmBackupPhase, PortsConfig, RepoGroveToml, StartMarker, TrustedReceipt,
+    UserConfig, STATE_SCHEMA_VERSION,
 };
 use crate::env_sync::{check_denylist, sync_local_files, DenylistVerdict, EnvSyncParams};
 use crate::exit::GroveError;
 use crate::gate::{check_gate0_pure_rust, check_remote_url_pin, Gate0Result, RemotePinStatus};
 use crate::git::{
-    bare_primary_worktrees, list_worktrees, resolve_baseline, resolved_env_source, GitMode,
-    GitRunner, ResolvedBaseline,
+    bare_primary_worktrees, is_ancestor_pretrust, list_worktrees, parse_nul_paths,
+    resolve_baseline, resolve_head_oid_pretrust, resolve_worktree_root, resolved_env_source,
+    GitMode, GitRunner, ResolvedBaseline,
 };
 use crate::locks::LockManager;
 use crate::ports::{
@@ -18,8 +19,13 @@ use crate::ports::{
 };
 use crate::safe_fs::{validate_rel_path, SafeRoot};
 use crate::trust::{evaluate_trust, prompt_tty_trust, FullTrustSource, TrustContext, TrustState};
+use crate::{
+    canonicalize_best_effort, digest_to_hex, home_dir, resolve_target_dir, sha256_hex,
+    stdin_is_tty, trim_line_endings,
+};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, DirBuilder, OpenOptions};
@@ -28,7 +34,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -85,7 +91,11 @@ const CLEAN_TREE_PRUNED_DIRS: &[&str] = &[
 
 /// Nested Bucket-1 package store paths pruned during clean-tree PM-config scans (§6.3).
 /// Note: `.yarn` itself is NOT pruned so `.yarn/plugins/*` and `.yarn/releases/*` remain scanned.
-const CLEAN_TREE_PRUNED_NESTED_DIRS: &[&str] = &["vendor/bundle", ".yarn/cache", ".yarn/unplugged"];
+const CLEAN_TREE_PRUNED_NESTED_DIRS: &[(&str, &str)] = &[
+    ("vendor", "bundle"),
+    (".yarn", "cache"),
+    (".yarn", "unplugged"),
+];
 
 /// Exact PM-config override basenames inspected recursively by the Clean-Tree Guard (§6.3).
 const PM_CONFIG_BASENAMES: &[&str] = &[
@@ -270,9 +280,7 @@ impl SanitizedToolEnv {
             }
         }
 
-        let home_dir = std::env::var_os("HOME")
-            .filter(|h| !h.is_empty())
-            .map(PathBuf::from);
+        let home_dir = home_dir();
 
         // 2. Known user shim dirs.
         if let Some(ref home) = home_dir {
@@ -692,9 +700,7 @@ pub fn check_clean_tree_guard_with_env(
 
     // 2. Zero clean-filter-aware `flagged_edits()` (`assume-unchanged` / `skip-worktree`).
     let wt_root = SafeRoot::open(wt)?;
-    for edit in detect_flagged_edits(git, wt, &wt_root, clean_filter_aware)? {
-        reasons.push(edit);
-    }
+    reasons.extend(detect_flagged_edits(git, wt, &wt_root, clean_filter_aware)?);
 
     // 3. Zero untracked non-ignored files.
     let untracked_out = git.run_strs(
@@ -1131,30 +1137,31 @@ fn hash_blob_with_clean_filters(
 
 fn should_prune_clean_tree_entry(rel: &Path, is_dir: bool) -> bool {
     if let Some(name) = rel.file_name().and_then(|n| n.to_str()) {
-        let lower = name.to_ascii_lowercase();
-        if lower == ".git" || lower.starts_with(".grove-") {
+        if name.eq_ignore_ascii_case(".git")
+            || name
+                .as_bytes()
+                .get(..7)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b".grove-"))
+        {
             return true;
         }
-        if is_dir && CLEAN_TREE_PRUNED_DIRS.contains(&lower.as_str()) {
+        if is_dir
+            && CLEAN_TREE_PRUNED_DIRS
+                .iter()
+                .any(|d| name.eq_ignore_ascii_case(d))
+        {
             return true;
         }
     }
     if !is_dir {
         return false;
     }
-    let lower_comps: Vec<String> = rel
-        .components()
-        .filter_map(|c| c.as_os_str().to_str().map(str::to_ascii_lowercase))
-        .collect();
-    for nested in CLEAN_TREE_PRUNED_NESTED_DIRS {
-        let parts: Vec<&str> = nested.split('/').collect();
-        if lower_comps.len() >= parts.len()
-            && lower_comps[lower_comps.len() - parts.len()..]
+    let mut rev = rel.components().rev();
+    if let (Some(last), Some(prev)) = (rev.next(), rev.next()) {
+        if let (Some(l), Some(p)) = (last.as_os_str().to_str(), prev.as_os_str().to_str()) {
+            return CLEAN_TREE_PRUNED_NESTED_DIRS
                 .iter()
-                .zip(parts.iter())
-                .all(|(a, b)| a == b)
-        {
-            return true;
+                .any(|&(a, b)| p.eq_ignore_ascii_case(a) && l.eq_ignore_ascii_case(b));
         }
     }
     false
@@ -1162,26 +1169,41 @@ fn should_prune_clean_tree_entry(rel: &Path, is_dir: bool) -> bool {
 
 fn is_pm_config_override_path(rel: &Path) -> bool {
     if let Some(name) = rel.file_name().and_then(|n| n.to_str()) {
-        let lower = name.to_ascii_lowercase();
-        if PM_CONFIG_BASENAMES.contains(&lower.as_str()) || lower.starts_with(".yarnrc") {
+        if PM_CONFIG_BASENAMES
+            .iter()
+            .any(|b| name.eq_ignore_ascii_case(b))
+            || name
+                .as_bytes()
+                .get(..7)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b".yarnrc"))
+        {
             return true;
         }
     }
 
-    let comps: Vec<String> = rel
-        .components()
-        .filter_map(|c| c.as_os_str().to_str().map(str::to_ascii_lowercase))
-        .collect();
-
-    if comps.len() >= 2 && comps[comps.len() - 2] == ".bundle" && comps[comps.len() - 1] == "config"
-    {
-        return true;
+    // `.yarn/plugins/*` and `.yarn/releases/*` at root or any subdirectory (case-insensitive for APFS).
+    let mut prev: Option<&str> = None;
+    for comp in rel.components() {
+        let Some(cur) = comp.as_os_str().to_str() else {
+            prev = None;
+            continue;
+        };
+        if let Some(p) = prev {
+            if p.eq_ignore_ascii_case(".yarn")
+                && (cur.eq_ignore_ascii_case("plugins") || cur.eq_ignore_ascii_case("releases"))
+            {
+                return true;
+            }
+        }
+        prev = Some(cur);
     }
 
-    // `.yarn/plugins/*` and `.yarn/releases/*` at root or any subdirectory (case-insensitive for APFS).
-    for window in comps.windows(2) {
-        if window[0] == ".yarn" && (window[1] == "plugins" || window[1] == "releases") {
-            return true;
+    let mut rev = rel.components().rev();
+    if let (Some(last), Some(parent)) = (rev.next(), rev.next()) {
+        if let (Some(l), Some(p)) = (last.as_os_str().to_str(), parent.as_os_str().to_str()) {
+            if p.eq_ignore_ascii_case(".bundle") && l.eq_ignore_ascii_case("config") {
+                return true;
+            }
         }
     }
 
@@ -1204,11 +1226,7 @@ fn batch_tracked_files_pretrust(
         }
         let out = git.run(GitMode::PreTrust, wt, &args)?;
         if out.status.success() {
-            for raw in out.stdout.split(|&b| b == 0) {
-                if !raw.is_empty() {
-                    tracked.insert(PathBuf::from(OsStr::from_bytes(raw)));
-                }
-            }
+            tracked.extend(parse_nul_paths(&out.stdout));
         }
     }
     Ok(tracked)
@@ -1261,7 +1279,7 @@ fn is_exempt_worktreeinclude_pm_config(
     let Ok(src_bytes) = src_root.read_capped(rel, MAX_SMALL_FILE_BYTES) else {
         return Ok(false);
     };
-    Ok(sha256_hex(&wt_bytes) == sha256_hex(&src_bytes))
+    Ok(wt_bytes == src_bytes)
 }
 
 // ---------------------------------------------------------------------------
@@ -1296,194 +1314,110 @@ pub fn check_runtime_pin_abi_in_dir(
     };
     let effective_deadline = deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(10));
 
-    match ecosystem {
-        Ecosystem::Js => {
-            let Some((pin_major, pin_raw, pin_source)) = detect_js_pin_in_dir(&wt_root, dir_rel)?
-            else {
-                return Ok(AbiCheck::NoPin);
-            };
-            let Some(node_bin) = tool_env.resolve("node") else {
-                return Ok(AbiCheck::ProbeUnavailable {
-                    runtime: "node".to_string(),
-                    pinned: pin_raw,
-                    pin_source,
-                    reason: "node binary not found in sanitized PATH".to_string(),
-                });
-            };
-            let output = match probe_runtime_version(
-                &node_bin,
-                &["--version"],
-                &probe_cwd,
-                tool_env,
-                effective_deadline,
-            )? {
-                ProbeOutput::Ok(text) => text,
-                ProbeOutput::Failed(reason) => {
-                    return Ok(AbiCheck::ProbeUnavailable {
-                        runtime: "node".to_string(),
-                        pinned: pin_raw,
-                        pin_source,
-                        reason,
-                    });
-                }
-            };
-            let Some((det_major, _)) = parse_semver_major_minor(&output) else {
-                return Ok(AbiCheck::ProbeUnavailable {
-                    runtime: "node".to_string(),
-                    pinned: pin_raw,
-                    pin_source,
-                    reason: format!("unable to parse node version from '{}'", output.trim()),
-                });
-            };
-            if det_major == pin_major {
-                Ok(AbiCheck::Matched {
-                    runtime: "node".to_string(),
-                    pinned: pin_raw,
-                    detected: output.trim().to_string(),
-                })
-            } else {
-                Ok(AbiCheck::Mismatch {
-                    runtime: "node".to_string(),
-                    pinned: pin_raw.clone(),
-                    detected: output.trim().to_string(),
-                    pin_source: pin_source.clone(),
-                    hint: format!(
-                        "runtime ABI mismatch: {pin_source} pins Node {pin_raw} (major {pin_major}) but resolved `node` is {} (major {det_major}); run `mise trust` or re-run `grove init` from your project shell",
-                        output.trim()
-                    ),
-                })
-            }
+    let spec = RuntimePinSpec::for_ecosystem(ecosystem);
+    let Some(pin) = detect_runtime_pin_in_dir(&wt_root, dir_rel, ecosystem) else {
+        return Ok(AbiCheck::NoPin);
+    };
+
+    let Some(bin) = spec.bins.iter().find_map(|name| tool_env.resolve(name)) else {
+        return Ok(AbiCheck::ProbeUnavailable {
+            runtime: spec.runtime.to_string(),
+            pinned: pin.raw,
+            pin_source: pin.source,
+            reason: format!("{} binary not found in sanitized PATH", spec.bins.join("/")),
+        });
+    };
+
+    let output = match probe_runtime_version(
+        &bin,
+        &[spec.version_arg],
+        &probe_cwd,
+        tool_env,
+        effective_deadline,
+    )? {
+        ProbeOutput::Ok(text) => text,
+        ProbeOutput::Failed(reason) => {
+            return Ok(AbiCheck::ProbeUnavailable {
+                runtime: spec.runtime.to_string(),
+                pinned: pin.raw,
+                pin_source: pin.source,
+                reason,
+            });
         }
-        Ecosystem::Python => {
-            let Some(RuntimePin {
-                major: pin_major,
-                minor: pin_minor,
-                raw: pin_raw,
-                source: pin_source,
-            }) = detect_python_pin_in_dir(&wt_root, dir_rel)?
-            else {
-                return Ok(AbiCheck::NoPin);
-            };
-            let bin = tool_env
-                .resolve("python3")
-                .or_else(|| tool_env.resolve("python"));
-            let Some(py_bin) = bin else {
-                return Ok(AbiCheck::ProbeUnavailable {
-                    runtime: "python".to_string(),
-                    pinned: pin_raw,
-                    pin_source,
-                    reason: "python3/python binary not found in sanitized PATH".to_string(),
-                });
-            };
-            let output = match probe_runtime_version(
-                &py_bin,
-                &["--version"],
-                &probe_cwd,
-                tool_env,
-                effective_deadline,
-            )? {
-                ProbeOutput::Ok(text) => text,
-                ProbeOutput::Failed(reason) => {
-                    return Ok(AbiCheck::ProbeUnavailable {
-                        runtime: "python".to_string(),
-                        pinned: pin_raw,
-                        pin_source,
-                        reason,
-                    });
-                }
-            };
-            let Some((det_major, det_minor)) = parse_semver_major_minor(&output) else {
-                return Ok(AbiCheck::ProbeUnavailable {
-                    runtime: "python".to_string(),
-                    pinned: pin_raw,
-                    pin_source,
-                    reason: format!("unable to parse python version from '{}'", output.trim()),
-                });
-            };
-            let matched =
-                det_major == pin_major && pin_minor.is_none_or(|pm| det_minor == Some(pm));
-            if matched {
-                Ok(AbiCheck::Matched {
-                    runtime: "python".to_string(),
-                    pinned: pin_raw,
-                    detected: output.trim().to_string(),
-                })
-            } else {
-                Ok(AbiCheck::Mismatch {
-                    runtime: "python".to_string(),
-                    pinned: pin_raw.clone(),
-                    detected: output.trim().to_string(),
-                    pin_source: pin_source.clone(),
-                    hint: format!(
-                        "runtime ABI mismatch: {pin_source} pins Python {pin_raw} but resolved python is {}; run `mise trust` or re-run `grove init` from your project shell",
-                        output.trim()
-                    ),
-                })
-            }
-        }
-        Ecosystem::Ruby => {
-            let Some(RuntimePin {
-                major: pin_major,
-                minor: pin_minor,
-                raw: pin_raw,
-                source: pin_source,
-            }) = detect_ruby_pin_in_dir(&wt_root, dir_rel)?
-            else {
-                return Ok(AbiCheck::NoPin);
-            };
-            let Some(ruby_bin) = tool_env.resolve("ruby") else {
-                return Ok(AbiCheck::ProbeUnavailable {
-                    runtime: "ruby".to_string(),
-                    pinned: pin_raw,
-                    pin_source,
-                    reason: "ruby binary not found in sanitized PATH".to_string(),
-                });
-            };
-            let output = match probe_runtime_version(
-                &ruby_bin,
-                &["-v"],
-                &probe_cwd,
-                tool_env,
-                effective_deadline,
-            )? {
-                ProbeOutput::Ok(text) => text,
-                ProbeOutput::Failed(reason) => {
-                    return Ok(AbiCheck::ProbeUnavailable {
-                        runtime: "ruby".to_string(),
-                        pinned: pin_raw,
-                        pin_source,
-                        reason,
-                    });
-                }
-            };
-            let Some((det_major, det_minor)) = parse_semver_major_minor(&output) else {
-                return Ok(AbiCheck::ProbeUnavailable {
-                    runtime: "ruby".to_string(),
-                    pinned: pin_raw,
-                    pin_source,
-                    reason: format!("unable to parse ruby version from '{}'", output.trim()),
-                });
-            };
-            let matched =
-                det_major == pin_major && pin_minor.is_none_or(|pm| det_minor == Some(pm));
-            if matched {
-                Ok(AbiCheck::Matched {
-                    runtime: "ruby".to_string(),
-                    pinned: pin_raw,
-                    detected: output.trim().to_string(),
-                })
-            } else {
-                Ok(AbiCheck::Mismatch {
-                    runtime: "ruby".to_string(),
-                    pinned: pin_raw.clone(),
-                    detected: output.trim().to_string(),
-                    pin_source: pin_source.clone(),
-                    hint: format!(
-                        "runtime ABI mismatch: {pin_source} pins Ruby {pin_raw} but resolved ruby is {}; run `mise trust` or re-run `grove init` from your project shell",
-                        output.trim()
-                    ),
-                })
-            }
+    };
+
+    let detected = output.trim().to_string();
+    let Some((det_major, det_minor)) = parse_semver_major_minor(&output) else {
+        return Ok(AbiCheck::ProbeUnavailable {
+            runtime: spec.runtime.to_string(),
+            pinned: pin.raw,
+            pin_source: pin.source,
+            reason: format!("unable to parse {} version from '{detected}'", spec.runtime),
+        });
+    };
+
+    let matched = det_major == pin.major
+        && (!spec.check_minor || pin.minor.is_none_or(|pm| det_minor == Some(pm)));
+    if matched {
+        Ok(AbiCheck::Matched {
+            runtime: spec.runtime.to_string(),
+            pinned: pin.raw,
+            detected,
+        })
+    } else {
+        let hint = if !spec.check_minor {
+            format!(
+                "runtime ABI mismatch: {} pins {} {} (major {}) but resolved `{}` is {} (major {}); run `mise trust` or re-run `grove init` from your project shell",
+                pin.source, spec.display_name, pin.raw, pin.major, spec.runtime, detected, det_major
+            )
+        } else {
+            format!(
+                "runtime ABI mismatch: {} pins {} {} but resolved {} is {}; run `mise trust` or re-run `grove init` from your project shell",
+                pin.source, spec.display_name, pin.raw, spec.runtime, detected
+            )
+        };
+        Ok(AbiCheck::Mismatch {
+            runtime: spec.runtime.to_string(),
+            pinned: pin.raw,
+            detected,
+            pin_source: pin.source,
+            hint,
+        })
+    }
+}
+
+struct RuntimePinSpec {
+    runtime: &'static str,
+    display_name: &'static str,
+    bins: &'static [&'static str],
+    version_arg: &'static str,
+    check_minor: bool,
+}
+
+impl RuntimePinSpec {
+    const fn for_ecosystem(ecosystem: Ecosystem) -> Self {
+        match ecosystem {
+            Ecosystem::Js => Self {
+                runtime: "node",
+                display_name: "Node",
+                bins: &["node"],
+                version_arg: "--version",
+                check_minor: false,
+            },
+            Ecosystem::Python => Self {
+                runtime: "python",
+                display_name: "Python",
+                bins: &["python3", "python"],
+                version_arg: "--version",
+                check_minor: true,
+            },
+            Ecosystem::Ruby => Self {
+                runtime: "ruby",
+                display_name: "Ruby",
+                bins: &["ruby"],
+                version_arg: "-v",
+                check_minor: true,
+            },
         }
     }
 }
@@ -1506,70 +1440,28 @@ fn probe_runtime_version(
         ));
     }
 
-    let log_guard = TempLogFile::create()?;
-    let stdout_stdio = log_guard.dup_stdio()?;
-    let stderr_stdio = log_guard.dup_stdio()?;
-
-    let mut cmd = Command::new(bin);
-    cmd.args(args)
-        .current_dir(cwd)
-        .env("PATH", &tool_env.path)
-        .env("npm_config_manage_package_manager_versions", "false")
-        .env("COREPACK_ENABLE_DOWNLOAD_PROMPT", "0")
-        .stdin(Stdio::null())
-        .stdout(stdout_stdio)
-        .stderr(stderr_stdio);
-
-    unsafe {
-        cmd.pre_exec(|| {
-            if libc::setpgid(0, 0) != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(err) => {
-            return Ok(ProbeOutput::Failed(format!(
-                "failed to spawn `{}`: {err}",
-                bin.display()
-            )));
+    let extra_env = [
+        ("npm_config_manage_package_manager_versions", "false"),
+        ("COREPACK_ENABLE_DOWNLOAD_PROMPT", "0"),
+    ];
+    match run_pgid_subprocess(bin, args, &extra_env, cwd, tool_env, deadline, None)? {
+        SubprocessOutcome::Exited { status, log_tail } if status.success() => {
+            Ok(ProbeOutput::Ok(log_tail))
         }
-    };
-    let pgid = child.id();
-
-    loop {
-        match child.try_wait()? {
-            Some(status) => {
-                let text = log_guard.read_tail(MAX_INSTALL_LOG_TAIL_BYTES);
-                if !status.success() {
-                    return Ok(ProbeOutput::Failed(format!(
-                        "`{}` exited with {status}",
-                        bin.display()
-                    )));
-                }
-                return Ok(ProbeOutput::Ok(text));
-            }
-            None => {
-                if SignalTrapGuard::take_signal().is_some() {
-                    terminate_process_group(pgid, Some(&mut child));
-                    return Ok(ProbeOutput::Failed(
-                        "runtime version probe interrupted by signal".to_string(),
-                    ));
-                }
-                let now = Instant::now();
-                if now >= deadline {
-                    terminate_process_group(pgid, Some(&mut child));
-                    return Ok(ProbeOutput::Failed(
-                        "runtime version probe timed out".to_string(),
-                    ));
-                }
-                let remaining = deadline.saturating_duration_since(now);
-                std::thread::sleep(INSTALL_POLL_INTERVAL.min(remaining));
-            }
-        }
+        SubprocessOutcome::Exited { status, .. } => Ok(ProbeOutput::Failed(format!(
+            "`{}` exited with {status}",
+            bin.display()
+        ))),
+        SubprocessOutcome::SpawnFailed(err) => Ok(ProbeOutput::Failed(format!(
+            "failed to spawn `{}`: {err}",
+            bin.display()
+        ))),
+        SubprocessOutcome::Interrupted(_) => Ok(ProbeOutput::Failed(
+            "runtime version probe interrupted by signal".to_string(),
+        )),
+        SubprocessOutcome::TimedOut => Ok(ProbeOutput::Failed(
+            "runtime version probe timed out".to_string(),
+        )),
     }
 }
 
@@ -1586,64 +1478,6 @@ fn pin_search_prefixes(dir_rel: &Path) -> Vec<PathBuf> {
     }
 }
 
-fn detect_js_pin_in_dir(
-    root: &SafeRoot,
-    dir_rel: &Path,
-) -> Result<Option<(u32, String, String)>, GroveError> {
-    for prefix in pin_search_prefixes(dir_rel) {
-        for name in [".nvmrc", ".node-version"] {
-            let rel = join_rel(&prefix, name);
-            if let Some(text) = read_small_text(root, &rel) {
-                let trimmed = text.trim();
-                if let Some((major, _)) = parse_strict_pin_version(trimmed) {
-                    return Ok(Some((
-                        major,
-                        trimmed.to_string(),
-                        rel.to_string_lossy().into_owned(),
-                    )));
-                }
-            }
-        }
-        let tv_rel = join_rel(&prefix, ".tool-versions");
-        if let Some(text) = read_small_text(root, &tv_rel) {
-            if let Some(ver) = extract_tool_versions_value(&text, &["nodejs", "node"]) {
-                if let Some((major, _)) = parse_strict_pin_version(&ver) {
-                    return Ok(Some((major, ver, tv_rel.to_string_lossy().into_owned())));
-                }
-            }
-        }
-        for name in ["mise.toml", ".mise.toml"] {
-            let rel = join_rel(&prefix, name);
-            if let Some(text) = read_small_text(root, &rel) {
-                if let Some(ver) = extract_mise_tool_value(&text, &["node", "nodejs"]) {
-                    if let Some((major, _)) = parse_strict_pin_version(&ver) {
-                        return Ok(Some((major, ver, rel.to_string_lossy().into_owned())));
-                    }
-                }
-            }
-        }
-        let pkg_rel = join_rel(&prefix, "package.json");
-        if let Some(text) = read_small_text(root, &pkg_rel) {
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
-                if let Some(node_eng) = val
-                    .get("engines")
-                    .and_then(|e| e.get("node"))
-                    .and_then(|n| n.as_str())
-                {
-                    if let Some(major) = parse_exact_major_engine_spec(node_eng) {
-                        return Ok(Some((
-                            major,
-                            node_eng.trim().to_string(),
-                            format!("{}#engines.node", pkg_rel.display()),
-                        )));
-                    }
-                }
-            }
-        }
-    }
-    Ok(None)
-}
-
 struct RuntimePin {
     major: u32,
     minor: Option<u32>,
@@ -1651,105 +1485,91 @@ struct RuntimePin {
     source: String,
 }
 
-fn detect_python_pin_in_dir(
+fn detect_runtime_pin_in_dir(
     root: &SafeRoot,
     dir_rel: &Path,
-) -> Result<Option<RuntimePin>, GroveError> {
-    for prefix in pin_search_prefixes(dir_rel) {
-        let pv_rel = join_rel(&prefix, ".python-version");
-        if let Some(text) = read_small_text(root, &pv_rel) {
-            let trimmed = text.trim();
-            if let Some((major, minor)) = parse_strict_pin_version(trimmed) {
-                return Ok(Some(RuntimePin {
-                    major,
-                    minor,
-                    raw: trimmed.to_string(),
-                    source: pv_rel.to_string_lossy().into_owned(),
-                }));
-            }
-        }
-        let tv_rel = join_rel(&prefix, ".tool-versions");
-        if let Some(text) = read_small_text(root, &tv_rel) {
-            if let Some(ver) = extract_tool_versions_value(&text, &["python"]) {
-                if let Some((major, minor)) = parse_strict_pin_version(&ver) {
-                    return Ok(Some(RuntimePin {
-                        major,
-                        minor,
-                        raw: ver,
-                        source: tv_rel.to_string_lossy().into_owned(),
-                    }));
-                }
-            }
-        }
-        for name in ["mise.toml", ".mise.toml"] {
-            let rel = join_rel(&prefix, name);
-            if let Some(text) = read_small_text(root, &rel) {
-                if let Some(ver) = extract_mise_tool_value(&text, &["python"]) {
-                    if let Some((major, minor)) = parse_strict_pin_version(&ver) {
-                        return Ok(Some(RuntimePin {
-                            major,
-                            minor,
-                            raw: ver,
-                            source: rel.to_string_lossy().into_owned(),
-                        }));
-                    }
-                }
-            }
-        }
-    }
-    Ok(None)
-}
+    ecosystem: Ecosystem,
+) -> Option<RuntimePin> {
+    let (direct_files, tool_versions_keys, mise_keys, strip_prefix): (
+        &[&str],
+        &[&str],
+        &[&str],
+        Option<&str>,
+    ) = match ecosystem {
+        Ecosystem::Js => (
+            &[".nvmrc", ".node-version"],
+            &["nodejs", "node"],
+            &["node", "nodejs"],
+            None,
+        ),
+        Ecosystem::Python => (&[".python-version"], &["python"], &["python"], None),
+        Ecosystem::Ruby => (&[".ruby-version"], &["ruby"], &["ruby"], Some("ruby-")),
+    };
 
-fn detect_ruby_pin_in_dir(
-    root: &SafeRoot,
-    dir_rel: &Path,
-) -> Result<Option<RuntimePin>, GroveError> {
+    let parse_pin = |raw: &str, source: String| -> Option<RuntimePin> {
+        let trimmed = raw.trim();
+        let cleaned = strip_prefix
+            .and_then(|pfx| trimmed.strip_prefix(pfx))
+            .unwrap_or(trimmed);
+        let (major, minor) = parse_strict_pin_version(cleaned)?;
+        Some(RuntimePin {
+            major,
+            minor,
+            raw: trimmed.to_string(),
+            source,
+        })
+    };
+
     for prefix in pin_search_prefixes(dir_rel) {
-        let rv_rel = join_rel(&prefix, ".ruby-version");
-        if let Some(text) = read_small_text(root, &rv_rel) {
-            let trimmed = text.trim();
-            let cleaned = trimmed.strip_prefix("ruby-").unwrap_or(trimmed);
-            if let Some((major, minor)) = parse_strict_pin_version(cleaned) {
-                return Ok(Some(RuntimePin {
-                    major,
-                    minor,
-                    raw: trimmed.to_string(),
-                    source: rv_rel.to_string_lossy().into_owned(),
-                }));
+        for name in direct_files {
+            let rel = join_rel(&prefix, name);
+            if let Some(text) = read_small_text(root, &rel) {
+                if let Some(pin) = parse_pin(&text, rel.to_string_lossy().into_owned()) {
+                    return Some(pin);
+                }
             }
         }
         let tv_rel = join_rel(&prefix, ".tool-versions");
         if let Some(text) = read_small_text(root, &tv_rel) {
-            if let Some(ver) = extract_tool_versions_value(&text, &["ruby"]) {
-                let cleaned = ver.strip_prefix("ruby-").unwrap_or(&ver);
-                if let Some((major, minor)) = parse_strict_pin_version(cleaned) {
-                    return Ok(Some(RuntimePin {
-                        major,
-                        minor,
-                        raw: ver,
-                        source: tv_rel.to_string_lossy().into_owned(),
-                    }));
+            if let Some(ver) = extract_tool_versions_value(&text, tool_versions_keys) {
+                if let Some(pin) = parse_pin(&ver, tv_rel.to_string_lossy().into_owned()) {
+                    return Some(pin);
                 }
             }
         }
         for name in ["mise.toml", ".mise.toml"] {
             let rel = join_rel(&prefix, name);
             if let Some(text) = read_small_text(root, &rel) {
-                if let Some(ver) = extract_mise_tool_value(&text, &["ruby"]) {
-                    let cleaned = ver.strip_prefix("ruby-").unwrap_or(&ver);
-                    if let Some((major, minor)) = parse_strict_pin_version(cleaned) {
-                        return Ok(Some(RuntimePin {
-                            major,
-                            minor,
-                            raw: ver,
-                            source: rel.to_string_lossy().into_owned(),
-                        }));
+                if let Some(ver) = extract_mise_tool_value(&text, mise_keys) {
+                    if let Some(pin) = parse_pin(&ver, rel.to_string_lossy().into_owned()) {
+                        return Some(pin);
+                    }
+                }
+            }
+        }
+        if ecosystem == Ecosystem::Js {
+            let pkg_rel = join_rel(&prefix, "package.json");
+            if let Some(text) = read_small_text(root, &pkg_rel) {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
+                    if let Some(node_eng) = val
+                        .get("engines")
+                        .and_then(|e| e.get("node"))
+                        .and_then(|n| n.as_str())
+                    {
+                        if let Some(major) = parse_exact_major_engine_spec(node_eng) {
+                            return Some(RuntimePin {
+                                major,
+                                minor: None,
+                                raw: node_eng.trim().to_string(),
+                                source: format!("{}#engines.node", pkg_rel.display()),
+                            });
+                        }
                     }
                 }
             }
         }
     }
-    Ok(None)
+    None
 }
 
 fn extract_tool_versions_value(content: &str, keys: &[&str]) -> Option<String> {
@@ -1795,11 +1615,10 @@ fn parse_strict_pin_version(raw: &str) -> Option<(u32, Option<u32>)> {
         return None;
     }
     let major: u32 = major_str.parse().ok()?;
-    let minor = match parts.next() {
-        Some(m) if !m.is_empty() && m.bytes().all(|b| b.is_ascii_digit()) => m.parse().ok(),
-        Some("x") | Some("X") | Some("*") | None => None,
-        Some(_) => None,
-    };
+    let minor = parts
+        .next()
+        .filter(|m| !m.is_empty() && m.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|m| m.parse().ok());
     Some((major, minor))
 }
 
@@ -1889,9 +1708,10 @@ fn normalize_hydrate_dir(raw: &str) -> Result<(String, PathBuf), GroveError> {
     Ok((parts.join("/"), rel))
 }
 
-fn detect_ecosystems_in_dirs(
-    wt_root: &SafeRoot,
+fn detect_ecosystems_with(
     hydrate_dirs: &[String],
+    has_file: impl Fn(&Path) -> bool,
+    yarn_flavor: impl Fn(&Path) -> YarnFlavor,
 ) -> Result<Vec<DetectedEcosystem>, GroveError> {
     let mut out = Vec::new();
     let mut seen_dirs = BTreeSet::new();
@@ -1903,16 +1723,15 @@ fn detect_ecosystems_in_dirs(
         }
 
         // JS detection: strict priority pnpm > bun > yarn > npm (at most ONE per dir).
-        let js_pm = if file_exists_regular(wt_root, &join_rel(&dir_rel, "pnpm-lock.yaml")) {
+        let js_pm = if has_file(&join_rel(&dir_rel, "pnpm-lock.yaml")) {
             Some(PackageManager::Pnpm)
-        } else if file_exists_regular(wt_root, &join_rel(&dir_rel, "bun.lock"))
-            || file_exists_regular(wt_root, &join_rel(&dir_rel, "bun.lockb"))
+        } else if has_file(&join_rel(&dir_rel, "bun.lock"))
+            || has_file(&join_rel(&dir_rel, "bun.lockb"))
         {
             Some(PackageManager::Bun)
-        } else if file_exists_regular(wt_root, &join_rel(&dir_rel, "yarn.lock")) {
-            let flavor = detect_yarn_flavor(wt_root, &dir_rel);
-            Some(PackageManager::Yarn(flavor))
-        } else if file_exists_regular(wt_root, &join_rel(&dir_rel, "package-lock.json")) {
+        } else if has_file(&join_rel(&dir_rel, "yarn.lock")) {
+            Some(PackageManager::Yarn(yarn_flavor(&dir_rel)))
+        } else if has_file(&join_rel(&dir_rel, "package-lock.json")) {
             Some(PackageManager::Npm)
         } else {
             None
@@ -1928,7 +1747,7 @@ fn detect_ecosystems_in_dirs(
         }
 
         // Python (`uv.lock`) runs independently.
-        if file_exists_regular(wt_root, &join_rel(&dir_rel, "uv.lock")) {
+        if has_file(&join_rel(&dir_rel, "uv.lock")) {
             out.push(DetectedEcosystem {
                 dir_key: dir_key.clone(),
                 dir_rel: dir_rel.clone(),
@@ -1938,7 +1757,7 @@ fn detect_ecosystems_in_dirs(
         }
 
         // Ruby (`Gemfile.lock`) runs independently.
-        if file_exists_regular(wt_root, &join_rel(&dir_rel, "Gemfile.lock")) {
+        if has_file(&join_rel(&dir_rel, "Gemfile.lock")) {
             out.push(DetectedEcosystem {
                 dir_key,
                 dir_rel,
@@ -1949,6 +1768,17 @@ fn detect_ecosystems_in_dirs(
     }
 
     Ok(out)
+}
+
+fn detect_ecosystems_in_dirs(
+    wt_root: &SafeRoot,
+    hydrate_dirs: &[String],
+) -> Result<Vec<DetectedEcosystem>, GroveError> {
+    detect_ecosystems_with(
+        hydrate_dirs,
+        |rel| file_exists_regular(wt_root, rel),
+        |dir_rel| detect_yarn_flavor(wt_root, dir_rel),
+    )
 }
 
 /// Detects Yarn Classic vs. Berry by inspecting `.yarnrc.yml` and the `yarn.lock` header
@@ -2039,61 +1869,45 @@ fn compute_head_commit_hashes(
     hydrate_dirs: &[String],
 ) -> Result<WorktreeHashes, GroveError> {
     let head_blobs = list_head_tree_blobs(git, gitdir, worktree_path)?;
-    let detected = detect_ecosystems_from_head_blobs(&head_blobs, hydrate_dirs)?;
+    let detected = detect_ecosystems_with(
+        hydrate_dirs,
+        |rel| head_blobs.contains_key(rel),
+        |dir_rel| {
+            if [
+                join_rel(dir_rel, ".yarnrc.yml"),
+                join_rel(dir_rel, ".yarnrc.yaml"),
+                PathBuf::from(".yarnrc.yml"),
+                PathBuf::from(".yarnrc.yaml"),
+            ]
+            .iter()
+            .any(|p| head_blobs.contains_key(p))
+            {
+                YarnFlavor::Berry
+            } else {
+                YarnFlavor::Classic
+            }
+        },
+    )?;
     let extra_paths: Vec<PathBuf> = head_blobs
         .keys()
         .filter(|p| is_manifest_extra_path(p))
         .cloned()
         .collect();
 
-    let mut ecosystem_hashes = BTreeMap::new();
-    let mut total_files = 0usize;
-    let mut total_bytes = 0u64;
+    let fetched = batch_read_head_blobs_capped(
+        git,
+        gitdir,
+        worktree_path,
+        &detected,
+        &head_blobs,
+        &extra_paths,
+    )?;
 
-    for target in &detected {
-        let mut hasher = Sha256::new();
-        hasher.update(b"grove-eco-v1\0");
-        hasher.update(target.key().as_bytes());
-        hasher.update(b"\0");
-        hasher.update(std::env::consts::OS.as_bytes());
-        hasher.update(b"/");
-        hasher.update(std::env::consts::ARCH.as_bytes());
-        hasher.update(b"\0");
-
-        let files = collect_ecosystem_manifest_paths(target, &extra_paths);
-
-        for rel in files {
-            if total_files >= MAX_HASH_FILES || total_bytes >= MAX_HASH_BYTES {
-                break;
-            }
-            let Some(blob_oid) = head_blobs.get(&rel) else {
-                continue;
-            };
-            let remaining = MAX_HASH_BYTES.saturating_sub(total_bytes);
-            let Some(raw_bytes) =
-                read_head_blob_capped(git, gitdir, worktree_path, blob_oid, remaining)?
-            else {
-                continue;
-            };
-            total_files += 1;
-            total_bytes = total_bytes.saturating_add(raw_bytes.len() as u64);
-
-            let effective_bytes = if rel.file_name() == Some(OsStr::new(".npmrc")) {
-                strip_npmrc_auth_lines(&raw_bytes)
-            } else {
-                raw_bytes
-            };
-
-            hasher.update(rel.as_os_str().as_bytes());
-            hasher.update(b"\0");
-            hasher.update((effective_bytes.len() as u64).to_le_bytes());
-            hasher.update(&effective_bytes);
-            hasher.update(b"\0");
-        }
-
-        ecosystem_hashes.insert(target.key(), digest_to_hex(hasher.finalize()));
-    }
-
+    let ecosystem_hashes = hash_detected_ecosystems(&detected, &extra_paths, |rel, remaining| {
+        let oid = head_blobs.get(rel)?;
+        let bytes = fetched.get(oid)?;
+        ((bytes.len() as u64) <= remaining).then_some(Cow::Borrowed(bytes.as_slice()))
+    });
     let manifest_hash = compute_manifest_hash_from_ecosystems(&ecosystem_hashes);
 
     Ok(WorktreeHashes {
@@ -2149,79 +1963,42 @@ fn list_head_tree_blobs(
     Ok(blobs)
 }
 
-fn detect_ecosystems_from_head_blobs(
-    head_blobs: &BTreeMap<PathBuf, String>,
-    hydrate_dirs: &[String],
-) -> Result<Vec<DetectedEcosystem>, GroveError> {
-    let mut out = Vec::new();
-    let mut seen_dirs = BTreeSet::new();
-
-    for raw_dir in hydrate_dirs {
-        let (dir_key, dir_rel) = normalize_hydrate_dir(raw_dir)?;
-        if !seen_dirs.insert(dir_key.clone()) {
-            continue;
-        }
-
-        let js_pm = if head_blobs.contains_key(&join_rel(&dir_rel, "pnpm-lock.yaml")) {
-            Some(PackageManager::Pnpm)
-        } else if head_blobs.contains_key(&join_rel(&dir_rel, "bun.lock"))
-            || head_blobs.contains_key(&join_rel(&dir_rel, "bun.lockb"))
-        {
-            Some(PackageManager::Bun)
-        } else if head_blobs.contains_key(&join_rel(&dir_rel, "yarn.lock")) {
-            let flavor = if head_blobs.contains_key(&join_rel(&dir_rel, ".yarnrc.yml"))
-                || head_blobs.contains_key(&join_rel(&dir_rel, ".yarnrc.yaml"))
-                || head_blobs.contains_key(Path::new(".yarnrc.yml"))
-                || head_blobs.contains_key(Path::new(".yarnrc.yaml"))
-            {
-                YarnFlavor::Berry
-            } else {
-                YarnFlavor::Classic
-            };
-            Some(PackageManager::Yarn(flavor))
-        } else if head_blobs.contains_key(&join_rel(&dir_rel, "package-lock.json")) {
-            Some(PackageManager::Npm)
-        } else {
-            None
-        };
-
-        if let Some(pm) = js_pm {
-            out.push(DetectedEcosystem {
-                dir_key: dir_key.clone(),
-                dir_rel: dir_rel.clone(),
-                ecosystem: Ecosystem::Js,
-                pm,
-            });
-        }
-        if head_blobs.contains_key(&join_rel(&dir_rel, "uv.lock")) {
-            out.push(DetectedEcosystem {
-                dir_key: dir_key.clone(),
-                dir_rel: dir_rel.clone(),
-                ecosystem: Ecosystem::Python,
-                pm: PackageManager::Uv,
-            });
-        }
-        if head_blobs.contains_key(&join_rel(&dir_rel, "Gemfile.lock")) {
-            out.push(DetectedEcosystem {
-                dir_key,
-                dir_rel,
-                ecosystem: Ecosystem::Ruby,
-                pm: PackageManager::Bundle,
-            });
-        }
-    }
-
-    Ok(out)
-}
-
-fn read_head_blob_capped(
+/// Fetches HEAD blobs needed for `detected` ecosystems in at most two `git cat-file` calls
+/// (`--batch-check` for sizes, then `--batch` for contents), strictly respecting
+/// `MAX_HASH_FILES` and `MAX_HASH_BYTES` before reading blob payloads.
+fn batch_read_head_blobs_capped(
     git: &GitRunner,
     gitdir: &Path,
     wt: &Path,
-    oid: &str,
-    max_bytes: u64,
-) -> Result<Option<Vec<u8>>, GroveError> {
-    let size_out = git.run(
+    detected: &[DetectedEcosystem],
+    head_blobs: &BTreeMap<PathBuf, String>,
+    extra_paths: &[PathBuf],
+) -> Result<HashMap<String, Vec<u8>>, GroveError> {
+    let mut ordered_oids: Vec<Vec<&str>> = Vec::with_capacity(detected.len());
+    let mut unique_oids: BTreeSet<&str> = BTreeSet::new();
+
+    for target in detected {
+        let mut target_oids = Vec::new();
+        for rel in collect_ecosystem_manifest_paths(target, extra_paths) {
+            if let Some(oid) = head_blobs.get(&rel) {
+                target_oids.push(oid.as_str());
+                unique_oids.insert(oid.as_str());
+            }
+        }
+        ordered_oids.push(target_oids);
+    }
+
+    if unique_oids.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let mut check_stdin = Vec::with_capacity(unique_oids.len() * 41);
+    for oid in &unique_oids {
+        check_stdin.extend_from_slice(oid.as_bytes());
+        check_stdin.push(b'\n');
+    }
+
+    let check_out = git.run_with_stdin(
         GitMode::PreTrust,
         wt,
         &[
@@ -2229,20 +2006,56 @@ fn read_head_blob_capped(
             OsStr::new("--git-dir"),
             gitdir.as_os_str(),
             OsStr::new("cat-file"),
-            OsStr::new("-s"),
-            OsStr::new(oid),
+            OsStr::new("--batch-check=%(objectname) %(objectsize)"),
         ],
+        &check_stdin,
     )?;
-    if !size_out.status.success() {
-        return Ok(None);
+    if !check_out.status.success() {
+        return Ok(HashMap::new());
     }
-    let Ok(size) = size_out.stdout_lossy().trim().parse::<u64>() else {
-        return Ok(None);
-    };
-    if size > max_bytes {
-        return Ok(None);
+
+    let mut sizes: HashMap<String, u64> = HashMap::with_capacity(unique_oids.len());
+    for line in check_out.stdout_lossy().lines() {
+        let Some((oid, size_str)) = line.split_once(' ') else {
+            continue;
+        };
+        if let Ok(size) = size_str.parse::<u64>() {
+            sizes.insert(oid.to_string(), size);
+        }
     }
-    let blob_out = git.run(
+
+    // Select only OIDs that fit within the deterministic MAX_HASH_FILES / MAX_HASH_BYTES budget.
+    let mut total_files = 0usize;
+    let mut total_bytes = 0u64;
+    let mut oids_to_fetch: BTreeSet<&str> = BTreeSet::new();
+    for target_oids in &ordered_oids {
+        for &oid in target_oids {
+            if total_files >= MAX_HASH_FILES || total_bytes >= MAX_HASH_BYTES {
+                break;
+            }
+            let Some(&size) = sizes.get(oid) else {
+                continue;
+            };
+            if size > MAX_HASH_BYTES.saturating_sub(total_bytes) {
+                continue;
+            }
+            total_files += 1;
+            total_bytes = total_bytes.saturating_add(size);
+            oids_to_fetch.insert(oid);
+        }
+    }
+
+    if oids_to_fetch.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let mut fetch_stdin = Vec::with_capacity(oids_to_fetch.len() * 41);
+    for oid in &oids_to_fetch {
+        fetch_stdin.extend_from_slice(oid.as_bytes());
+        fetch_stdin.push(b'\n');
+    }
+
+    let batch_out = git.run_with_stdin(
         GitMode::PreTrust,
         wt,
         &[
@@ -2250,15 +2063,94 @@ fn read_head_blob_capped(
             OsStr::new("--git-dir"),
             gitdir.as_os_str(),
             OsStr::new("cat-file"),
-            OsStr::new("blob"),
-            OsStr::new(oid),
+            OsStr::new("--batch"),
         ],
+        &fetch_stdin,
     )?;
-    if blob_out.status.success() && (blob_out.stdout.len() as u64) <= max_bytes {
-        Ok(Some(blob_out.stdout))
-    } else {
-        Ok(None)
+    if !batch_out.status.success() {
+        return Ok(HashMap::new());
     }
+
+    let mut blobs = HashMap::with_capacity(oids_to_fetch.len());
+    let stdout = &batch_out.stdout;
+    let mut pos = 0;
+    while pos < stdout.len() {
+        let Some(nl_rel) = stdout[pos..].iter().position(|&b| b == b'\n') else {
+            break;
+        };
+        let header = std::str::from_utf8(&stdout[pos..pos + nl_rel]).unwrap_or("");
+        pos += nl_rel + 1;
+        let mut parts = header.split_whitespace();
+        let (Some(oid), Some(obj_type), Some(size_str)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let Ok(size) = size_str.parse::<usize>() else {
+            break;
+        };
+        if pos + size > stdout.len() {
+            break;
+        }
+        if obj_type == "blob" {
+            blobs.insert(oid.to_string(), stdout[pos..pos + size].to_vec());
+        }
+        pos += size;
+        if stdout.get(pos) == Some(&b'\n') {
+            pos += 1;
+        }
+    }
+
+    Ok(blobs)
+}
+
+fn hash_detected_ecosystems<'a>(
+    detected: &[DetectedEcosystem],
+    extra_paths: &[PathBuf],
+    mut read_capped_file: impl FnMut(&Path, u64) -> Option<Cow<'a, [u8]>>,
+) -> BTreeMap<String, String> {
+    let mut ecosystem_hashes = BTreeMap::new();
+    let mut total_files = 0usize;
+    let mut total_bytes = 0u64;
+
+    for target in detected {
+        let mut hasher = Sha256::new();
+        hasher.update(b"grove-eco-v1\0");
+        hasher.update(target.key().as_bytes());
+        hasher.update(b"\0");
+        hasher.update(std::env::consts::OS.as_bytes());
+        hasher.update(b"/");
+        hasher.update(std::env::consts::ARCH.as_bytes());
+        hasher.update(b"\0");
+
+        for rel in collect_ecosystem_manifest_paths(target, extra_paths) {
+            if total_files >= MAX_HASH_FILES || total_bytes >= MAX_HASH_BYTES {
+                break;
+            }
+            let remaining = MAX_HASH_BYTES.saturating_sub(total_bytes);
+            let Some(raw_bytes) = read_capped_file(&rel, remaining) else {
+                continue;
+            };
+            total_files += 1;
+            total_bytes = total_bytes.saturating_add(raw_bytes.len() as u64);
+
+            let effective_bytes = if rel.file_name() == Some(OsStr::new(".npmrc")) {
+                Cow::Owned(strip_npmrc_auth_lines(&raw_bytes))
+            } else {
+                raw_bytes
+            };
+
+            hasher.update(rel.as_os_str().as_bytes());
+            hasher.update(b"\0");
+            hasher.update((effective_bytes.len() as u64).to_le_bytes());
+            hasher.update(effective_bytes.as_ref());
+            hasher.update(b"\0");
+        }
+
+        ecosystem_hashes.insert(target.key(), digest_to_hex(hasher.finalize()));
+    }
+
+    ecosystem_hashes
 }
 
 fn is_manifest_extra_path(p: &Path) -> bool {
@@ -2356,55 +2248,14 @@ pub fn compute_worktree_hashes(
     let detected = detect_ecosystems_in_dirs(&wt_root, hydrate_dirs)?;
     let tracked_extras = list_tracked_manifest_extras(git, worktree_path)?;
 
-    let mut ecosystem_hashes = BTreeMap::new();
-    let mut total_files = 0usize;
-    let mut total_bytes = 0u64;
-
-    for target in &detected {
-        let mut hasher = Sha256::new();
-        hasher.update(b"grove-eco-v1\0");
-        hasher.update(target.key().as_bytes());
-        hasher.update(b"\0");
-        hasher.update(std::env::consts::OS.as_bytes());
-        hasher.update(b"/");
-        hasher.update(std::env::consts::ARCH.as_bytes());
-        hasher.update(b"\0");
-
-        let files = collect_ecosystem_manifest_paths(target, &tracked_extras);
-
-        for rel in files {
-            if total_files >= MAX_HASH_FILES || total_bytes >= MAX_HASH_BYTES {
-                break;
-            }
-            let Ok(Some(meta)) = wt_root.lstat(&rel) else {
-                continue;
-            };
+    let ecosystem_hashes =
+        hash_detected_ecosystems(&detected, &tracked_extras, |rel, remaining| {
+            let meta = wt_root.lstat(rel).ok()??;
             if meta.is_dir || meta.is_symlink {
-                continue;
+                return None;
             }
-            let remaining = MAX_HASH_BYTES.saturating_sub(total_bytes);
-            let Ok(raw_bytes) = wt_root.read_capped(&rel, remaining) else {
-                continue;
-            };
-            total_files += 1;
-            total_bytes = total_bytes.saturating_add(raw_bytes.len() as u64);
-
-            let effective_bytes = if rel.file_name() == Some(OsStr::new(".npmrc")) {
-                strip_npmrc_auth_lines(&raw_bytes)
-            } else {
-                raw_bytes
-            };
-
-            hasher.update(rel.as_os_str().as_bytes());
-            hasher.update(b"\0");
-            hasher.update((effective_bytes.len() as u64).to_le_bytes());
-            hasher.update(&effective_bytes);
-            hasher.update(b"\0");
-        }
-
-        ecosystem_hashes.insert(target.key(), digest_to_hex(hasher.finalize()));
-    }
-
+            wt_root.read_capped(rel, remaining).ok().map(Cow::Owned)
+        });
     let manifest_hash = compute_manifest_hash_from_ecosystems(&ecosystem_hashes);
 
     Ok(WorktreeHashes {
@@ -2996,20 +2847,30 @@ fn run_ecosystem_install(
     Ok(outcome)
 }
 
-fn spawn_pgid_command(
+enum SubprocessOutcome {
+    Exited {
+        status: ExitStatus,
+        log_tail: String,
+    },
+    SpawnFailed(io::Error),
+    TimedOut,
+    Interrupted(i32),
+}
+
+fn run_pgid_subprocess(
     bin: &Path,
     args: &[&str],
     extra_env: &[(&str, &str)],
     cwd: &Path,
-    gitdir: &Path,
     tool_env: &SanitizedToolEnv,
     deadline: Instant,
-) -> Result<InstallOutcome, GroveError> {
+    active_install_gitdir: Option<&Path>,
+) -> Result<SubprocessOutcome, GroveError> {
     if let Some(sig) = SignalTrapGuard::take_signal() {
-        return Ok(InstallOutcome::Interrupted(sig));
+        return Ok(SubprocessOutcome::Interrupted(sig));
     }
     if Instant::now() >= deadline {
-        return Ok(InstallOutcome::TimedOut);
+        return Ok(SubprocessOutcome::TimedOut);
     }
 
     // Redirect child stdout + stderr to a private temp log file so hook stdout stays clean
@@ -3039,54 +2900,41 @@ fn spawn_pgid_command(
         });
     }
 
-    let mut child = cmd.spawn().map_err(|err| {
-        GroveError::Operational(format!("failed to spawn `{}`: {err}", bin.display()))
-    })?;
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => return Ok(SubprocessOutcome::SpawnFailed(err)),
+    };
     let pgid = child.id();
-    let started_at_os = query_process_start_id(pgid).unwrap_or_default();
 
-    let active_path = gitdir.join("grove-active-install.json");
-    let _ = write_json_atomic(
-        &active_path,
-        &ActiveInstall {
-            version: STATE_SCHEMA_VERSION,
-            pgid,
-            started_at_os,
-        },
-        0o600,
-    );
+    let active_path = active_install_gitdir.map(|gd| gd.join("grove-active-install.json"));
+    if let Some(ref path) = active_path {
+        let started_at_os = query_process_start_id(pgid).unwrap_or_default();
+        let _ = write_json_atomic(
+            path,
+            &ActiveInstall {
+                version: STATE_SCHEMA_VERSION,
+                pgid,
+                started_at_os,
+            },
+            0o600,
+        );
+    }
 
     let result = loop {
         match child.try_wait()? {
             Some(status) => {
-                if status.success() {
-                    break InstallOutcome::Success;
-                }
-                let tail = log_guard.read_tail(MAX_INSTALL_LOG_TAIL_BYTES);
-                let msg = if tail.is_empty() {
-                    format!(
-                        "`{} {}` exited with {status}",
-                        bin.display(),
-                        args.join(" ")
-                    )
-                } else {
-                    format!(
-                        "`{} {}` exited with {status}: {tail}",
-                        bin.display(),
-                        args.join(" ")
-                    )
-                };
-                break InstallOutcome::Failed(msg);
+                let log_tail = log_guard.read_tail(MAX_INSTALL_LOG_TAIL_BYTES);
+                break SubprocessOutcome::Exited { status, log_tail };
             }
             None => {
                 if let Some(sig) = SignalTrapGuard::take_signal() {
                     terminate_process_group(pgid, Some(&mut child));
-                    break InstallOutcome::Interrupted(sig);
+                    break SubprocessOutcome::Interrupted(sig);
                 }
                 let now = Instant::now();
                 if now >= deadline {
                     terminate_process_group(pgid, Some(&mut child));
-                    break InstallOutcome::TimedOut;
+                    break SubprocessOutcome::TimedOut;
                 }
                 let remaining = deadline.saturating_duration_since(now);
                 std::thread::sleep(INSTALL_POLL_INTERVAL.min(remaining));
@@ -3094,8 +2942,46 @@ fn spawn_pgid_command(
         }
     };
 
-    let _ = fs::remove_file(&active_path);
+    if let Some(path) = active_path {
+        let _ = fs::remove_file(path);
+    }
     Ok(result)
+}
+
+fn spawn_pgid_command(
+    bin: &Path,
+    args: &[&str],
+    extra_env: &[(&str, &str)],
+    cwd: &Path,
+    gitdir: &Path,
+    tool_env: &SanitizedToolEnv,
+    deadline: Instant,
+) -> Result<InstallOutcome, GroveError> {
+    match run_pgid_subprocess(bin, args, extra_env, cwd, tool_env, deadline, Some(gitdir))? {
+        SubprocessOutcome::Exited { status, .. } if status.success() => Ok(InstallOutcome::Success),
+        SubprocessOutcome::Exited { status, log_tail } => {
+            let msg = if log_tail.is_empty() {
+                format!(
+                    "`{} {}` exited with {status}",
+                    bin.display(),
+                    args.join(" ")
+                )
+            } else {
+                format!(
+                    "`{} {}` exited with {status}: {log_tail}",
+                    bin.display(),
+                    args.join(" ")
+                )
+            };
+            Ok(InstallOutcome::Failed(msg))
+        }
+        SubprocessOutcome::SpawnFailed(err) => Err(GroveError::Operational(format!(
+            "failed to spawn `{}`: {err}",
+            bin.display()
+        ))),
+        SubprocessOutcome::TimedOut => Ok(InstallOutcome::TimedOut),
+        SubprocessOutcome::Interrupted(sig) => Ok(InstallOutcome::Interrupted(sig)),
+    }
 }
 
 struct TempLogFile {
@@ -3218,7 +3104,7 @@ fn is_ecosystem_up_to_date(
 /// Engine 2 local-file sync, Engine 3 port slot isolation, Clean-Tree Guard,
 /// post-trust runtime-pin ABI checks, and crash-safe incremental Engine 1 installs.
 pub fn run_hydrate(opts: &HydrateOptions) -> Result<HydrateOutcome, GroveError> {
-    let is_tty = unsafe { libc::isatty(libc::STDIN_FILENO) != 0 };
+    let is_tty = stdin_is_tty();
     let stdin = io::stdin();
     let mut stdin_lock = stdin.lock();
     let mut stderr = io::stderr();
@@ -3236,13 +3122,8 @@ pub fn run_hydrate_with_io(
     let start_time = Instant::now();
     let hook_mode = opts.is_hook_mode();
 
-    let caller_cwd = std::env::current_dir()?;
-    let explicit_target = opts.target_path.as_deref().or(opts.global_repo.as_deref());
-    let target_dir = match explicit_target {
-        Some(p) if p.is_absolute() => p.to_path_buf(),
-        Some(p) => caller_cwd.join(p),
-        None => caller_cwd,
-    };
+    let target_dir =
+        resolve_target_dir(opts.target_path.as_deref().or(opts.global_repo.as_deref()))?;
 
     // Read-only Gate 0 check first so unenrolled repos never create `$GROVE_HOME` or touch disk!
     let home_ro = GroveHome::resolve_readonly()?;
@@ -3357,7 +3238,7 @@ pub fn run_hydrate_with_io(
         }
     }
 
-    let worktree_path = resolve_worktree_root(&git, &target_dir)?;
+    let worktree_path = resolve_worktree_root(&git, GitMode::PreTrust, &target_dir)?;
     let worktrees = list_worktrees(&git, &common_dir)?;
     let baseline = resolve_baseline(&git, &common_dir, enrollment.default_branch.as_deref())?;
 
@@ -3366,31 +3247,47 @@ pub fn run_hydrate_with_io(
         bare_primary_worktrees(&worktrees, &baseline, enrollment.env_source.as_deref());
     let is_primary = is_main
         || env_source.as_deref() == Some(worktree_path.as_path())
-        || bare_primaries.iter().any(|p| p == &worktree_path);
+        || bare_primaries.contains(&worktree_path);
 
     let prelim_effective =
         EffectiveConfig::merge(&user_config, Some(&repo_id), None, &CliOverrides::default());
 
     let deadline = compute_wall_clock_deadline(start_time, opts, &prelim_effective);
 
+    let make_outcome = |trust_state: TrustState,
+                        slot: Option<SlotAssignment>,
+                        warnings: Vec<String>,
+                        is_pass_through_skip: bool,
+                        effective_config: EffectiveConfig| HydrateOutcome {
+        trust_state,
+        slot,
+        warnings,
+        is_pass_through_skip,
+        common_dir: Some(common_dir.clone()),
+        gitdir: Some(gitdir.clone()),
+        worktree_root: Some(worktree_path.clone()),
+        effective_config: Some(effective_config),
+        repo_id: Some(repo_id.clone()),
+        hydrated_ecosystems: Vec::new(),
+        skipped_ecosystems: Vec::new(),
+        failed_ecosystems: Vec::new(),
+        timed_out: false,
+    };
+
     // Check unborn HEAD (skip cleanly, exit 0 per §6.3).
     let head_oid = match resolve_head_oid_pretrust(&git, &gitdir)? {
         Some(oid) => oid,
         None => {
-            let mut out = HydrateOutcome::pass_through(
+            warnings.push("skipping hydration on unborn HEAD".to_string());
+            return Ok(make_outcome(
                 TrustState::Unverified {
                     reason: "unborn HEAD".to_string(),
                 },
-                Some(common_dir),
-            );
-            out.gitdir = Some(gitdir);
-            out.worktree_root = Some(worktree_path);
-            out.repo_id = Some(repo_id);
-            out.effective_config = Some(prelim_effective);
-            out.warnings = warnings;
-            out.warnings
-                .push("skipping hydration on unborn HEAD".to_string());
-            return Ok(out);
+                None,
+                warnings,
+                true,
+                prelim_effective,
+            ));
         }
     };
 
@@ -3448,21 +3345,13 @@ pub fn run_hydrate_with_io(
         };
 
         let is_pass_through_skip = matches!(trust_state, TrustState::FullTrust { .. });
-        return Ok(HydrateOutcome {
+        return Ok(make_outcome(
             trust_state,
             slot,
             warnings,
             is_pass_through_skip,
-            common_dir: Some(common_dir),
-            gitdir: Some(gitdir),
-            worktree_root: Some(worktree_path),
-            effective_config: Some(effective_config),
-            repo_id: Some(repo_id),
-            hydrated_ecosystems: Vec::new(),
-            skipped_ecosystems: Vec::new(),
-            failed_ecosystems: Vec::new(),
-            timed_out: false,
-        });
+            effective_config,
+        ));
     }
 
     // Linked worktree: initialize writable `$GROVE_HOME` and acquire Rank 2 `worktree.lock` (§5.3).
@@ -3472,23 +3361,17 @@ pub fn run_hydrate_with_io(
         Ok(guard) => guard,
         Err(err) if hook_mode && err.to_string().contains("timed out waiting for lock") => {
             warnings.push(err.to_string());
-            return Ok(HydrateOutcome {
-                trust_state: TrustState::Unverified {
+            let mut out = make_outcome(
+                TrustState::Unverified {
                     reason: "lock wait timed out".to_string(),
                 },
-                slot: None,
+                None,
                 warnings,
-                is_pass_through_skip: false,
-                common_dir: Some(common_dir),
-                gitdir: Some(gitdir),
-                worktree_root: Some(worktree_path),
-                effective_config: Some(prelim_effective),
-                repo_id: Some(repo_id),
-                hydrated_ecosystems: Vec::new(),
-                skipped_ecosystems: Vec::new(),
-                failed_ecosystems: Vec::new(),
-                timed_out: true,
-            });
+                false,
+                prelim_effective,
+            );
+            out.timed_out = true;
+            return Ok(out);
         }
         Err(err) => return Err(err),
     };
@@ -3590,7 +3473,7 @@ pub fn run_hydrate_with_io(
 
     // Branch on trust state (§6.4):
     match &trust_state {
-        TrustState::UntrustedPr { .. } => {
+        TrustState::UntrustedPr { .. } | TrustState::Unverified { .. } => {
             // NEVER run Engine 2 or Engine 1; ONLY secret-free Engine 3 port allocation + `.env*` patching.
             let assignment = allocate_or_get_slot(&home, &locks, &slot_req)?;
             patch_worktree_env_files(
@@ -3600,49 +3483,19 @@ pub fn run_hydrate_with_io(
                 &assignment,
                 &effective_config.env,
             )?;
-            warnings.push("untrusted PR checkout; skipping secrets and auto-install".to_string());
-            return Ok(HydrateOutcome {
+            let notice = if matches!(trust_state, TrustState::UntrustedPr { .. }) {
+                "untrusted PR checkout; skipping secrets and auto-install"
+            } else {
+                "unverified checkout; skipping secrets and auto-install"
+            };
+            warnings.push(notice.to_string());
+            return Ok(make_outcome(
                 trust_state,
-                slot: Some(assignment),
+                Some(assignment),
                 warnings,
-                is_pass_through_skip: false,
-                common_dir: Some(common_dir),
-                gitdir: Some(gitdir),
-                worktree_root: Some(worktree_path),
-                effective_config: Some(effective_config),
-                repo_id: Some(repo_id),
-                hydrated_ecosystems: Vec::new(),
-                skipped_ecosystems: Vec::new(),
-                failed_ecosystems: Vec::new(),
-                timed_out: false,
-            });
-        }
-        TrustState::Unverified { .. } => {
-            // NEVER run Engine 2 or Engine 1; ONLY secret-free Engine 3 port allocation + `.env*` patching.
-            let assignment = allocate_or_get_slot(&home, &locks, &slot_req)?;
-            patch_worktree_env_files(
-                &git,
-                &worktree_path,
-                &gitdir,
-                &assignment,
-                &effective_config.env,
-            )?;
-            warnings.push("unverified checkout; skipping secrets and auto-install".to_string());
-            return Ok(HydrateOutcome {
-                trust_state,
-                slot: Some(assignment),
-                warnings,
-                is_pass_through_skip: false,
-                common_dir: Some(common_dir),
-                gitdir: Some(gitdir),
-                worktree_root: Some(worktree_path),
-                effective_config: Some(effective_config),
-                repo_id: Some(repo_id),
-                hydrated_ecosystems: Vec::new(),
-                skipped_ecosystems: Vec::new(),
-                failed_ecosystems: Vec::new(),
-                timed_out: false,
-            });
+                false,
+                effective_config,
+            ));
         }
         TrustState::BlockedTrustDowngrade { reason } => {
             // Allocate/preserve slot without touching existing `.env*` secrets or running Engine 2/1 (§6.4).
@@ -3650,21 +3503,13 @@ pub fn run_hydrate_with_io(
             warnings.push(format!(
                 "BLOCKED_TRUST_DOWNGRADE ({reason}): existing .env* files remain on disk; review untrusted branches/PRs in a fresh secret-free worktree"
             ));
-            return Ok(HydrateOutcome {
+            return Ok(make_outcome(
                 trust_state,
-                slot: Some(assignment),
+                Some(assignment),
                 warnings,
-                is_pass_through_skip: false,
-                common_dir: Some(common_dir),
-                gitdir: Some(gitdir),
-                worktree_root: Some(worktree_path),
-                effective_config: Some(effective_config),
-                repo_id: Some(repo_id),
-                hydrated_ecosystems: Vec::new(),
-                skipped_ecosystems: Vec::new(),
-                failed_ecosystems: Vec::new(),
-                timed_out: false,
-            });
+                false,
+                effective_config,
+            ));
         }
         TrustState::Unenrolled => {
             return Ok(HydrateOutcome::pass_through(trust_state, Some(common_dir)));
@@ -3707,7 +3552,7 @@ pub fn run_hydrate_with_io(
     let current_ports_hash = compute_ports_config_hash(&effective_config.ports);
 
     let marker_path = gitdir.join("grove-hydrated.json");
-    let existing_marker = load_optional_hydrated_marker(&marker_path)?;
+    let existing_marker = read_json_optional::<HydratedMarker>(&marker_path)?;
 
     // Existing branch switch in `--git-post-checkout` when deps already exist:
     // refresh `.env`/ports only unless `hydrate.on_switch = true` (§6.3).
@@ -3735,21 +3580,13 @@ pub fn run_hydrate_with_io(
                     write_json_atomic(&marker_path, &marker, 0o600)?;
                 }
             }
-            return Ok(HydrateOutcome {
+            return Ok(make_outcome(
                 trust_state,
-                slot: Some(assignment),
+                Some(assignment),
                 warnings,
-                is_pass_through_skip: false,
-                common_dir: Some(common_dir),
-                gitdir: Some(gitdir),
-                worktree_root: Some(worktree_path),
-                effective_config: Some(effective_config),
-                repo_id: Some(repo_id),
-                hydrated_ecosystems: Vec::new(),
-                skipped_ecosystems: Vec::new(),
-                failed_ecosystems: Vec::new(),
-                timed_out: false,
-            });
+                false,
+                effective_config,
+            ));
         }
     }
 
@@ -3775,26 +3612,18 @@ pub fn run_hydrate_with_io(
                 write_json_atomic(&marker_path, &marker, 0o600)?;
             }
         }
-        return Ok(HydrateOutcome {
+        return Ok(make_outcome(
             trust_state,
-            slot: Some(assignment),
+            Some(assignment),
             warnings,
-            is_pass_through_skip: false,
-            common_dir: Some(common_dir),
-            gitdir: Some(gitdir),
-            worktree_root: Some(worktree_path),
-            effective_config: Some(effective_config),
-            repo_id: Some(repo_id),
-            hydrated_ecosystems: Vec::new(),
-            skipped_ecosystems: Vec::new(),
-            failed_ecosystems: Vec::new(),
-            timed_out: false,
-        });
+            false,
+            effective_config,
+        ));
     }
 
     // Clean-Tree Execution Guard (overridden only by manual `--allow-dirty` on FullTrust, §6.3).
     if !opts.allow_dirty {
-        let sums = load_optional_sums(&gitdir.join("grove-local-sums.json"))?;
+        let sums = read_json_optional::<LocalSums>(&gitdir.join("grove-local-sums.json"))?;
         let wtinclude_lines =
             load_worktreeinclude_lines(&git, &gitdir, &worktree_path, env_source.as_deref())?;
         let clean_res = check_clean_tree_guard_with_env(
@@ -3816,22 +3645,15 @@ pub fn run_hydrate_with_io(
                 "dirty working tree; skipping automatic dependency install ({}). Commit/stash edits or run `grove hydrate --allow-dirty`.",
                 clean_res.reasons.join("; ")
             ));
-            let skipped = stale_targets.iter().map(|t| t.key()).collect();
-            return Ok(HydrateOutcome {
+            let mut out = make_outcome(
                 trust_state,
-                slot: Some(assignment),
+                Some(assignment),
                 warnings,
-                is_pass_through_skip: false,
-                common_dir: Some(common_dir),
-                gitdir: Some(gitdir),
-                worktree_root: Some(worktree_path),
-                effective_config: Some(effective_config),
-                repo_id: Some(repo_id),
-                hydrated_ecosystems: Vec::new(),
-                skipped_ecosystems: skipped,
-                failed_ecosystems: Vec::new(),
-                timed_out: false,
-            });
+                false,
+                effective_config,
+            );
+            out.skipped_ecosystems = stale_targets.iter().map(|t| t.key()).collect();
+            return Ok(out);
         }
     }
 
@@ -3957,21 +3779,18 @@ pub fn run_hydrate_with_io(
         }
     }
 
-    Ok(HydrateOutcome {
+    let mut out = make_outcome(
         trust_state,
-        slot: Some(assignment),
+        Some(assignment),
         warnings,
-        is_pass_through_skip: false,
-        common_dir: Some(common_dir),
-        gitdir: Some(gitdir),
-        worktree_root: Some(worktree_path),
-        effective_config: Some(effective_config),
-        repo_id: Some(repo_id),
-        hydrated_ecosystems,
-        skipped_ecosystems,
-        failed_ecosystems,
-        timed_out,
-    })
+        false,
+        effective_config,
+    );
+    out.hydrated_ecosystems = hydrated_ecosystems;
+    out.skipped_ecosystems = skipped_ecosystems;
+    out.failed_ecosystems = failed_ecosystems;
+    out.timed_out = timed_out;
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -4005,47 +3824,6 @@ fn detect_in_progress_git_op(gitdir: &Path) -> Option<&'static str> {
         .iter()
         .copied()
         .find(|marker| fs::symlink_metadata(gitdir.join(marker)).is_ok())
-}
-
-fn resolve_worktree_root(git: &GitRunner, target_dir: &Path) -> Result<PathBuf, GroveError> {
-    let out = git.run(
-        GitMode::PreTrust,
-        target_dir,
-        &[
-            OsStr::new("rev-parse"),
-            OsStr::new("--path-format=absolute"),
-            OsStr::new("--show-toplevel"),
-        ],
-    )?;
-    if out.status.success() {
-        let raw = out.stdout_lossy();
-        let trimmed = raw.trim_end_matches(['\r', '\n']);
-        if !trimmed.is_empty() {
-            return Ok(canonicalize_best_effort(Path::new(trimmed)));
-        }
-    }
-    Ok(canonicalize_best_effort(target_dir))
-}
-
-fn resolve_head_oid_pretrust(git: &GitRunner, gitdir: &Path) -> Result<Option<String>, GroveError> {
-    let out = git.run(
-        GitMode::PreTrust,
-        gitdir,
-        &[
-            OsStr::new("--no-replace-objects"),
-            OsStr::new("--git-dir"),
-            gitdir.as_os_str(),
-            OsStr::new("rev-parse"),
-            OsStr::new("--verify"),
-            OsStr::new("--quiet"),
-            OsStr::new("HEAD^{commit}"),
-        ],
-    )?;
-    if !out.status.success() {
-        return Ok(None);
-    }
-    let s = out.stdout_lossy().trim().to_string();
-    Ok((!s.is_empty()).then_some(s))
 }
 
 pub(crate) fn verify_worktree_identity_locked(
@@ -4131,11 +3909,7 @@ fn update_start_marker(
     let head_on_baseline = is_ancestor_pretrust(git, common_dir, head_oid, &baseline.oid)?;
 
     let path = gitdir.join("grove-start.json");
-    let existing = match fs::symlink_metadata(&path) {
-        Ok(_) => Some(read_json::<StartMarker>(&path)?),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
-        Err(err) => return Err(err.into()),
-    };
+    let existing = read_json_optional::<StartMarker>(&path)?;
 
     let updated = match existing {
         Some(mut marker) if !force_reanchor && marker.branch == current_branch => {
@@ -4156,32 +3930,7 @@ fn update_start_marker(
     write_json_atomic(&path, &updated, 0o600)
 }
 
-fn is_ancestor_pretrust(
-    git: &GitRunner,
-    common_dir: &Path,
-    candidate: &str,
-    ancestor_of: &str,
-) -> Result<bool, GroveError> {
-    if candidate == ancestor_of {
-        return Ok(true);
-    }
-    let out = git.run(
-        GitMode::PreTrust,
-        common_dir,
-        &[
-            OsStr::new("--no-replace-objects"),
-            OsStr::new("--git-dir"),
-            common_dir.as_os_str(),
-            OsStr::new("merge-base"),
-            OsStr::new("--is-ancestor"),
-            OsStr::new(candidate),
-            OsStr::new(ancestor_of),
-        ],
-    )?;
-    Ok(out.status.success())
-}
-
-fn load_tracked_grove_toml(
+pub(crate) fn load_tracked_grove_toml(
     git: &GitRunner,
     gitdir: &Path,
     wt: &Path,
@@ -4240,7 +3989,7 @@ fn adopt_worktreeinclude_files(
     paths: &[PathBuf],
 ) -> Result<(), GroveError> {
     let sums_path = gitdir.join("grove-local-sums.json");
-    let mut sums = load_optional_sums(&sums_path)?.unwrap_or_default();
+    let mut sums = read_json_optional::<LocalSums>(&sums_path)?.unwrap_or_default();
     let mut dirty = false;
     for rel in paths {
         let Ok(bytes) = wt_root.read_capped(rel, MAX_SMALL_FILE_BYTES) else {
@@ -4260,22 +4009,6 @@ fn adopt_worktreeinclude_files(
         write_json_atomic(&sums_path, &sums, 0o600)?;
     }
     Ok(())
-}
-
-fn load_optional_hydrated_marker(path: &Path) -> Result<Option<HydratedMarker>, GroveError> {
-    match fs::symlink_metadata(path) {
-        Ok(_) => read_json::<HydratedMarker>(path).map(Some),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(err.into()),
-    }
-}
-
-fn load_optional_sums(path: &Path) -> Result<Option<LocalSums>, GroveError> {
-    match fs::symlink_metadata(path) {
-        Ok(_) => read_json::<LocalSums>(path).map(Some),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(err.into()),
-    }
 }
 
 fn is_clean_abs_path(path: &Path) -> bool {
@@ -4352,33 +4085,4 @@ fn rel_path_key(rel: &Path) -> Result<String, GroveError> {
         parts.push(s.to_string());
     }
     Ok(parts.join("/"))
-}
-
-fn canonicalize_best_effort(path: &Path) -> PathBuf {
-    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-}
-
-fn trim_line_endings(mut bytes: &[u8]) -> &[u8] {
-    while let Some(&last) = bytes.last() {
-        if last == b'\n' || last == b'\r' {
-            bytes = &bytes[..bytes.len() - 1];
-        } else {
-            break;
-        }
-    }
-    bytes
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    digest_to_hex(Sha256::digest(bytes))
-}
-
-fn digest_to_hex(digest: impl AsRef<[u8]>) -> String {
-    let bytes = digest.as_ref();
-    let mut hex = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{byte:02x}");
-    }
-    hex
 }

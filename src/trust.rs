@@ -1,10 +1,11 @@
-use crate::config::{read_json, LocalSums, StartMarker, TrustConfig, TrustedReceipt};
+use crate::canonicalize_best_effort;
+use crate::config::{read_json_optional, LocalSums, StartMarker, TrustConfig, TrustedReceipt};
 use crate::exit::GroveError;
 use crate::git::{GitMode, GitOutput, GitRunner, ResolvedBaseline};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{self, BufRead, Write};
+use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
 /// Maximum recursion / lineage depth for the inductive `is_trusted(C)` predicate (§6.4).
@@ -94,7 +95,7 @@ pub fn evaluate_trust(ctx: &TrustContext) -> Result<TrustState, GroveError> {
     let is_detached = current_branch.is_none();
     let prior_full_trust = has_prior_full_trust_hydration(&ctx.gitdir)?;
 
-    let raw_receipt = load_optional_json::<TrustedReceipt>(&ctx.gitdir.join("grove-trusted.json"))?;
+    let raw_receipt = read_json_optional::<TrustedReceipt>(&ctx.gitdir.join("grove-trusted.json"))?;
     let matching_receipt = raw_receipt.as_ref().and_then(|r| {
         if receipt_matches(r, &head_oid, ctx) {
             Some(r.clone())
@@ -305,22 +306,12 @@ fn has_prior_full_trust_hydration(gitdir: &Path) -> Result<bool, GroveError> {
     if fs::symlink_metadata(gitdir.join("grove-hydrated.json")).is_ok() {
         return Ok(true);
     }
-    if let Some(sums) = load_optional_json::<LocalSums>(&gitdir.join("grove-local-sums.json"))? {
+    if let Some(sums) = read_json_optional::<LocalSums>(&gitdir.join("grove-local-sums.json"))? {
         if sums.files.values().any(|entry| !entry.synthesized) {
             return Ok(true);
         }
     }
     Ok(false)
-}
-
-fn load_optional_json<T: crate::config::VersionedState>(
-    path: &Path,
-) -> Result<Option<T>, GroveError> {
-    match fs::symlink_metadata(path) {
-        Ok(_) => read_json::<T>(path).map(Some),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(err.into()),
-    }
 }
 
 fn receipt_matches(receipt: &TrustedReceipt, head_oid: &str, ctx: &TrustContext) -> bool {
@@ -790,12 +781,8 @@ struct LineageIndex {
     known_unanchored: HashSet<String>,
 }
 
-struct LazyLineageEvaluator<'a> {
-    ctx: &'a TrustContext,
-    current_head_oid: &'a str,
-    trusted_remote_oids: &'a [String],
-    raw_receipt: Option<&'a TrustedReceipt>,
-    index: Option<LineageIndex>,
+#[derive(Default)]
+struct EvalCaches {
     memo: HashMap<String, bool>,
     /// Minimum recursion depth at which `oid` failed solely due to `MAX_TRUST_DEPTH` (no cycle),
     /// preventing exponential re-exploration on deep merge diamonds.
@@ -803,6 +790,15 @@ struct LazyLineageEvaluator<'a> {
     reachable_cache: HashMap<String, bool>,
     parents_cache: HashMap<String, Vec<String>>,
     reverted_cache: HashMap<String, Option<String>>,
+}
+
+struct LazyLineageEvaluator<'a> {
+    ctx: &'a TrustContext,
+    current_head_oid: &'a str,
+    trusted_remote_oids: &'a [String],
+    raw_receipt: Option<&'a TrustedReceipt>,
+    index: Option<LineageIndex>,
+    caches: EvalCaches,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -818,6 +814,17 @@ impl EvalOutcome {
         hit_depth_limit: false,
         hit_cycle: false,
     };
+
+    const UNTRUSTED: Self = Self {
+        trusted: false,
+        hit_depth_limit: false,
+        hit_cycle: false,
+    };
+
+    fn merge_flags(&mut self, other: Self) {
+        self.hit_depth_limit |= other.hit_depth_limit;
+        self.hit_cycle |= other.hit_cycle;
+    }
 }
 
 impl<'a> LazyLineageEvaluator<'a> {
@@ -833,11 +840,7 @@ impl<'a> LazyLineageEvaluator<'a> {
             trusted_remote_oids,
             raw_receipt,
             index: None,
-            memo: HashMap::new(),
-            failed_depth: HashMap::new(),
-            reachable_cache: HashMap::new(),
-            parents_cache: HashMap::new(),
-            reverted_cache: HashMap::new(),
+            caches: EvalCaches::default(),
         }
     }
 
@@ -851,19 +854,27 @@ impl<'a> LazyLineageEvaluator<'a> {
             self.trusted_remote_oids,
             self.raw_receipt,
         )?;
-        self.parents_cache.extend(prefetched_parents);
+        self.caches.parents_cache.extend(prefetched_parents);
         self.index = Some(idx);
         Ok(())
     }
 
     fn is_trusted(&mut self, oid: &str) -> Result<bool, GroveError> {
         self.ensure_index()?;
+        let idx = self.index.as_ref().expect("lineage index initialized");
         let mut visiting = HashSet::new();
-        Ok(self.eval_recursive(oid, 0, &mut visiting)?.trusted)
+        Ok(self
+            .caches
+            .eval_recursive(self.ctx, idx, oid, 0, &mut visiting)?
+            .trusted)
     }
+}
 
+impl EvalCaches {
     fn eval_recursive(
         &mut self,
+        ctx: &TrustContext,
+        idx: &LineageIndex,
         oid: &str,
         depth: usize,
         visiting: &mut HashSet<String>,
@@ -871,78 +882,61 @@ impl<'a> LazyLineageEvaluator<'a> {
         if let Some(&cached) = self.memo.get(oid) {
             return Ok(EvalOutcome {
                 trusted: cached,
-                hit_depth_limit: false,
-                hit_cycle: false,
+                ..EvalOutcome::UNTRUSTED
             });
         }
         if visiting.contains(oid) {
             return Ok(EvalOutcome {
-                trusted: false,
-                hit_depth_limit: false,
                 hit_cycle: true,
+                ..EvalOutcome::UNTRUSTED
             });
         }
-        if depth > MAX_TRUST_DEPTH {
-            return Ok(EvalOutcome {
-                trusted: false,
-                hit_depth_limit: true,
-                hit_cycle: false,
-            });
-        }
-        if self
-            .failed_depth
-            .get(oid)
-            .is_some_and(|&min_d| depth >= min_d)
+        if depth > MAX_TRUST_DEPTH
+            || self
+                .failed_depth
+                .get(oid)
+                .is_some_and(|&min_d| depth >= min_d)
         {
             return Ok(EvalOutcome {
-                trusted: false,
                 hit_depth_limit: true,
-                hit_cycle: false,
+                ..EvalOutcome::UNTRUSTED
             });
         }
 
         visiting.insert(oid.to_string());
-        let outcome = self.eval_inner(oid, depth, visiting);
+        let outcome = self.eval_inner(ctx, idx, oid, depth, visiting);
         visiting.remove(oid);
 
-        match outcome {
-            Ok(res) => {
-                if res.trusted {
-                    self.memo.insert(oid.to_string(), true);
-                } else if !res.hit_depth_limit && !res.hit_cycle {
-                    self.memo.insert(oid.to_string(), false);
-                } else if res.hit_depth_limit && !res.hit_cycle {
-                    self.failed_depth
-                        .entry(oid.to_string())
-                        .and_modify(|d| *d = (*d).min(depth))
-                        .or_insert(depth);
-                }
-                Ok(res)
-            }
-            Err(err) => Err(err),
+        let res = outcome?;
+        if res.trusted {
+            self.memo.insert(oid.to_string(), true);
+        } else if !res.hit_depth_limit && !res.hit_cycle {
+            self.memo.insert(oid.to_string(), false);
+        } else if res.hit_depth_limit && !res.hit_cycle {
+            self.failed_depth
+                .entry(oid.to_string())
+                .and_modify(|d| *d = (*d).min(depth))
+                .or_insert(depth);
         }
+        Ok(res)
     }
 
-    fn is_base_anchor(&mut self, oid: &str) -> Result<bool, GroveError> {
-        {
-            let idx = self.index.as_ref().expect("lineage index initialized");
-            if idx.direct_anchors.contains(oid) {
-                return Ok(true);
-            }
-            if idx.known_unanchored.contains(oid) {
-                return Ok(false);
-            }
+    fn is_base_anchor(
+        &mut self,
+        ctx: &TrustContext,
+        idx: &LineageIndex,
+        oid: &str,
+    ) -> Result<bool, GroveError> {
+        if idx.direct_anchors.contains(oid) {
+            return Ok(true);
+        }
+        if idx.known_unanchored.contains(oid) {
+            return Ok(false);
         }
         if let Some(&cached) = self.reachable_cache.get(oid) {
             return Ok(cached);
         }
-        let anchors = self
-            .index
-            .as_ref()
-            .expect("lineage index initialized")
-            .reachable_anchors
-            .clone();
-        let reachable = is_ancestor_of_any(&self.ctx.git, &self.ctx.common_dir, oid, &anchors)?;
+        let reachable = is_ancestor_of_any(&ctx.git, &ctx.common_dir, oid, &idx.reachable_anchors)?;
         self.reachable_cache.insert(oid.to_string(), reachable);
         Ok(reachable)
     }
@@ -952,12 +946,14 @@ impl<'a> LazyLineageEvaluator<'a> {
     /// compact across deep (`MAX_TRUST_DEPTH = 500`) lineage chains.
     fn eval_inner(
         &mut self,
+        ctx: &TrustContext,
+        idx: &LineageIndex,
         oid: &str,
         depth: usize,
         visiting: &mut HashSet<String>,
     ) -> Result<EvalOutcome, GroveError> {
         // Rule 1: Base anchor
-        if self.is_base_anchor(oid)? {
+        if self.is_base_anchor(ctx, idx, oid)? {
             return Ok(EvalOutcome::TRUSTED);
         }
 
@@ -965,101 +961,75 @@ impl<'a> LazyLineageEvaluator<'a> {
         // inductive step would exceed MAX_TRUST_DEPTH.
         if depth == MAX_TRUST_DEPTH {
             return Ok(EvalOutcome {
-                trusted: false,
                 hit_depth_limit: true,
-                hit_cycle: false,
+                ..EvalOutcome::UNTRUSTED
             });
         }
 
-        let mut hit_depth_limit = false;
-        let mut hit_cycle = false;
+        let mut acc = EvalOutcome::UNTRUSTED;
 
-        let tr_res = self.eval_direct_transitions(oid, depth, visiting)?;
-        if tr_res.trusted {
-            return Ok(EvalOutcome::TRUSTED);
+        for step in [
+            Self::eval_direct_transitions,
+            Self::eval_head_rebase_segments,
+            Self::eval_branch_rebase_finishes,
+        ] {
+            let res = step(self, ctx, idx, oid, depth, visiting)?;
+            if res.trusted {
+                return Ok(EvalOutcome::TRUSTED);
+            }
+            acc.merge_flags(res);
         }
-        hit_depth_limit |= tr_res.hit_depth_limit;
-        hit_cycle |= tr_res.hit_cycle;
 
-        let head_reb_res = self.eval_head_rebase_segments(oid, depth, visiting)?;
-        if head_reb_res.trusted {
-            return Ok(EvalOutcome::TRUSTED);
-        }
-        hit_depth_limit |= head_reb_res.hit_depth_limit;
-        hit_cycle |= head_reb_res.hit_cycle;
-
-        let branch_reb_res = self.eval_branch_rebase_finishes(oid, depth, visiting)?;
-        if branch_reb_res.trusted {
-            return Ok(EvalOutcome::TRUSTED);
-        }
-        hit_depth_limit |= branch_reb_res.hit_depth_limit;
-        hit_cycle |= branch_reb_res.hit_cycle;
-
-        Ok(EvalOutcome {
-            trusted: false,
-            hit_depth_limit,
-            hit_cycle,
-        })
+        Ok(acc)
     }
 
     #[inline(never)]
     fn eval_direct_transitions(
         &mut self,
+        ctx: &TrustContext,
+        idx: &LineageIndex,
         oid: &str,
         depth: usize,
         visiting: &mut HashSet<String>,
     ) -> Result<EvalOutcome, GroveError> {
-        let transitions = self
-            .index
-            .as_ref()
-            .expect("lineage index initialized")
-            .transitions_by_new
-            .get(oid)
-            .cloned()
-            .unwrap_or_default();
-
+        let Some(transitions) = idx.transitions_by_new.get(oid) else {
+            return Ok(EvalOutcome::UNTRUSTED);
+        };
         if transitions.is_empty() {
-            return Ok(EvalOutcome {
-                trusted: false,
-                hit_depth_limit: false,
-                hit_cycle: false,
-            });
+            return Ok(EvalOutcome::UNTRUSTED);
         }
 
-        let parents = self.commit_parents(oid)?;
-        let mut hit_depth_limit = false;
-        let mut hit_cycle = false;
+        let parents = self.commit_parents(ctx, oid)?;
+        let mut acc = EvalOutcome::UNTRUSTED;
 
         // Rules 2, 3, 4, and 5b (revert) from direct transitions targeting `oid`.
-        for tr in &transitions {
+        for tr in transitions {
             // Rule 2: Local commit `(old_oid -> C, "commit: ...")` where old_oid == C^1
             // and all parents of C satisfy is_trusted.
             if tr.msg.starts_with("commit: ")
                 && !parents.is_empty()
                 && tr.old_oid.as_deref() == Some(parents[0].as_str())
             {
-                let res = self.all_trusted(&parents, depth + 1, visiting)?;
+                let res = self.all_trusted(ctx, idx, &parents, depth + 1, visiting)?;
                 if res.trusted {
                     return Ok(EvalOutcome::TRUSTED);
                 }
-                hit_depth_limit |= res.hit_depth_limit;
-                hit_cycle |= res.hit_cycle;
+                acc.merge_flags(res);
             }
 
             // Rule 3: Local amend `(old_oid -> C, "commit (amend): ...")` where BOTH
             // old_oid (the amended commit) AND all parents of C satisfy is_trusted.
             if tr.msg.starts_with("commit (amend): ") {
                 if let Some(ref amended_oid) = tr.old_oid {
-                    let old_res = self.eval_recursive(amended_oid, depth + 1, visiting)?;
-                    hit_depth_limit |= old_res.hit_depth_limit;
-                    hit_cycle |= old_res.hit_cycle;
+                    let old_res =
+                        self.eval_recursive(ctx, idx, amended_oid, depth + 1, visiting)?;
+                    acc.merge_flags(old_res);
                     if old_res.trusted {
-                        let par_res = self.all_trusted(&parents, depth + 1, visiting)?;
+                        let par_res = self.all_trusted(ctx, idx, &parents, depth + 1, visiting)?;
                         if par_res.trusted {
                             return Ok(EvalOutcome::TRUSTED);
                         }
-                        hit_depth_limit |= par_res.hit_depth_limit;
-                        hit_cycle |= par_res.hit_cycle;
+                        acc.merge_flags(par_res);
                     }
                 }
             }
@@ -1073,12 +1043,11 @@ impl<'a> LazyLineageEvaluator<'a> {
                     .as_deref()
                     .is_none_or(|old| old == parents[0].as_str())
             {
-                let res = self.all_trusted(&parents, depth + 1, visiting)?;
+                let res = self.all_trusted(ctx, idx, &parents, depth + 1, visiting)?;
                 if res.trusted {
                     return Ok(EvalOutcome::TRUSTED);
                 }
-                hit_depth_limit |= res.hit_depth_limit;
-                hit_cycle |= res.hit_cycle;
+                acc.merge_flags(res);
             }
 
             // Rule 5b: Trusted revert (`revert:` whose parent and reverted commit both satisfy is_trusted).
@@ -1086,187 +1055,175 @@ impl<'a> LazyLineageEvaluator<'a> {
                 && !parents.is_empty()
                 && tr.old_oid.as_deref() == Some(parents[0].as_str())
             {
-                let par_res = self.all_trusted(&parents, depth + 1, visiting)?;
-                hit_depth_limit |= par_res.hit_depth_limit;
-                hit_cycle |= par_res.hit_cycle;
+                let par_res = self.all_trusted(ctx, idx, &parents, depth + 1, visiting)?;
+                acc.merge_flags(par_res);
                 if par_res.trusted {
-                    if let Some(reverted_oid) = self.reverted_commit_oid(oid)? {
-                        let rev_res = self.eval_recursive(&reverted_oid, depth + 1, visiting)?;
+                    if let Some(reverted_oid) = self.reverted_commit_oid(ctx, oid)? {
+                        let rev_res =
+                            self.eval_recursive(ctx, idx, &reverted_oid, depth + 1, visiting)?;
                         if rev_res.trusted {
                             return Ok(EvalOutcome::TRUSTED);
                         }
-                        hit_depth_limit |= rev_res.hit_depth_limit;
-                        hit_cycle |= rev_res.hit_cycle;
+                        acc.merge_flags(rev_res);
                     }
                 }
             }
         }
 
-        Ok(EvalOutcome {
-            trusted: false,
-            hit_depth_limit,
-            hit_cycle,
-        })
+        Ok(acc)
     }
 
     #[inline(never)]
     fn eval_head_rebase_segments(
         &mut self,
+        ctx: &TrustContext,
+        idx: &LineageIndex,
         oid: &str,
         depth: usize,
         visiting: &mut HashSet<String>,
     ) -> Result<EvalOutcome, GroveError> {
-        let head_segments = self
-            .index
-            .as_ref()
-            .expect("lineage index initialized")
-            .head_rebase_segments_by_oid
-            .get(oid)
-            .cloned()
-            .unwrap_or_default();
+        let Some(head_segments) = idx.head_rebase_segments_by_oid.get(oid) else {
+            return Ok(EvalOutcome::UNTRUSTED);
+        };
 
-        let mut hit_depth_limit = false;
-        let mut hit_cycle = false;
-
-        for seg in &head_segments {
-            let pre_res = self.eval_recursive(&seg.pre_rebase_tip, depth + 1, visiting)?;
-            hit_depth_limit |= pre_res.hit_depth_limit;
-            hit_cycle |= pre_res.hit_cycle;
-            if pre_res.trusted {
-                let onto_res = self.eval_recursive(&seg.onto_oid, depth + 1, visiting)?;
-                if onto_res.trusted {
-                    return Ok(EvalOutcome::TRUSTED);
-                }
-                hit_depth_limit |= onto_res.hit_depth_limit;
-                hit_cycle |= onto_res.hit_cycle;
+        let mut acc = EvalOutcome::UNTRUSTED;
+        for seg in head_segments {
+            let res = self.eval_pair_trusted(
+                ctx,
+                idx,
+                &seg.pre_rebase_tip,
+                &seg.onto_oid,
+                depth + 1,
+                visiting,
+            )?;
+            if res.trusted {
+                return Ok(EvalOutcome::TRUSTED);
             }
+            acc.merge_flags(res);
         }
-
-        Ok(EvalOutcome {
-            trusted: false,
-            hit_depth_limit,
-            hit_cycle,
-        })
+        Ok(acc)
     }
 
     #[inline(never)]
     fn eval_branch_rebase_finishes(
         &mut self,
+        ctx: &TrustContext,
+        idx: &LineageIndex,
         oid: &str,
         depth: usize,
         visiting: &mut HashSet<String>,
     ) -> Result<EvalOutcome, GroveError> {
-        let (matching_indices, overflowed_indices): (Vec<usize>, Vec<usize>) = {
-            let idx = self.index.as_ref().expect("lineage index initialized");
-            (
-                idx.branch_rebase_by_oid
-                    .get(oid)
-                    .cloned()
-                    .unwrap_or_default(),
-                idx.overflowed_branch_rebase_finishes.clone(),
-            )
-        };
+        let matching_indices = idx
+            .branch_rebase_by_oid
+            .get(oid)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
 
-        let mut hit_depth_limit = false;
-        let mut hit_cycle = false;
+        let mut acc = EvalOutcome::UNTRUSTED;
 
-        for &fin_idx in &matching_indices {
-            let fin = self
-                .index
-                .as_ref()
-                .expect("lineage index initialized")
-                .branch_rebase_finishes[fin_idx]
-                .clone();
-            let pre_res = self.eval_recursive(&fin.pre_rebase_tip, depth + 1, visiting)?;
-            hit_depth_limit |= pre_res.hit_depth_limit;
-            hit_cycle |= pre_res.hit_cycle;
-            if pre_res.trusted {
-                let onto_res = self.eval_recursive(&fin.onto_oid, depth + 1, visiting)?;
-                if onto_res.trusted {
-                    return Ok(EvalOutcome::TRUSTED);
-                }
-                hit_depth_limit |= onto_res.hit_depth_limit;
-                hit_cycle |= onto_res.hit_cycle;
+        for &fin_idx in matching_indices {
+            let fin = &idx.branch_rebase_finishes[fin_idx];
+            let res = self.eval_pair_trusted(
+                ctx,
+                idx,
+                &fin.pre_rebase_tip,
+                &fin.onto_oid,
+                depth + 1,
+                visiting,
+            )?;
+            if res.trusted {
+                return Ok(EvalOutcome::TRUSTED);
             }
+            acc.merge_flags(res);
         }
 
-        for fin_idx in overflowed_indices {
+        for &fin_idx in &idx.overflowed_branch_rebase_finishes {
             if matching_indices.contains(&fin_idx) {
                 continue;
             }
-            let fin = self
-                .index
-                .as_ref()
-                .expect("lineage index initialized")
-                .branch_rebase_finishes[fin_idx]
-                .clone();
+            let fin = &idx.branch_rebase_finishes[fin_idx];
             let in_range = oid == fin.post_rebase_tip
                 || (oid != fin.onto_oid
                     && is_ancestor_of_any(
-                        &self.ctx.git,
-                        &self.ctx.common_dir,
+                        &ctx.git,
+                        &ctx.common_dir,
                         &fin.onto_oid,
                         &[oid.to_string()],
                     )?
                     && is_ancestor_of_any(
-                        &self.ctx.git,
-                        &self.ctx.common_dir,
+                        &ctx.git,
+                        &ctx.common_dir,
                         oid,
                         std::slice::from_ref(&fin.post_rebase_tip),
                     )?);
             if !in_range {
                 continue;
             }
-            let pre_res = self.eval_recursive(&fin.pre_rebase_tip, depth + 1, visiting)?;
-            hit_depth_limit |= pre_res.hit_depth_limit;
-            hit_cycle |= pre_res.hit_cycle;
-            if pre_res.trusted {
-                let onto_res = self.eval_recursive(&fin.onto_oid, depth + 1, visiting)?;
-                if onto_res.trusted {
-                    return Ok(EvalOutcome::TRUSTED);
-                }
-                hit_depth_limit |= onto_res.hit_depth_limit;
-                hit_cycle |= onto_res.hit_cycle;
+            let res = self.eval_pair_trusted(
+                ctx,
+                idx,
+                &fin.pre_rebase_tip,
+                &fin.onto_oid,
+                depth + 1,
+                visiting,
+            )?;
+            if res.trusted {
+                return Ok(EvalOutcome::TRUSTED);
             }
+            acc.merge_flags(res);
         }
 
-        Ok(EvalOutcome {
-            trusted: false,
-            hit_depth_limit,
-            hit_cycle,
-        })
+        Ok(acc)
+    }
+
+    fn eval_pair_trusted(
+        &mut self,
+        ctx: &TrustContext,
+        idx: &LineageIndex,
+        first: &str,
+        second: &str,
+        depth: usize,
+        visiting: &mut HashSet<String>,
+    ) -> Result<EvalOutcome, GroveError> {
+        let mut acc = EvalOutcome::UNTRUSTED;
+        let first_res = self.eval_recursive(ctx, idx, first, depth, visiting)?;
+        acc.merge_flags(first_res);
+        if first_res.trusted {
+            let second_res = self.eval_recursive(ctx, idx, second, depth, visiting)?;
+            if second_res.trusted {
+                return Ok(EvalOutcome::TRUSTED);
+            }
+            acc.merge_flags(second_res);
+        }
+        Ok(acc)
     }
 
     fn all_trusted(
         &mut self,
+        ctx: &TrustContext,
+        idx: &LineageIndex,
         oids: &[String],
         depth: usize,
         visiting: &mut HashSet<String>,
     ) -> Result<EvalOutcome, GroveError> {
-        let mut hit_depth_limit = false;
-        let mut hit_cycle = false;
+        let mut acc = EvalOutcome::UNTRUSTED;
         for o in oids {
-            let res = self.eval_recursive(o, depth, visiting)?;
-            hit_depth_limit |= res.hit_depth_limit;
-            hit_cycle |= res.hit_cycle;
+            let res = self.eval_recursive(ctx, idx, o, depth, visiting)?;
+            acc.merge_flags(res);
             if !res.trusted {
-                return Ok(EvalOutcome {
-                    trusted: false,
-                    hit_depth_limit,
-                    hit_cycle,
-                });
+                return Ok(acc);
             }
         }
         Ok(EvalOutcome::TRUSTED)
     }
 
-    fn commit_parents(&mut self, oid: &str) -> Result<Vec<String>, GroveError> {
+    fn commit_parents(&mut self, ctx: &TrustContext, oid: &str) -> Result<Vec<String>, GroveError> {
         if let Some(cached) = self.parents_cache.get(oid) {
             return Ok(cached.clone());
         }
         let out = git_pretrust_dir(
-            &self.ctx.git,
-            &self.ctx.common_dir,
+            &ctx.git,
+            &ctx.common_dir,
             &["rev-list", "--parents", "-n", "1", oid, "--"],
         )?;
         let parents = if out.status.success() {
@@ -1287,13 +1244,17 @@ impl<'a> LazyLineageEvaluator<'a> {
         Ok(parents)
     }
 
-    fn reverted_commit_oid(&mut self, oid: &str) -> Result<Option<String>, GroveError> {
+    fn reverted_commit_oid(
+        &mut self,
+        ctx: &TrustContext,
+        oid: &str,
+    ) -> Result<Option<String>, GroveError> {
         if let Some(cached) = self.reverted_cache.get(oid) {
             return Ok(cached.clone());
         }
         let out = git_pretrust_dir(
-            &self.ctx.git,
-            &self.ctx.common_dir,
+            &ctx.git,
+            &ctx.common_dir,
             &["show", "-s", "--format=%B", oid, "--"],
         )?;
         let found = if out.status.success() {
@@ -1336,7 +1297,7 @@ fn build_lineage_index(
         // Load TTY-confirmed start_sha base anchor from grove-start.json (Rule 1),
         // without overriding a governing `grove-trusted.json` receipt for `current_head_oid`.
         if let Ok(Some(marker)) =
-            load_optional_json::<StartMarker>(&wt_gitdir.join("grove-start.json"))
+            read_json_optional::<StartMarker>(&wt_gitdir.join("grove-start.json"))
         {
             if marker.start_trusted
                 && !marker.start_sha.is_empty()
@@ -1519,11 +1480,9 @@ fn index_branch_rebase_finishes_with_limit(
 
 fn collect_worktree_gitdirs(common_dir: &Path, target_gitdir: &Path) -> Vec<PathBuf> {
     let mut seen = BTreeSet::new();
-    let canon_common = fs::canonicalize(common_dir).unwrap_or_else(|_| common_dir.to_path_buf());
-    let canon_target =
-        fs::canonicalize(target_gitdir).unwrap_or_else(|_| target_gitdir.to_path_buf());
+    let canon_common = canonicalize_best_effort(common_dir);
     seen.insert(canon_common.clone());
-    seen.insert(canon_target);
+    seen.insert(canonicalize_best_effort(target_gitdir));
 
     let wt_admin_root = canon_common.join("worktrees");
     if let Ok(entries) = fs::read_dir(&wt_admin_root) {
@@ -1531,8 +1490,7 @@ fn collect_worktree_gitdirs(common_dir: &Path, target_gitdir: &Path) -> Vec<Path
             let path = entry.path();
             if fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
             {
-                let canon = fs::canonicalize(&path).unwrap_or(path);
-                seen.insert(canon);
+                seen.insert(canonicalize_best_effort(&path));
             }
         }
     }
@@ -1714,32 +1672,28 @@ fn is_rebase_action_prefix(prefix: &str) -> bool {
         || prefix.starts_with("pull ")
 }
 
+fn has_rebase_marker(msg: &str, marker: &str) -> bool {
+    msg.split_once(marker)
+        .is_some_and(|(prefix, _)| is_rebase_action_prefix(prefix))
+}
+
 fn is_rebase_start_msg(msg: &str) -> bool {
-    let Some((prefix, _)) = msg.split_once(" (start):") else {
-        return false;
-    };
-    is_rebase_action_prefix(prefix)
+    has_rebase_marker(msg, " (start):")
 }
 
 fn is_rebase_finish_msg(msg: &str) -> bool {
-    let Some((prefix, _)) = msg.split_once(" (finish):") else {
-        return false;
-    };
-    is_rebase_action_prefix(prefix)
+    has_rebase_marker(msg, " (finish):")
 }
 
 fn is_rebase_abort_msg(msg: &str) -> bool {
-    let Some((prefix, _)) = msg.split_once(" (abort):") else {
-        return false;
-    };
-    is_rebase_action_prefix(prefix)
+    has_rebase_marker(msg, " (abort):")
 }
 
 fn is_rebase_step_msg(msg: &str) -> bool {
     if msg.starts_with("commit: ") || msg.starts_with("commit (amend): ") {
         return true;
     }
-    for step in [
+    [
         " (pick):",
         " (reword):",
         " (edit):",
@@ -1749,14 +1703,9 @@ fn is_rebase_step_msg(msg: &str) -> bool {
         " (merge):",
         " (fast-forward):",
         " (skip):",
-    ] {
-        if let Some((prefix, _)) = msg.split_once(step) {
-            if is_rebase_action_prefix(prefix) {
-                return true;
-            }
-        }
-    }
-    false
+    ]
+    .iter()
+    .any(|step| has_rebase_marker(msg, step))
 }
 
 fn parse_rebase_finish_onto(msg: &str) -> Option<String> {

@@ -1,6 +1,6 @@
 use crate::exit::GroveError;
-use crate::SCRUBBED_GIT_ENV_VARS;
-use std::collections::{BTreeSet, HashMap};
+use crate::{trim_line_endings, SCRUBBED_GIT_ENV_VARS};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::Write;
@@ -320,23 +320,13 @@ impl GitRunner {
             }
         }
 
+        drivers.insert("lfs".to_string());
         let mut args = vec![
             "-c".to_string(),
             "core.attributesfile=/dev/null".to_string(),
-            "-c".to_string(),
-            "filter.lfs.smudge=cat".to_string(),
-            "-c".to_string(),
-            "filter.lfs.process=".to_string(),
-            "-c".to_string(),
-            "filter.lfs.clean=cat".to_string(),
-            "-c".to_string(),
-            "filter.lfs.required=false".to_string(),
         ];
 
         for name in drivers {
-            if name == "lfs" {
-                continue;
-            }
             args.push("-c".to_string());
             args.push(format!("filter.{name}.smudge=cat"));
             args.push("-c".to_string());
@@ -979,7 +969,114 @@ fn resolve_override_baseline(
     )))
 }
 
-fn split_remote_ref(full_ref: &str) -> Option<(&str, &str)> {
+pub(crate) fn parse_nul_paths(stdout: &[u8]) -> HashSet<PathBuf> {
+    stdout
+        .split(|&b| b == 0)
+        .filter(|slice| !slice.is_empty())
+        .map(|slice| PathBuf::from(OsStr::from_bytes(slice)))
+        .collect()
+}
+
+pub(crate) fn resolve_worktree_root(
+    git: &GitRunner,
+    mode: GitMode,
+    target_dir: &Path,
+) -> Result<PathBuf, GroveError> {
+    let out = git.run(
+        mode,
+        target_dir,
+        &[
+            OsStr::new("rev-parse"),
+            OsStr::new("--path-format=absolute"),
+            OsStr::new("--show-toplevel"),
+        ],
+    )?;
+    if out.status.success() {
+        let raw = out.stdout_lossy();
+        let trimmed = raw.trim_end_matches(['\r', '\n']);
+        if !trimmed.is_empty() {
+            return Ok(crate::canonicalize_best_effort(Path::new(trimmed)));
+        }
+    }
+    Ok(crate::canonicalize_best_effort(target_dir))
+}
+
+pub(crate) fn discover_repo_pretrust(
+    git: &GitRunner,
+    target_dir: &Path,
+) -> Result<Option<(PathBuf, PathBuf)>, GroveError> {
+    let common_out = git.run(
+        GitMode::PreTrust,
+        target_dir,
+        &[
+            OsStr::new("rev-parse"),
+            OsStr::new("--path-format=absolute"),
+            OsStr::new("--git-common-dir"),
+        ],
+    )?;
+    if !common_out.status.success() {
+        return Ok(None);
+    }
+    let common_raw = common_out.stdout_lossy();
+    let common_trimmed = common_raw.trim_end_matches(['\r', '\n']);
+    if common_trimmed.is_empty() {
+        return Ok(None);
+    }
+    let common_dir = crate::canonicalize_best_effort(Path::new(common_trimmed));
+    let wt_root = resolve_worktree_root(git, GitMode::PreTrust, target_dir)?;
+    Ok(Some((common_dir, wt_root)))
+}
+
+pub(crate) fn resolve_head_oid_pretrust(
+    git: &GitRunner,
+    gitdir: &Path,
+) -> Result<Option<String>, GroveError> {
+    let out = git.run(
+        GitMode::PreTrust,
+        gitdir,
+        &[
+            OsStr::new("--no-replace-objects"),
+            OsStr::new("--git-dir"),
+            gitdir.as_os_str(),
+            OsStr::new("rev-parse"),
+            OsStr::new("--verify"),
+            OsStr::new("--quiet"),
+            OsStr::new("HEAD^{commit}"),
+        ],
+    )?;
+    if !out.status.success() {
+        return Ok(None);
+    }
+    let oid = out.stdout_lossy().trim().to_string();
+    Ok((!oid.is_empty()).then_some(oid))
+}
+
+pub(crate) fn is_ancestor_pretrust(
+    git: &GitRunner,
+    common_dir: &Path,
+    candidate: &str,
+    ancestor_of: &str,
+) -> Result<bool, GroveError> {
+    if candidate == ancestor_of {
+        return Ok(true);
+    }
+    let out = git.run(
+        GitMode::PreTrust,
+        common_dir,
+        &[
+            OsStr::new("--no-replace-objects"),
+            OsStr::new("--git-dir"),
+            common_dir.as_os_str(),
+            OsStr::new("merge-base"),
+            OsStr::new("--is-ancestor"),
+            OsStr::new(candidate),
+            OsStr::new(ancestor_of),
+        ],
+    )?;
+    Ok(out.status.success())
+}
+
+pub(crate) fn split_remote_ref(full_ref: &str) -> Option<(&str, &str)> {
     let rest = full_ref.strip_prefix("refs/remotes/")?;
     let (remote, branch) = rest.split_once('/')?;
     if remote.is_empty() || branch.is_empty() {
@@ -1013,17 +1110,6 @@ fn parse_leading_u32(segment: Option<&str>) -> Option<u32> {
         return None;
     }
     digits.parse().ok()
-}
-
-fn trim_line_endings(mut bytes: &[u8]) -> &[u8] {
-    while let Some(&last) = bytes.last() {
-        if last == b'\n' || last == b'\r' {
-            bytes = &bytes[..bytes.len() - 1];
-        } else {
-            break;
-        }
-    }
-    bytes
 }
 
 fn normalize_lexical(path: &Path) -> PathBuf {

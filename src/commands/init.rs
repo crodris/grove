@@ -1,40 +1,38 @@
-use crate::commands::canonicalize_best_effort;
 use crate::commands::doctor;
 use crate::config::{GroveHome, RepoEnrollment, UserConfig};
 use crate::exit::GroveError;
-use crate::gate::normalize_remote_url;
-use crate::git::{list_worktrees, resolve_baseline, GitMode, GitRunner};
+use crate::gate::{find_enrollment_by_id, normalize_remote_url, read_grove_id};
+use crate::git::{discover_repo_pretrust, list_worktrees, resolve_baseline, GitMode, GitRunner};
 use crate::hooks::{
     install_claude_session_start, install_launcher, install_post_checkout_hook,
     install_skill_files, HookInstallOutcome,
 };
 use crate::locks::LockManager;
 use crate::safe_fs::SafeRoot;
+use crate::{canonicalize_best_effort, home_dir, resolve_target_dir, stdin_is_tty};
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
-const MAX_GROVE_ID_BYTES: u64 = 4096;
-
 /// Executes `grove init [--yes]` (§4.2, §6.1, §6.2).
 pub fn exec(global_repo: Option<&Path>, yes: bool) -> Result<(), GroveError> {
     let git = GitRunner::new();
     git.check_version()?;
 
-    let caller_cwd = std::env::current_dir()?;
-    let target_dir = match global_repo {
-        Some(p) if p.is_absolute() => p.to_path_buf(),
-        Some(p) => caller_cwd.join(p),
-        None => caller_cwd,
-    };
+    let target_dir = resolve_target_dir(global_repo)?;
 
-    let (common_dir, worktree_root) = discover_git_repo(&git, &target_dir)?;
+    let (common_dir, worktree_root) =
+        discover_repo_pretrust(&git, &target_dir)?.ok_or_else(|| {
+            GroveError::Operational(format!(
+                "not inside a Git repository: {}",
+                target_dir.display()
+            ))
+        })?;
 
     if !yes {
-        let is_tty = unsafe { libc::isatty(libc::STDIN_FILENO) != 0 };
-        if !is_tty {
+        if !stdin_is_tty() {
             return Err(GroveError::Usage(
                 "grove init requires `--yes` in non-interactive mode".into(),
             ));
@@ -75,7 +73,7 @@ pub fn exec(global_repo: Option<&Path>, yes: bool) -> Result<(), GroveError> {
         let _config_lock = locks.acquire_config(None)?;
         let mut user_config = UserConfig::load_or_default(&home.config_path())?;
 
-        let existing_nonce = read_existing_grove_id(&common_dir)?;
+        let existing_nonce = read_grove_id(&common_dir)?;
         let (repo_id, nonce_uuid, mut enrollment) =
             resolve_enrollment_identity(&common_dir, &user_config, existing_nonce.as_deref())?;
 
@@ -134,10 +132,7 @@ pub fn exec(global_repo: Option<&Path>, yes: bool) -> Result<(), GroveError> {
     // Install Claude Code `SessionStart` hook & global `SKILL.md`.
     let mut installed_skills = Vec::new();
     let mut settings_installed = None;
-    if let Some(home_dir) = std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .map(PathBuf::from)
-    {
+    if let Some(home_dir) = home_dir() {
         let settings_path = home_dir.join(".claude/settings.json");
         install_claude_session_start(&settings_path, &home)?;
         settings_installed = Some(settings_path);
@@ -208,107 +203,29 @@ pub fn exec(global_repo: Option<&Path>, yes: bool) -> Result<(), GroveError> {
     Ok(())
 }
 
-fn discover_git_repo(git: &GitRunner, target_dir: &Path) -> Result<(PathBuf, PathBuf), GroveError> {
-    let common_out = git.run(
-        GitMode::PreTrust,
-        target_dir,
-        &[
-            OsStr::new("rev-parse"),
-            OsStr::new("--path-format=absolute"),
-            OsStr::new("--git-common-dir"),
-        ],
-    )?;
-    if !common_out.status.success() {
-        return Err(GroveError::Operational(format!(
-            "not inside a Git repository: {}",
-            target_dir.display()
-        )));
-    }
-    let common_raw = common_out.stdout_lossy();
-    let common_dir = canonicalize_best_effort(Path::new(common_raw.trim_end_matches(['\r', '\n'])));
-
-    let top_out = git.run(
-        GitMode::PreTrust,
-        target_dir,
-        &[
-            OsStr::new("rev-parse"),
-            OsStr::new("--path-format=absolute"),
-            OsStr::new("--show-toplevel"),
-        ],
-    )?;
-    let wt_root = if top_out.status.success() {
-        let s = top_out.stdout_lossy();
-        let trimmed = s.trim_end_matches(['\r', '\n']);
-        if !trimmed.is_empty() {
-            canonicalize_best_effort(Path::new(trimmed))
-        } else {
-            canonicalize_best_effort(target_dir)
-        }
-    } else {
-        canonicalize_best_effort(target_dir)
-    };
-
-    Ok((common_dir, wt_root))
-}
-
-fn read_existing_grove_id(common_dir: &Path) -> Result<Option<String>, GroveError> {
-    let root = SafeRoot::open(common_dir)?;
-    match root.read_capped(Path::new("grove/id"), MAX_GROVE_ID_BYTES) {
-        Ok(bytes) => {
-            let trimmed = String::from_utf8_lossy(&bytes).trim().to_string();
-            Ok((!trimmed.is_empty()).then_some(trimmed))
-        }
-        Err(GroveError::Io(err)) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(err),
-    }
-}
-
 fn resolve_enrollment_identity(
     common_dir: &Path,
     user_config: &UserConfig,
     existing_nonce: Option<&str>,
 ) -> Result<(String, String, RepoEnrollment), GroveError> {
     if let Some(nonce) = existing_nonce {
-        let matched = user_config
-            .repos
-            .get_key_value(nonce)
-            .or_else(|| {
-                user_config
-                    .repos
-                    .iter()
-                    .find(|(_, v)| !v.id.is_empty() && v.id == nonce)
-            })
-            .map(|(k, v)| (k.clone(), v.clone()));
-
-        if let Some((existing_key, existing_entry)) = matched {
+        if let Some((existing_key, existing_entry)) = find_enrollment_by_id(user_config, nonce) {
             let expected_canon = canonicalize_best_effort(&existing_entry.canonical_common_dir);
-            if expected_canon == common_dir {
-                // Re-initializing the same enrolled repository.
-                let id_val = if existing_entry.id.is_empty() {
-                    nonce.to_string()
-                } else {
-                    existing_entry.id.clone()
-                };
-                return Ok((existing_key, id_val, existing_entry));
-            }
-
             // Check whether the original `canonical_common_dir` still exists with the same UUID
             // (`cp -R` clone collision guard, §4.2).
-            let orig_still_owns_nonce = expected_canon.is_dir()
-                && read_existing_grove_id(&expected_canon)
-                    .ok()
-                    .flatten()
-                    .as_deref()
-                    == Some(nonce);
+            let reuse_identity = expected_canon == common_dir
+                || !(expected_canon.is_dir()
+                    && read_grove_id(&expected_canon).ok().flatten().as_deref() == Some(nonce));
 
-            if !orig_still_owns_nonce {
-                // Enrolled repo was moved/renamed: keep `<repo-id>` so `$GROVE_HOME/saved/<repo-id>/` stays attached.
+            if reuse_identity {
+                // Re-initializing or moved/renamed repo: keep `<repo-id>` so
+                // `$GROVE_HOME/saved/<repo-id>/` stays attached.
                 let id_val = if existing_entry.id.is_empty() {
                     nonce.to_string()
                 } else {
                     existing_entry.id.clone()
                 };
-                return Ok((existing_key, id_val, existing_entry));
+                return Ok((existing_key.to_string(), id_val, existing_entry.clone()));
             }
             // Otherwise fall through to generate a brand-new UUID for this `cp -R` copy!
         }

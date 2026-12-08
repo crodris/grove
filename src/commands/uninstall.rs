@@ -1,22 +1,20 @@
-use crate::commands::canonicalize_best_effort;
-use crate::config::{read_json, write_json_atomic, GroveHome, SlotsState, UserConfig};
+use crate::config::{read_json_optional, write_json_atomic, GroveHome, SlotsState, UserConfig};
 use crate::exit::GroveError;
-use crate::git::{list_worktrees, GitMode, GitRunner};
+use crate::gate::{find_enrollment_by_id, read_grove_id};
+use crate::git::{discover_repo_pretrust, list_worktrees, GitRunner};
 use crate::hooks::{
     discover_common_dir_best_effort, remove_claude_session_start, remove_skill_files,
     restore_or_remove_post_checkout_hook, HookUninstallOutcome,
 };
 use crate::locks::LockManager;
 use crate::safe_fs::SafeRoot;
+use crate::{canonicalize_best_effort, home_dir, resolve_target_dir};
 use fs2::FileExt;
 use std::collections::HashSet;
-use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-
-const MAX_GROVE_ID_BYTES: u64 = 4096;
 
 /// Executes `grove uninstall [repo] [--with-worktrees] [--purge-saved] [--global]` (§5.3, §6.2).
 pub fn exec(
@@ -33,13 +31,7 @@ pub fn exec(
         }
     }
 
-    let caller_cwd = std::env::current_dir()?;
-    let explicit = target_repo.or(global_repo);
-    let target_dir = match explicit {
-        Some(p) if p.is_absolute() => p.to_path_buf(),
-        Some(p) => caller_cwd.join(p),
-        None => caller_cwd,
-    };
+    let target_dir = resolve_target_dir(target_repo.or(global_repo))?;
 
     let common_dir = resolve_common_dir_for_uninstall(&target_dir)?;
 
@@ -67,7 +59,7 @@ pub fn exec(
     let _config_lock = locks.acquire_config(None)?;
     let mut user_config = UserConfig::load_or_default(&home.config_path())?;
 
-    let existing_nonce = read_existing_grove_id(&common_dir)?;
+    let existing_nonce = read_grove_id(&common_dir)?;
     let removed_repo_id =
         find_repo_id_to_remove(&user_config, &common_dir, existing_nonce.as_deref());
 
@@ -122,10 +114,7 @@ pub fn exec(
 }
 
 fn uninstall_global() -> Result<(), GroveError> {
-    if let Some(home_dir) = std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-    {
+    if let Some(home_dir) = home_dir() {
         let settings_path = home_dir.join(".claude/settings.json");
         if remove_claude_session_start(&settings_path)? {
             eprintln!(
@@ -158,36 +147,14 @@ fn resolve_common_dir_for_uninstall(target_dir: &Path) -> Result<PathBuf, GroveE
         return Ok(cd);
     }
     let git = GitRunner::new();
-    let out = git.run(
-        GitMode::PreTrust,
-        target_dir,
-        &[
-            OsStr::new("rev-parse"),
-            OsStr::new("--path-format=absolute"),
-            OsStr::new("--git-common-dir"),
-        ],
-    )?;
-    if !out.status.success() {
-        return Err(GroveError::Operational(format!(
-            "not inside a Git repository: {}",
-            target_dir.display()
-        )));
-    }
-    let raw = out.stdout_lossy();
-    let trimmed = raw.trim_end_matches(['\r', '\n']);
-    Ok(canonicalize_best_effort(Path::new(trimmed)))
-}
-
-fn read_existing_grove_id(common_dir: &Path) -> Result<Option<String>, GroveError> {
-    let root = SafeRoot::open(common_dir)?;
-    match root.read_capped(Path::new("grove/id"), MAX_GROVE_ID_BYTES) {
-        Ok(bytes) => {
-            let trimmed = String::from_utf8_lossy(&bytes).trim().to_string();
-            Ok((!trimmed.is_empty()).then_some(trimmed))
-        }
-        Err(GroveError::Io(err)) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(err),
-    }
+    discover_repo_pretrust(&git, target_dir)?
+        .map(|(common_dir, _)| common_dir)
+        .ok_or_else(|| {
+            GroveError::Operational(format!(
+                "not inside a Git repository: {}",
+                target_dir.display()
+            ))
+        })
 }
 
 fn find_repo_id_to_remove(
@@ -196,31 +163,21 @@ fn find_repo_id_to_remove(
     existing_nonce: Option<&str>,
 ) -> Option<String> {
     if let Some(nonce) = existing_nonce {
-        let matched = user_config.repos.get_key_value(nonce).or_else(|| {
-            user_config
-                .repos
-                .iter()
-                .find(|(_, v)| !v.id.is_empty() && v.id == nonce)
-        });
-        if let Some((repo_id, entry)) = matched {
+        if let Some((repo_id, entry)) = find_enrollment_by_id(user_config, nonce) {
             let expected_canon = canonicalize_best_effort(&entry.canonical_common_dir);
             if expected_canon == common_dir {
-                return Some(repo_id.clone());
+                return Some(repo_id.to_string());
             }
             // Guard against `cp -R` copies: if the original enrolled `canonical_common_dir`
             // still exists on disk and still carries the same `grove/id`, do NOT unenroll
             // the original repo or touch its slots/saved snapshots.
             let orig_still_owns_nonce = expected_canon.is_dir()
-                && read_existing_grove_id(&expected_canon)
-                    .ok()
-                    .flatten()
-                    .as_deref()
-                    == Some(nonce);
+                && read_grove_id(&expected_canon).ok().flatten().as_deref() == Some(nonce);
             if orig_still_owns_nonce {
                 return None;
             }
             // Original directory is gone (moved repo): safe to unenroll.
-            return Some(repo_id.clone());
+            return Some(repo_id.to_string());
         }
     }
 
@@ -233,10 +190,8 @@ fn find_repo_id_to_remove(
 
 fn prune_repo_slots(home: &GroveHome, repo_id: &str) -> Result<(), GroveError> {
     let slots_path = home.slots_path();
-    let mut state = match fs::symlink_metadata(&slots_path) {
-        Ok(_) => read_json::<SlotsState>(&slots_path)?,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(err.into()),
+    let Some(mut state) = read_json_optional::<SlotsState>(&slots_path)? else {
+        return Ok(());
     };
     let before = state.entries.len();
     state.entries.retain(|_, entry| entry.repo_id != repo_id);
