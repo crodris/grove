@@ -611,3 +611,127 @@ fn grove_ports_shell_rejects_overlapping_recomputed_slot_and_allows_matching_and
         "expected API_PORT='47600', got:\n{ok_stdout}"
     );
 }
+
+#[test]
+fn grove_run_blocks_on_worktree_lock_before_allocating_or_rewriting_slot() {
+    let (_home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(
+        ".grove.toml",
+        "version = 1\n[ports]\nbase_stride = 1\n[ports.vars]\nPORT = 65533\n",
+        "configure base=65533 stride=1",
+    );
+    enroll_repo(&home, &repo, "run-wt-lock-repo");
+
+    // Allocate slot 1 to a temporary worktree and slot 2 to `wt_target`, then remove the
+    // temporary worktree so slot 1 becomes reclaimable while `wt_target` holds slot 2.
+    let wt_tmp = repo.add_worktree("wt-tmp", "feat/run-lock-tmp");
+    let wt_target = repo.add_worktree("wt-target", "feat/run-lock-target");
+    let gd_tmp = worktree_gitdir(&wt_tmp);
+    let gd_target = worktree_gitdir(&wt_target);
+    let locks = LockManager::from_home(&home);
+    let initial_cfg = PortsConfig {
+        base_stride: 1,
+        vars: BTreeMap::from([("PORT".to_string(), 65533)]),
+        files: BTreeMap::new(),
+    };
+    let a_tmp = allocate_or_get_slot(
+        &home,
+        &locks,
+        &SlotRequest {
+            repo_id: "run-wt-lock-repo".to_string(),
+            gitdir: gd_tmp,
+            worktree_path: wt_tmp.clone(),
+            ports_config: initial_cfg.clone(),
+            is_primary: false,
+            lock_deadline: None,
+        },
+    )
+    .expect("allocate slot 1 for temp worktree");
+    assert_eq!(a_tmp.slot, 1);
+
+    let a_target = allocate_or_get_slot(
+        &home,
+        &locks,
+        &SlotRequest {
+            repo_id: "run-wt-lock-repo".to_string(),
+            gitdir: gd_target.clone(),
+            worktree_path: wt_target.clone(),
+            ports_config: initial_cfg,
+            is_primary: false,
+            lock_deadline: None,
+        },
+    )
+    .expect("allocate slot 2 for target worktree");
+    assert_eq!(a_target.slot, 2);
+
+    git_ok(
+        &repo.path,
+        &["worktree", "remove", "--force", wt_tmp.to_str().unwrap()],
+    );
+
+    // Change `wt_target`'s effective ports config so saved slot 2 overflows (`65534 + 2 = 65536`),
+    // forcing `grove run` onto the writable slot-reallocation path while slot 1 (`65535`) is valid.
+    fs::write(
+        wt_target.join(".grove.toml"),
+        "version = 1\n[ports]\nbase_stride = 1\n[ports.vars]\nPORT = 65534\n",
+    )
+    .expect("update .grove.toml to invalidate slot 2");
+    git_ok(&wt_target, &["add", ".grove.toml"]);
+    git_ok(&wt_target, &["commit", "-m", "shift base to 65534"]);
+
+    // Hold `worktree.lock` for `wt_target` (simulating an in-flight `grove hydrate`).
+    let wt_guard = locks
+        .acquire_worktree_path(&gd_target, None)
+        .expect("acquire worktree.lock");
+
+    let grove_bin = assert_cmd::cargo::cargo_bin("grove");
+    let mut child = std::process::Command::new(&grove_bin)
+        .current_dir(&wt_target)
+        .env("GROVE_HOME", &home.root)
+        .args(["run", "--", "env"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn grove run while worktree.lock is held");
+
+    // `grove run` must wait on `worktree.lock` and must NOT overwrite `slots.json` while held.
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    assert!(
+        child
+            .try_wait()
+            .expect("poll grove run child status")
+            .is_none(),
+        "grove run must block while worktree.lock is held"
+    );
+    let slots_while_locked: SlotsState =
+        read_json(&home.slots_path()).expect("read slots.json while locked");
+    assert_eq!(
+        slots_while_locked.entries[gd_target.to_str().unwrap()].slot,
+        2,
+        "slots.json must remain on slot 2 while worktree.lock is held"
+    );
+
+    // Releasing `worktree.lock` allows `grove run` to finish allocating slot 1.
+    drop(wt_guard);
+
+    let out = child
+        .wait_with_output()
+        .expect("wait for grove run after lock release");
+    assert!(
+        out.status.success(),
+        "grove run must succeed after worktree.lock release:\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.lines().any(|l| l == "GROVE_SLOT=1"),
+        "expected GROVE_SLOT=1 after reallocation, got:\n{stdout}"
+    );
+    assert!(
+        stdout.lines().any(|l| l == "PORT=65535"),
+        "expected PORT=65535 after reallocation, got:\n{stdout}"
+    );
+    let slots_after: SlotsState = read_json(&home.slots_path()).expect("read slots.json after");
+    assert_eq!(slots_after.entries[gd_target.to_str().unwrap()].slot, 1);
+}

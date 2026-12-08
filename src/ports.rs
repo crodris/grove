@@ -1142,6 +1142,10 @@ pub fn get_existing_slot_readonly(
 /// Records ONLY slot-derived ports in `$GROVE_HOME/slots.json`'s `ports` set, skipping
 /// `RESTRICTED_PORTS`, active `ports` + `previous_ports`, slot-0 base ports, and
 /// loopback-only probes while skipping probes on ports already owned by the same `<gitdir>`.
+///
+/// Callers mutating a linked worktree's slot should hold Rank 2 `worktree.lock` before
+/// invoking this function (which acquires Rank 6 `slots.lock`) so slot allocation stays
+/// synchronized with concurrent dotenv updates.
 pub fn allocate_or_get_slot(
     home: &GroveHome,
     locks: &LockManager,
@@ -3505,6 +3509,40 @@ fn verify_existing_target_unchanged(
     }
 }
 
+fn verify_unchanged_active_target_still_matches(
+    git: &GitRunner,
+    worktree_path: &Path,
+    wt_root: &SafeRoot,
+    rel: &Path,
+    expected_bytes: &[u8],
+) -> Result<(), GroveError> {
+    match wt_root.lstat(rel)? {
+        None => Err(GroveError::Operational(format!(
+            "cannot commit managed port target `{}`: target was removed after planning; preserving recovery state until resolved",
+            rel.display()
+        ))),
+        Some(entry) if entry.is_symlink => Err(GroveError::SafetyRefusal(format!(
+            "cannot commit managed port target `{}`: target became a symlink after planning; preserving recovery state until resolved",
+            rel.display()
+        ))),
+        Some(entry) if entry.is_dir => Err(GroveError::SafetyRefusal(format!(
+            "cannot commit managed port target `{}`: target became a directory after planning; preserving recovery state until resolved",
+            rel.display()
+        ))),
+        Some(_) => {
+            verify_target_git_eligible(git, worktree_path, rel)?;
+            let current_bytes = wt_root.read_capped(rel, MAX_ENV_FILE_BYTES)?;
+            if current_bytes != expected_bytes {
+                return Err(GroveError::Operational(format!(
+                    "cannot commit managed port target `{}`: target changed after planning and no longer matches the planned port assignment; preserving recovery state until resolved",
+                    rel.display()
+                )));
+            }
+            Ok(())
+        }
+    }
+}
+
 fn verify_skipped_retired_target_still_clean(
     wt_root: &SafeRoot,
     rel: &Path,
@@ -3798,10 +3836,28 @@ where
         }
     }
 
-    // Recheck every retired target that was skipped as already clean during planning before
-    // committing `grove-port-targets.json`, so a mid-transaction `git restore` (or replacement
-    // with a symlink/directory) aborts and rolls back Phase 3 writes without releasing the old
-    // slot reservation.
+    // Recheck every unchanged active target and every retired target skipped as already clean
+    // during planning before committing `grove-port-targets.json`, so mid-transaction edits
+    // (such as an external editor restoring an old slot's managed block, `git restore`, or
+    // replacement with a symlink/directory) abort and roll back Phase 3 writes while preserving
+    // recovery state and prior slot reservations.
+    if publish_err.is_none() {
+        for item in &planned {
+            if item.changed || !item.is_active_target {
+                continue;
+            }
+            if let Err(err) = verify_unchanged_active_target_still_matches(
+                git,
+                worktree_path,
+                &wt_root,
+                &item.rel,
+                &item.new_bytes,
+            ) {
+                publish_err = Some(err);
+                break;
+            }
+        }
+    }
     if publish_err.is_none() {
         for rel in &skipped_clean_retired_targets {
             if let Err(err) = verify_skipped_retired_target_still_clean(&wt_root, rel) {
@@ -7394,5 +7450,226 @@ mod tests {
             !b2_file.exists(),
             "synthesized b/.env.local must be unlinked on verified non-matching tx_id rollback"
         );
+    }
+
+    #[test]
+    fn commit_check_aborts_and_rolls_back_when_unchanged_active_target_changes_during_recovery() {
+        let (_temp, home, wt1, gd1, wt2, gd2) = setup_repo_with_two_worktrees();
+        let locks = LockManager::from_home(&home);
+        let git = GitRunner::new();
+        let env_cfg = EnvConfig::default();
+
+        let dir_a = wt1.join("a");
+        let dir_b = wt1.join("b");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        let a_file = dir_a.join(".env.local");
+        let b_file = dir_b.join(".env.local");
+        fs::write(&a_file, "CUSTOM_A=keep\n").unwrap();
+        fs::write(&b_file, "CUSTOM_B=keep\n").unwrap();
+
+        let cfg_both = PortsConfig {
+            base_stride: 10,
+            vars: BTreeMap::new(),
+            files: BTreeMap::from([
+                (
+                    "a/.env.local".to_string(),
+                    BTreeMap::from([(
+                        "DB_SCHEMA".to_string(),
+                        "schema_{{GROVE_SLOT}}".to_string(),
+                    )]),
+                ),
+                (
+                    "b/.env.local".to_string(),
+                    BTreeMap::from([(
+                        "DB_SCHEMA".to_string(),
+                        "schema_{{GROVE_SLOT}}".to_string(),
+                    )]),
+                ),
+            ]),
+        };
+
+        let req_both = SlotRequest {
+            repo_id: "repo-unchanged-active-commit-check".to_string(),
+            gitdir: gd1.clone(),
+            worktree_path: wt1.clone(),
+            ports_config: cfg_both,
+            is_primary: false,
+            lock_deadline: None,
+        };
+        let a1 = allocate_or_get_slot(&home, &locks, &req_both).unwrap();
+        assert_eq!(a1.slot, 1);
+        patch_worktree_env_files(&git, &wt1, &gd1, &a1, &env_cfg).unwrap();
+        let a_slot1_bytes = fs::read(&a_file).unwrap();
+        let b_slot1_bytes = fs::read(&b_file).unwrap();
+        assert!(String::from_utf8_lossy(&a_slot1_bytes).contains("DB_SCHEMA=schema_1"));
+        assert!(String::from_utf8_lossy(&b_slot1_bytes).contains("DB_SCHEMA=schema_1"));
+
+        // Create a real partial-migration recovery state for slot 2:
+        // `a/.env.local` publishes slot 2, then both `dir_a` and `dir_b` become read-only so
+        // publishing `b/.env.local` and rolling back `a/.env.local` both fail. This leaves
+        // `a/.env.local` at slot 2, `b/.env.local` at slot 1, `slots.json` on slot 2,
+        // `slots-pending.json` retaining slot 1, and an uncommitted recovery journal in `gd1`.
+        let _perm_guard = ModeRestoreGuard {
+            paths: vec![(dir_a.clone(), 0o755), (dir_b.clone(), 0o755)],
+        };
+        let dir_a_hook = dir_a.clone();
+        let dir_b_hook = dir_b.clone();
+        let _partial_err = reallocate_slot_with_hooks(
+            &home,
+            &locks,
+            &git,
+            &req_both,
+            &env_cfg,
+            || {},
+            move |rel| {
+                if rel == Path::new("a/.env.local") {
+                    fs::set_permissions(&dir_a_hook, fs::Permissions::from_mode(0o555)).unwrap();
+                    fs::set_permissions(&dir_b_hook, fs::Permissions::from_mode(0o555)).unwrap();
+                }
+            },
+        )
+        .expect_err("partial reallocation must fail when b/.env.local cannot publish");
+
+        fs::set_permissions(&dir_a, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&dir_b, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let a_slot2_bytes = fs::read(&a_file).unwrap();
+        assert!(String::from_utf8_lossy(&a_slot2_bytes).contains("DB_SCHEMA=schema_2"));
+        assert_eq!(fs::read(&b_file).unwrap(), b_slot1_bytes);
+        let recovery_path = gd1.join(PORT_PATCH_RECOVERY_FILE);
+        assert!(
+            recovery_path.exists(),
+            "uncommitted recovery journal must exist after partial failure"
+        );
+        let prior_recovery_bytes = fs::read(&recovery_path).unwrap();
+        assert!(
+            pending_slots_path(&home).exists(),
+            "slots-pending.json must retain slot 1 after partial failure"
+        );
+
+        let recovery_assignment = allocate_or_get_slot(&home, &locks, &req_both).unwrap();
+        assert_eq!(recovery_assignment.slot, 2);
+
+        // Case A: During recovery to slot 2, `a/.env.local` is planned unchanged (already slot 2)
+        // while `b/.env.local` transitions from slot 1 -> slot 2. An external editor restores
+        // slot 1 into `a/.env.local` right after `b/.env.local` publishes. The final commit check
+        // MUST abort, roll back `b/.env.local`, preserve the recovery journal, and keep slot 1
+        // reserved in `slots-pending.json`.
+        let a_file_hook = a_file.clone();
+        let a_slot1_hook = a_slot1_bytes.clone();
+        let err_edit = super::patch_worktree_env_files_transactional(
+            &git,
+            &wt1,
+            &gd1,
+            &recovery_assignment,
+            &env_cfg,
+            move |rel| {
+                if rel == Path::new("b/.env.local") {
+                    fs::write(&a_file_hook, &a_slot1_hook).unwrap();
+                }
+            },
+        );
+        let Err(PatchRollbackError::RolledBack { cause }) = err_edit else {
+            panic!("expected RolledBack when unchanged active target is externally edited");
+        };
+        let err_msg = cause.to_string();
+        assert!(
+            err_msg.contains("a/.env.local") && err_msg.contains("changed after planning"),
+            "unexpected commit check error: {err_msg}"
+        );
+        assert_eq!(
+            fs::read(&b_file).unwrap(),
+            b_slot1_bytes,
+            "b/.env.local must be rolled back to slot 1"
+        );
+        assert_eq!(
+            fs::read(&recovery_path).unwrap(),
+            prior_recovery_bytes,
+            "prior uncommitted recovery journal must be preserved after abort"
+        );
+        let persisted_after_edit: SlotsState = read_json(&home.slots_path()).unwrap();
+        assert_eq!(persisted_after_edit.entries[gd1.to_str().unwrap()].slot, 2);
+        assert!(
+            pending_slots_path(&home).exists(),
+            "slots-pending.json must remain intact after recovery abort"
+        );
+
+        // Sibling `wt2` must not claim either pending slot 1 or active slot 2.
+        let sib = allocate_or_get_slot(
+            &home,
+            &locks,
+            &SlotRequest {
+                repo_id: "repo-unchanged-active-commit-check".to_string(),
+                gitdir: gd2,
+                worktree_path: wt2,
+                ports_config: PortsConfig {
+                    base_stride: 10,
+                    vars: BTreeMap::new(),
+                    files: BTreeMap::new(),
+                },
+                is_primary: false,
+                lock_deadline: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            sib.slot, 3,
+            "sibling must skip both retained pending slot 1 and active slot 2"
+        );
+
+        // Case B: Mid-transaction replacement of unchanged active target `a/.env.local` with a
+        // symlink MUST also abort, roll back `b/.env.local`, and preserve the recovery journal.
+        fs::write(&a_file, &a_slot2_bytes).unwrap();
+        let external_target = wt1.join("outside.txt");
+        fs::write(&external_target, "EXTERNAL=1\n").unwrap();
+        let a_file_symlink_hook = a_file.clone();
+        let external_target_hook = external_target.clone();
+        let err_symlink = super::patch_worktree_env_files_transactional(
+            &git,
+            &wt1,
+            &gd1,
+            &recovery_assignment,
+            &env_cfg,
+            move |rel| {
+                if rel == Path::new("b/.env.local") {
+                    fs::remove_file(&a_file_symlink_hook).unwrap();
+                    symlink(&external_target_hook, &a_file_symlink_hook).unwrap();
+                }
+            },
+        );
+        let Err(PatchRollbackError::RolledBack {
+            cause: symlink_cause,
+        }) = err_symlink
+        else {
+            panic!("expected RolledBack when unchanged active target becomes a symlink");
+        };
+        assert!(
+            symlink_cause.to_string().contains("symlink"),
+            "unexpected symlink error: {symlink_cause}"
+        );
+        assert_eq!(fs::read(&b_file).unwrap(), b_slot1_bytes);
+        assert_eq!(fs::read(&recovery_path).unwrap(), prior_recovery_bytes);
+
+        // Case C: When unchanged active target `a/.env.local` stays at slot 2 untouched, recovery
+        // succeeds, updates `b/.env.local` to slot 2, removes the recovery journal, and allows
+        // clearing the pending slot 1 reservation.
+        fs::remove_file(&a_file).unwrap();
+        fs::write(&a_file, &a_slot2_bytes).unwrap();
+        patch_worktree_env_files(&git, &wt1, &gd1, &recovery_assignment, &env_cfg)
+            .expect("recovery must succeed when unchanged active target stays intact");
+        assert_eq!(fs::read(&a_file).unwrap(), a_slot2_bytes);
+        assert!(fs::read_to_string(&b_file)
+            .unwrap()
+            .contains("DB_SCHEMA=schema_2"));
+        assert!(
+            !recovery_path.exists(),
+            "recovery journal must be removed after clean recovery commit"
+        );
+        clear_pending_slot_reservation(&home, &locks, &gd1, None).unwrap();
+        let pending_after_clear = super::load_pending_slots(&home).unwrap();
+        assert!(!pending_after_clear
+            .entries
+            .contains_key(gd1.to_str().unwrap()));
     }
 }

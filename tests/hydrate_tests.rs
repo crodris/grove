@@ -4404,8 +4404,9 @@ fn npm_ci_workspace_resolution_timeout_reports_hydrate_timed_out_outcome() {
 fn npm_ci_disables_dry_run_env_and_npmrc_so_dependencies_are_not_discarded() {
     let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
 
-    // Part 1: Fake npm verifies Grove always passes `--dry-run=false` AND `npm_config_dry_run=false`
-    // even when parent env sets `npm_config_dry_run=true` and `.npmrc` sets `dry-run=true`.
+    // Part 1: Fake npm verifies Grove always passes `--dry-run=false`, `--package-lock-only=false`,
+    // `npm_config_dry_run=false`, AND `npm_config_package_lock_only=false` even when parent env
+    // and `.npmrc` enable both `dry-run` and `package-lock-only`.
     let (home_tmp, home) = setup_grove_home();
     let repo = TestRepo::new_local("main");
     repo.commit_file(".gitignore", "node_modules/\n.env.local\n", "gitignore");
@@ -4419,7 +4420,11 @@ fn npm_ci_disables_dry_run_env_and_npmrc_so_dependencies_are_not_discarded() {
         "{\"name\":\"dry-check\",\"lockfileVersion\":3}\n",
         "package-lock.json",
     );
-    repo.commit_file(".npmrc", "dry-run=true\n", "npmrc dry-run");
+    repo.commit_file(
+        ".npmrc",
+        "dry-run=true\npackage-lock-only=true\n",
+        "npmrc dry-run and package-lock-only",
+    );
 
     let wt = repo.add_worktree("wt-dry-fake", "feat/dry-fake");
     fs::create_dir_all(wt.join("node_modules")).unwrap();
@@ -4428,13 +4433,15 @@ fn npm_ci_disables_dry_run_env_and_npmrc_so_dependencies_are_not_discarded() {
     let bin_dir = home_tmp.path().join("dry-fake-bin");
     let captured_args = home_tmp.path().join("dry-fake-args.txt");
     let captured_env = home_tmp.path().join("dry-fake-env.txt");
+    let captured_plo_env = home_tmp.path().join("dry-fake-plo-env.txt");
     write_executable(
         &bin_dir,
         "npm",
         &format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nprintf '%s' \"$npm_config_dry_run\" > '{}'\nmkdir -p node_modules\necho installed > node_modules/new.txt\nexit 0\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nprintf '%s' \"$npm_config_dry_run\" > '{}'\nprintf '%s' \"$npm_config_package_lock_only\" > '{}'\nmkdir -p node_modules\necho installed > node_modules/new.txt\nexit 0\n",
             captured_args.display(),
             captured_env.display(),
+            captured_plo_env.display(),
         ),
     );
 
@@ -4455,6 +4462,14 @@ fn npm_ci_disables_dry_run_env_and_npmrc_so_dependencies_are_not_discarded() {
             ("PATH", Some(&new_path)),
             ("npm_config_dry_run", Some(std::ffi::OsStr::new("true"))),
             ("NPM_CONFIG_DRY_RUN", Some(std::ffi::OsStr::new("true"))),
+            (
+                "npm_config_package_lock_only",
+                Some(std::ffi::OsStr::new("true")),
+            ),
+            (
+                "NPM_CONFIG_PACKAGE_LOCK_ONLY",
+                Some(std::ffi::OsStr::new("true")),
+            ),
         ]);
 
         let outcome = run_hydrate(&HydrateOptions {
@@ -4466,7 +4481,7 @@ fn npm_ci_disables_dry_run_env_and_npmrc_so_dependencies_are_not_discarded() {
             trust: false,
             allow_dirty: false,
         })
-        .expect("hydrate with dry-run env and .npmrc");
+        .expect("hydrate with dry-run/package-lock-only env and .npmrc");
         assert_eq!(outcome.hydrated_ecosystems, vec![".:js".to_string()]);
     }
 
@@ -4475,19 +4490,30 @@ fn npm_ci_disables_dry_run_env_and_npmrc_so_dependencies_are_not_discarded() {
         args_text.lines().any(|line| line == "--dry-run=false"),
         "expected `--dry-run=false` in npm ci args, got: {args_text:?}"
     );
+    assert!(
+        args_text
+            .lines()
+            .any(|line| line == "--package-lock-only=false"),
+        "expected `--package-lock-only=false` in npm ci args, got: {args_text:?}"
+    );
     assert_eq!(
         fs::read_to_string(&captured_env).expect("captured npm_config_dry_run"),
         "false",
         "expected `npm_config_dry_run=false` in npm ci env"
     );
     assert_eq!(
+        fs::read_to_string(&captured_plo_env).expect("captured npm_config_package_lock_only"),
+        "false",
+        "expected `npm_config_package_lock_only=false` in npm ci env"
+    );
+    assert_eq!(
         fs::read_to_string(wt.join("node_modules/new.txt")).unwrap(),
         "installed\n"
     );
 
-    // Part 2: With real `npm`, verify real `npm ci` overrides `npm_config_dry_run=true`,
-    // `NPM_CONFIG_DRY_RUN=true`, and `.npmrc` `dry-run=true`, actually materializing
-    // `node_modules/@dry/ui` instead of silently discarding dependencies.
+    // Part 2: With real `npm`, verify real `npm ci` overrides `dry-run` AND `package-lock-only`
+    // in env and `.npmrc`, actually materializing `node_modules/@dry/ui` instead of silently
+    // discarding dependencies.
     let Some((real_npm_bin, real_node_bin, _real_npm_pkg_dir)) =
         find_real_npm_with_map_workspaces()
     else {
@@ -4507,7 +4533,11 @@ fn npm_ci_disables_dry_run_env_and_npmrc_so_dependencies_are_not_discarded() {
         "{\"name\":\"@dry/ui\",\"version\":\"1.0.0\"}\n",
         "ui package.json",
     );
-    real_repo.commit_file(".npmrc", "dry-run=true\n", "npmrc dry-run");
+    real_repo.commit_file(
+        ".npmrc",
+        "dry-run=true\npackage-lock-only=true\n",
+        "npmrc dry-run and package-lock-only",
+    );
     // Generate a valid v3 package-lock.json offline with zero external dependencies.
     let lock_out = std::process::Command::new(&real_npm_bin)
         .current_dir(&real_repo.path)
@@ -4551,6 +4581,14 @@ fn npm_ci_disables_dry_run_env_and_npmrc_so_dependencies_are_not_discarded() {
         ("PATH", Some(&real_path)),
         ("npm_config_dry_run", Some(std::ffi::OsStr::new("true"))),
         ("NPM_CONFIG_DRY_RUN", Some(std::ffi::OsStr::new("true"))),
+        (
+            "npm_config_package_lock_only",
+            Some(std::ffi::OsStr::new("true")),
+        ),
+        (
+            "NPM_CONFIG_PACKAGE_LOCK_ONLY",
+            Some(std::ffi::OsStr::new("true")),
+        ),
     ]);
     let _ = real_home_tmp;
 
@@ -4563,11 +4601,11 @@ fn npm_ci_disables_dry_run_env_and_npmrc_so_dependencies_are_not_discarded() {
         trust: false,
         allow_dirty: false,
     })
-    .expect("real npm ci must succeed and ignore dry-run");
+    .expect("real npm ci must succeed and ignore dry-run and package-lock-only");
     assert_eq!(real_outcome.hydrated_ecosystems, vec![".:js".to_string()]);
     assert!(
         real_wt.join("node_modules/@dry/ui").exists(),
-        "real npm ci must materialize workspace link instead of discarding node_modules in dry-run mode"
+        "real npm ci must materialize workspace link instead of discarding node_modules in dry-run/package-lock-only mode"
     );
 }
 
@@ -4627,14 +4665,16 @@ fn hydrate_dirs_nested_npm_workspace_backs_up_root_and_siblings_while_standalone
     .unwrap();
 
     let bin_dir = home_tmp.path().join("nested-ws-bin");
+    let partial_marker = home_tmp.path().join("nested-ws-reached-partial.txt");
     // Fake npm simulates npm 10.9.4 promoting its prefix from `packages/ui` to the root workspace
     // and failing mid-install after clearing root + sibling `node_modules`.
     write_executable(
         &bin_dir,
         "npm",
         &format!(
-            "#!/bin/sh\nset -e\nif [ -e '{wt}/node_modules' ]; then echo 'root nm not backed up' >&2; exit 61; fi\nif [ -e '{wt}/packages/ui/node_modules' ]; then echo 'ui nm not backed up' >&2; exit 62; fi\nif [ -e '{wt}/packages/api/node_modules' ]; then echo 'api sibling nm not backed up' >&2; exit 63; fi\nif [ ! -f '{wt}/apps/standalone/node_modules/keep.txt' ]; then echo 'standalone should not be backed up' >&2; exit 64; fi\nmkdir -p '{wt}/node_modules' '{wt}/packages/api/node_modules'\necho broken > '{wt}/node_modules/keep.txt'\necho broken > '{wt}/packages/api/node_modules/keep.txt'\nexit 1\n",
+            "#!/bin/sh\nset -e\nif [ -e '{wt}/node_modules' ]; then echo 'root nm not backed up' >&2; exit 61; fi\nif [ -e '{wt}/packages/ui/node_modules' ]; then echo 'ui nm not backed up' >&2; exit 62; fi\nif [ -e '{wt}/packages/api/node_modules' ]; then echo 'api sibling nm not backed up' >&2; exit 63; fi\nif [ ! -f '{wt}/apps/standalone/node_modules/keep.txt' ]; then echo 'standalone should not be backed up' >&2; exit 64; fi\nmkdir -p '{wt}/node_modules' '{wt}/packages/api/node_modules'\necho broken > '{wt}/node_modules/keep.txt'\necho broken > '{wt}/packages/api/node_modules/keep.txt'\necho reached > '{marker}'\nexit 1\n",
             wt = wt.display(),
+            marker = partial_marker.display(),
         ),
     );
 
@@ -4669,6 +4709,16 @@ fn hydrate_dirs_nested_npm_workspace_backs_up_root_and_siblings_while_standalone
     .expect("hydrate with failing nested workspace npm ci");
     assert_eq!(outcome.failed_ecosystems.len(), 1);
     assert_eq!(outcome.failed_ecosystems[0].0, "packages/ui:js");
+    assert!(
+        partial_marker.exists(),
+        "fake npm must pass all backup preconditions and reach partial writes before exiting 1"
+    );
+    assert!(
+        outcome.failed_ecosystems[0].1.ends_with("exit status: 1")
+            || outcome.failed_ecosystems[0].1.contains("exit status: 1:"),
+        "expected intentional exit status 1, got: {}",
+        outcome.failed_ecosystems[0].1
+    );
     assert_eq!(
         fs::read_to_string(wt.join("node_modules/keep.txt")).unwrap(),
         "root-orig\n",
@@ -4689,4 +4739,264 @@ fn hydrate_dirs_nested_npm_workspace_backs_up_root_and_siblings_while_standalone
         "standalone-orig\n",
         "unselected standalone app node_modules must remain untouched"
     );
+}
+
+#[test]
+fn hydrate_dirs_promoted_npm_workspace_invalidates_cache_when_root_lockfile_changes() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(
+        ".gitignore",
+        "node_modules/\npackages/*/node_modules/\n.env.local\n",
+        "gitignore",
+    );
+    repo.commit_file(
+        "package.json",
+        "{\"name\":\"ws-root\",\"private\":true,\"workspaces\":[\"packages/*\"]}\n",
+        "root package.json",
+    );
+    repo.commit_file(
+        "package-lock.json",
+        "{\"name\":\"ws-root\",\"lockfileVersion\":3,\"rev\":\"A\"}\n",
+        "root lockfile rev A",
+    );
+    repo.commit_file(
+        "packages/ui/package.json",
+        "{\"name\":\"@ws/ui\",\"version\":\"1.0.0\"}\n",
+        "ui package.json",
+    );
+    repo.commit_file(
+        "packages/ui/package-lock.json",
+        "{\"name\":\"@ws/ui\",\"lockfileVersion\":3,\"rev\":\"child-static\"}\n",
+        "ui lockfile",
+    );
+
+    let wt = repo.add_worktree("wt-promoted-cache", "feat/promoted-cache");
+    let bin_dir = home_tmp.path().join("promoted-cache-bin");
+    let npm_log = home_tmp.path().join("promoted-npm-runs.log");
+    write_executable(
+        &bin_dir,
+        "npm",
+        &format!(
+            "#!/bin/sh\nset -e\necho run >> '{}'\nmkdir -p '{wt}/node_modules' '{wt}/packages/ui/node_modules'\ncp '{wt}/package-lock.json' '{wt}/node_modules/root-lock.txt'\nexit 0\n",
+            npm_log.display(),
+            wt = wt.display(),
+        ),
+    );
+
+    enroll_repo(
+        &home,
+        &repo,
+        "promoted-cache-0001",
+        vec![bin_dir.clone()],
+        HydrateConfigPatch {
+            dirs: Some(vec!["packages/ui".to_string()]),
+            ..HydrateConfigPatch::default()
+        },
+    );
+
+    let new_path =
+        std::env::join_paths([bin_dir.as_path(), Path::new("/usr/bin"), Path::new("/bin")])
+            .expect("join PATH");
+    let _env = EnvGuard::set(&[
+        ("GROVE_HOME", Some(home.root.as_os_str())),
+        ("PATH", Some(&new_path)),
+    ]);
+
+    let opts = HydrateOptions {
+        target_path: Some(wt.clone()),
+        global_repo: None,
+        quiet: true,
+        git_post_checkout: None,
+        session_start: false,
+        trust: false,
+        allow_dirty: false,
+    };
+
+    // 1. Initial hydrate installs `packages/ui:js` (promoted to root `.`).
+    let out1 = run_hydrate(&opts).expect("initial hydrate");
+    assert_eq!(out1.hydrated_ecosystems, vec!["packages/ui:js".to_string()]);
+    assert_eq!(
+        fs::read_to_string(&npm_log).unwrap().lines().count(),
+        1,
+        "initial hydrate should invoke npm once"
+    );
+    assert!(fs::read_to_string(wt.join("node_modules/root-lock.txt"))
+        .unwrap()
+        .contains("\"rev\":\"A\""));
+
+    // 2. Re-running with unchanged root lockfile and intact inventory must be a cache hit.
+    let out2 = run_hydrate(&opts).expect("second hydrate with unchanged lockfile");
+    assert!(
+        out2.hydrated_ecosystems.is_empty(),
+        "unchanged effective root lockfile must cache-hit, got: {:?}",
+        out2.hydrated_ecosystems
+    );
+    assert_eq!(
+        fs::read_to_string(&npm_log).unwrap().lines().count(),
+        1,
+        "cache hit must not invoke npm again"
+    );
+
+    // 3. Change ONLY the root `package-lock.json` (leave `packages/ui/*` completely untouched)
+    //    on main and fast-forward the worktree so it stays FullTrust + clean.
+    repo.commit_file(
+        "package-lock.json",
+        "{\"name\":\"ws-root\",\"lockfileVersion\":3,\"rev\":\"B\"}\n",
+        "root lockfile rev B",
+    );
+    git_ok(&wt, &["merge", "--ff-only", "main"]);
+
+    let out3 = run_hydrate(&opts).expect("hydrate after root lockfile change");
+    assert_eq!(
+        out3.hydrated_ecosystems,
+        vec!["packages/ui:js".to_string()],
+        "changing only the promoted root lockfile must invalidate cache and re-hydrate"
+    );
+    assert_eq!(
+        fs::read_to_string(&npm_log).unwrap().lines().count(),
+        2,
+        "npm must run again after promoted root lockfile changed"
+    );
+    assert!(fs::read_to_string(wt.join("node_modules/root-lock.txt"))
+        .unwrap()
+        .contains("\"rev\":\"B\""));
+}
+
+#[test]
+fn hydrate_reinstalls_skipped_pnpm_target_removed_by_root_npm_workspace_install() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(
+        ".gitignore",
+        "node_modules/\npackages/*/node_modules/\n.env.local\n",
+        "gitignore",
+    );
+    repo.commit_file(
+        "package.json",
+        "{\"name\":\"mixed-root\",\"private\":true,\"workspaces\":[\"packages/*\"]}\n",
+        "root package.json",
+    );
+    repo.commit_file(
+        "package-lock.json",
+        "{\"name\":\"mixed-root\",\"lockfileVersion\":3,\"rev\":\"A\"}\n",
+        "root lockfile rev A",
+    );
+    repo.commit_file(
+        "packages/ui/package.json",
+        "{\"name\":\"@mixed/ui\",\"version\":\"1.0.0\"}\n",
+        "ui package.json",
+    );
+    repo.commit_file(
+        "packages/ui/pnpm-lock.yaml",
+        "lockfileVersion: '9.0'\n",
+        "ui pnpm lockfile",
+    );
+
+    let wt = repo.add_worktree("wt-mixed-pm", "feat/mixed-pm");
+    let bin_dir = home_tmp.path().join("mixed-pm-bin");
+    let npm_log = home_tmp.path().join("mixed-npm.log");
+    let pnpm_log = home_tmp.path().join("mixed-pnpm.log");
+    // Fake root `npm ci` creates only root `node_modules` (simulating npm hoisting and clearing
+    // workspace `packages/ui/node_modules`, which Grove backed up and committed).
+    write_executable(
+        &bin_dir,
+        "npm",
+        &format!(
+            "#!/bin/sh\nset -e\necho npm-run >> '{}'\nmkdir -p '{wt}/node_modules'\ncp '{wt}/package-lock.json' '{wt}/node_modules/root-ver.txt'\nexit 0\n",
+            npm_log.display(),
+            wt = wt.display(),
+        ),
+    );
+    // Fake `pnpm install` populates `packages/ui/node_modules`.
+    write_executable(
+        &bin_dir,
+        "pnpm",
+        &format!(
+            "#!/bin/sh\nset -e\necho pnpm-run >> '{}'\nmkdir -p node_modules\necho pnpm-tree > node_modules/pnpm-marker.txt\nexit 0\n",
+            pnpm_log.display(),
+        ),
+    );
+
+    enroll_repo(
+        &home,
+        &repo,
+        "mixed-pm-0001",
+        vec![bin_dir.clone()],
+        HydrateConfigPatch {
+            dirs: Some(vec![".".to_string(), "packages/ui".to_string()]),
+            ..HydrateConfigPatch::default()
+        },
+    );
+
+    let new_path =
+        std::env::join_paths([bin_dir.as_path(), Path::new("/usr/bin"), Path::new("/bin")])
+            .expect("join PATH");
+    let _env = EnvGuard::set(&[
+        ("GROVE_HOME", Some(home.root.as_os_str())),
+        ("PATH", Some(&new_path)),
+    ]);
+
+    let opts = HydrateOptions {
+        target_path: Some(wt.clone()),
+        global_repo: None,
+        quiet: true,
+        git_post_checkout: None,
+        session_start: false,
+        trust: false,
+        allow_dirty: false,
+    };
+
+    // 1. Initial hydrate installs both root (npm) and packages/ui (pnpm).
+    let out1 = run_hydrate(&opts).expect("initial mixed-pm hydrate");
+    assert_eq!(
+        out1.hydrated_ecosystems,
+        vec![".:js".to_string(), "packages/ui:js".to_string()]
+    );
+    assert!(out1.failed_ecosystems.is_empty());
+    assert_eq!(
+        fs::read_to_string(wt.join("packages/ui/node_modules/pnpm-marker.txt")).unwrap(),
+        "pnpm-tree\n"
+    );
+
+    // 2. Update ONLY root `package-lock.json` so `packages/ui:js` is initially skipped as a cache
+    //    hit while `.:js` runs `npm ci`, backs up & commits `packages/ui/node_modules`, and leaves
+    //    it absent. Grove MUST detect that `packages/ui/node_modules` was removed and reinstall it
+    //    via `pnpm` before returning success!
+    repo.commit_file(
+        "package-lock.json",
+        "{\"name\":\"mixed-root\",\"lockfileVersion\":3,\"rev\":\"B\"}\n",
+        "root lockfile rev B",
+    );
+    git_ok(&wt, &["merge", "--ff-only", "main"]);
+
+    let out2 = run_hydrate(&opts).expect("hydrate after root lockfile change");
+    assert!(
+        out2.failed_ecosystems.is_empty(),
+        "unexpected failed ecosystems: {:?}",
+        out2.failed_ecosystems
+    );
+    assert_eq!(
+        out2.hydrated_ecosystems,
+        vec![".:js".to_string(), "packages/ui:js".to_string()],
+        "skipped pnpm target removed by root npm workspace install must be re-hydrated"
+    );
+    assert!(fs::read_to_string(wt.join("node_modules/root-ver.txt"))
+        .unwrap()
+        .contains("\"rev\":\"B\""));
+    assert_eq!(
+        fs::read_to_string(wt.join("packages/ui/node_modules/pnpm-marker.txt")).unwrap(),
+        "pnpm-tree\n",
+        "packages/ui/node_modules must be present after pnpm re-hydration"
+    );
+    assert_eq!(fs::read_to_string(&npm_log).unwrap().lines().count(), 2);
+    assert_eq!(fs::read_to_string(&pnpm_log).unwrap().lines().count(), 2);
+
+    // 3. Subsequent hydrate with no changes must cache-hit both targets.
+    let out3 = run_hydrate(&opts).expect("third hydrate should cache hit");
+    assert!(out3.hydrated_ecosystems.is_empty());
+    assert_eq!(fs::read_to_string(&npm_log).unwrap().lines().count(), 2);
+    assert_eq!(fs::read_to_string(&pnpm_log).unwrap().lines().count(), 2);
 }

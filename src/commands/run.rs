@@ -188,8 +188,22 @@ pub fn exec(
 
 fn allocate_slot_writable(req: &SlotRequest) -> Result<SlotAssignment, GroveError> {
     let writable_home = GroveHome::ensure_initialized()?;
-    let locks = LockManager::from_home(&writable_home);
-    allocate_or_get_slot(&writable_home, &locks, req)
+    allocate_slot_in_home(&writable_home, req)
+}
+
+fn allocate_slot_in_home(
+    home: &GroveHome,
+    req: &SlotRequest,
+) -> Result<SlotAssignment, GroveError> {
+    let locks = LockManager::from_home(home);
+    // Canonical lock order (§5.3): Rank 2 (Worktree) -> Rank 6 (Slots), keeping slot
+    // allocation synchronized with concurrent `grove hydrate` / `grove ports --reallocate` updates.
+    let _wt_lock = if req.is_primary {
+        None
+    } else {
+        Some(locks.acquire_worktree_path(&req.gitdir, req.lock_deadline)?)
+    };
+    allocate_or_get_slot(home, &locks, req)
 }
 
 fn ensure_recomputed_slot_has_no_reservation_conflict(
@@ -213,5 +227,72 @@ fn is_readonly_grove_home_error(err: &GroveError) -> bool {
                 || lower.contains("erofs")
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::allocate_slot_in_home;
+    use crate::config::{read_json_optional, GroveHome, PortsConfig, SlotsState};
+    use crate::locks::LockManager;
+    use crate::ports::SlotRequest;
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::time::{Duration, Instant};
+    use tempfile::TempDir;
+
+    #[test]
+    fn allocate_slot_in_home_waits_for_worktree_lock_and_succeeds_after_release() {
+        let temp = TempDir::new().expect("create tempdir");
+        let root = fs::canonicalize(temp.path()).expect("canonicalize tempdir");
+        let home = GroveHome::ensure_initialized_at(root.join("grove-home")).expect("init home");
+        let gitdir = root.join("gitdir-wt1");
+        let wt_path = root.join("wt1");
+        fs::create_dir_all(&gitdir).expect("create gitdir");
+        fs::create_dir_all(&wt_path).expect("create wt_path");
+
+        let holder_locks = LockManager::from_home(&home);
+        let wt_guard = holder_locks
+            .acquire_worktree_path(&gitdir, None)
+            .expect("acquire worktree.lock as simulated hydrate holder");
+
+        let ports_config = PortsConfig {
+            base_stride: 10,
+            vars: BTreeMap::from([("PORT".to_string(), 46000)]),
+            files: BTreeMap::new(),
+        };
+
+        let blocked_req = SlotRequest {
+            repo_id: "run-wt-lock-unit".to_string(),
+            gitdir: gitdir.clone(),
+            worktree_path: wt_path.clone(),
+            ports_config: ports_config.clone(),
+            is_primary: false,
+            lock_deadline: Some(Instant::now() + Duration::from_millis(80)),
+        };
+
+        let err = allocate_slot_in_home(&home, &blocked_req)
+            .expect_err("allocate_slot_in_home must block/time out while worktree.lock is held");
+        assert!(
+            err.to_string().contains("timed out waiting for lock"),
+            "expected lock timeout error, got: {err}"
+        );
+        let slots_while_locked =
+            read_json_optional::<SlotsState>(&home.slots_path()).expect("read slots");
+        assert!(
+            slots_while_locked.is_none(),
+            "slots.json must not be mutated while worktree.lock is held"
+        );
+
+        drop(wt_guard);
+
+        let unblocked_req = SlotRequest {
+            lock_deadline: Some(Instant::now() + Duration::from_secs(2)),
+            ..blocked_req
+        };
+        let assignment = allocate_slot_in_home(&home, &unblocked_req)
+            .expect("allocate_slot_in_home must succeed once worktree.lock is released");
+        assert_eq!(assignment.slot, 1);
+        assert_eq!(assignment.vars["PORT"], 46010);
     }
 }

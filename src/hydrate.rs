@@ -29,7 +29,7 @@ use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
@@ -2776,6 +2776,73 @@ fn is_incomplete_ecosystem_hash(hash: &str) -> bool {
     hash.starts_with(INCOMPLETE_HASH_PREFIX)
 }
 
+fn hash_single_ecosystem_paths<'a>(
+    key: &str,
+    effective_root_key: Option<&str>,
+    paths: &BTreeSet<PathBuf>,
+    total_files: &mut usize,
+    total_bytes: &mut u64,
+    read_capped_file: &mut impl FnMut(&Path, u64) -> ManifestReadOutcome<'a>,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"grove-eco-v1\0");
+    hasher.update(key.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(std::env::consts::OS.as_bytes());
+    hasher.update(b"/");
+    hasher.update(std::env::consts::ARCH.as_bytes());
+    hasher.update(b"\0");
+    if let Some(root_key) = effective_root_key {
+        hasher.update(b"effective-npm-root\0");
+        hasher.update(root_key.as_bytes());
+        hasher.update(b"\0");
+    }
+
+    let mut incomplete = false;
+
+    for rel in paths {
+        if *total_files >= MAX_HASH_FILES || *total_bytes >= MAX_HASH_BYTES {
+            match read_capped_file(rel, 0) {
+                ManifestReadOutcome::Missing => continue,
+                ManifestReadOutcome::Bytes(_) | ManifestReadOutcome::Omitted => {
+                    incomplete = true;
+                    break;
+                }
+            }
+        }
+        let remaining = MAX_HASH_BYTES.saturating_sub(*total_bytes);
+        let raw_bytes = match read_capped_file(rel, remaining) {
+            ManifestReadOutcome::Missing => continue,
+            ManifestReadOutcome::Omitted => {
+                incomplete = true;
+                continue;
+            }
+            ManifestReadOutcome::Bytes(bytes) => bytes,
+        };
+        *total_files += 1;
+        *total_bytes = total_bytes.saturating_add(raw_bytes.len() as u64);
+
+        let effective_bytes = if rel.file_name() == Some(OsStr::new(".npmrc")) {
+            Cow::Owned(strip_npmrc_auth_lines(&raw_bytes))
+        } else {
+            raw_bytes
+        };
+
+        hasher.update(rel.as_os_str().as_bytes());
+        hasher.update(b"\0");
+        hasher.update((effective_bytes.len() as u64).to_le_bytes());
+        hasher.update(effective_bytes.as_ref());
+        hasher.update(b"\0");
+    }
+
+    let digest = digest_to_hex(hasher.finalize());
+    if incomplete {
+        format!("{INCOMPLETE_HASH_PREFIX}{digest}")
+    } else {
+        digest
+    }
+}
+
 fn hash_detected_ecosystems<'a>(
     detected: &[DetectedEcosystem],
     extra_paths: &[PathBuf],
@@ -2786,62 +2853,72 @@ fn hash_detected_ecosystems<'a>(
     let mut total_bytes = 0u64;
 
     for target in detected {
-        let mut hasher = Sha256::new();
-        hasher.update(b"grove-eco-v1\0");
-        hasher.update(target.key().as_bytes());
-        hasher.update(b"\0");
-        hasher.update(std::env::consts::OS.as_bytes());
-        hasher.update(b"/");
-        hasher.update(std::env::consts::ARCH.as_bytes());
-        hasher.update(b"\0");
-
-        let mut incomplete = false;
-
-        for rel in collect_ecosystem_manifest_paths(target, extra_paths) {
-            if total_files >= MAX_HASH_FILES || total_bytes >= MAX_HASH_BYTES {
-                match read_capped_file(&rel, 0) {
-                    ManifestReadOutcome::Missing => continue,
-                    ManifestReadOutcome::Bytes(_) | ManifestReadOutcome::Omitted => {
-                        incomplete = true;
-                        break;
-                    }
-                }
-            }
-            let remaining = MAX_HASH_BYTES.saturating_sub(total_bytes);
-            let raw_bytes = match read_capped_file(&rel, remaining) {
-                ManifestReadOutcome::Missing => continue,
-                ManifestReadOutcome::Omitted => {
-                    incomplete = true;
-                    continue;
-                }
-                ManifestReadOutcome::Bytes(bytes) => bytes,
-            };
-            total_files += 1;
-            total_bytes = total_bytes.saturating_add(raw_bytes.len() as u64);
-
-            let effective_bytes = if rel.file_name() == Some(OsStr::new(".npmrc")) {
-                Cow::Owned(strip_npmrc_auth_lines(&raw_bytes))
-            } else {
-                raw_bytes
-            };
-
-            hasher.update(rel.as_os_str().as_bytes());
-            hasher.update(b"\0");
-            hasher.update((effective_bytes.len() as u64).to_le_bytes());
-            hasher.update(effective_bytes.as_ref());
-            hasher.update(b"\0");
-        }
-
-        let digest = digest_to_hex(hasher.finalize());
-        let final_hash = if incomplete {
-            format!("{INCOMPLETE_HASH_PREFIX}{digest}")
-        } else {
-            digest
-        };
+        let paths = collect_ecosystem_manifest_paths(target, extra_paths);
+        let final_hash = hash_single_ecosystem_paths(
+            &target.key(),
+            None,
+            &paths,
+            &mut total_files,
+            &mut total_bytes,
+            &mut read_capped_file,
+        );
         ecosystem_hashes.insert(target.key(), final_hash);
     }
 
     ecosystem_hashes
+}
+
+fn compute_promoted_npm_ecosystem_hash(
+    wt_root: &SafeRoot,
+    target: &DetectedEcosystem,
+    effective_dir_rel: &Path,
+    tracked_extras: &[PathBuf],
+) -> String {
+    let root_dir_key = if effective_dir_rel.as_os_str().is_empty() {
+        ".".to_string()
+    } else {
+        effective_dir_rel.to_string_lossy().into_owned()
+    };
+    let root_target = DetectedEcosystem {
+        dir_key: root_dir_key.clone(),
+        dir_rel: effective_dir_rel.to_path_buf(),
+        ecosystem: Ecosystem::Js,
+        pm: PackageManager::Npm,
+    };
+    let mut paths = collect_ecosystem_manifest_paths(target, tracked_extras);
+    paths.extend(collect_ecosystem_manifest_paths(
+        &root_target,
+        tracked_extras,
+    ));
+
+    let mut total_files = 0usize;
+    let mut total_bytes = 0u64;
+    let mut read_file = |rel: &Path, remaining: u64| {
+        let meta = match wt_root.lstat(rel) {
+            Ok(Some(m)) => m,
+            Ok(None) => return ManifestReadOutcome::Missing,
+            Err(_) => return ManifestReadOutcome::Omitted,
+        };
+        if meta.is_dir || meta.is_symlink {
+            return ManifestReadOutcome::Missing;
+        }
+        if meta.size > remaining {
+            return ManifestReadOutcome::Omitted;
+        }
+        match wt_root.read_capped(rel, remaining) {
+            Ok(bytes) => ManifestReadOutcome::Bytes(Cow::Owned(bytes)),
+            Err(_) => ManifestReadOutcome::Omitted,
+        }
+    };
+
+    hash_single_ecosystem_paths(
+        &target.key(),
+        Some(&root_dir_key),
+        &paths,
+        &mut total_files,
+        &mut total_bytes,
+        &mut read_file,
+    )
 }
 
 fn is_manifest_extra_path(p: &Path) -> bool {
@@ -3142,10 +3219,14 @@ pub fn recover_crashed_install(
     let active_path = gitdir.join("grove-active-install.json");
     match fs::symlink_metadata(&active_path) {
         Ok(meta) => {
-            if !meta.is_dir() {
-                let active: ActiveInstallRecord = read_json(&active_path)?;
-                recover_active_install_record(gitdir, &active_path, active, &mut notes)?;
+            if !meta.is_file() {
+                return Err(GroveError::Operational(format!(
+                    "invalid active-install record {} during recovery (expected regular file); refusing recovery and retaining backup",
+                    active_path.display(),
+                )));
             }
+            let active: ActiveInstallRecord = read_json(&active_path)?;
+            recover_active_install_record(gitdir, &active_path, active, &mut notes)?;
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => {
@@ -3183,7 +3264,13 @@ pub fn recover_crashed_install(
     // 2. Recover any interrupted `grove-npm-backup.json` journal.
     let journal_path = gitdir.join("grove-npm-backup.json");
     match fs::symlink_metadata(&journal_path) {
-        Ok(_) => {
+        Ok(meta) => {
+            if !meta.is_file() {
+                return Err(GroveError::Operational(format!(
+                    "invalid npm backup journal {} during recovery (expected regular file); refusing recovery and retaining backup",
+                    journal_path.display(),
+                )));
+            }
             let journal: NpmBackupJournal = read_json(&journal_path)?;
             let wt_parent = worktree_path.parent().ok_or_else(|| {
                 GroveError::Operational(format!(
@@ -3700,12 +3787,17 @@ impl ActiveNpmBackup {
         })))
     }
 
-    fn commit(mut self) -> Result<(), GroveError> {
+    fn commit(mut self) -> Result<Vec<String>, GroveError> {
         self.journal.phase = NpmBackupPhase::Committing;
         write_json_atomic(&self.journal_path, &self.journal, 0o600)?;
         remove_backup_dir_if_present(&self.wt_parent, &self.backup_dir_name)?;
         let _ = fs::remove_file(&self.journal_path);
-        Ok(())
+        Ok(self
+            .journal
+            .entries
+            .into_iter()
+            .map(|e| e.rel_path)
+            .collect())
     }
 
     fn restore(self, worktree_path: &Path) -> Result<(), GroveError> {
@@ -4036,17 +4128,25 @@ fn read_npm_workspace_patterns(
 
 fn has_unsupported_dot_rule_pattern(normalized: &str) -> bool {
     let mut brace_depth: usize = 0;
-    for ch in normalized.chars() {
+    let mut brace_start: Option<usize> = None;
+    for (idx, ch) in normalized.char_indices() {
         match ch {
             '{' => {
                 brace_depth += 1;
                 if brace_depth > 1 {
                     return true;
                 }
+                brace_start = Some(idx);
             }
             '}' => {
                 if brace_depth == 0 {
                     return true;
+                }
+                if let Some(start) = brace_start.take() {
+                    let inner = &normalized[start + 1..idx];
+                    if inner.contains("..") {
+                        return true;
+                    }
                 }
                 brace_depth -= 1;
             }
@@ -4059,7 +4159,11 @@ fn has_unsupported_dot_rule_pattern(normalized: &str) -> bool {
     }
 
     for seg in normalized.split('/').filter(|s| !s.is_empty()) {
-        if seg.starts_with('[') || seg.starts_with('\\') {
+        if seg == ".."
+            || seg.contains('\\')
+            || (seg != "**" && seg.contains("**"))
+            || seg.starts_with('[')
+        {
             return true;
         }
         if let Some(rest) = seg.strip_prefix('{') {
@@ -4086,21 +4190,21 @@ fn has_unsupported_dot_rule_pattern(normalized: &str) -> bool {
 fn has_ambiguous_or_extglob_workspace_patterns(raw_patterns: &[String]) -> bool {
     let mut seen_negated = false;
     for raw in raw_patterns {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
+        if raw.is_empty() {
             continue;
         }
-        if trimmed.contains("@(")
-            || trimmed.contains("+(")
-            || trimmed.contains("*(")
-            || trimmed.contains("?(")
-            || trimmed.contains("!(")
+        if raw.starts_with('#')
+            || raw.contains("@(")
+            || raw.contains("+(")
+            || raw.contains("*(")
+            || raw.contains("?(")
+            || raw.contains("!(")
         {
             return true;
         }
-        let bang_count = trimmed.bytes().take_while(|&b| b == b'!').count();
+        let bang_count = raw.bytes().take_while(|&b| b == b'!').count();
         let negated = bang_count % 2 == 1;
-        let pat_body = trimmed[bang_count..].trim();
+        let pat_body = &raw[bang_count..];
         let normalized = normalize_workspace_glob(pat_body);
         if normalized.is_empty() {
             continue;
@@ -4309,7 +4413,7 @@ fn resolve_npm_workspaces(
     }
 
     let raw_patterns = read_npm_workspace_patterns(wt_root, dir_rel)?;
-    if raw_patterns.iter().all(|p| p.trim().is_empty()) {
+    if raw_patterns.iter().all(String::is_empty) {
         return Ok(NpmWorkspaceResolution::Resolved(
             ResolvedNpmWorkspaces::ExactSet(BTreeSet::new()),
         ));
@@ -4396,13 +4500,12 @@ impl NpmWorkspaceMatcher {
         let mut patterns: Vec<WorkspacePattern> = Vec::new();
         let mut negated_patterns: Vec<WorkspacePattern> = Vec::new();
         for raw in items {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
+            if raw.is_empty() {
                 continue;
             }
-            let bang_count = trimmed.bytes().take_while(|&b| b == b'!').count();
+            let bang_count = raw.bytes().take_while(|&b| b == b'!').count();
             let negated = bang_count % 2 == 1;
-            let pat_body = trimmed[bang_count..].trim();
+            let pat_body = &raw[bang_count..];
             let normalized = normalize_workspace_glob(pat_body);
             if normalized.is_empty() {
                 continue;
@@ -4450,7 +4553,7 @@ impl NpmWorkspaceMatcher {
 }
 
 fn normalize_workspace_glob(raw: &str) -> String {
-    let mut s = raw.trim();
+    let mut s = raw;
     loop {
         if let Some(rest) = s.strip_prefix("./") {
             s = rest;
@@ -4688,7 +4791,11 @@ enum ExternalAncestorCheck {
 }
 
 fn read_external_package_json_capped(path: &Path) -> Result<Option<String>, GroveError> {
-    let file = match OpenOptions::new().read(true).open(path) {
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+    {
         Ok(f) => f,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(err) => {
@@ -4698,6 +4805,18 @@ fn read_external_package_json_capped(path: &Path) -> Result<Option<String>, Grov
             )));
         }
     };
+    let meta = file.metadata().map_err(|err| {
+        GroveError::Operational(format!(
+            "cannot inspect external ancestor npm manifest {}: {err}",
+            path.display()
+        ))
+    })?;
+    if !meta.is_file() {
+        return Err(GroveError::Operational(format!(
+            "refusing `npm ci`: external ancestor npm manifest {} is not a regular file",
+            path.display()
+        )));
+    }
     let mut buf = Vec::new();
     let mut limited = file.take(MAX_SMALL_FILE_BYTES + 1);
     limited.read_to_end(&mut buf).map_err(|err| {
@@ -4806,28 +4925,21 @@ fn check_external_npm_ancestors(
                         pkg_path.display()
                     ))
                 })?;
-                if !raw_patterns.iter().all(|p| p.trim().is_empty()) {
+                if !raw_patterns.iter().all(String::is_empty) {
                     let rel_candidates: Vec<PathBuf> = check_paths
                         .iter()
                         .filter_map(|p| p.strip_prefix(anc).ok().map(Path::to_path_buf))
                         .filter(|p| !p.as_os_str().is_empty())
                         .collect();
-                    let resolved = if has_ambiguous_or_extglob_workspace_patterns(&raw_patterns) {
-                        let Some(bin) = npm_bin else {
-                            return Err(GroveError::Operational(format!(
-                                "refusing `npm ci`: external ancestor workspace manifest {} uses ambiguous patterns and cannot be resolved safely outside the worktree",
-                                pkg_path.display()
-                            )));
-                        };
-                        let Some(mw_dir) = locate_npm_map_workspaces(bin, tool_env) else {
-                            return Err(GroveError::Operational(format!(
-                                "refusing `npm ci`: external ancestor workspace manifest {} uses ambiguous patterns and `@npmcli/map-workspaces` could not be located",
-                                pkg_path.display()
-                            )));
-                        };
+                    let located_resolver = npm_bin.and_then(|bin| {
+                        locate_npm_map_workspaces(bin, tool_env).map(|mw_dir| (bin, mw_dir))
+                    });
+                    let resolved = if let Some((bin, mw_dir)) = located_resolver {
                         let Some(node_bin) = locate_node_for_npm(bin, tool_env) else {
                             return Err(GroveError::Operational(format!(
-                                "refusing `npm ci`: external ancestor workspace manifest {} uses ambiguous patterns and `node` could not be located",
+                                "refusing `npm ci`: located npm workspace resolver at {} for `{}` while checking external ancestor {}, but could not locate `node` to execute it",
+                                mw_dir.display(),
+                                bin.display(),
                                 pkg_path.display()
                             )));
                         };
@@ -4844,6 +4956,11 @@ fn check_external_npm_ancestors(
                                 return Ok(ExternalAncestorCheck::Interrupted(sig));
                             }
                         }
+                    } else if has_ambiguous_or_extglob_workspace_patterns(&raw_patterns) {
+                        return Err(GroveError::Operational(format!(
+                            "refusing `npm ci`: external ancestor workspace manifest {} uses patterns that cannot be resolved safely without `@npmcli/map-workspaces`",
+                            pkg_path.display()
+                        )));
                     } else {
                         let matcher = NpmWorkspaceMatcher::from_raw_patterns(&raw_patterns)
                             .map_err(|err| {
@@ -4935,7 +5052,8 @@ fn resolve_effective_npm_root(
     };
 
     // 2. If `effective_initial` is nested inside the worktree, check in-worktree ancestors from
-    //    outermost (`""`) downward for a workspace root whose resolved workspaces include it.
+    //    nearest to farthest for a workspace root whose resolved workspaces include it, matching
+    //    npm 10.9.4 `@npmcli/config`'s `localPrefix` lookup.
     let mut promoted: Option<EffectiveNpmRoot> = None;
     if has_in_wt_pkg_json && !effective_initial.as_os_str().is_empty() {
         let mut ancestors: Vec<PathBuf> = Vec::new();
@@ -4947,7 +5065,6 @@ fn resolve_effective_npm_root(
             }
             cur = p.parent();
         }
-        ancestors.reverse();
 
         for anc in ancestors {
             let anc_pkg = join_rel(&anc, "package.json");
@@ -5058,10 +5175,13 @@ struct EcosystemInstallResult {
     outcome: InstallOutcome,
     npm_root: Option<EffectiveNpmRoot>,
     timeout_stage: Option<&'static str>,
+    committed_backup_paths: Vec<String>,
 }
 
 type ActiveRecordWriter<'a> = dyn FnMut(&Path, &ActiveInstallRecord) -> Result<(), GroveError> + 'a;
+type SentinelUnlinker<'a> = dyn FnMut(&Path) -> io::Result<()> + 'a;
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn run_ecosystem_install(
     target: &DetectedEcosystem,
@@ -5074,9 +5194,7 @@ fn run_ecosystem_install(
     deadline: Instant,
     recorded_installed_paths: Option<&[String]>,
 ) -> Result<EcosystemInstallResult, GroveError> {
-    let mut default_writer =
-        |path: &Path, record: &ActiveInstallRecord| write_json_atomic(path, record, 0o600);
-    run_ecosystem_install_with_active_writer(
+    run_ecosystem_install_with_npm_root(
         target,
         all_detected,
         pm_bin,
@@ -5086,10 +5204,41 @@ fn run_ecosystem_install(
         offline_only,
         deadline,
         recorded_installed_paths,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_ecosystem_install_with_npm_root(
+    target: &DetectedEcosystem,
+    all_detected: &[DetectedEcosystem],
+    pm_bin: &Path,
+    wt: &Path,
+    gitdir: &Path,
+    tool_env: &SanitizedToolEnv,
+    offline_only: bool,
+    deadline: Instant,
+    recorded_installed_paths: Option<&[String]>,
+    pre_resolved_npm_root: Option<EffectiveNpmRoot>,
+) -> Result<EcosystemInstallResult, GroveError> {
+    let mut default_writer =
+        |path: &Path, record: &ActiveInstallRecord| write_json_atomic(path, record, 0o600);
+    run_ecosystem_install_inner(
+        target,
+        all_detected,
+        pm_bin,
+        wt,
+        gitdir,
+        tool_env,
+        offline_only,
+        deadline,
+        recorded_installed_paths,
+        pre_resolved_npm_root,
         &mut default_writer,
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn run_ecosystem_install_with_active_writer(
     target: &DetectedEcosystem,
@@ -5103,6 +5252,35 @@ fn run_ecosystem_install_with_active_writer(
     recorded_installed_paths: Option<&[String]>,
     write_active_record: &mut ActiveRecordWriter<'_>,
 ) -> Result<EcosystemInstallResult, GroveError> {
+    run_ecosystem_install_inner(
+        target,
+        all_detected,
+        pm_bin,
+        wt,
+        gitdir,
+        tool_env,
+        offline_only,
+        deadline,
+        recorded_installed_paths,
+        None,
+        write_active_record,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_ecosystem_install_inner(
+    target: &DetectedEcosystem,
+    all_detected: &[DetectedEcosystem],
+    pm_bin: &Path,
+    wt: &Path,
+    gitdir: &Path,
+    tool_env: &SanitizedToolEnv,
+    offline_only: bool,
+    deadline: Instant,
+    recorded_installed_paths: Option<&[String]>,
+    pre_resolved_npm_root: Option<EffectiveNpmRoot>,
+    write_active_record: &mut ActiveRecordWriter<'_>,
+) -> Result<EcosystemInstallResult, GroveError> {
     let cwd = if target.dir_rel.as_os_str().is_empty() {
         wt.to_path_buf()
     } else {
@@ -5111,7 +5289,7 @@ fn run_ecosystem_install_with_active_writer(
 
     if target.pm == PackageManager::Bundle {
         // Run `BUNDLE_FROZEN=true bundle check` first; skip `bundle install` if already satisfied (§6.3).
-        let check_outcome = spawn_pgid_command_with_active_writer(
+        let check_res = spawn_pgid_command_with_active_writer(
             pm_bin,
             &["check"],
             &[("BUNDLE_FROZEN", "true")],
@@ -5121,12 +5299,22 @@ fn run_ecosystem_install_with_active_writer(
             deadline,
             write_active_record,
         )?;
-        match check_outcome {
+        if matches!(check_res.outcome, InstallOutcome::HelpersSurvived) {
+            return Err(GroveError::Operational(
+                "installer helper processes or installer lock remained active; preserving recovery state and backup"
+                    .to_string(),
+            ));
+        }
+        if let Some(sentinel_err) = check_res.sentinel_cleanup_err {
+            return Err(sentinel_err);
+        }
+        match check_res.outcome {
             InstallOutcome::Success => {
                 return Ok(EcosystemInstallResult {
                     outcome: InstallOutcome::Success,
                     npm_root: None,
                     timeout_stage: None,
+                    committed_backup_paths: Vec::new(),
                 });
             }
             InstallOutcome::TimedOut => {
@@ -5134,6 +5322,7 @@ fn run_ecosystem_install_with_active_writer(
                     outcome: InstallOutcome::TimedOut,
                     npm_root: None,
                     timeout_stage: None,
+                    committed_backup_paths: Vec::new(),
                 });
             }
             InstallOutcome::Interrupted(sig) => {
@@ -5141,42 +5330,45 @@ fn run_ecosystem_install_with_active_writer(
                     outcome: InstallOutcome::Interrupted(sig),
                     npm_root: None,
                     timeout_stage: None,
+                    committed_backup_paths: Vec::new(),
                 });
             }
-            InstallOutcome::HelpersSurvived => {
-                return Err(GroveError::Operational(
-                    "installer helper processes or installer lock remained active; preserving recovery state and backup"
-                        .to_string(),
-                ));
-            }
+            InstallOutcome::HelpersSurvived => unreachable!(),
             InstallOutcome::Failed(_) => {}
         }
     }
 
     let (npm_root, npm_backup) = if target.pm == PackageManager::Npm {
-        let wt_root = SafeRoot::open(wt)?;
-        let effective = match resolve_effective_npm_root(
-            &wt_root,
-            wt,
-            &target.dir_rel,
-            Some(pm_bin),
-            Some(tool_env),
-            Some(deadline),
-        )? {
-            EffectiveNpmRootResolution::Resolved(root) => root,
-            EffectiveNpmRootResolution::TimedOut => {
-                return Ok(EcosystemInstallResult {
-                    outcome: InstallOutcome::TimedOut,
-                    npm_root: None,
-                    timeout_stage: Some("npm workspace resolution"),
-                });
-            }
-            EffectiveNpmRootResolution::Interrupted(sig) => {
-                return Ok(EcosystemInstallResult {
-                    outcome: InstallOutcome::Interrupted(sig),
-                    npm_root: None,
-                    timeout_stage: None,
-                });
+        let effective = match pre_resolved_npm_root {
+            Some(root) => root,
+            None => {
+                let wt_root = SafeRoot::open(wt)?;
+                match resolve_effective_npm_root(
+                    &wt_root,
+                    wt,
+                    &target.dir_rel,
+                    Some(pm_bin),
+                    Some(tool_env),
+                    Some(deadline),
+                )? {
+                    EffectiveNpmRootResolution::Resolved(root) => root,
+                    EffectiveNpmRootResolution::TimedOut => {
+                        return Ok(EcosystemInstallResult {
+                            outcome: InstallOutcome::TimedOut,
+                            npm_root: None,
+                            timeout_stage: Some("npm workspace resolution"),
+                            committed_backup_paths: Vec::new(),
+                        });
+                    }
+                    EffectiveNpmRootResolution::Interrupted(sig) => {
+                        return Ok(EcosystemInstallResult {
+                            outcome: InstallOutcome::Interrupted(sig),
+                            npm_root: None,
+                            timeout_stage: None,
+                            committed_backup_paths: Vec::new(),
+                        });
+                    }
+                }
             }
         };
         let backup = match ActiveNpmBackup::create(
@@ -5194,6 +5386,7 @@ fn run_ecosystem_install_with_active_writer(
                     outcome: InstallOutcome::TimedOut,
                     npm_root: Some(effective),
                     timeout_stage: Some("npm backup"),
+                    committed_backup_paths: Vec::new(),
                 });
             }
         };
@@ -5227,6 +5420,7 @@ fn run_ecosystem_install_with_active_writer(
                     "--no-audit",
                     "--no-fund",
                     "--dry-run=false",
+                    "--package-lock-only=false",
                 ]
             } else {
                 vec![
@@ -5235,9 +5429,16 @@ fn run_ecosystem_install_with_active_writer(
                     "--no-audit",
                     "--no-fund",
                     "--dry-run=false",
+                    "--package-lock-only=false",
                 ]
             };
-            (args, vec![("npm_config_dry_run", "false")])
+            (
+                args,
+                vec![
+                    ("npm_config_dry_run", "false"),
+                    ("npm_config_package_lock_only", "false"),
+                ],
+            )
         }
         PackageManager::Yarn(YarnFlavor::Berry) => {
             let env = if offline_only {
@@ -5273,7 +5474,7 @@ fn run_ecosystem_install_with_active_writer(
         }
     };
 
-    let outcome = match spawn_pgid_command_with_active_writer(
+    let cmd_res = match spawn_pgid_command_with_active_writer(
         pm_bin,
         &args,
         &extra_env,
@@ -5283,7 +5484,7 @@ fn run_ecosystem_install_with_active_writer(
         deadline,
         write_active_record,
     ) {
-        Ok(outcome) => outcome,
+        Ok(res) => res,
         Err(err) => {
             if let Some(backup) = npm_backup {
                 if let Err(restore_err) = backup.restore(wt) {
@@ -5295,30 +5496,53 @@ fn run_ecosystem_install_with_active_writer(
             return Err(err);
         }
     };
+    let outcome = cmd_res.outcome;
+    let sentinel_cleanup_err = cmd_res.sentinel_cleanup_err;
 
-    match (&outcome, npm_backup) {
-        (InstallOutcome::Success, Some(backup)) => {
-            backup.commit()?;
-        }
+    let committed_backup_paths = match (&outcome, npm_backup) {
+        (InstallOutcome::Success, Some(backup)) => match backup.commit() {
+            Ok(paths) => paths,
+            Err(commit_err) => {
+                if let Some(sentinel_err) = sentinel_cleanup_err {
+                    return Err(GroveError::Operational(format!(
+                        "{commit_err}; additionally {sentinel_err}"
+                    )));
+                }
+                return Err(commit_err);
+            }
+        },
         (
             InstallOutcome::Failed(_) | InstallOutcome::TimedOut | InstallOutcome::Interrupted(_),
             Some(backup),
-        ) => {
-            backup.restore(wt)?;
-        }
+        ) => match backup.restore(wt) {
+            Ok(()) => Vec::new(),
+            Err(restore_err) => {
+                if let Some(sentinel_err) = sentinel_cleanup_err {
+                    return Err(GroveError::Operational(format!(
+                        "{restore_err}; additionally {sentinel_err}"
+                    )));
+                }
+                return Err(restore_err);
+            }
+        },
         (InstallOutcome::HelpersSurvived, _) => {
             return Err(GroveError::Operational(
                 "installer helper processes or installer lock remained active; preserving recovery state and backup"
                     .to_string(),
             ));
         }
-        (_, None) => {}
+        (_, None) => Vec::new(),
+    };
+
+    if let Some(sentinel_err) = sentinel_cleanup_err {
+        return Err(sentinel_err);
     }
 
     Ok(EcosystemInstallResult {
         outcome,
         npm_root,
         timeout_stage: None,
+        committed_backup_paths,
     })
 }
 
@@ -5331,6 +5555,16 @@ enum SubprocessOutcome {
     TimedOut,
     Interrupted(i32),
     HelpersSurvived,
+}
+
+struct SubprocessRunResult {
+    outcome: SubprocessOutcome,
+    sentinel_cleanup_err: Option<GroveError>,
+}
+
+struct SpawnCommandResult {
+    outcome: InstallOutcome,
+    sentinel_cleanup_err: Option<GroveError>,
 }
 
 type HelpersDetectedCallback<'a> =
@@ -5378,7 +5612,7 @@ fn run_pgid_subprocess(
 ) -> Result<SubprocessOutcome, GroveError> {
     let mut default_writer =
         |path: &Path, record: &ActiveInstallRecord| write_json_atomic(path, record, 0o600);
-    run_pgid_subprocess_with_active_writer(
+    let res = run_pgid_subprocess_with_active_writer(
         bin,
         args,
         extra_env,
@@ -5388,7 +5622,11 @@ fn run_pgid_subprocess(
         active_install_gitdir,
         on_helpers_detected,
         &mut default_writer,
-    )
+    )?;
+    if let Some(err) = res.sentinel_cleanup_err {
+        return Err(err);
+    }
+    Ok(res.outcome)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5400,14 +5638,48 @@ fn run_pgid_subprocess_with_active_writer(
     tool_env: &SanitizedToolEnv,
     deadline: Instant,
     active_install_gitdir: Option<&Path>,
+    on_helpers_detected: Option<&mut HelpersDetectedCallback<'_>>,
+    write_active_record: &mut ActiveRecordWriter<'_>,
+) -> Result<SubprocessRunResult, GroveError> {
+    let mut default_unlink = |path: &Path| fs::remove_file(path);
+    run_pgid_subprocess_with_hooks(
+        bin,
+        args,
+        extra_env,
+        cwd,
+        tool_env,
+        deadline,
+        active_install_gitdir,
+        on_helpers_detected,
+        write_active_record,
+        &mut default_unlink,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_pgid_subprocess_with_hooks(
+    bin: &Path,
+    args: &[&str],
+    extra_env: &[(&str, &str)],
+    cwd: &Path,
+    tool_env: &SanitizedToolEnv,
+    deadline: Instant,
+    active_install_gitdir: Option<&Path>,
     mut on_helpers_detected: Option<&mut HelpersDetectedCallback<'_>>,
     write_active_record: &mut ActiveRecordWriter<'_>,
-) -> Result<SubprocessOutcome, GroveError> {
+    unlink_sentinel: &mut SentinelUnlinker<'_>,
+) -> Result<SubprocessRunResult, GroveError> {
     if let Some(sig) = SignalTrapGuard::take_signal() {
-        return Ok(SubprocessOutcome::Interrupted(sig));
+        return Ok(SubprocessRunResult {
+            outcome: SubprocessOutcome::Interrupted(sig),
+            sentinel_cleanup_err: None,
+        });
     }
     if Instant::now() >= deadline {
-        return Ok(SubprocessOutcome::TimedOut);
+        return Ok(SubprocessRunResult {
+            outcome: SubprocessOutcome::TimedOut,
+            sentinel_cleanup_err: None,
+        });
     }
 
     // Redirect child stdout + stderr to a private temp log file so hook stdout stays clean
@@ -5533,7 +5805,10 @@ fn run_pgid_subprocess_with_active_writer(
             if let Some(ref lp) = lock_path {
                 let _ = fs::remove_file(lp);
             }
-            return Ok(SubprocessOutcome::SpawnFailed(err));
+            return Ok(SubprocessRunResult {
+                outcome: SubprocessOutcome::SpawnFailed(err),
+                sentinel_cleanup_err: None,
+            });
         }
     };
     let pgid = child.id();
@@ -5561,14 +5836,17 @@ fn run_pgid_subprocess_with_active_writer(
                 // recovery fails closed even if `write_active_record` replaced
                 // `grove-active-install.json` with `pre_spawn: false` before returning a
                 // post-publication sync error AND a surviving helper closed its lock FD.
-                return Ok(SubprocessOutcome::HelpersSurvived);
+                return Ok(SubprocessRunResult {
+                    outcome: SubprocessOutcome::HelpersSurvived,
+                    sentinel_cleanup_err: None,
+                });
             }
             let _ = fs::remove_file(path);
             if let Some(ref lp) = lock_path {
                 let _ = fs::remove_file(lp);
             }
             if let Some(ref sp) = pre_spawn_sentinel_path {
-                if let Err(rm_err) = fs::remove_file(sp) {
+                if let Err(rm_err) = unlink_sentinel(sp) {
                     if rm_err.kind() != io::ErrorKind::NotFound {
                         return Err(GroveError::Operational(format!(
                             "{err}; additionally failed to remove pre-spawn sentinel {} after installer stopped ({rm_err}); manual cleanup required before next hydrate",
@@ -5580,7 +5858,7 @@ fn run_pgid_subprocess_with_active_writer(
             return Err(err);
         }
         if let Some(ref sp) = pre_spawn_sentinel_path {
-            if let Err(rm_err) = fs::remove_file(sp) {
+            if let Err(rm_err) = unlink_sentinel(sp) {
                 if rm_err.kind() != io::ErrorKind::NotFound {
                     sentinel_unlink_pending = true;
                 }
@@ -5673,6 +5951,7 @@ fn run_pgid_subprocess_with_active_writer(
         std::thread::sleep(INSTALL_POLL_INTERVAL.min(remaining));
     };
 
+    let mut sentinel_cleanup_err = None;
     if matches!(result, SubprocessOutcome::HelpersSurvived) {
         if let (Some(ref path), Some(mut record)) = (active_path, active_record) {
             record.helpers_survived = true;
@@ -5703,9 +5982,9 @@ fn run_pgid_subprocess_with_active_writer(
         }
         if sentinel_unlink_pending {
             if let Some(ref sp) = pre_spawn_sentinel_path {
-                if let Err(rm_err) = fs::remove_file(sp) {
+                if let Err(rm_err) = unlink_sentinel(sp) {
                     if rm_err.kind() != io::ErrorKind::NotFound {
-                        return Err(GroveError::Operational(format!(
+                        sentinel_cleanup_err = Some(GroveError::Operational(format!(
                             "installer stopped cleanly, but failed to remove pre-spawn sentinel {} ({rm_err}); manual cleanup required before next hydrate",
                             sp.display()
                         )));
@@ -5714,7 +5993,10 @@ fn run_pgid_subprocess_with_active_writer(
             }
         }
     }
-    Ok(result)
+    Ok(SubprocessRunResult {
+        outcome: result,
+        sentinel_cleanup_err,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5727,12 +6009,12 @@ fn spawn_pgid_command_with_active_writer(
     tool_env: &SanitizedToolEnv,
     deadline: Instant,
     write_active_record: &mut ActiveRecordWriter<'_>,
-) -> Result<InstallOutcome, GroveError> {
+) -> Result<SpawnCommandResult, GroveError> {
     let mut persist_cb =
         |active_path: &Path, record: &mut ActiveInstallRecord, helpers: &[SurvivingProcess]| {
             persist_surviving_helpers(active_path, record, helpers);
         };
-    match run_pgid_subprocess_with_active_writer(
+    let run_res = run_pgid_subprocess_with_active_writer(
         bin,
         args,
         extra_env,
@@ -5742,8 +6024,9 @@ fn spawn_pgid_command_with_active_writer(
         Some(gitdir),
         Some(&mut persist_cb),
         write_active_record,
-    )? {
-        SubprocessOutcome::Exited { status, .. } if status.success() => Ok(InstallOutcome::Success),
+    )?;
+    let outcome = match run_res.outcome {
+        SubprocessOutcome::Exited { status, .. } if status.success() => InstallOutcome::Success,
         SubprocessOutcome::Exited { status, log_tail } => {
             let msg = if log_tail.is_empty() {
                 format!(
@@ -5758,16 +6041,22 @@ fn spawn_pgid_command_with_active_writer(
                     args.join(" ")
                 )
             };
-            Ok(InstallOutcome::Failed(msg))
+            InstallOutcome::Failed(msg)
         }
-        SubprocessOutcome::SpawnFailed(err) => Err(GroveError::Operational(format!(
-            "failed to spawn `{}`: {err}",
-            bin.display()
-        ))),
-        SubprocessOutcome::TimedOut => Ok(InstallOutcome::TimedOut),
-        SubprocessOutcome::Interrupted(sig) => Ok(InstallOutcome::Interrupted(sig)),
-        SubprocessOutcome::HelpersSurvived => Ok(InstallOutcome::HelpersSurvived),
-    }
+        SubprocessOutcome::SpawnFailed(err) => {
+            return Err(GroveError::Operational(format!(
+                "failed to spawn `{}`: {err}",
+                bin.display()
+            )));
+        }
+        SubprocessOutcome::TimedOut => InstallOutcome::TimedOut,
+        SubprocessOutcome::Interrupted(sig) => InstallOutcome::Interrupted(sig),
+        SubprocessOutcome::HelpersSurvived => InstallOutcome::HelpersSurvived,
+    };
+    Ok(SpawnCommandResult {
+        outcome,
+        sentinel_cleanup_err: run_res.sentinel_cleanup_err,
+    })
 }
 
 struct TempLogFile {
@@ -6528,12 +6817,107 @@ fn run_hydrate_with_io_inner(
 
     let wt_root = SafeRoot::open(&worktree_path)?;
     let detected = detect_ecosystems_in_dirs(&wt_root, &effective_config.hydrate.dirs)?;
-    let current_hashes = compute_worktree_hashes(
+    let mut current_hashes = compute_worktree_hashes(
         &git,
         &gitdir,
         &worktree_path,
         &effective_config.hydrate.dirs,
     )?;
+
+    // Build sanitized tool environment excluding all enrolled repo & worktree roots (§4.4).
+    // Only add `canonical_common_dir.parent()` for non-bare repos whose common dir is `.git`,
+    // never for bare repos (e.g. `$HOME/repo.git`) where `.parent()` would strip `$HOME`!
+    let mut repo_roots: Vec<PathBuf> = worktrees.iter().map(|w| w.path.clone()).collect();
+    repo_roots.push(worktree_path.clone());
+    for enrolled in user_config.repos.values() {
+        if enrolled.canonical_common_dir.file_name() == Some(OsStr::new(".git")) {
+            if let Some(parent) = enrolled.canonical_common_dir.parent() {
+                repo_roots.push(parent.to_path_buf());
+            }
+        }
+        repo_roots.push(enrolled.canonical_common_dir.clone());
+    }
+    let inherited_path = std::env::var_os("PATH");
+    let raw_path = overrides
+        .as_ref()
+        .and_then(|o| o.path_env)
+        .or(inherited_path.as_deref());
+    let tool_env = SanitizedToolEnv::build(raw_path, &repo_roots, &enrollment.fallback_bin_dirs);
+
+    // Trap SIGTERM/SIGINT while running probes, workspace resolution & installers so `-pgid` and
+    // `npm_backup` are torn down & restored cleanly before releasing `worktree.lock` (§6.1).
+    let _signal_guard = SignalTrapGuard::install();
+
+    // Resolve each npm target's effective workspace root BEFORE cache-eligibility checks so a
+    // nested target promoted to an ancestor workspace root fingerprints the governing root files
+    // and passes the resolved root directly into `run_ecosystem_install` without resolving twice.
+    let npm_bin_for_resolve = tool_env.resolve("npm");
+    let mut resolved_npm_roots: HashMap<String, Result<EffectiveNpmRoot, GroveError>> =
+        HashMap::new();
+    let mut tracked_extras_cache: Option<Vec<PathBuf>> = None;
+    for target in &detected {
+        if target.pm != PackageManager::Npm {
+            continue;
+        }
+        let key = target.key();
+        match resolve_effective_npm_root(
+            &wt_root,
+            &worktree_path,
+            &target.dir_rel,
+            npm_bin_for_resolve.as_deref(),
+            Some(&tool_env),
+            Some(deadline),
+        ) {
+            Ok(EffectiveNpmRootResolution::Resolved(root)) => {
+                if root.dir_rel != target.dir_rel {
+                    let extras = match tracked_extras_cache.as_deref() {
+                        Some(cached) => cached,
+                        None => {
+                            let loaded = list_tracked_manifest_extras(&git, &worktree_path)?;
+                            tracked_extras_cache.insert(loaded).as_slice()
+                        }
+                    };
+                    let promoted_hash = compute_promoted_npm_ecosystem_hash(
+                        &wt_root,
+                        target,
+                        &root.dir_rel,
+                        extras,
+                    );
+                    current_hashes
+                        .ecosystem_hashes
+                        .insert(key.clone(), promoted_hash);
+                }
+                resolved_npm_roots.insert(key, Ok(root));
+            }
+            Ok(EffectiveNpmRootResolution::TimedOut) => {
+                return Ok(make_timed_out(
+                    trust_state,
+                    Some(assignment),
+                    warnings,
+                    effective_config,
+                    "during npm workspace resolution",
+                ));
+            }
+            Ok(EffectiveNpmRootResolution::Interrupted(sig)) => {
+                warnings.push(format!(
+                    "npm workspace resolution for {key} interrupted by signal {sig}"
+                ));
+                let mut out = make_outcome(
+                    trust_state,
+                    Some(assignment),
+                    warnings,
+                    false,
+                    effective_config,
+                );
+                out.timed_out = true;
+                return Ok(out);
+            }
+            Err(err) => {
+                resolved_npm_roots.insert(key, Err(err));
+            }
+        }
+    }
+
     for (eco_key, eco_hash) in &current_hashes.ecosystem_hashes {
         if is_incomplete_ecosystem_hash(eco_hash) {
             warnings.push(format!(
@@ -6585,22 +6969,31 @@ fn run_hydrate_with_io_inner(
         }
     }
 
-    // Identify stale ecosystems (stat-only check for JS/Python).
-    let stale_targets: Vec<&DetectedEcosystem> = detected
-        .iter()
-        .filter(|target| {
-            let key = target.key();
-            let Some(cur_hash) = current_hashes.ecosystem_hashes.get(&key) else {
-                return false;
-            };
+    // Identify stale vs. up-to-date ecosystems (stat-only check for JS/Python).
+    let mut pending_queue: VecDeque<usize> = VecDeque::new();
+    let mut satisfied_targets: Vec<usize> = Vec::new();
+    let mut requeued_once: HashSet<usize> = HashSet::new();
+
+    for (idx, target) in detected.iter().enumerate() {
+        let key = target.key();
+        let is_stale = if resolved_npm_roots.get(&key).is_some_and(Result::is_err) {
+            true
+        } else if let Some(cur_hash) = current_hashes.ecosystem_hashes.get(&key) {
             match existing_marker.as_ref() {
                 Some(marker) => !is_ecosystem_up_to_date(&wt_root, marker, target, cur_hash),
                 None => true,
             }
-        })
-        .collect();
+        } else {
+            false
+        };
+        if is_stale {
+            pending_queue.push_back(idx);
+        } else {
+            satisfied_targets.push(idx);
+        }
+    }
 
-    if stale_targets.is_empty() {
+    if pending_queue.is_empty() {
         if let Some(mut marker) = existing_marker {
             if marker.ports_config_hash != current_ports_hash {
                 marker.ports_config_hash = current_ports_hash;
@@ -6624,7 +7017,10 @@ fn run_hydrate_with_io_inner(
             effective_config,
             "before clean-tree check",
         );
-        out.skipped_ecosystems = stale_targets.iter().map(|t| t.key()).collect();
+        out.skipped_ecosystems = pending_queue
+            .iter()
+            .map(|&idx| detected[idx].key())
+            .collect();
         return Ok(out);
     }
 
@@ -6659,34 +7055,13 @@ fn run_hydrate_with_io_inner(
                 false,
                 effective_config,
             );
-            out.skipped_ecosystems = stale_targets.iter().map(|t| t.key()).collect();
+            out.skipped_ecosystems = pending_queue
+                .iter()
+                .map(|&idx| detected[idx].key())
+                .collect();
             return Ok(out);
         }
     }
-
-    // Build sanitized tool environment excluding all enrolled repo & worktree roots (§4.4).
-    // Only add `canonical_common_dir.parent()` for non-bare repos whose common dir is `.git`,
-    // never for bare repos (e.g. `$HOME/repo.git`) where `.parent()` would strip `$HOME`!
-    let mut repo_roots: Vec<PathBuf> = worktrees.iter().map(|w| w.path.clone()).collect();
-    repo_roots.push(worktree_path.clone());
-    for enrolled in user_config.repos.values() {
-        if enrolled.canonical_common_dir.file_name() == Some(OsStr::new(".git")) {
-            if let Some(parent) = enrolled.canonical_common_dir.parent() {
-                repo_roots.push(parent.to_path_buf());
-            }
-        }
-        repo_roots.push(enrolled.canonical_common_dir.clone());
-    }
-    let inherited_path = std::env::var_os("PATH");
-    let raw_path = overrides
-        .as_ref()
-        .and_then(|o| o.path_env)
-        .or(inherited_path.as_deref());
-    let tool_env = SanitizedToolEnv::build(raw_path, &repo_roots, &enrollment.fallback_bin_dirs);
-
-    // Trap SIGTERM/SIGINT while running probes & installers so `-pgid` and `npm_backup`
-    // are torn down & restored cleanly before releasing `worktree.lock` (§6.1).
-    let _signal_guard = SignalTrapGuard::install();
 
     if Instant::now() >= deadline {
         let mut out = make_timed_out(
@@ -6696,7 +7071,10 @@ fn run_hydrate_with_io_inner(
             effective_config,
             "before dependency install",
         );
-        out.skipped_ecosystems = stale_targets.iter().map(|t| t.key()).collect();
+        out.skipped_ecosystems = pending_queue
+            .iter()
+            .map(|&idx| detected[idx].key())
+            .collect();
         return Ok(out);
     }
 
@@ -6708,7 +7086,8 @@ fn run_hydrate_with_io_inner(
     let mut failed_ecosystems = Vec::new();
     let mut timed_out = false;
 
-    for target in stale_targets {
+    while let Some(target_idx) = pending_queue.pop_front() {
+        let target = &detected[target_idx];
         let key = target.key();
         if let Some(sig) = SignalTrapGuard::take_signal() {
             warnings.push(format!(
@@ -6770,6 +7149,16 @@ fn run_hydrate_with_io_inner(
             continue;
         };
 
+        let pre_resolved_npm_root = if target.pm == PackageManager::Npm {
+            match resolved_npm_roots.remove(&key) {
+                Some(Ok(root)) => Some(root),
+                Some(Err(err)) => return Err(err),
+                None => None,
+            }
+        } else {
+            None
+        };
+
         let recorded_paths = marker.installed_paths.get(&key).cloned();
         // Invalidate any previously cached fingerprint BEFORE running the installer so that
         // if replacement commits and we then hit the deadline/interrupt before publishing the
@@ -6779,7 +7168,7 @@ fn run_hydrate_with_io_inner(
         if marker.ecosystem_hashes.remove(&key).is_some() {
             write_json_atomic(&marker_path, &marker, 0o600)?;
         }
-        let install_res = run_ecosystem_install(
+        let install_res = run_ecosystem_install_with_npm_root(
             target,
             &detected,
             &pm_bin,
@@ -6789,7 +7178,57 @@ fn run_hydrate_with_io_inner(
             effective_config.hydrate.offline_only,
             deadline,
             recorded_paths.as_deref(),
+            pre_resolved_npm_root,
         )?;
+
+        // If a successful npm install committed a backup (or cleared workspace `node_modules`),
+        // immediately invalidate and requeue any previously skipped/satisfied target whose
+        // installed tree was moved into that backup or removed from disk — even if the deadline
+        // expires right after this install.
+        if matches!(install_res.outcome, InstallOutcome::Success)
+            && (!install_res.committed_backup_paths.is_empty() || target.pm == PackageManager::Npm)
+        {
+            let committed_set: HashSet<&str> = install_res
+                .committed_backup_paths
+                .iter()
+                .map(String::as_str)
+                .collect();
+            let mut invalidated_any = false;
+            let mut remaining_satisfied = Vec::with_capacity(satisfied_targets.len());
+            for other_idx in satisfied_targets.drain(..) {
+                if other_idx == target_idx || requeued_once.contains(&other_idx) {
+                    remaining_satisfied.push(other_idx);
+                    continue;
+                }
+                let other = &detected[other_idx];
+                let other_key = other.key();
+                let recorded_affected =
+                    marker.installed_paths.get(&other_key).is_some_and(|paths| {
+                        paths.iter().any(|p| {
+                            committed_set.contains(p.as_str())
+                                || !matches!(wt_root.lstat(Path::new(p)), Ok(Some(_)))
+                        })
+                    });
+                let js_nm_backed_up = other.ecosystem == Ecosystem::Js
+                    && rel_path_key(&join_rel(&other.dir_rel, "node_modules"))
+                        .ok()
+                        .is_some_and(|nm| committed_set.contains(nm.as_str()));
+                if recorded_affected || js_nm_backed_up {
+                    if marker.ecosystem_hashes.remove(&other_key).is_some() {
+                        invalidated_any = true;
+                    }
+                    requeued_once.insert(other_idx);
+                    pending_queue.push_back(other_idx);
+                } else {
+                    remaining_satisfied.push(other_idx);
+                }
+            }
+            satisfied_targets = remaining_satisfied;
+            if invalidated_any {
+                write_json_atomic(&marker_path, &marker, 0o600)?;
+            }
+        }
+
         if let Some(hook) = overrides
             .as_mut()
             .and_then(|o| o.after_install.as_deref_mut())
@@ -6857,7 +7296,12 @@ fn run_hydrate_with_io_inner(
                 marker.installed_paths.insert(key.clone(), installed_paths);
                 marker.ports_config_hash = current_ports_hash.clone();
                 write_json_atomic(&marker_path, &marker, 0o600)?;
-                hydrated_ecosystems.push(key);
+                if !hydrated_ecosystems.contains(&key) {
+                    hydrated_ecosystems.push(key);
+                }
+                if !satisfied_targets.contains(&target_idx) {
+                    satisfied_targets.push(target_idx);
+                }
             }
             InstallOutcome::TimedOut => {
                 timed_out = true;
@@ -8909,10 +9353,12 @@ mod tests {
         // 1. Selecting `packages/ui` (which is a member of root's `workspaces`) must back up
         //    root `node_modules`, `packages/ui/node_modules`, AND sibling `packages/api/node_modules`,
         //    while leaving `apps/standalone/node_modules` untouched; on failure all three restore!
+        let ui_partial_marker = tmp.path().join("ui-reached-partial.txt");
         let fake_npm_ui = tmp.path().join("fake-npm-ui");
         let ui_script = format!(
-            "#!/bin/sh\nset -e\nif [ -e '{wt}/node_modules' ]; then echo 'root nm not backed up' >&2; exit 41; fi\nif [ -e '{wt}/packages/ui/node_modules' ]; then echo 'ui nm not backed up' >&2; exit 42; fi\nif [ -e '{wt}/packages/api/node_modules' ]; then echo 'api sibling nm not backed up' >&2; exit 43; fi\nif [ ! -f '{wt}/apps/standalone/node_modules/standalone.txt' ]; then echo 'standalone should not be backed up' >&2; exit 44; fi\nmkdir -p '{wt}/node_modules' '{wt}/packages/api/node_modules'\necho partial > '{wt}/node_modules/root.txt'\necho partial > '{wt}/packages/api/node_modules/api.txt'\nexit 1\n",
-            wt = wt.display()
+            "#!/bin/sh\nset -e\nif [ -e '{wt}/node_modules' ]; then echo 'root nm not backed up' >&2; exit 41; fi\nif [ -e '{wt}/packages/ui/node_modules' ]; then echo 'ui nm not backed up' >&2; exit 42; fi\nif [ -e '{wt}/packages/api/node_modules' ]; then echo 'api sibling nm not backed up' >&2; exit 43; fi\nif [ ! -f '{wt}/apps/standalone/node_modules/standalone.txt' ]; then echo 'standalone should not be backed up' >&2; exit 44; fi\nmkdir -p '{wt}/node_modules' '{wt}/packages/api/node_modules'\necho partial > '{wt}/node_modules/root.txt'\necho partial > '{wt}/packages/api/node_modules/api.txt'\necho reached > '{marker}'\nexit 1\n",
+            wt = wt.display(),
+            marker = ui_partial_marker.display()
         );
         fs::write(&fake_npm_ui, ui_script).unwrap();
         fs::set_permissions(&fake_npm_ui, fs::Permissions::from_mode(0o755)).unwrap();
@@ -8930,8 +9376,20 @@ mod tests {
         )
         .expect("workspace-promoted npm install returns Failed outcome and restores backups");
         assert!(
-            matches!(ui_res.outcome, InstallOutcome::Failed(_)),
-            "expected Failed outcome from lifecycle failure"
+            ui_partial_marker.exists(),
+            "fake npm must pass all backup preconditions and reach partial writes before exiting 1"
+        );
+        assert!(
+            matches!(
+                &ui_res.outcome,
+                InstallOutcome::Failed(msg)
+                    if msg.ends_with("exit status: 1") || msg.contains("exit status: 1:")
+            ),
+            "expected Failed outcome reporting intentional exit status 1, got: {:?}",
+            match &ui_res.outcome {
+                InstallOutcome::Failed(msg) => msg.as_str(),
+                _ => "<non-failed>",
+            }
         );
         assert_eq!(
             ui_res.npm_root.as_ref().map(|r| r.dir_rel.as_path()),
@@ -8956,10 +9414,12 @@ mod tests {
         );
 
         // 2. Selecting `apps/standalone` (NOT in root's `workspaces`) remains scoped to itself.
+        let standalone_partial_marker = tmp.path().join("standalone-reached-partial.txt");
         let fake_npm_standalone = tmp.path().join("fake-npm-standalone");
         let standalone_script = format!(
-            "#!/bin/sh\nset -e\nif [ -e '{wt}/apps/standalone/node_modules' ]; then echo 'standalone nm not backed up' >&2; exit 51; fi\nif [ ! -f '{wt}/node_modules/root.txt' ]; then echo 'root nm should stay untouched' >&2; exit 52; fi\nif [ ! -f '{wt}/packages/api/node_modules/api.txt' ]; then echo 'api nm should stay untouched' >&2; exit 53; fi\nexit 1\n",
-            wt = wt.display()
+            "#!/bin/sh\nset -e\nif [ -e '{wt}/apps/standalone/node_modules' ]; then echo 'standalone nm not backed up' >&2; exit 51; fi\nif [ ! -f '{wt}/node_modules/root.txt' ]; then echo 'root nm should stay untouched' >&2; exit 52; fi\nif [ ! -f '{wt}/packages/api/node_modules/api.txt' ]; then echo 'api nm should stay untouched' >&2; exit 53; fi\nmkdir -p '{wt}/apps/standalone/node_modules'\necho partial > '{wt}/apps/standalone/node_modules/standalone.txt'\necho reached > '{marker}'\nexit 1\n",
+            wt = wt.display(),
+            marker = standalone_partial_marker.display()
         );
         fs::write(&fake_npm_standalone, standalone_script).unwrap();
         fs::set_permissions(&fake_npm_standalone, fs::Permissions::from_mode(0o755)).unwrap();
@@ -8976,7 +9436,22 @@ mod tests {
             None,
         )
         .expect("standalone nested app stays scoped to apps/standalone");
-        assert!(matches!(standalone_res.outcome, InstallOutcome::Failed(_)));
+        assert!(
+            standalone_partial_marker.exists(),
+            "standalone fake npm must pass all backup preconditions and reach partial write before exiting 1"
+        );
+        assert!(
+            matches!(
+                &standalone_res.outcome,
+                InstallOutcome::Failed(msg)
+                    if msg.ends_with("exit status: 1") || msg.contains("exit status: 1:")
+            ),
+            "expected Failed outcome reporting intentional exit status 1, got: {:?}",
+            match &standalone_res.outcome {
+                InstallOutcome::Failed(msg) => msg.as_str(),
+                _ => "<non-failed>",
+            }
+        );
         assert_eq!(
             standalone_res
                 .npm_root
@@ -9066,9 +9541,9 @@ mod tests {
         };
 
         // 1. Transient unlink failure: replacing the sentinel with a directory causes the initial
-        //    post-write `fs::remove_file(sp)` to fail (`sentinel_unlink_pending = true`), then
-        //    the installer restores it as a regular file before exiting cleanly; completion
-        //    cleanup retries the unlink and succeeds.
+        //    post-write unlink to fail deterministically (`sentinel_unlink_pending = true`) BEFORE
+        //    we release the child via `gate_file`; the child then restores it as a regular file
+        //    before exiting cleanly, and completion cleanup retries the unlink and succeeds.
         let gate_file = tmp.path().join("sentinel-is-dir.gate");
         let transient_cmd = tmp.path().join("transient-cmd");
         let transient_script = format!(
@@ -9080,19 +9555,32 @@ mod tests {
         fs::set_permissions(&transient_cmd, fs::Permissions::from_mode(0o755)).unwrap();
 
         let sp_clone = sentinel_path.clone();
-        let gate_clone = gate_file.clone();
         let mut transient_writer =
             move |path: &Path, record: &ActiveInstallRecord| -> Result<(), GroveError> {
                 write_json_atomic(path, record, 0o600)?;
                 if !record.pre_spawn {
                     fs::remove_file(&sp_clone)?;
                     fs::create_dir(&sp_clone)?;
-                    fs::write(&gate_clone, "ready\n")?;
                 }
                 Ok(())
             };
 
-        let outcome = run_pgid_subprocess_with_active_writer(
+        let mut transient_unlink_attempts = 0usize;
+        let gate_clone = gate_file.clone();
+        let mut transient_unlinker = |path: &Path| -> io::Result<()> {
+            transient_unlink_attempts += 1;
+            let res = fs::remove_file(path);
+            if transient_unlink_attempts == 1 {
+                assert!(
+                    res.is_err(),
+                    "first sentinel unlink must fail deterministically while sentinel is a directory"
+                );
+                fs::write(&gate_clone, "ready\n")?;
+            }
+            res
+        };
+
+        let res = run_pgid_subprocess_with_hooks(
             &transient_cmd,
             &[],
             &[],
@@ -9102,16 +9590,28 @@ mod tests {
             Some(&gitdir),
             None,
             &mut transient_writer,
+            &mut transient_unlinker,
         )
         .expect("transient sentinel unlink failure must succeed on completion retry");
-        assert!(matches!(outcome, SubprocessOutcome::Exited { status, .. } if status.success()));
+        assert_eq!(
+            transient_unlink_attempts, 2,
+            "expected initial failed unlink plus completion retry unlink"
+        );
+        assert!(
+            res.sentinel_cleanup_err.is_none(),
+            "completion retry must clear sentinel without cleanup error"
+        );
+        assert!(
+            matches!(res.outcome, SubprocessOutcome::Exited { status, .. } if status.success())
+        );
         assert!(
             !sentinel_path.exists(),
             "completion retry must unlink pre-spawn sentinel after clean exit"
         );
 
         // 2. Persistent unlink failure: sentinel remains a directory through clean exit ->
-        //    completion retry fails and returns an Operational error instead of silent success.
+        //    completion retry fails and returns the cleanup error separately alongside the
+        //    successful `Exited` outcome so callers can still commit backups first.
         let persistent_cmd = tmp.path().join("persistent-cmd");
         fs::write(&persistent_cmd, "#!/bin/sh\nexit 0\n").unwrap();
         fs::set_permissions(&persistent_cmd, fs::Permissions::from_mode(0o755)).unwrap();
@@ -9127,7 +9627,13 @@ mod tests {
                 Ok(())
             };
 
-        let err = run_pgid_subprocess_with_active_writer(
+        let mut persistent_unlink_attempts = 0usize;
+        let mut persistent_unlinker = |path: &Path| -> io::Result<()> {
+            persistent_unlink_attempts += 1;
+            fs::remove_file(path)
+        };
+
+        let persistent_res = run_pgid_subprocess_with_hooks(
             &persistent_cmd,
             &[],
             &[],
@@ -9137,9 +9643,17 @@ mod tests {
             Some(&gitdir),
             None,
             &mut persistent_writer,
+            &mut persistent_unlinker,
         )
-        .err()
-        .expect("persistent sentinel unlink failure after clean stop must return error");
+        .expect("persistent sentinel unlink failure must preserve subprocess outcome");
+        assert_eq!(persistent_unlink_attempts, 2);
+        assert!(
+            matches!(persistent_res.outcome, SubprocessOutcome::Exited { status, .. } if status.success()),
+            "successful subprocess exit must be preserved separately from sentinel cleanup failure"
+        );
+        let err = persistent_res.sentinel_cleanup_err.expect(
+            "persistent sentinel unlink failure after clean stop must return cleanup error",
+        );
         assert!(
             matches!(err, GroveError::Operational(_))
                 && err.to_string().contains(ACTIVE_INSTALL_PRE_SPAWN_SENTINEL),
@@ -9350,5 +9864,451 @@ mod tests {
             fs::read_to_string(wt.join("node_modules/ver.txt")).unwrap(),
             "{\"rev\":\"A\"}\n"
         );
+    }
+
+    #[test]
+    fn recover_crashed_install_refuses_directory_or_symlink_active_record_and_backup_journal() {
+        let tmp = TempDir::new().unwrap();
+        let wt = tmp.path().join("wt");
+        let gitdir = tmp.path().join("gitdir");
+        fs::create_dir_all(&wt).unwrap();
+        fs::create_dir_all(&gitdir).unwrap();
+
+        let backup_dir = tmp.path().join(".grove-npm-backup-999-dir-active");
+        fs::create_dir_all(backup_dir.join("0")).unwrap();
+        fs::write(backup_dir.join("0/keep.txt"), "backed-up-nm\n").unwrap();
+
+        let journal = NpmBackupJournal {
+            version: STATE_SCHEMA_VERSION,
+            phase: NpmBackupPhase::Installing,
+            backup_dir: backup_dir.to_string_lossy().into_owned(),
+            entries: vec![NpmBackupEntry {
+                rel_path: "node_modules".to_string(),
+                backup_name: "0".to_string(),
+            }],
+        };
+        let journal_path = gitdir.join("grove-npm-backup.json");
+        write_json_atomic(&journal_path, &journal, 0o600).unwrap();
+
+        // 1. Directory at `grove-active-install.json` must fail recovery and retain backup.
+        let active_path = gitdir.join("grove-active-install.json");
+        fs::create_dir(&active_path).unwrap();
+        let dir_err = recover_crashed_install(&gitdir, &wt)
+            .expect_err("directory at grove-active-install.json must be refused during recovery");
+        assert!(
+            matches!(dir_err, GroveError::Operational(_))
+                && dir_err.to_string().contains("grove-active-install.json"),
+            "expected Operational error naming grove-active-install.json, got: {dir_err}"
+        );
+        assert!(journal_path.exists(), "backup journal must be retained");
+        assert!(
+            backup_dir.join("0/keep.txt").exists(),
+            "backup directory must be retained"
+        );
+        assert!(
+            !wt.join("node_modules").exists(),
+            "node_modules must NOT be restored when active-install record is a directory"
+        );
+        fs::remove_dir(&active_path).unwrap();
+
+        // 2. Symlink at `grove-active-install.json` must also fail recovery and retain backup.
+        let symlink_target = tmp.path().join("active-target.json");
+        fs::write(&symlink_target, "{}\n").unwrap();
+        std::os::unix::fs::symlink(&symlink_target, &active_path).unwrap();
+        let sym_err = recover_crashed_install(&gitdir, &wt)
+            .expect_err("symlink at grove-active-install.json must be refused during recovery");
+        assert!(
+            matches!(sym_err, GroveError::Operational(_))
+                && sym_err.to_string().contains("grove-active-install.json"),
+            "expected Operational error naming grove-active-install.json, got: {sym_err}"
+        );
+        assert!(journal_path.exists());
+        assert!(!wt.join("node_modules").exists());
+        fs::remove_file(&active_path).unwrap();
+
+        // 3. Directory at `grove-npm-backup.json` must fail recovery and retain backup directory.
+        let saved_journal = fs::read(&journal_path).unwrap();
+        fs::remove_file(&journal_path).unwrap();
+        fs::create_dir(&journal_path).unwrap();
+        let jdir_err = recover_crashed_install(&gitdir, &wt)
+            .expect_err("directory at grove-npm-backup.json must be refused during recovery");
+        assert!(
+            matches!(jdir_err, GroveError::Operational(_))
+                && jdir_err.to_string().contains("grove-npm-backup.json"),
+            "expected Operational error naming grove-npm-backup.json, got: {jdir_err}"
+        );
+        assert!(backup_dir.join("0/keep.txt").exists());
+        assert!(!wt.join("node_modules").exists());
+        fs::remove_dir(&journal_path).unwrap();
+        fs::write(&journal_path, saved_journal).unwrap();
+
+        // 4. Absent `grove-active-install.json` with free lock still recovers cleanly.
+        let notes = recover_crashed_install(&gitdir, &wt)
+            .expect("recovery must succeed when grove-active-install.json is absent");
+        assert!(
+            notes.iter().any(|n| n.contains("restored")),
+            "expected restore note, got: {notes:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(wt.join("node_modules/keep.txt")).unwrap(),
+            "backed-up-nm\n"
+        );
+        assert!(!journal_path.exists());
+    }
+
+    #[test]
+    fn external_ancestor_fifo_package_json_fails_immediately_without_blocking() {
+        let tmp = TempDir::new().unwrap();
+        let outer = tmp.path().join("outer-fifo");
+        let wt = outer.join("wt-child");
+        fs::create_dir_all(&wt).unwrap();
+        fs::write(wt.join("package.json"), "{\"name\":\"child\"}\n").unwrap();
+
+        let fifo_path = outer.join("package.json");
+        let c_path = std::ffi::CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
+        let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed: {}", io::Error::last_os_error());
+
+        let start = Instant::now();
+        let err = check_external_npm_ancestors(
+            &wt,
+            Path::new(""),
+            Path::new(""),
+            true,
+            None,
+            None,
+            Some(Instant::now() + Duration::from_secs(5)),
+        )
+        .err()
+        .expect("FIFO at external ancestor package.json must fail immediately");
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "FIFO check must not block, elapsed: {:?}",
+            start.elapsed()
+        );
+        assert!(
+            matches!(err, GroveError::Operational(_))
+                && err.to_string().contains("not a regular file"),
+            "expected Operational error mentioning non-regular file, got: {err}"
+        );
+    }
+
+    #[test]
+    fn external_ancestor_workspace_preserves_leading_and_trailing_spaces() {
+        // Fallback matcher itself must preserve leading/trailing spaces just like npm 10.9.4.
+        let matcher = NpmWorkspaceMatcher::from_raw_patterns(&[" checkout".to_string()]).unwrap();
+        assert!(matcher.is_member(Path::new(" checkout")));
+        assert!(!matcher.is_member(Path::new("checkout")));
+
+        let trailing =
+            NpmWorkspaceMatcher::from_raw_patterns(&["packages/ui ".to_string()]).unwrap();
+        assert!(trailing.is_member(Path::new("packages/ui ")));
+        assert!(!trailing.is_member(Path::new("packages/ui")));
+
+        // Worktree literally named `" checkout"` under an external parent declaring
+        // `"workspaces": [" checkout"]` must be refused BEFORE moving `node_modules` or spawning `npm`.
+        let tmp = TempDir::new().unwrap();
+        let outer = tmp.path().join("outer-space-parent");
+        let ext_wt = outer.join(" checkout");
+        let ext_gitdir = tmp.path().join("ext-space-gitdir");
+        fs::create_dir_all(ext_wt.join("node_modules")).unwrap();
+        fs::create_dir_all(&ext_gitdir).unwrap();
+        fs::write(
+            outer.join("package.json"),
+            "{\"name\":\"outer\",\"workspaces\":[\" checkout\"]}\n",
+        )
+        .unwrap();
+        fs::write(ext_wt.join("package.json"), "{\"name\":\"space-wt\"}\n").unwrap();
+        fs::write(ext_wt.join("package-lock.json"), "{}\n").unwrap();
+        fs::write(ext_wt.join("node_modules/keep.txt"), "keep-space\n").unwrap();
+
+        let invoked = tmp.path().join("space-npm-invoked.txt");
+        let fake_npm = tmp.path().join("fake-npm-space");
+        fs::write(
+            &fake_npm,
+            format!(
+                "#!/bin/sh\necho invoked > '{}'\nexit 0\n",
+                invoked.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_npm, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let tool_env = SanitizedToolEnv {
+            path: OsString::from("/usr/bin:/bin"),
+            normalized_roots: Vec::new(),
+        };
+        let target = DetectedEcosystem {
+            dir_key: ".".to_string(),
+            dir_rel: PathBuf::new(),
+            ecosystem: Ecosystem::Js,
+            pm: PackageManager::Npm,
+        };
+        let err = run_ecosystem_install(
+            &target,
+            std::slice::from_ref(&target),
+            &fake_npm,
+            &ext_wt,
+            &ext_gitdir,
+            &tool_env,
+            true,
+            Instant::now() + Duration::from_secs(15),
+            None,
+        )
+        .err()
+        .expect(
+            "external parent declaring `[\" checkout\"]` must refuse worktree named ` checkout`",
+        );
+        assert!(
+            matches!(err, GroveError::Operational(_))
+                && err.to_string().contains("outside worktree"),
+            "expected Operational error mentioning outside worktree, got: {err}"
+        );
+        assert!(
+            !invoked.exists(),
+            "npm must NOT run when external parent selects space-prefixed worktree"
+        );
+        assert_eq!(
+            fs::read_to_string(ext_wt.join("node_modules/keep.txt")).unwrap(),
+            "keep-space\n"
+        );
+    }
+
+    #[test]
+    fn resolve_effective_npm_root_selects_nearest_matching_workspace_ancestor() {
+        let tmp = TempDir::new().unwrap();
+        let wt = tmp.path().join("wt");
+        let gitdir = tmp.path().join("gitdir");
+        fs::create_dir_all(&gitdir).unwrap();
+        fs::create_dir_all(wt.join("node_modules")).unwrap();
+        fs::create_dir_all(wt.join("apps/group/node_modules")).unwrap();
+        fs::create_dir_all(wt.join("apps/group/ui/node_modules")).unwrap();
+
+        // Both `.` and `apps/group` declare workspaces selecting `apps/group/ui`.
+        // npm 10.9.4 stops at the NEAREST matching ancestor (`apps/group`), NOT `.`.
+        fs::write(
+            wt.join("package.json"),
+            "{\"name\":\"outer-root\",\"private\":true,\"workspaces\":[\"apps/group/ui\"]}\n",
+        )
+        .unwrap();
+        fs::write(wt.join("node_modules/root.txt"), "root-orig\n").unwrap();
+        fs::write(
+            wt.join("apps/group/package.json"),
+            "{\"name\":\"inner-group\",\"private\":true,\"workspaces\":[\"ui\"]}\n",
+        )
+        .unwrap();
+        fs::write(wt.join("apps/group/node_modules/group.txt"), "group-orig\n").unwrap();
+        fs::write(
+            wt.join("apps/group/ui/package.json"),
+            "{\"name\":\"@group/ui\",\"version\":\"1.0.0\"}\n",
+        )
+        .unwrap();
+        fs::write(wt.join("apps/group/ui/package-lock.json"), "{}\n").unwrap();
+        fs::write(wt.join("apps/group/ui/node_modules/ui.txt"), "ui-orig\n").unwrap();
+
+        let wt_root = SafeRoot::open(&wt).unwrap();
+        let resolved = match resolve_effective_npm_root(
+            &wt_root,
+            &wt,
+            Path::new("apps/group/ui"),
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+        {
+            EffectiveNpmRootResolution::Resolved(root) => root,
+            _ => panic!("expected resolved effective npm root"),
+        };
+        assert_eq!(
+            resolved.dir_rel,
+            Path::new("apps/group"),
+            "must select nearest matching workspace ancestor apps/group, not worktree root"
+        );
+
+        let partial_marker = tmp.path().join("nearest-reached-partial.txt");
+        let fake_npm = tmp.path().join("fake-npm-nearest");
+        let script = format!(
+            "#!/bin/sh\nset -e\nif [ -e '{wt}/apps/group/node_modules' ]; then echo 'group nm not backed up' >&2; exit 71; fi\nif [ -e '{wt}/apps/group/ui/node_modules' ]; then echo 'ui nm not backed up' >&2; exit 72; fi\nif [ ! -f '{wt}/node_modules/root.txt' ]; then echo 'outer root nm should stay untouched' >&2; exit 73; fi\nmkdir -p '{wt}/apps/group/node_modules' '{wt}/apps/group/ui/node_modules'\necho partial > '{wt}/apps/group/node_modules/group.txt'\necho partial > '{wt}/apps/group/ui/node_modules/ui.txt'\necho reached > '{marker}'\nexit 1\n",
+            wt = wt.display(),
+            marker = partial_marker.display()
+        );
+        fs::write(&fake_npm, script).unwrap();
+        fs::set_permissions(&fake_npm, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let target = DetectedEcosystem {
+            dir_key: "apps/group/ui".to_string(),
+            dir_rel: PathBuf::from("apps/group/ui"),
+            ecosystem: Ecosystem::Js,
+            pm: PackageManager::Npm,
+        };
+        let tool_env = SanitizedToolEnv {
+            path: OsString::from("/usr/bin:/bin"),
+            normalized_roots: Vec::new(),
+        };
+        let res = run_ecosystem_install(
+            &target,
+            std::slice::from_ref(&target),
+            &fake_npm,
+            &wt,
+            &gitdir,
+            &tool_env,
+            true,
+            Instant::now() + Duration::from_secs(15),
+            None,
+        )
+        .expect("nearest-ancestor npm install should return Failed and restore apps/group backup");
+        assert!(partial_marker.exists());
+        assert!(
+            matches!(
+                &res.outcome,
+                InstallOutcome::Failed(msg)
+                    if msg.ends_with("exit status: 1") || msg.contains("exit status: 1:")
+            ),
+            "expected intentional exit status 1"
+        );
+        assert_eq!(
+            res.npm_root.as_ref().map(|r| r.dir_rel.as_path()),
+            Some(Path::new("apps/group"))
+        );
+        assert_eq!(
+            fs::read_to_string(wt.join("apps/group/node_modules/group.txt")).unwrap(),
+            "group-orig\n"
+        );
+        assert_eq!(
+            fs::read_to_string(wt.join("apps/group/ui/node_modules/ui.txt")).unwrap(),
+            "ui-orig\n"
+        );
+        assert_eq!(
+            fs::read_to_string(wt.join("node_modules/root.txt")).unwrap(),
+            "root-orig\n"
+        );
+    }
+
+    #[test]
+    fn npm_ci_commits_new_deps_before_reporting_persistent_sentinel_cleanup_error() {
+        let tmp = TempDir::new().unwrap();
+        let wt = tmp.path().join("wt");
+        let gitdir = tmp.path().join("gitdir");
+        fs::create_dir_all(wt.join("node_modules")).unwrap();
+        fs::create_dir_all(&gitdir).unwrap();
+        fs::write(wt.join("package.json"), "{\"name\":\"sentinel-commit\"}\n").unwrap();
+        fs::write(wt.join("package-lock.json"), "{}\n").unwrap();
+        fs::write(wt.join("node_modules/state.txt"), "old-deps\n").unwrap();
+
+        let tool_env = SanitizedToolEnv {
+            path: OsString::from("/usr/bin:/bin"),
+            normalized_roots: Vec::new(),
+        };
+        let target = DetectedEcosystem {
+            dir_key: ".".to_string(),
+            dir_rel: PathBuf::new(),
+            ecosystem: Ecosystem::Js,
+            pm: PackageManager::Npm,
+        };
+
+        // 1. Successful `npm ci` + persistent sentinel unlink failure -> MUST commit new deps
+        //    (NOT roll back to old deps) AND still report the sentinel cleanup error!
+        let fake_npm_ok = tmp.path().join("fake-npm-ok");
+        fs::write(
+            &fake_npm_ok,
+            "#!/bin/sh\nset -e\nmkdir -p node_modules\necho new-deps > node_modules/state.txt\nexit 0\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_npm_ok, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sentinel_path = gitdir.join(ACTIVE_INSTALL_PRE_SPAWN_SENTINEL);
+        let sp_ok = sentinel_path.clone();
+        let mut writer_ok =
+            move |path: &Path, record: &ActiveInstallRecord| -> Result<(), GroveError> {
+                write_json_atomic(path, record, 0o600)?;
+                if !record.pre_spawn {
+                    fs::remove_file(&sp_ok)?;
+                    fs::create_dir(&sp_ok)?;
+                }
+                Ok(())
+            };
+
+        let err_ok = run_ecosystem_install_with_active_writer(
+            &target,
+            std::slice::from_ref(&target),
+            &fake_npm_ok,
+            &wt,
+            &gitdir,
+            &tool_env,
+            true,
+            Instant::now() + Duration::from_secs(15),
+            None,
+            &mut writer_ok,
+        )
+        .err()
+        .expect("persistent sentinel cleanup error must still be reported");
+        assert!(
+            matches!(err_ok, GroveError::Operational(_))
+                && err_ok
+                    .to_string()
+                    .contains(ACTIVE_INSTALL_PRE_SPAWN_SENTINEL),
+            "expected Operational error naming {ACTIVE_INSTALL_PRE_SPAWN_SENTINEL}, got: {err_ok}"
+        );
+        assert_eq!(
+            fs::read_to_string(wt.join("node_modules/state.txt")).unwrap(),
+            "new-deps\n",
+            "successful npm ci MUST commit new dependencies instead of rolling back on sentinel cleanup failure"
+        );
+        assert!(
+            !gitdir.join("grove-npm-backup.json").exists(),
+            "backup journal must be committed and removed"
+        );
+        fs::remove_dir(&sentinel_path).unwrap();
+
+        // 2. Failed `npm ci` + persistent sentinel unlink failure -> MUST restore previous deps
+        //    AND still report the sentinel cleanup error!
+        let fake_npm_fail = tmp.path().join("fake-npm-fail");
+        fs::write(
+            &fake_npm_fail,
+            "#!/bin/sh\nmkdir -p node_modules\necho broken-deps > node_modules/state.txt\nexit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_npm_fail, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sp_fail = sentinel_path.clone();
+        let mut writer_fail =
+            move |path: &Path, record: &ActiveInstallRecord| -> Result<(), GroveError> {
+                write_json_atomic(path, record, 0o600)?;
+                if !record.pre_spawn {
+                    fs::remove_file(&sp_fail)?;
+                    fs::create_dir(&sp_fail)?;
+                }
+                Ok(())
+            };
+
+        let err_fail = run_ecosystem_install_with_active_writer(
+            &target,
+            std::slice::from_ref(&target),
+            &fake_npm_fail,
+            &wt,
+            &gitdir,
+            &tool_env,
+            true,
+            Instant::now() + Duration::from_secs(15),
+            None,
+            &mut writer_fail,
+        )
+        .err()
+        .expect("persistent sentinel cleanup error must still be reported after failed npm ci");
+        assert!(
+            matches!(err_fail, GroveError::Operational(_))
+                && err_fail
+                    .to_string()
+                    .contains(ACTIVE_INSTALL_PRE_SPAWN_SENTINEL),
+            "expected Operational error naming {ACTIVE_INSTALL_PRE_SPAWN_SENTINEL}, got: {err_fail}"
+        );
+        assert_eq!(
+            fs::read_to_string(wt.join("node_modules/state.txt")).unwrap(),
+            "new-deps\n",
+            "failed npm ci MUST restore previous dependencies before reporting sentinel cleanup failure"
+        );
+        assert!(!gitdir.join("grove-npm-backup.json").exists());
+        fs::remove_dir(&sentinel_path).unwrap();
     }
 }
