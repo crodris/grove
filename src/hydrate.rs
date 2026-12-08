@@ -2868,28 +2868,33 @@ fn hash_detected_ecosystems<'a>(
     ecosystem_hashes
 }
 
-fn compute_promoted_npm_ecosystem_hash(
+fn compute_npm_ecosystem_hash(
     wt_root: &SafeRoot,
     target: &DetectedEcosystem,
     effective_dir_rel: &Path,
     tracked_extras: &[PathBuf],
 ) -> String {
-    let root_dir_key = if effective_dir_rel.as_os_str().is_empty() {
-        ".".to_string()
-    } else {
-        effective_dir_rel.to_string_lossy().into_owned()
-    };
-    let root_target = DetectedEcosystem {
-        dir_key: root_dir_key.clone(),
-        dir_rel: effective_dir_rel.to_path_buf(),
-        ecosystem: Ecosystem::Js,
-        pm: PackageManager::Npm,
-    };
     let mut paths = collect_ecosystem_manifest_paths(target, tracked_extras);
-    paths.extend(collect_ecosystem_manifest_paths(
-        &root_target,
-        tracked_extras,
-    ));
+    let promoted_root_key = if effective_dir_rel != target.dir_rel {
+        let root_dir_key = if effective_dir_rel.as_os_str().is_empty() {
+            ".".to_string()
+        } else {
+            effective_dir_rel.to_string_lossy().into_owned()
+        };
+        let root_target = DetectedEcosystem {
+            dir_key: root_dir_key.clone(),
+            dir_rel: effective_dir_rel.to_path_buf(),
+            ecosystem: Ecosystem::Js,
+            pm: PackageManager::Npm,
+        };
+        paths.extend(collect_ecosystem_manifest_paths(
+            &root_target,
+            tracked_extras,
+        ));
+        Some(root_dir_key)
+    } else {
+        None
+    };
 
     let mut total_files = 0usize;
     let mut total_bytes = 0u64;
@@ -2913,7 +2918,7 @@ fn compute_promoted_npm_ecosystem_hash(
 
     hash_single_ecosystem_paths(
         &target.key(),
-        Some(&root_dir_key),
+        promoted_root_key.as_deref(),
         &paths,
         &mut total_files,
         &mut total_bytes,
@@ -2954,6 +2959,7 @@ fn collect_ecosystem_manifest_paths(
                 "bun.lockb",
                 "yarn.lock",
                 "package-lock.json",
+                "npm-shrinkwrap.json",
                 "package.json",
                 "pnpm-workspace.yaml",
                 "turbo.json",
@@ -3283,6 +3289,7 @@ pub fn recover_crashed_install(
 
             match journal.phase {
                 NpmBackupPhase::Committing => {
+                    invalidate_marker_hashes_for_committed_npm_backup(gitdir, &journal.entries)?;
                     remove_backup_dir_if_present(wt_parent, &backup_name)?;
                     let _ = fs::remove_file(&journal_path);
                     notes.push("cleaned up committed npm backup directory".to_string());
@@ -3663,7 +3670,73 @@ fn recover_active_install_record_with(
     Ok(())
 }
 
+fn js_node_modules_rel_for_ecosystem_key(eco_key: &str) -> Option<String> {
+    let dir_key = eco_key.strip_suffix(":js")?;
+    if dir_key == "." || dir_key.is_empty() {
+        Some("node_modules".to_string())
+    } else {
+        Some(format!("{dir_key}/node_modules"))
+    }
+}
+
+fn path_overlaps_committed(path_str: &str, committed_set: &HashSet<&str>) -> bool {
+    if committed_set.contains(path_str) {
+        return true;
+    }
+    let p = Path::new(path_str);
+    committed_set.iter().any(|c| {
+        let cp = Path::new(c);
+        p.starts_with(cp) || cp.starts_with(p)
+    })
+}
+
+fn marker_key_overlaps_committed(
+    marker: &HydratedMarkerRecord,
+    eco_key: &str,
+    committed_set: &HashSet<&str>,
+) -> bool {
+    let recorded_overlaps = marker.installed_paths.get(eco_key).is_some_and(|paths| {
+        paths
+            .iter()
+            .any(|p| path_overlaps_committed(p, committed_set))
+    });
+    let js_nm_overlaps = js_node_modules_rel_for_ecosystem_key(eco_key)
+        .is_some_and(|nm| path_overlaps_committed(&nm, committed_set));
+    recorded_overlaps || js_nm_overlaps
+}
+
+fn invalidate_marker_hashes_for_committed_npm_backup(
+    gitdir: &Path,
+    committed_entries: &[NpmBackupEntry],
+) -> Result<(), GroveError> {
+    if committed_entries.is_empty() {
+        return Ok(());
+    }
+    let marker_path = gitdir.join("grove-hydrated.json");
+    let Some(mut marker) = read_json_optional::<HydratedMarkerRecord>(&marker_path)? else {
+        return Ok(());
+    };
+    let committed_set: HashSet<&str> = committed_entries
+        .iter()
+        .map(|e| e.rel_path.as_str())
+        .collect();
+    let keys_to_remove: Vec<String> = marker
+        .ecosystem_hashes
+        .keys()
+        .filter(|eco_key| marker_key_overlaps_committed(&marker, eco_key, &committed_set))
+        .cloned()
+        .collect();
+    if !keys_to_remove.is_empty() {
+        for key in keys_to_remove {
+            marker.ecosystem_hashes.remove(&key);
+        }
+        write_json_atomic(&marker_path, &marker, 0o600)?;
+    }
+    Ok(())
+}
+
 struct ActiveNpmBackup {
+    gitdir: PathBuf,
     journal_path: PathBuf,
     wt_parent: PathBuf,
     backup_dir_path: PathBuf,
@@ -3779,6 +3852,7 @@ impl ActiveNpmBackup {
         write_json_atomic(&journal_path, &journal, 0o600)?;
 
         Ok(NpmBackupCreateOutcome::Created(Some(Self {
+            gitdir: gitdir.to_path_buf(),
             journal_path,
             wt_parent: wt_parent.to_path_buf(),
             backup_dir_path,
@@ -3790,6 +3864,7 @@ impl ActiveNpmBackup {
     fn commit(mut self) -> Result<Vec<String>, GroveError> {
         self.journal.phase = NpmBackupPhase::Committing;
         write_json_atomic(&self.journal_path, &self.journal, 0o600)?;
+        invalidate_marker_hashes_for_committed_npm_backup(&self.gitdir, &self.journal.entries)?;
         remove_backup_dir_if_present(&self.wt_parent, &self.backup_dir_name)?;
         let _ = fs::remove_file(&self.journal_path);
         Ok(self
@@ -5053,8 +5128,8 @@ fn resolve_effective_npm_root(
 
     // 2. If `effective_initial` is nested inside the worktree, check in-worktree ancestors from
     //    nearest to farthest for a workspace root whose resolved workspaces include it, matching
-    //    npm 10.9.4 `@npmcli/config`'s `localPrefix` lookup.
-    let mut promoted: Option<EffectiveNpmRoot> = None;
+    //    npm 10.9.4 `@npmcli/config`'s `localPrefix` lookup. npm returns at the first matching
+    //    ancestor, so an in-worktree match stops before npm can ever inspect external ancestors.
     if has_in_wt_pkg_json && !effective_initial.as_os_str().is_empty() {
         let mut ancestors: Vec<PathBuf> = Vec::new();
         let mut cur = effective_initial.parent();
@@ -5102,26 +5177,22 @@ fn resolve_effective_npm_root(
                     .unwrap_or(effective_initial.as_path())
             };
             if ws.is_member(sub_rel) {
-                promoted = Some(EffectiveNpmRoot {
+                return Ok(EffectiveNpmRootResolution::Resolved(EffectiveNpmRoot {
                     dir_rel: anc,
                     workspaces: ws,
-                });
-                break;
+                }));
             }
         }
     }
 
-    let effective_dir_for_ext = promoted
-        .as_ref()
-        .map(|p| p.dir_rel.as_path())
-        .unwrap_or(effective_initial.as_path());
-
-    // 3. Refuse `npm ci` if an external ancestor above the worktree would promote npm's prefix
-    //    outside the worktree where Grove cannot safely back up `node_modules`.
+    // 3. No in-worktree ancestor matched (or no in-worktree `package.json` exists), so npm's
+    //    prefix/workspace search can reach external ancestors above the worktree. Refuse `npm ci`
+    //    if an external ancestor would promote npm's prefix outside the worktree where Grove
+    //    cannot safely back up `node_modules`.
     match check_external_npm_ancestors(
         worktree_path,
         target_dir_rel,
-        effective_dir_for_ext,
+        &effective_initial,
         has_in_wt_pkg_json,
         npm_bin,
         tool_env,
@@ -5132,10 +5203,6 @@ fn resolve_effective_npm_root(
         ExternalAncestorCheck::Interrupted(sig) => {
             return Ok(EffectiveNpmRootResolution::Interrupted(sig));
         }
-    }
-
-    if let Some(root) = promoted {
-        return Ok(EffectiveNpmRootResolution::Resolved(root));
     }
 
     // 4. Standalone target (or root target): resolve workspaces at `effective_initial`.
@@ -5181,7 +5248,6 @@ struct EcosystemInstallResult {
 type ActiveRecordWriter<'a> = dyn FnMut(&Path, &ActiveInstallRecord) -> Result<(), GroveError> + 'a;
 type SentinelUnlinker<'a> = dyn FnMut(&Path) -> io::Result<()> + 'a;
 
-#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn run_ecosystem_install(
     target: &DetectedEcosystem,
@@ -5193,33 +5259,6 @@ fn run_ecosystem_install(
     offline_only: bool,
     deadline: Instant,
     recorded_installed_paths: Option<&[String]>,
-) -> Result<EcosystemInstallResult, GroveError> {
-    run_ecosystem_install_with_npm_root(
-        target,
-        all_detected,
-        pm_bin,
-        wt,
-        gitdir,
-        tool_env,
-        offline_only,
-        deadline,
-        recorded_installed_paths,
-        None,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_ecosystem_install_with_npm_root(
-    target: &DetectedEcosystem,
-    all_detected: &[DetectedEcosystem],
-    pm_bin: &Path,
-    wt: &Path,
-    gitdir: &Path,
-    tool_env: &SanitizedToolEnv,
-    offline_only: bool,
-    deadline: Instant,
-    recorded_installed_paths: Option<&[String]>,
-    pre_resolved_npm_root: Option<EffectiveNpmRoot>,
 ) -> Result<EcosystemInstallResult, GroveError> {
     let mut default_writer =
         |path: &Path, record: &ActiveInstallRecord| write_json_atomic(path, record, 0o600);
@@ -5233,7 +5272,6 @@ fn run_ecosystem_install_with_npm_root(
         offline_only,
         deadline,
         recorded_installed_paths,
-        pre_resolved_npm_root,
         &mut default_writer,
     )
 }
@@ -5262,7 +5300,6 @@ fn run_ecosystem_install_with_active_writer(
         offline_only,
         deadline,
         recorded_installed_paths,
-        None,
         write_active_record,
     )
 }
@@ -5278,7 +5315,6 @@ fn run_ecosystem_install_inner(
     offline_only: bool,
     deadline: Instant,
     recorded_installed_paths: Option<&[String]>,
-    pre_resolved_npm_root: Option<EffectiveNpmRoot>,
     write_active_record: &mut ActiveRecordWriter<'_>,
 ) -> Result<EcosystemInstallResult, GroveError> {
     let cwd = if target.dir_rel.as_os_str().is_empty() {
@@ -5339,36 +5375,34 @@ fn run_ecosystem_install_inner(
     }
 
     let (npm_root, npm_backup) = if target.pm == PackageManager::Npm {
-        let effective = match pre_resolved_npm_root {
-            Some(root) => root,
-            None => {
-                let wt_root = SafeRoot::open(wt)?;
-                match resolve_effective_npm_root(
-                    &wt_root,
-                    wt,
-                    &target.dir_rel,
-                    Some(pm_bin),
-                    Some(tool_env),
-                    Some(deadline),
-                )? {
-                    EffectiveNpmRootResolution::Resolved(root) => root,
-                    EffectiveNpmRootResolution::TimedOut => {
-                        return Ok(EcosystemInstallResult {
-                            outcome: InstallOutcome::TimedOut,
-                            npm_root: None,
-                            timeout_stage: Some("npm workspace resolution"),
-                            committed_backup_paths: Vec::new(),
-                        });
-                    }
-                    EffectiveNpmRootResolution::Interrupted(sig) => {
-                        return Ok(EcosystemInstallResult {
-                            outcome: InstallOutcome::Interrupted(sig),
-                            npm_root: None,
-                            timeout_stage: None,
-                            committed_backup_paths: Vec::new(),
-                        });
-                    }
-                }
+        // Always resolve the effective npm root and workspace set immediately before backup
+        // creation so any manifest/workspace edits made by an earlier target's lifecycle script
+        // are reflected in both the backup scope and external-promotion enforcement.
+        let wt_root = SafeRoot::open(wt)?;
+        let effective = match resolve_effective_npm_root(
+            &wt_root,
+            wt,
+            &target.dir_rel,
+            Some(pm_bin),
+            Some(tool_env),
+            Some(deadline),
+        )? {
+            EffectiveNpmRootResolution::Resolved(root) => root,
+            EffectiveNpmRootResolution::TimedOut => {
+                return Ok(EcosystemInstallResult {
+                    outcome: InstallOutcome::TimedOut,
+                    npm_root: None,
+                    timeout_stage: Some("npm workspace resolution"),
+                    committed_backup_paths: Vec::new(),
+                });
+            }
+            EffectiveNpmRootResolution::Interrupted(sig) => {
+                return Ok(EcosystemInstallResult {
+                    outcome: InstallOutcome::Interrupted(sig),
+                    npm_root: None,
+                    timeout_stage: None,
+                    committed_backup_paths: Vec::new(),
+                });
             }
         };
         let backup = match ActiveNpmBackup::create(
@@ -6824,114 +6858,15 @@ fn run_hydrate_with_io_inner(
         &effective_config.hydrate.dirs,
     )?;
 
-    // Build sanitized tool environment excluding all enrolled repo & worktree roots (§4.4).
-    // Only add `canonical_common_dir.parent()` for non-bare repos whose common dir is `.git`,
-    // never for bare repos (e.g. `$HOME/repo.git`) where `.parent()` would strip `$HOME`!
-    let mut repo_roots: Vec<PathBuf> = worktrees.iter().map(|w| w.path.clone()).collect();
-    repo_roots.push(worktree_path.clone());
-    for enrolled in user_config.repos.values() {
-        if enrolled.canonical_common_dir.file_name() == Some(OsStr::new(".git")) {
-            if let Some(parent) = enrolled.canonical_common_dir.parent() {
-                repo_roots.push(parent.to_path_buf());
-            }
-        }
-        repo_roots.push(enrolled.canonical_common_dir.clone());
-    }
-    let inherited_path = std::env::var_os("PATH");
-    let raw_path = overrides
-        .as_ref()
-        .and_then(|o| o.path_env)
-        .or(inherited_path.as_deref());
-    let tool_env = SanitizedToolEnv::build(raw_path, &repo_roots, &enrollment.fallback_bin_dirs);
-
-    // Trap SIGTERM/SIGINT while running probes, workspace resolution & installers so `-pgid` and
-    // `npm_backup` are torn down & restored cleanly before releasing `worktree.lock` (§6.1).
-    let _signal_guard = SignalTrapGuard::install();
-
-    // Resolve each npm target's effective workspace root BEFORE cache-eligibility checks so a
-    // nested target promoted to an ancestor workspace root fingerprints the governing root files
-    // and passes the resolved root directly into `run_ecosystem_install` without resolving twice.
-    let npm_bin_for_resolve = tool_env.resolve("npm");
-    let mut resolved_npm_roots: HashMap<String, Result<EffectiveNpmRoot, GroveError>> =
-        HashMap::new();
-    let mut tracked_extras_cache: Option<Vec<PathBuf>> = None;
-    for target in &detected {
-        if target.pm != PackageManager::Npm {
-            continue;
-        }
-        let key = target.key();
-        match resolve_effective_npm_root(
-            &wt_root,
-            &worktree_path,
-            &target.dir_rel,
-            npm_bin_for_resolve.as_deref(),
-            Some(&tool_env),
-            Some(deadline),
-        ) {
-            Ok(EffectiveNpmRootResolution::Resolved(root)) => {
-                if root.dir_rel != target.dir_rel {
-                    let extras = match tracked_extras_cache.as_deref() {
-                        Some(cached) => cached,
-                        None => {
-                            let loaded = list_tracked_manifest_extras(&git, &worktree_path)?;
-                            tracked_extras_cache.insert(loaded).as_slice()
-                        }
-                    };
-                    let promoted_hash = compute_promoted_npm_ecosystem_hash(
-                        &wt_root,
-                        target,
-                        &root.dir_rel,
-                        extras,
-                    );
-                    current_hashes
-                        .ecosystem_hashes
-                        .insert(key.clone(), promoted_hash);
-                }
-                resolved_npm_roots.insert(key, Ok(root));
-            }
-            Ok(EffectiveNpmRootResolution::TimedOut) => {
-                return Ok(make_timed_out(
-                    trust_state,
-                    Some(assignment),
-                    warnings,
-                    effective_config,
-                    "during npm workspace resolution",
-                ));
-            }
-            Ok(EffectiveNpmRootResolution::Interrupted(sig)) => {
-                warnings.push(format!(
-                    "npm workspace resolution for {key} interrupted by signal {sig}"
-                ));
-                let mut out = make_outcome(
-                    trust_state,
-                    Some(assignment),
-                    warnings,
-                    false,
-                    effective_config,
-                );
-                out.timed_out = true;
-                return Ok(out);
-            }
-            Err(err) => {
-                resolved_npm_roots.insert(key, Err(err));
-            }
-        }
-    }
-
-    for (eco_key, eco_hash) in &current_hashes.ecosystem_hashes {
-        if is_incomplete_ecosystem_hash(eco_hash) {
-            warnings.push(format!(
-                "manifest/lockfile fingerprint for {eco_key} exceeded the hashing cap (32 MiB / 512 files); not caching install fingerprint"
-            ));
-        }
-    }
     let current_ports_hash = compute_ports_config_hash(&effective_config.ports);
 
     let marker_path = gitdir.join("grove-hydrated.json");
     let existing_marker = read_json_optional::<HydratedMarkerRecord>(&marker_path)?;
 
     // Existing branch switch in `--git-post-checkout` when deps already exist:
-    // refresh `.env`/ports only unless `hydrate.on_switch = true` (§6.3).
+    // apply the switch skip BEFORE npm workspace resolution so `on_switch = false` finishes
+    // cleanly after env/port refreshes without spending hook budget in the workspace resolver
+    // (§6.3).
     if let Some((ref prev, _, _)) = opts.git_post_checkout {
         let is_existing_switch = !prev.is_empty() && !prev.bytes().all(|b| b == b'0');
         if is_existing_switch
@@ -6969,14 +6904,117 @@ fn run_hydrate_with_io_inner(
         }
     }
 
+    // Build sanitized tool environment excluding all enrolled repo & worktree roots (§4.4).
+    // Only add `canonical_common_dir.parent()` for non-bare repos whose common dir is `.git`,
+    // never for bare repos (e.g. `$HOME/repo.git`) where `.parent()` would strip `$HOME`!
+    let mut repo_roots: Vec<PathBuf> = worktrees.iter().map(|w| w.path.clone()).collect();
+    repo_roots.push(worktree_path.clone());
+    for enrolled in user_config.repos.values() {
+        if enrolled.canonical_common_dir.file_name() == Some(OsStr::new(".git")) {
+            if let Some(parent) = enrolled.canonical_common_dir.parent() {
+                repo_roots.push(parent.to_path_buf());
+            }
+        }
+        repo_roots.push(enrolled.canonical_common_dir.clone());
+    }
+    let inherited_path = std::env::var_os("PATH");
+    let raw_path = overrides
+        .as_ref()
+        .and_then(|o| o.path_env)
+        .or(inherited_path.as_deref());
+    let tool_env = SanitizedToolEnv::build(raw_path, &repo_roots, &enrollment.fallback_bin_dirs);
+
+    // Trap SIGTERM/SIGINT while running probes, workspace resolution & installers so `-pgid` and
+    // `npm_backup` are torn down & restored cleanly before releasing `worktree.lock` (§6.1).
+    let _signal_guard = SignalTrapGuard::install();
+
+    // Resolve each npm target's effective workspace root BEFORE cache-eligibility checks on runs
+    // that can install, so a nested target promoted to an ancestor workspace root fingerprints
+    // the governing root files for its initial cache decision. Actual installs still re-resolve
+    // immediately before backup creation so edits from earlier targets' lifecycle scripts are seen.
+    let npm_bin_for_resolve = tool_env.resolve("npm");
+    let mut npm_preflight_roots: HashMap<usize, PathBuf> = HashMap::new();
+    let mut npm_preflight_errors: HashSet<usize> = HashSet::new();
+    let mut tracked_extras_cache: Option<Vec<PathBuf>> = None;
+    for (idx, target) in detected.iter().enumerate() {
+        if target.pm != PackageManager::Npm {
+            continue;
+        }
+        let key = target.key();
+        match resolve_effective_npm_root(
+            &wt_root,
+            &worktree_path,
+            &target.dir_rel,
+            npm_bin_for_resolve.as_deref(),
+            Some(&tool_env),
+            Some(deadline),
+        ) {
+            Ok(EffectiveNpmRootResolution::Resolved(root)) => {
+                if root.dir_rel != target.dir_rel {
+                    let extras = match tracked_extras_cache.as_deref() {
+                        Some(cached) => cached,
+                        None => {
+                            let loaded = list_tracked_manifest_extras(&git, &worktree_path)?;
+                            tracked_extras_cache.insert(loaded).as_slice()
+                        }
+                    };
+                    let promoted_hash =
+                        compute_npm_ecosystem_hash(&wt_root, target, &root.dir_rel, extras);
+                    current_hashes
+                        .ecosystem_hashes
+                        .insert(key.clone(), promoted_hash);
+                }
+                npm_preflight_roots.insert(idx, root.dir_rel);
+            }
+            Ok(EffectiveNpmRootResolution::TimedOut) => {
+                return Ok(make_timed_out(
+                    trust_state,
+                    Some(assignment),
+                    warnings,
+                    effective_config,
+                    "during npm workspace resolution",
+                ));
+            }
+            Ok(EffectiveNpmRootResolution::Interrupted(sig)) => {
+                warnings.push(format!(
+                    "npm workspace resolution for {key} interrupted by signal {sig}"
+                ));
+                let mut out = make_outcome(
+                    trust_state,
+                    Some(assignment),
+                    warnings,
+                    false,
+                    effective_config,
+                );
+                out.timed_out = true;
+                return Ok(out);
+            }
+            Err(_) => {
+                npm_preflight_errors.insert(idx);
+            }
+        }
+    }
+
+    for (eco_key, eco_hash) in &current_hashes.ecosystem_hashes {
+        if is_incomplete_ecosystem_hash(eco_hash) {
+            warnings.push(format!(
+                "manifest/lockfile fingerprint for {eco_key} exceeded the hashing cap (32 MiB / 512 files); not caching install fingerprint"
+            ));
+        }
+    }
+
     // Identify stale vs. up-to-date ecosystems (stat-only check for JS/Python).
+    const MAX_TARGET_REPAIRS: usize = 1;
     let mut pending_queue: VecDeque<usize> = VecDeque::new();
+    let mut npm_repair_queue: VecDeque<usize> = VecDeque::new();
+    let mut non_npm_repair_queue: VecDeque<usize> = VecDeque::new();
     let mut satisfied_targets: Vec<usize> = Vec::new();
-    let mut requeued_once: HashSet<usize> = HashSet::new();
+    let mut satisfied_npm_effective_roots: HashMap<usize, PathBuf> = HashMap::new();
+    let mut repair_counts: HashMap<usize, usize> = HashMap::new();
 
     for (idx, target) in detected.iter().enumerate() {
         let key = target.key();
-        let is_stale = if resolved_npm_roots.get(&key).is_some_and(Result::is_err) {
+        let is_stale = if npm_preflight_errors.contains(&idx) {
             true
         } else if let Some(cur_hash) = current_hashes.ecosystem_hashes.get(&key) {
             match existing_marker.as_ref() {
@@ -6990,6 +7028,9 @@ fn run_hydrate_with_io_inner(
             pending_queue.push_back(idx);
         } else {
             satisfied_targets.push(idx);
+            if let Some(root_dir) = npm_preflight_roots.get(&idx) {
+                satisfied_npm_effective_roots.insert(idx, root_dir.clone());
+            }
         }
     }
 
@@ -7086,7 +7127,13 @@ fn run_hydrate_with_io_inner(
     let mut failed_ecosystems = Vec::new();
     let mut timed_out = false;
 
-    while let Some(target_idx) = pending_queue.pop_front() {
+    // Drain initially stale targets first, then requeued npm repairs before non-npm repairs so
+    // non-npm targets (such as pnpm workspaces) rebuild AFTER overlapping npm installs finish.
+    while let Some(target_idx) = pending_queue
+        .pop_front()
+        .or_else(|| npm_repair_queue.pop_front())
+        .or_else(|| non_npm_repair_queue.pop_front())
+    {
         let target = &detected[target_idx];
         let key = target.key();
         if let Some(sig) = SignalTrapGuard::take_signal() {
@@ -7149,16 +7196,6 @@ fn run_hydrate_with_io_inner(
             continue;
         };
 
-        let pre_resolved_npm_root = if target.pm == PackageManager::Npm {
-            match resolved_npm_roots.remove(&key) {
-                Some(Ok(root)) => Some(root),
-                Some(Err(err)) => return Err(err),
-                None => None,
-            }
-        } else {
-            None
-        };
-
         let recorded_paths = marker.installed_paths.get(&key).cloned();
         // Invalidate any previously cached fingerprint BEFORE running the installer so that
         // if replacement commits and we then hit the deadline/interrupt before publishing the
@@ -7168,7 +7205,7 @@ fn run_hydrate_with_io_inner(
         if marker.ecosystem_hashes.remove(&key).is_some() {
             write_json_atomic(&marker_path, &marker, 0o600)?;
         }
-        let install_res = run_ecosystem_install_with_npm_root(
+        let install_res = run_ecosystem_install(
             target,
             &detected,
             &pm_bin,
@@ -7178,13 +7215,13 @@ fn run_hydrate_with_io_inner(
             effective_config.hydrate.offline_only,
             deadline,
             recorded_paths.as_deref(),
-            pre_resolved_npm_root,
         )?;
 
         // If a successful npm install committed a backup (or cleared workspace `node_modules`),
-        // immediately invalidate and requeue any previously skipped/satisfied target whose
-        // installed tree was moved into that backup or removed from disk — even if the deadline
-        // expires right after this install.
+        // immediately invalidate EVERY affected previously satisfied target (including already-
+        // requeued targets) — even if the deadline expires right after this install. Schedule
+        // npm repairs before non-npm repairs, and if a target exceeds the repair cap, fail it
+        // instead of reporting success.
         if matches!(install_res.outcome, InstallOutcome::Success)
             && (!install_res.committed_backup_paths.is_empty() || target.pm == PackageManager::Npm)
         {
@@ -7193,37 +7230,86 @@ fn run_hydrate_with_io_inner(
                 .iter()
                 .map(String::as_str)
                 .collect();
+            let target_eff_root = install_res.npm_root.as_ref().map(|r| r.dir_rel.as_path());
             let mut invalidated_any = false;
             let mut remaining_satisfied = Vec::with_capacity(satisfied_targets.len());
             for other_idx in satisfied_targets.drain(..) {
-                if other_idx == target_idx || requeued_once.contains(&other_idx) {
+                if other_idx == target_idx {
                     remaining_satisfied.push(other_idx);
                     continue;
                 }
                 let other = &detected[other_idx];
                 let other_key = other.key();
-                let recorded_affected =
+                let same_npm_effective_root = target.pm == PackageManager::Npm
+                    && other.pm == PackageManager::Npm
+                    && target_eff_root.is_some()
+                    && satisfied_npm_effective_roots
+                        .get(&other_idx)
+                        .map(PathBuf::as_path)
+                        == target_eff_root;
+                let missing_recorded_path =
                     marker.installed_paths.get(&other_key).is_some_and(|paths| {
-                        paths.iter().any(|p| {
-                            committed_set.contains(p.as_str())
-                                || !matches!(wt_root.lstat(Path::new(p)), Ok(Some(_)))
-                        })
+                        paths
+                            .iter()
+                            .any(|p| !matches!(wt_root.lstat(Path::new(p)), Ok(Some(_))))
                     });
-                let js_nm_backed_up = other.ecosystem == Ecosystem::Js
-                    && rel_path_key(&join_rel(&other.dir_rel, "node_modules"))
-                        .ok()
-                        .is_some_and(|nm| committed_set.contains(nm.as_str()));
-                if recorded_affected || js_nm_backed_up {
+                let affected = if same_npm_effective_root {
+                    missing_recorded_path
+                } else {
+                    missing_recorded_path
+                        || marker_key_overlaps_committed(&marker, &other_key, &committed_set)
+                };
+                if affected {
+                    satisfied_npm_effective_roots.remove(&other_idx);
+                    hydrated_ecosystems.retain(|k| k != &other_key);
                     if marker.ecosystem_hashes.remove(&other_key).is_some() {
                         invalidated_any = true;
                     }
-                    requeued_once.insert(other_idx);
-                    pending_queue.push_back(other_idx);
+                    let repairs = repair_counts.entry(other_idx).or_insert(0);
+                    if *repairs < MAX_TARGET_REPAIRS {
+                        *repairs += 1;
+                        if other.pm == PackageManager::Npm {
+                            npm_repair_queue.push_back(other_idx);
+                        } else {
+                            non_npm_repair_queue.push_back(other_idx);
+                        }
+                    } else {
+                        let msg = format!(
+                            "dependencies for {other_key} were repeatedly invalidated by overlapping npm install `{key}` and could not be repaired within the retry limit"
+                        );
+                        warnings.push(msg.clone());
+                        failed_ecosystems.push((other_key, msg));
+                    }
                 } else {
                     remaining_satisfied.push(other_idx);
                 }
             }
             satisfied_targets = remaining_satisfied;
+
+            // Keep in-memory `marker` consistent with `ActiveNpmBackup::commit()` for any
+            // historical marker entries not currently in `satisfied_targets`, so a later marker
+            // write cannot resurrect a cache hash that `commit()` cleared on disk.
+            if !committed_set.is_empty() {
+                let satisfied_keys: HashSet<String> = satisfied_targets
+                    .iter()
+                    .map(|&idx| detected[idx].key())
+                    .collect();
+                let stale_historical: Vec<String> = marker
+                    .ecosystem_hashes
+                    .keys()
+                    .filter(|eco_key| {
+                        !satisfied_keys.contains(eco_key.as_str())
+                            && marker_key_overlaps_committed(&marker, eco_key, &committed_set)
+                    })
+                    .cloned()
+                    .collect();
+                for eco_key in stale_historical {
+                    if marker.ecosystem_hashes.remove(&eco_key).is_some() {
+                        invalidated_any = true;
+                    }
+                }
+            }
+
             if invalidated_any {
                 write_json_atomic(&marker_path, &marker, 0o600)?;
             }
@@ -7284,6 +7370,31 @@ fn run_hydrate_with_io_inner(
                         "hydration timed out before recording marker for {key}"
                     ));
                     break;
+                }
+                if target.pm == PackageManager::Npm {
+                    if let Some(ref effective_root) = install_res.npm_root {
+                        let extras = list_tracked_manifest_extras(&git, &worktree_path)?;
+                        let refreshed_hash = compute_npm_ecosystem_hash(
+                            &wt_root,
+                            target,
+                            &effective_root.dir_rel,
+                            &extras,
+                        );
+                        let was_incomplete = current_hashes
+                            .ecosystem_hashes
+                            .get(&key)
+                            .is_some_and(|h| is_incomplete_ecosystem_hash(h));
+                        if is_incomplete_ecosystem_hash(&refreshed_hash) && !was_incomplete {
+                            warnings.push(format!(
+                                "manifest/lockfile fingerprint for {key} exceeded the hashing cap (32 MiB / 512 files); not caching install fingerprint"
+                            ));
+                        }
+                        current_hashes
+                            .ecosystem_hashes
+                            .insert(key.clone(), refreshed_hash);
+                        satisfied_npm_effective_roots
+                            .insert(target_idx, effective_root.dir_rel.clone());
+                    }
                 }
                 marker.installed_ecosystems.insert(key.clone());
                 if let Some(hash) = current_hashes.ecosystem_hashes.get(&key) {
@@ -10310,5 +10421,218 @@ mod tests {
         );
         assert!(!gitdir.join("grove-npm-backup.json").exists());
         fs::remove_dir(&sentinel_path).unwrap();
+    }
+
+    #[test]
+    fn resolve_effective_npm_root_stops_at_in_worktree_match_before_external_ancestor() {
+        let tmp = TempDir::new().unwrap();
+        let outer = tmp.path().join("outer");
+        let checkout = outer.join("checkout");
+        fs::create_dir_all(checkout.join("apps/ui")).unwrap();
+
+        // External parent above the worktree selects `checkout/apps/ui`.
+        fs::write(
+            outer.join("package.json"),
+            "{\"name\":\"outer\",\"private\":true,\"workspaces\":[\"checkout/apps/ui\"]}\n",
+        )
+        .unwrap();
+        // Worktree root ALSO selects `apps/ui` — npm 10.9.4 stops at `checkout`, so this must
+        // resolve to `checkout` without checking the external parent.
+        fs::write(
+            checkout.join("package.json"),
+            "{\"name\":\"checkout-root\",\"private\":true,\"workspaces\":[\"apps/ui\"]}\n",
+        )
+        .unwrap();
+        fs::write(
+            checkout.join("apps/ui/package.json"),
+            "{\"name\":\"@checkout/ui\",\"version\":\"1.0.0\"}\n",
+        )
+        .unwrap();
+        fs::write(checkout.join("apps/ui/package-lock.json"), "{}\n").unwrap();
+
+        let wt_root = SafeRoot::open(&checkout).unwrap();
+        let resolved = match resolve_effective_npm_root(
+            &wt_root,
+            &checkout,
+            Path::new("apps/ui"),
+            None,
+            None,
+            None,
+        )
+        .expect("in-worktree ancestor match must succeed without refusing on external parent")
+        {
+            EffectiveNpmRootResolution::Resolved(root) => root,
+            _ => panic!("expected resolved effective npm root"),
+        };
+        assert_eq!(
+            resolved.dir_rel,
+            Path::new(""),
+            "must select in-worktree root `checkout`"
+        );
+        assert!(resolved.workspaces.is_member(Path::new("apps/ui")));
+
+        // Now remove `apps/ui` from `checkout/package.json`'s workspaces so npm's prefix search
+        // reaches the external parent `outer/package.json`: Grove MUST still refuse!
+        fs::write(
+            checkout.join("package.json"),
+            "{\"name\":\"checkout-root\",\"private\":true,\"workspaces\":[\"packages/*\"]}\n",
+        )
+        .unwrap();
+        let err =
+            resolve_effective_npm_root(&wt_root, &checkout, Path::new("apps/ui"), None, None, None)
+                .err()
+                .expect("external parent as first matching ancestor must still be refused");
+        assert!(
+            matches!(err, GroveError::Operational(_))
+                && err.to_string().contains("outside worktree"),
+            "expected Operational refusal mentioning outside worktree, got: {err}"
+        );
+    }
+
+    #[test]
+    fn active_npm_backup_commit_clears_overlapping_peer_hashes_while_restore_preserves_them() {
+        let tmp = TempDir::new().unwrap();
+        let wt = tmp.path().join("wt");
+        let gitdir = tmp.path().join("gitdir");
+        fs::create_dir_all(wt.join("node_modules")).unwrap();
+        fs::create_dir_all(wt.join("packages/ui/node_modules")).unwrap();
+        fs::create_dir_all(wt.join("apps/standalone/node_modules")).unwrap();
+        fs::create_dir_all(&gitdir).unwrap();
+        fs::write(
+            wt.join("package.json"),
+            "{\"name\":\"root\",\"private\":true,\"workspaces\":[\"packages/*\"]}\n",
+        )
+        .unwrap();
+        fs::write(
+            wt.join("packages/ui/package.json"),
+            "{\"name\":\"@t/ui\",\"version\":\"1.0.0\"}\n",
+        )
+        .unwrap();
+        fs::write(wt.join("node_modules/root.txt"), "root-orig\n").unwrap();
+        fs::write(wt.join("packages/ui/node_modules/pnpm.txt"), "pnpm-orig\n").unwrap();
+        fs::write(
+            wt.join("apps/standalone/node_modules/standalone.txt"),
+            "standalone-orig\n",
+        )
+        .unwrap();
+
+        let marker_path = gitdir.join("grove-hydrated.json");
+        let mut marker = HydratedMarkerRecord::default();
+        marker
+            .ecosystem_hashes
+            .insert("packages/ui:js".to_string(), "hash-ui".to_string());
+        marker.ecosystem_hashes.insert(
+            "apps/standalone:js".to_string(),
+            "hash-standalone".to_string(),
+        );
+        marker.installed_paths.insert(
+            "packages/ui:js".to_string(),
+            vec!["packages/ui/node_modules".to_string()],
+        );
+        marker.installed_paths.insert(
+            "apps/standalone:js".to_string(),
+            vec!["apps/standalone/node_modules".to_string()],
+        );
+        marker
+            .installed_ecosystems
+            .insert("packages/ui:js".to_string());
+        marker
+            .installed_ecosystems
+            .insert("apps/standalone:js".to_string());
+        write_json_atomic(&marker_path, &marker, 0o600).unwrap();
+
+        let workspaces = ResolvedNpmWorkspaces::Matcher(
+            NpmWorkspaceMatcher::from_raw_patterns(&["packages/*".to_string()]).unwrap(),
+        );
+        let all_detected = vec![
+            DetectedEcosystem {
+                dir_key: ".".to_string(),
+                dir_rel: PathBuf::new(),
+                ecosystem: Ecosystem::Js,
+                pm: PackageManager::Npm,
+            },
+            DetectedEcosystem {
+                dir_key: "packages/ui".to_string(),
+                dir_rel: PathBuf::from("packages/ui"),
+                ecosystem: Ecosystem::Js,
+                pm: PackageManager::Pnpm,
+            },
+            DetectedEcosystem {
+                dir_key: "apps/standalone".to_string(),
+                dir_rel: PathBuf::from("apps/standalone"),
+                ecosystem: Ecosystem::Js,
+                pm: PackageManager::Pnpm,
+            },
+        ];
+
+        // 1. Ordinary rollback (`restore`) must preserve peer hashes and restore files.
+        let backup1 = match ActiveNpmBackup::create(
+            &gitdir,
+            &wt,
+            Path::new(""),
+            &workspaces,
+            None,
+            &all_detected,
+            None,
+        )
+        .unwrap()
+        {
+            NpmBackupCreateOutcome::Created(Some(b)) => b,
+            _ => panic!("expected backup"),
+        };
+        backup1.restore(&wt).unwrap();
+        let after_restore: HydratedMarkerRecord = read_json(&marker_path).unwrap();
+        assert_eq!(
+            after_restore
+                .ecosystem_hashes
+                .get("packages/ui:js")
+                .map(String::as_str),
+            Some("hash-ui"),
+            "restore must preserve peer hashes"
+        );
+        assert_eq!(
+            after_restore
+                .ecosystem_hashes
+                .get("apps/standalone:js")
+                .map(String::as_str),
+            Some("hash-standalone")
+        );
+        assert_eq!(
+            fs::read_to_string(wt.join("packages/ui/node_modules/pnpm.txt")).unwrap(),
+            "pnpm-orig\n"
+        );
+
+        // 2. Commit (`commit`) must clear overlapping peer hashes in `grove-hydrated.json`
+        //    before deleting backup dirs/journal, while preserving non-overlapping peers.
+        let backup2 = match ActiveNpmBackup::create(
+            &gitdir,
+            &wt,
+            Path::new(""),
+            &workspaces,
+            None,
+            &all_detected,
+            None,
+        )
+        .unwrap()
+        {
+            NpmBackupCreateOutcome::Created(Some(b)) => b,
+            _ => panic!("expected backup"),
+        };
+        let committed = backup2.commit().unwrap();
+        assert!(committed.iter().any(|p| p == "packages/ui/node_modules"));
+        let after_commit: HydratedMarkerRecord = read_json(&marker_path).unwrap();
+        assert!(
+            !after_commit.ecosystem_hashes.contains_key("packages/ui:js"),
+            "commit must clear overlapping peer hash before unlinking journal"
+        );
+        assert_eq!(
+            after_commit
+                .ecosystem_hashes
+                .get("apps/standalone:js")
+                .map(String::as_str),
+            Some("hash-standalone"),
+            "non-overlapping peer hash must be preserved"
+        );
+        assert!(after_commit.installed_ecosystems.contains("packages/ui:js"));
     }
 }
