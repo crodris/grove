@@ -258,7 +258,7 @@ const PROC_PIDFDVNODEPATHINFO: libc::c_int = 2;
 #[cfg(target_os = "macos")]
 const MAX_MACOS_PROCARGS2_BYTES: usize = 2 * 1024 * 1024;
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 #[repr(C)]
 struct ProcFileInfo {
     fi_openflags: u32,
@@ -575,6 +575,53 @@ fn query_macos_exe_path(pid_int: libc::c_int) -> Result<Option<PathBuf>, io::Err
 }
 
 #[cfg(target_os = "macos")]
+fn confirm_same_uid_alive_macos(pid_int: libc::c_int, euid: libc::uid_t) -> bool {
+    let in_uid_list = list_same_uid_pids_macos(euid)
+        .map(|fresh| fresh.binary_search(&pid_int).is_ok())
+        .unwrap_or(true);
+    if !in_uid_list {
+        return false;
+    }
+
+    // Re-check PROC_PIDTBSDINFO so a process that exited/turned zombie or changed UID in the
+    // microsecond after PROC_UID_ONLY is ignored, while genuine same-UID denial still fails safe.
+    let bsd_expected = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    let mut bsd: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    clear_errno();
+    let bsd_ret = unsafe {
+        libc::proc_pidinfo(
+            pid_int,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&mut bsd as *mut libc::proc_bsdinfo).cast::<libc::c_void>(),
+            bsd_expected,
+        )
+    };
+    if bsd_ret == bsd_expected {
+        bsd.pbi_uid == euid && bsd.pbi_status != libc::SZOMB
+    } else {
+        let err = io::Error::last_os_error();
+        is_permission_denied(&err)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn record_macos_perm_if_same_uid(
+    pid_int: libc::c_int,
+    euid: libc::uid_t,
+    what: &str,
+    err: &io::Error,
+    collector: &mut ScanCollector,
+) {
+    if confirm_same_uid_alive_macos(pid_int, euid) {
+        let pid = pid_int as u32;
+        collector.record_permission_denied(format!(
+            "permission denied reading {what} for same-UID pid {pid}: {err}"
+        ));
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn inspect_macos_pid(
     pid_int: libc::c_int,
     euid: libc::uid_t,
@@ -597,16 +644,7 @@ fn inspect_macos_pid(
     if bsd_ret != bsd_expected {
         let err = io::Error::last_os_error();
         if is_permission_denied(&err) {
-            // Re-check PROC_UID_ONLY so a PID reused by another UID mid-scan is ignored,
-            // while genuine same-UID inspection denial fails safe.
-            let still_same_uid = list_same_uid_pids_macos(euid)
-                .map(|fresh| fresh.binary_search(&pid_int).is_ok())
-                .unwrap_or(true);
-            if still_same_uid {
-                collector.record_permission_denied(format!(
-                    "permission denied reading PROC_PIDTBSDINFO for same-UID pid {pid}: {err}"
-                ));
-            }
+            record_macos_perm_if_same_uid(pid_int, euid, "PROC_PIDTBSDINFO", &err, collector);
         }
         return;
     }
@@ -619,9 +657,7 @@ fn inspect_macos_pid(
         Ok(exe) => exe,
         Err(err) => {
             if is_permission_denied(&err) {
-                collector.record_permission_denied(format!(
-                    "permission denied reading proc_pidpath for same-UID pid {pid}: {err}"
-                ));
+                record_macos_perm_if_same_uid(pid_int, euid, "proc_pidpath", &err, collector);
             }
             return;
         }
@@ -631,9 +667,9 @@ fn inspect_macos_pid(
         Ok(true) => return,
         Ok(false) => {}
         Err(err) => {
-            collector.record_permission_denied(format!(
-                "permission denied inspecting command arguments for same-UID pid {pid}: {err}"
-            ));
+            if is_permission_denied(&err) {
+                record_macos_perm_if_same_uid(pid_int, euid, "KERN_PROCARGS2", &err, collector);
+            }
             return;
         }
     }
@@ -668,9 +704,7 @@ fn inspect_macos_pid(
             return;
         }
         if is_permission_denied(&err) {
-            collector.record_permission_denied(format!(
-                "permission denied reading PROC_PIDVNODEPATHINFO for same-UID pid {pid}: {err}"
-            ));
+            record_macos_perm_if_same_uid(pid_int, euid, "PROC_PIDVNODEPATHINFO", &err, collector);
             return;
         }
     }
@@ -679,9 +713,9 @@ fn inspect_macos_pid(
         Ok(Some(fds)) => fds,
         Ok(None) => return,
         Err(err) => {
-            collector.record_permission_denied(format!(
-                "permission denied reading PROC_PIDLISTFDS for same-UID pid {pid}: {err}"
-            ));
+            if is_permission_denied(&err) {
+                record_macos_perm_if_same_uid(pid_int, euid, "PROC_PIDLISTFDS", &err, collector);
+            }
             return;
         }
     };
@@ -1179,5 +1213,47 @@ mod tests {
         assert_eq!(std::mem::size_of::<ProcFileInfo>(), 24);
         assert_eq!(std::mem::size_of::<VnodeFdInfoWithPath>(), 1200);
         assert_eq!(std::mem::offset_of!(VnodeFdInfoWithPath, pvip), 24);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_confirm_same_uid_alive_handles_live_self_reaped_and_other_uid() {
+        let euid = unsafe { libc::geteuid() };
+        let self_pid = std::process::id() as libc::c_int;
+        assert!(confirm_same_uid_alive_macos(self_pid, euid));
+        if euid != 0 {
+            assert!(!confirm_same_uid_alive_macos(1, euid));
+        }
+
+        let mut child = std::process::Command::new("/usr/bin/true")
+            .spawn()
+            .expect("spawn /usr/bin/true");
+        let dead_pid = child.id() as libc::c_int;
+        let _ = child.wait();
+        assert!(!confirm_same_uid_alive_macos(dead_pid, euid));
+
+        let err = io::Error::from_raw_os_error(libc::EPERM);
+        let mut collector = ScanCollector::default();
+        record_macos_perm_if_same_uid(
+            dead_pid,
+            euid,
+            "PROC_PIDVNODEPATHINFO",
+            &err,
+            &mut collector,
+        );
+        assert_eq!(collector.finish(), ProcScanResult::Clear);
+
+        let mut live_collector = ScanCollector::default();
+        record_macos_perm_if_same_uid(
+            self_pid,
+            euid,
+            "PROC_PIDVNODEPATHINFO",
+            &err,
+            &mut live_collector,
+        );
+        assert!(matches!(
+            live_collector.finish(),
+            ProcScanResult::SameUidPermissionDenied(_)
+        ));
     }
 }
