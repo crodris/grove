@@ -1,10 +1,14 @@
 pub mod doctor;
 pub mod hydrate;
 pub mod init;
+pub mod ls;
 pub mod new;
 pub mod ports;
+pub mod restore;
+pub mod rm;
 pub mod run;
 pub mod skill;
+pub mod sync;
 pub mod uninstall;
 
 use crate::config::{

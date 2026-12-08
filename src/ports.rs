@@ -1,6 +1,7 @@
 use crate::config::{
-    read_json_optional, write_json_atomic, EnvConfig, GroveHome, LocalSumEntry, LocalSums,
-    PortsConfig, SlotEntry, SlotsState, VersionedState, STATE_SCHEMA_VERSION,
+    read_json, read_json_optional, write_json_atomic, EnvConfig, GroveHome, LocalSumEntry,
+    LocalSums, PortsConfig, QuarantineRecord, SlotEntry, SlotsState, VersionedState,
+    STATE_SCHEMA_VERSION,
 };
 use crate::env_sync::{
     advance_dotenv_quote_state, check_denylist, normalize_env_bytes, parse_env_assignment,
@@ -2142,6 +2143,54 @@ pub fn clear_pending_slot_reservation(
     Ok(())
 }
 
+/// Removes `gitdir` from `$GROVE_HOME/slots.json` and `$GROVE_HOME/slots-pending.json`
+/// under Rank 6 `slots.lock`, matching both raw and canonicalized path keys even after
+/// `<gitdir>` has already been deleted from disk (§6.5, §6.6).
+///
+/// Returns `Ok(true)` if an entry was removed from either file, or `Ok(false)` if no
+/// matching reservation existed.
+pub fn free_slot_for_gitdir(
+    home: &GroveHome,
+    locks: &LockManager,
+    gitdir: &Path,
+    lock_deadline: Option<Instant>,
+) -> Result<bool, GroveError> {
+    let raw_key = path_to_utf8_key(gitdir)?;
+    let canon_gitdir = canonicalize_with_existing_ancestor(gitdir);
+    let canon_key = path_to_utf8_key(&canon_gitdir)?;
+
+    let _slots_lock = locks.acquire_slots(lock_deadline)?;
+
+    let mut removed_slots = false;
+    if let Some(mut slots) = read_json_optional::<SlotsState>(&home.slots_path())? {
+        let before = slots.entries.len();
+        slots.entries.retain(|k, _| {
+            k != &raw_key
+                && k != &canon_key
+                && canonicalize_with_existing_ancestor(Path::new(k)) != canon_gitdir
+        });
+        if slots.entries.len() != before {
+            write_json_atomic(&home.slots_path(), &slots, 0o600)?;
+            removed_slots = true;
+        }
+    }
+
+    let mut removed_pending = false;
+    let mut pending = load_pending_slots(home)?;
+    let before_pending = pending.entries.len();
+    pending.entries.retain(|k, _| {
+        k != &raw_key
+            && k != &canon_key
+            && canonicalize_with_existing_ancestor(Path::new(k)) != canon_gitdir
+    });
+    if pending.entries.len() != before_pending {
+        save_pending_slots(home, &pending)?;
+        removed_pending = true;
+    }
+
+    Ok(removed_slots || removed_pending)
+}
+
 /// Read-only conflict check for `grove run`'s read-only `$GROVE_HOME` fallback path.
 ///
 /// Verifies that a recomputed assignment does not collide with sibling reservations in
@@ -2214,8 +2263,11 @@ fn prune_stale_pending_slots(
     pending: &mut PendingSlotsState,
     preserve_gitdir_key: Option<&str>,
 ) -> bool {
+    let QuarantinedGitdirs::Known(quarantined) = collect_quarantined_gitdirs(home) else {
+        return false;
+    };
     let before = pending.entries.len();
-    pending.entries.retain(|gitdir_key, entry| {
+    pending.entries.retain(|gitdir_key, _| {
         if preserve_gitdir_key.is_some_and(|pk| pk == gitdir_key) {
             return true;
         }
@@ -2223,7 +2275,7 @@ fn prune_stale_pending_slots(
         if fs::symlink_metadata(gitdir.join("locked")).is_ok() {
             return true;
         }
-        if has_active_quarantine_record(home, &entry.repo_id, gitdir_key) {
+        if is_gitdir_quarantined(gitdir_key, &quarantined) {
             return true;
         }
         is_gitdir_live(gitdir)
@@ -2344,8 +2396,11 @@ fn prune_stale_slots(
     slots: &mut SlotsState,
     preserve_gitdir_key: Option<&str>,
 ) -> bool {
+    let QuarantinedGitdirs::Known(quarantined) = collect_quarantined_gitdirs(home) else {
+        return false;
+    };
     let before = slots.entries.len();
-    slots.entries.retain(|gitdir_key, entry| {
+    slots.entries.retain(|gitdir_key, _| {
         if preserve_gitdir_key.is_some_and(|pk| pk == gitdir_key) {
             return true;
         }
@@ -2354,7 +2409,7 @@ fn prune_stale_slots(
         if fs::symlink_metadata(gitdir.join("locked")).is_ok() {
             return true;
         }
-        if has_active_quarantine_record(home, &entry.repo_id, gitdir_key) {
+        if is_gitdir_quarantined(gitdir_key, &quarantined) {
             return true;
         }
         is_gitdir_live(gitdir)
@@ -2362,13 +2417,131 @@ fn prune_stale_slots(
     slots.entries.len() != before
 }
 
-fn has_active_quarantine_record(home: &GroveHome, repo_id: &str, gitdir_key: &str) -> bool {
-    let wt_hash = &sha256_hex(gitdir_key.as_bytes())[..16];
-    let record_path = home
-        .quarantine_dir()
-        .join(repo_id)
-        .join(format!("{wt_hash}.json"));
-    fs::symlink_metadata(record_path).is_ok()
+enum QuarantinedGitdirs {
+    Known(HashSet<String>),
+    UnsafeToPrune,
+}
+
+/// Scans `$GROVE_HOME/quarantine/*/*.json` read-only and returns all `gitdir` paths
+/// (both raw and canonicalized) referenced by active quarantine records.
+///
+/// Fails closed (`QuarantinedGitdirs::UnsafeToPrune`) if the quarantine directory or any
+/// quarantine JSON file cannot be read or parsed so stale-slot pruning never drops a
+/// quarantined worktree's slot (§6.5).
+fn collect_quarantined_gitdirs(home: &GroveHome) -> QuarantinedGitdirs {
+    let quarantine_root = home.quarantine_dir();
+    match fs::symlink_metadata(&quarantine_root) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return QuarantinedGitdirs::UnsafeToPrune;
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return QuarantinedGitdirs::Known(HashSet::new());
+        }
+        Err(_) => return QuarantinedGitdirs::UnsafeToPrune,
+    }
+
+    let repo_dirs = match fs::read_dir(&quarantine_root) {
+        Ok(rd) => rd,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return QuarantinedGitdirs::Known(HashSet::new());
+        }
+        Err(_) => return QuarantinedGitdirs::UnsafeToPrune,
+    };
+
+    let mut quarantined = HashSet::new();
+    for repo_entry in repo_dirs {
+        let Ok(repo_entry) = repo_entry else {
+            return QuarantinedGitdirs::UnsafeToPrune;
+        };
+        let repo_path = repo_entry.path();
+        let repo_meta = match fs::symlink_metadata(&repo_path) {
+            Ok(m) => m,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => return QuarantinedGitdirs::UnsafeToPrune,
+        };
+        if repo_meta.file_type().is_symlink() {
+            return QuarantinedGitdirs::UnsafeToPrune;
+        }
+        if !repo_meta.is_dir() {
+            if repo_path.extension() == Some(OsStr::new("json")) {
+                return QuarantinedGitdirs::UnsafeToPrune;
+            }
+            continue;
+        }
+
+        let files = match fs::read_dir(&repo_path) {
+            Ok(rd) => rd,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => return QuarantinedGitdirs::UnsafeToPrune,
+        };
+        for file_entry in files {
+            let Ok(file_entry) = file_entry else {
+                return QuarantinedGitdirs::UnsafeToPrune;
+            };
+            let file_path = file_entry.path();
+            if file_path.extension() != Some(OsStr::new("json")) {
+                continue;
+            }
+            match fs::symlink_metadata(&file_path) {
+                Ok(m) if m.file_type().is_symlink() || !m.is_file() => {
+                    return QuarantinedGitdirs::UnsafeToPrune;
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(_) => return QuarantinedGitdirs::UnsafeToPrune,
+            }
+            match read_json::<QuarantineRecord>(&file_path) {
+                Ok(record) => {
+                    let canon = canonicalize_with_existing_ancestor(Path::new(&record.gitdir));
+                    if let Some(canon_str) = canon.to_str() {
+                        quarantined.insert(canon_str.to_string());
+                    }
+                    quarantined.insert(record.gitdir);
+                }
+                Err(GroveError::Io(ref err)) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(_) => return QuarantinedGitdirs::UnsafeToPrune,
+            }
+        }
+    }
+
+    QuarantinedGitdirs::Known(quarantined)
+}
+
+fn is_gitdir_quarantined(gitdir_key: &str, quarantined: &HashSet<String>) -> bool {
+    if quarantined.contains(gitdir_key) {
+        return true;
+    }
+    let canon = canonicalize_with_existing_ancestor(Path::new(gitdir_key));
+    canon
+        .to_str()
+        .is_some_and(|canon_str| quarantined.contains(canon_str))
+}
+
+fn canonicalize_with_existing_ancestor(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    let mut suffix = Vec::new();
+    let mut cur = path;
+    while let Some(name) = cur.file_name() {
+        suffix.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        if let Ok(mut canon_parent) = fs::canonicalize(parent) {
+            for part in suffix.into_iter().rev() {
+                canon_parent.push(part);
+            }
+            return canon_parent;
+        }
+        cur = parent;
+    }
+    path.to_path_buf()
 }
 
 fn is_gitdir_live(gitdir: &Path) -> bool {
@@ -9279,5 +9452,303 @@ mod tests {
             sib_reused.slot, 1,
             "clean commit must release slot 1 for sibling worktrees"
         );
+    }
+
+    #[test]
+    fn prune_stale_slots_preserves_slot_with_active_quarantine_record_and_free_slot_releases_it() {
+        use super::free_slot_for_gitdir;
+        use crate::config::{QuarantineMode, QuarantinePhase, QuarantineRecord};
+        use crate::sha256_hex;
+
+        let (_tmp, home, wt1, gd1, wt2, gd2) = setup_repo_with_two_worktrees();
+        let locks = LockManager::from_home(&home);
+        let cfg = PortsConfig {
+            base_stride: 1,
+            vars: BTreeMap::from([("PORT".to_string(), 38200)]),
+            files: BTreeMap::new(),
+        };
+
+        // Allocate slot 1 for wt1.
+        let a1 = allocate_or_get_slot_with_probe(
+            &home,
+            &locks,
+            &SlotRequest {
+                repo_id: "repo-quar".to_string(),
+                gitdir: gd1.clone(),
+                worktree_path: wt1.clone(),
+                ports_config: cfg.clone(),
+                is_primary: false,
+                lock_deadline: None,
+            },
+            |_| PortProbeStatus::Available,
+        )
+        .expect("alloc wt1");
+        assert_eq!(a1.slot, 1);
+
+        // Also seed a matching pending slot entry for gd1 to verify both slots.json and
+        // slots-pending.json are preserved while quarantined and freed together.
+        let gd1_key = gd1.to_str().unwrap().to_string();
+        let mut pending = PendingSlotsState::default();
+        pending.entries.insert(
+            gd1_key.clone(),
+            PendingSlotReservation {
+                repo_id: "repo-quar".to_string(),
+                worktree_path: wt1.to_str().unwrap().to_string(),
+                slot: 1,
+                extra_slots: Vec::new(),
+                ports: vec![38201],
+            },
+        );
+        save_pending_slots(&home, &pending).expect("save pending");
+
+        // Remove both wt1 AND its `<gitdir>` from disk so it looks stale without quarantine.
+        fs::remove_dir_all(&wt1).expect("remove wt1");
+        fs::remove_dir_all(&gd1).expect("remove gd1");
+
+        // Write a matching QuarantineRecord under `$GROVE_HOME/quarantine/<repo-id>/<wt-hash>.json`.
+        let wt_hash = &sha256_hex(gd1_key.as_bytes())[..16];
+        let q_dir = home.quarantine_repo_dir("repo-quar").expect("q repo dir");
+        fs::create_dir_all(&q_dir).expect("mkdir quarantine repo dir");
+        let q_path = home
+            .quarantine_record_path("repo-quar", wt_hash)
+            .expect("q record path");
+        let record = QuarantineRecord {
+            version: STATE_SCHEMA_VERSION,
+            repo_id: "repo-quar".to_string(),
+            original_path: wt1.to_str().unwrap().to_string(),
+            quarantine_path: wt1
+                .parent()
+                .unwrap()
+                .join(".grove-quarantine-999-abcdef")
+                .to_str()
+                .unwrap()
+                .to_string(),
+            gitdir: gd1_key.clone(),
+            admin_backup_dir: home
+                .quarantine_admin_backup_dir("repo-quar", wt_hash)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string(),
+            was_already_locked: false,
+            mode: QuarantineMode::Rm,
+            phase: QuarantinePhase::Deleting,
+            snapshot_id: Some("20261208T120000Z-999-abcdef".to_string()),
+            pid: 999,
+            started_at_os: "1733600000:0".to_string(),
+        };
+        write_json_atomic(&q_path, &record, 0o600).expect("write quarantine record");
+
+        // Allocating sibling wt2 MUST NOT prune or steal wt1's slot 1 while quarantine exists.
+        let a2 = allocate_or_get_slot_with_probe(
+            &home,
+            &locks,
+            &SlotRequest {
+                repo_id: "repo-quar".to_string(),
+                gitdir: gd2.clone(),
+                worktree_path: wt2.clone(),
+                ports_config: cfg.clone(),
+                is_primary: false,
+                lock_deadline: None,
+            },
+            |_| PortProbeStatus::Available,
+        )
+        .expect("alloc wt2");
+        assert_eq!(a2.slot, 2, "quarantined slot 1 must not be stolen");
+        let slots_during: SlotsState = read_json(&home.slots_path()).expect("read slots");
+        assert!(
+            slots_during.entries.contains_key(&gd1_key),
+            "slots.json must retain quarantined gitdir"
+        );
+        let pending_during: PendingSlotsState =
+            read_json(&pending_slots_path(&home)).expect("read pending");
+        assert!(
+            pending_during.entries.contains_key(&gd1_key),
+            "slots-pending.json must retain quarantined gitdir"
+        );
+
+        // Remove the quarantine record and call free_slot_for_gitdir: must release both entries.
+        fs::remove_file(&q_path).expect("remove quarantine record");
+        let freed = free_slot_for_gitdir(&home, &locks, &gd1, None).expect("free slot");
+        assert!(
+            freed,
+            "free_slot_for_gitdir must report true when entry removed"
+        );
+
+        let slots_after: SlotsState = read_json(&home.slots_path()).expect("read slots after");
+        assert!(
+            !slots_after.entries.contains_key(&gd1_key),
+            "slots.json entry must be removed by free_slot_for_gitdir"
+        );
+        assert!(
+            !pending_slots_path(&home).exists(),
+            "slots-pending.json must be removed once empty"
+        );
+
+        // Second call is an idempotent no-op returning Ok(false).
+        let freed_again =
+            free_slot_for_gitdir(&home, &locks, &gd1, None).expect("free slot idempotent");
+        assert!(!freed_again);
+    }
+
+    #[test]
+    fn prune_stale_slots_matches_quarantine_record_across_symlinked_gitdir_and_free_slot_works() {
+        use super::free_slot_for_gitdir;
+        use crate::config::{QuarantineMode, QuarantinePhase, QuarantineRecord};
+        use crate::sha256_hex;
+
+        let (tmp, home, wt1, gd1, wt2, gd2) = setup_repo_with_two_worktrees();
+        let locks = LockManager::from_home(&home);
+        let cfg = PortsConfig {
+            base_stride: 1,
+            vars: BTreeMap::from([("PORT".to_string(), 38400)]),
+            files: BTreeMap::new(),
+        };
+
+        // Create a symlink alias pointing to the repo's `.git/worktrees` parent dir.
+        let worktrees_parent = gd1.parent().unwrap().to_path_buf();
+        let symlink_alias = tmp.path().join("worktrees-alias");
+        symlink(&worktrees_parent, &symlink_alias).expect("symlink alias");
+        let aliased_gd1 = symlink_alias.join(gd1.file_name().unwrap());
+
+        let a1 = allocate_or_get_slot_with_probe(
+            &home,
+            &locks,
+            &SlotRequest {
+                repo_id: "repo-sym".to_string(),
+                gitdir: gd1.clone(),
+                worktree_path: wt1.clone(),
+                ports_config: cfg.clone(),
+                is_primary: false,
+                lock_deadline: None,
+            },
+            |_| PortProbeStatus::Available,
+        )
+        .expect("alloc wt1");
+        assert_eq!(a1.slot, 1);
+
+        // Delete wt1 and gd1; record the non-canonical symlinked path in QuarantineRecord.
+        fs::remove_dir_all(&wt1).expect("rm wt1");
+        fs::remove_dir_all(&gd1).expect("rm gd1");
+
+        let aliased_str = aliased_gd1.to_str().unwrap().to_string();
+        let wt_hash = &sha256_hex(aliased_str.as_bytes())[..16];
+        let q_dir = home.quarantine_repo_dir("repo-sym").expect("q dir");
+        fs::create_dir_all(&q_dir).expect("mkdir q dir");
+        let q_path = home
+            .quarantine_record_path("repo-sym", wt_hash)
+            .expect("q path");
+        let record = QuarantineRecord {
+            version: STATE_SCHEMA_VERSION,
+            repo_id: "repo-sym".to_string(),
+            original_path: wt1.to_str().unwrap().to_string(),
+            quarantine_path: wt1
+                .parent()
+                .unwrap()
+                .join(".grove-quarantine-777-fedcba")
+                .to_str()
+                .unwrap()
+                .to_string(),
+            gitdir: aliased_str,
+            admin_backup_dir: home
+                .quarantine_admin_backup_dir("repo-sym", wt_hash)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string(),
+            was_already_locked: false,
+            mode: QuarantineMode::Sync,
+            phase: QuarantinePhase::Quarantined,
+            snapshot_id: None,
+            pid: 777,
+            started_at_os: "1733600000:1".to_string(),
+        };
+        write_json_atomic(&q_path, &record, 0o600).expect("write quarantine record");
+
+        let a2 = allocate_or_get_slot_with_probe(
+            &home,
+            &locks,
+            &SlotRequest {
+                repo_id: "repo-sym".to_string(),
+                gitdir: gd2,
+                worktree_path: wt2,
+                ports_config: cfg,
+                is_primary: false,
+                lock_deadline: None,
+            },
+            |_| PortProbeStatus::Available,
+        )
+        .expect("alloc wt2");
+        assert_eq!(
+            a2.slot, 2,
+            "symlinked QuarantineRecord gitdir must still protect canonical slots.json entry"
+        );
+
+        fs::remove_file(&q_path).expect("remove quarantine record");
+        let freed = free_slot_for_gitdir(&home, &locks, &aliased_gd1, None)
+            .expect("free via aliased gitdir");
+        assert!(
+            freed,
+            "free_slot_for_gitdir must match canonical entry via symlinked gitdir"
+        );
+        let slots_after: SlotsState = read_json(&home.slots_path()).expect("read slots");
+        assert!(!slots_after.entries.contains_key(gd1.to_str().unwrap()));
+    }
+
+    #[test]
+    fn prune_stale_slots_fails_closed_on_corrupt_quarantine_record() {
+        let (_tmp, home, wt1, gd1, wt2, gd2) = setup_repo_with_two_worktrees();
+        let locks = LockManager::from_home(&home);
+        let cfg = PortsConfig {
+            base_stride: 1,
+            vars: BTreeMap::from([("PORT".to_string(), 38300)]),
+            files: BTreeMap::new(),
+        };
+
+        let a1 = allocate_or_get_slot_with_probe(
+            &home,
+            &locks,
+            &SlotRequest {
+                repo_id: "repo-corrupt".to_string(),
+                gitdir: gd1.clone(),
+                worktree_path: wt1.clone(),
+                ports_config: cfg.clone(),
+                is_primary: false,
+                lock_deadline: None,
+            },
+            |_| PortProbeStatus::Available,
+        )
+        .expect("alloc wt1");
+        assert_eq!(a1.slot, 1);
+
+        // Remove wt1 + gd1, then place a corrupt quarantine JSON under another repo dir.
+        fs::remove_dir_all(&wt1).expect("rm wt1");
+        fs::remove_dir_all(&gd1).expect("rm gd1");
+        let corrupt_dir = home.quarantine_dir().join("other-repo");
+        fs::create_dir_all(&corrupt_dir).expect("mkdir corrupt dir");
+        let corrupt_file = corrupt_dir.join("deadbeef.json");
+        fs::write(&corrupt_file, b"{not valid json\n").expect("write corrupt json");
+
+        // Fail closed: wt1's stale slot must NOT be pruned while corrupt quarantine JSON exists.
+        let a2 = allocate_or_get_slot_with_probe(
+            &home,
+            &locks,
+            &SlotRequest {
+                repo_id: "repo-corrupt".to_string(),
+                gitdir: gd2.clone(),
+                worktree_path: wt2.clone(),
+                ports_config: cfg,
+                is_primary: false,
+                lock_deadline: None,
+            },
+            |_| PortProbeStatus::Available,
+        )
+        .expect("alloc wt2");
+        assert_eq!(
+            a2.slot, 2,
+            "corrupt quarantine record must fail closed and skip pruning slot 1"
+        );
+        let slots_after: SlotsState = read_json(&home.slots_path()).expect("read slots");
+        assert!(slots_after.entries.contains_key(gd1.to_str().unwrap()));
     }
 }

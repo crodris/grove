@@ -3,7 +3,8 @@ mod support;
 use assert_cmd::Command;
 use grove::config::{
     read_json, write_json_atomic, EnvConfig, GroveHome, LocalSumEntry, LocalSums, PortsConfig,
-    RepoEnrollment, SlotsState, UserConfig,
+    QuarantineMode, QuarantinePhase, QuarantineRecord, RepoEnrollment, SlotsState, UserConfig,
+    STATE_SCHEMA_VERSION,
 };
 use grove::env_sync::normalize_env_bytes;
 use grove::exit::GroveError;
@@ -918,9 +919,41 @@ fn slot_pruning_preserves_locked_and_quarantined_entries_while_reclaiming_dead_o
 
     // Mark wt_quar with `$GROVE_HOME/quarantine/prune-repo/<wt-hash>.json`
     let quar_hash = &sha256_hex(gd_quar.to_str().unwrap().as_bytes())[..16];
-    let quar_dir = home.quarantine_dir().join("prune-repo");
+    let quar_dir = home.quarantine_repo_dir("prune-repo").expect("q dir");
     fs::create_dir_all(&quar_dir).expect("mkdir quarantine");
-    fs::write(quar_dir.join(format!("{quar_hash}.json")), "{}\n").expect("write quarantine record");
+    let quar_record = QuarantineRecord {
+        version: STATE_SCHEMA_VERSION,
+        repo_id: "prune-repo".to_string(),
+        original_path: wt_quar.to_str().unwrap().to_string(),
+        quarantine_path: wt_quar
+            .parent()
+            .unwrap()
+            .join(".grove-quarantine-100-abcdef")
+            .to_str()
+            .unwrap()
+            .to_string(),
+        gitdir: gd_quar.to_str().unwrap().to_string(),
+        admin_backup_dir: home
+            .quarantine_admin_backup_dir("prune-repo", quar_hash)
+            .expect("admin backup dir")
+            .to_str()
+            .unwrap()
+            .to_string(),
+        was_already_locked: false,
+        mode: QuarantineMode::Rm,
+        phase: QuarantinePhase::Quarantined,
+        snapshot_id: None,
+        pid: 100,
+        started_at_os: "1733600000:0".to_string(),
+    };
+    write_json_atomic(
+        &home
+            .quarantine_record_path("prune-repo", quar_hash)
+            .expect("q path"),
+        &quar_record,
+        0o600,
+    )
+    .expect("write quarantine record");
 
     // Allocating wt_new should prune ONLY wt_dead (slot 2) and preserve wt_alive, wt_locked, wt_quar
     let a_new = allocate_or_get_slot(

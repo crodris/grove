@@ -142,6 +142,69 @@ impl GroveHome {
     pub fn tmp_dir(&self) -> PathBuf {
         self.root.join("tmp")
     }
+
+    /// Returns `$GROVE_HOME/quarantine/<repo_id>`, validating `repo_id` as a single safe segment.
+    pub fn quarantine_repo_dir(&self, repo_id: &str) -> Result<PathBuf, GroveError> {
+        validate_single_segment("repo_id", repo_id)?;
+        Ok(self.quarantine_dir().join(repo_id))
+    }
+
+    /// Returns `$GROVE_HOME/quarantine/<repo_id>/<wt_hash>.json`, validating both path segments.
+    pub fn quarantine_record_path(
+        &self,
+        repo_id: &str,
+        wt_hash: &str,
+    ) -> Result<PathBuf, GroveError> {
+        validate_single_segment("wt_hash", wt_hash)?;
+        Ok(self
+            .quarantine_repo_dir(repo_id)?
+            .join(format!("{wt_hash}.json")))
+    }
+
+    /// Returns `$GROVE_HOME/quarantine/<repo_id>/<wt_hash>-admin`, validating both path segments.
+    pub fn quarantine_admin_backup_dir(
+        &self,
+        repo_id: &str,
+        wt_hash: &str,
+    ) -> Result<PathBuf, GroveError> {
+        validate_single_segment("wt_hash", wt_hash)?;
+        Ok(self
+            .quarantine_repo_dir(repo_id)?
+            .join(format!("{wt_hash}-admin")))
+    }
+
+    /// Returns `$GROVE_HOME/saved/<repo_id>`, validating `repo_id` as a single safe segment.
+    pub fn saved_repo_dir(&self, repo_id: &str) -> Result<PathBuf, GroveError> {
+        validate_single_segment("repo_id", repo_id)?;
+        Ok(self.saved_dir().join(repo_id))
+    }
+
+    /// Returns `$GROVE_HOME/sync-throttle-<repo_id>.json`, validating `repo_id` as a single safe segment.
+    pub fn sync_throttle_path(&self, repo_id: &str) -> Result<PathBuf, GroveError> {
+        validate_single_segment("repo_id", repo_id)?;
+        Ok(self.root.join(format!("sync-throttle-{repo_id}.json")))
+    }
+}
+
+fn validate_single_segment(kind: &str, segment: &str) -> Result<(), GroveError> {
+    if segment.is_empty()
+        || segment == "."
+        || segment == ".."
+        || segment.contains('/')
+        || segment.contains('\\')
+        || segment.contains('\0')
+    {
+        return Err(GroveError::SafetyRefusal(format!(
+            "invalid {kind} path segment: `{segment}`"
+        )));
+    }
+    let comps = crate::safe_fs::validate_rel_path(Path::new(segment))?;
+    if comps.len() != 1 || comps[0].as_os_str() != segment {
+        return Err(GroveError::SafetyRefusal(format!(
+            "invalid {kind} path segment: `{segment}`"
+        )));
+    }
+    Ok(())
 }
 
 pub(crate) fn resolve_grove_home_path() -> Result<PathBuf, GroveError> {
@@ -1234,6 +1297,103 @@ pub struct NpmBackupJournal {
     pub entries: Vec<NpmBackupEntry>,
 }
 
+/// Operation mode that initiated a quarantine record (§5.2, §6.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuarantineMode {
+    Rm,
+    Sync,
+}
+
+/// Crash-recovery phase for `$GROVE_HOME/quarantine/<repo-id>/<wt-hash>.json` (§5.2, §6.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuarantinePhase {
+    PreRename,
+    Quarantined,
+    Rescued,
+    Deleting,
+}
+
+/// `$GROVE_HOME/quarantine/<repo-id>/<wt-hash>.json` (§5.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuarantineRecord {
+    pub version: u32,
+    pub repo_id: String,
+    pub original_path: String,
+    pub quarantine_path: String,
+    pub gitdir: String,
+    pub admin_backup_dir: String,
+    pub was_already_locked: bool,
+    pub mode: QuarantineMode,
+    pub phase: QuarantinePhase,
+    #[serde(default)]
+    pub snapshot_id: Option<String>,
+    pub pid: u32,
+    pub started_at_os: String,
+}
+
+/// Single rescued symlink recorded in [`SavedManifest`] (§5.2, §4.5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RescuedSymlink {
+    pub rel_path: String,
+    pub target: String,
+}
+
+/// Single rescued nested repository or submodule bundle in [`SavedManifest`] (§5.2, §6.6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RescuedNestedRepo {
+    pub rel_path: String,
+    pub bundle: String,
+    #[serde(default)]
+    pub remote_url: Option<String>,
+}
+
+/// `$GROVE_HOME/saved/<repo-id>/<branch-id>/<ts>-<pid>-<6hex>/manifest.json` (§5.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedManifest {
+    pub version: u32,
+    pub snapshot_id: String,
+    pub repo_id: String,
+    #[serde(default)]
+    pub baseline_remote_url_normalized: Option<String>,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub head_sha: Option<String>,
+    #[serde(default)]
+    pub unborn_head: bool,
+    #[serde(default)]
+    pub was_detached: bool,
+    pub created_at: String,
+    pub snapshot_encoding: String,
+    #[serde(default)]
+    pub has_git_bundle: bool,
+    #[serde(default)]
+    pub prerequisite_oids: Vec<String>,
+    #[serde(default)]
+    pub bundle_refs: BTreeMap<String, String>,
+    #[serde(default)]
+    pub intent_to_add_paths: Vec<String>,
+    #[serde(default)]
+    pub lfs_objects: Vec<String>,
+    #[serde(default)]
+    pub raw_filtered_files: Vec<String>,
+    #[serde(default)]
+    pub rescued_files: Vec<String>,
+    #[serde(default)]
+    pub rescued_symlinks: Vec<RescuedSymlink>,
+    #[serde(default)]
+    pub rescued_nested_repos: Vec<RescuedNestedRepo>,
+}
+
+/// `$GROVE_HOME/sync-throttle-<repo-id>.json` (§5.2, §6.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncThrottleState {
+    pub version: u32,
+    pub last_run_epoch_secs: u64,
+}
+
 impl_versioned_state!(
     SlotsState => "slots.json",
     StartMarker => "grove-start.json",
@@ -1242,6 +1402,9 @@ impl_versioned_state!(
     LocalSums => "grove-local-sums.json",
     ActiveInstall => "grove-active-install.json",
     NpmBackupJournal => "grove-npm-backup.json",
+    QuarantineRecord => "quarantine_record",
+    SavedManifest => "saved_manifest",
+    SyncThrottleState => "sync_throttle",
 );
 
 // ---------------------------------------------------------------------------
@@ -1352,4 +1515,258 @@ fn write_bytes_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), GroveE
     let is_secret = (mode & 0o007) == 0;
     root.write_atomic_replace(leaf, bytes, mode, is_secret)
         .map_err(|err| map_grove_err_for_path("cannot write", path, err))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        read_json, write_json_atomic, GroveHome, QuarantineMode, QuarantinePhase, QuarantineRecord,
+        RescuedNestedRepo, RescuedSymlink, SavedManifest, SyncThrottleState, STATE_SCHEMA_VERSION,
+    };
+    use crate::exit::GroveError;
+    use std::collections::BTreeMap;
+    use tempfile::TempDir;
+
+    #[test]
+    fn slice2_state_schemas_roundtrip_and_reject_bad_version() {
+        let tmp = TempDir::new().expect("tempdir");
+
+        // 1. QuarantineRecord across all 4 phases and both modes
+        let phases = [
+            (QuarantinePhase::PreRename, "pre_rename"),
+            (QuarantinePhase::Quarantined, "quarantined"),
+            (QuarantinePhase::Rescued, "rescued"),
+            (QuarantinePhase::Deleting, "deleting"),
+        ];
+        let modes = [(QuarantineMode::Rm, "rm"), (QuarantineMode::Sync, "sync")];
+
+        for (mode, mode_str) in modes {
+            for (phase, phase_str) in phases {
+                let rec = QuarantineRecord {
+                    version: STATE_SCHEMA_VERSION,
+                    repo_id: "demo-1234".to_string(),
+                    original_path: "/tmp/wt/feat-x".to_string(),
+                    quarantine_path: "/tmp/wt/.grove-quarantine-123-abcdef".to_string(),
+                    gitdir: "/tmp/repo/.git/worktrees/feat-x".to_string(),
+                    admin_backup_dir: "/tmp/grove/quarantine/demo-1234/abcd1234-admin".to_string(),
+                    was_already_locked: false,
+                    mode,
+                    phase,
+                    snapshot_id: if matches!(
+                        phase,
+                        QuarantinePhase::Rescued | QuarantinePhase::Deleting
+                    ) {
+                        Some("20261208T120000Z-123-a1b2c3".to_string())
+                    } else {
+                        None
+                    },
+                    pid: 12345,
+                    started_at_os: "1733600000:123456".to_string(),
+                };
+                let p = tmp
+                    .path()
+                    .join(format!("quarantine-{mode_str}-{phase_str}.json"));
+                write_json_atomic(&p, &rec, 0o600).expect("write QuarantineRecord");
+                let raw: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&p).expect("read raw json"))
+                        .expect("parse raw json");
+                assert_eq!(raw["version"], 1);
+                assert_eq!(raw["mode"], mode_str);
+                assert_eq!(raw["phase"], phase_str);
+                assert_eq!(raw["repo_id"], "demo-1234");
+                assert_eq!(raw["original_path"], "/tmp/wt/feat-x");
+                assert_eq!(
+                    raw["quarantine_path"],
+                    "/tmp/wt/.grove-quarantine-123-abcdef"
+                );
+                assert_eq!(raw["gitdir"], "/tmp/repo/.git/worktrees/feat-x");
+                assert_eq!(
+                    raw["admin_backup_dir"],
+                    "/tmp/grove/quarantine/demo-1234/abcd1234-admin"
+                );
+                assert_eq!(raw["was_already_locked"], false);
+                assert_eq!(raw["pid"], 12345);
+                assert_eq!(raw["started_at_os"], "1733600000:123456");
+
+                let loaded: QuarantineRecord = read_json(&p).expect("read QuarantineRecord");
+                assert_eq!(loaded, rec);
+            }
+        }
+
+        let bad_q = tmp.path().join("bad-quarantine.json");
+        std::fs::write(&bad_q, r#"{"version": 2}"#).expect("write bad version");
+        let err = read_json::<QuarantineRecord>(&bad_q).expect_err("version 2 must fail");
+        assert!(matches!(err, GroveError::Operational(_)));
+
+        // 2. SavedManifest with all §5.2 fields verbatim
+        let manifest = SavedManifest {
+            version: STATE_SCHEMA_VERSION,
+            snapshot_id: "20261208T120000Z-123-a1b2c3".to_string(),
+            repo_id: "demo-1234".to_string(),
+            baseline_remote_url_normalized: Some("github.com/org/demo".to_string()),
+            branch: Some("feat/x".to_string()),
+            head_sha: Some("0123456789abcdef0123456789abcdef01234567".to_string()),
+            unborn_head: false,
+            was_detached: false,
+            created_at: "2026-12-08T12:00:00Z".to_string(),
+            snapshot_encoding: "git-canonical".to_string(),
+            has_git_bundle: true,
+            prerequisite_oids: vec!["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()],
+            bundle_refs: BTreeMap::from([(
+                "refs/grove/snapshot".to_string(),
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+            )]),
+            intent_to_add_paths: vec!["src/new.rs".to_string()],
+            lfs_objects: vec!["deadbeef".to_string()],
+            raw_filtered_files: vec!["secrets.enc".to_string()],
+            rescued_files: vec!["prisma/dev.db".to_string()],
+            rescued_symlinks: vec![RescuedSymlink {
+                rel_path: "local-link".to_string(),
+                target: "../outside".to_string(),
+            }],
+            rescued_nested_repos: vec![RescuedNestedRepo {
+                rel_path: "sub/mod".to_string(),
+                bundle: "nested/sub-mod.bundle".to_string(),
+                remote_url: Some("https://github.com/org/sub.git".to_string()),
+            }],
+        };
+        let mp = tmp.path().join("manifest.json");
+        write_json_atomic(&mp, &manifest, 0o600).expect("write SavedManifest");
+        let raw_m: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&mp).expect("read raw manifest"))
+                .expect("parse raw manifest");
+        for key in [
+            "version",
+            "snapshot_id",
+            "repo_id",
+            "baseline_remote_url_normalized",
+            "branch",
+            "head_sha",
+            "unborn_head",
+            "was_detached",
+            "created_at",
+            "snapshot_encoding",
+            "has_git_bundle",
+            "prerequisite_oids",
+            "bundle_refs",
+            "intent_to_add_paths",
+            "lfs_objects",
+            "raw_filtered_files",
+            "rescued_files",
+            "rescued_symlinks",
+            "rescued_nested_repos",
+        ] {
+            assert!(
+                raw_m.get(key).is_some(),
+                "SavedManifest JSON missing required §5.2 field `{key}`"
+            );
+        }
+        assert_eq!(raw_m["rescued_symlinks"][0]["rel_path"], "local-link");
+        assert_eq!(raw_m["rescued_symlinks"][0]["target"], "../outside");
+        assert_eq!(raw_m["rescued_nested_repos"][0]["rel_path"], "sub/mod");
+        assert_eq!(
+            raw_m["rescued_nested_repos"][0]["bundle"],
+            "nested/sub-mod.bundle"
+        );
+        assert_eq!(
+            raw_m["rescued_nested_repos"][0]["remote_url"],
+            "https://github.com/org/sub.git"
+        );
+
+        let loaded_m: SavedManifest = read_json(&mp).expect("read SavedManifest");
+        assert_eq!(loaded_m, manifest);
+
+        let bad_m = tmp.path().join("bad-manifest.json");
+        std::fs::write(&bad_m, r#"{"version": 99}"#).expect("write bad manifest");
+        assert!(matches!(
+            read_json::<SavedManifest>(&bad_m),
+            Err(GroveError::Operational(_))
+        ));
+
+        // 3. SyncThrottleState
+        let throttle = SyncThrottleState {
+            version: STATE_SCHEMA_VERSION,
+            last_run_epoch_secs: 1_733_600_123,
+        };
+        let tp = tmp.path().join("sync-throttle.json");
+        write_json_atomic(&tp, &throttle, 0o600).expect("write SyncThrottleState");
+        let loaded_t: SyncThrottleState = read_json(&tp).expect("read SyncThrottleState");
+        assert_eq!(loaded_t, throttle);
+
+        let bad_t = tmp.path().join("bad-throttle.json");
+        std::fs::write(&bad_t, r#"{"version": 0, "last_run_epoch_secs": 10}"#)
+            .expect("write bad throttle");
+        assert!(matches!(
+            read_json::<SyncThrottleState>(&bad_t),
+            Err(GroveError::Operational(_))
+        ));
+    }
+
+    #[test]
+    fn grove_home_slice2_path_helpers_and_segment_validation() {
+        let tmp = TempDir::new().expect("tempdir");
+        let home = GroveHome::ensure_initialized_at(tmp.path().join("grove-home")).expect("home");
+
+        assert_eq!(
+            home.quarantine_repo_dir("repo-1").unwrap(),
+            home.quarantine_dir().join("repo-1")
+        );
+        assert_eq!(
+            home.quarantine_record_path("repo-1", "deadbeef01234567")
+                .unwrap(),
+            home.quarantine_dir()
+                .join("repo-1")
+                .join("deadbeef01234567.json")
+        );
+        assert_eq!(
+            home.quarantine_admin_backup_dir("repo-1", "deadbeef01234567")
+                .unwrap(),
+            home.quarantine_dir()
+                .join("repo-1")
+                .join("deadbeef01234567-admin")
+        );
+        assert_eq!(
+            home.saved_repo_dir("repo-1").unwrap(),
+            home.saved_dir().join("repo-1")
+        );
+        assert_eq!(
+            home.sync_throttle_path("repo-1").unwrap(),
+            home.root.join("sync-throttle-repo-1.json")
+        );
+
+        for bad in ["", ".", "..", "../escape", "a/b", "a\\b", "a\0b", "/abs"] {
+            assert!(
+                matches!(
+                    home.quarantine_repo_dir(bad),
+                    Err(GroveError::SafetyRefusal(_))
+                ),
+                "quarantine_repo_dir must reject `{bad}`"
+            );
+            assert!(
+                matches!(
+                    home.quarantine_record_path("repo-1", bad),
+                    Err(GroveError::SafetyRefusal(_))
+                ),
+                "quarantine_record_path must reject wt_hash `{bad}`"
+            );
+            assert!(
+                matches!(
+                    home.quarantine_admin_backup_dir("repo-1", bad),
+                    Err(GroveError::SafetyRefusal(_))
+                ),
+                "quarantine_admin_backup_dir must reject wt_hash `{bad}`"
+            );
+            assert!(
+                matches!(home.saved_repo_dir(bad), Err(GroveError::SafetyRefusal(_))),
+                "saved_repo_dir must reject `{bad}`"
+            );
+            assert!(
+                matches!(
+                    home.sync_throttle_path(bad),
+                    Err(GroveError::SafetyRefusal(_))
+                ),
+                "sync_throttle_path must reject `{bad}`"
+            );
+        }
+    }
 }
