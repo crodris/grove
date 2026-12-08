@@ -606,3 +606,325 @@ fn disable_all_filter_args_fails_closed_on_driver_name_with_equals() {
         "PreTrust executed [filter \"a=b\"] smudge/clean command!"
     );
 }
+
+#[test]
+fn gate0_rejects_forged_dot_git_pointer_without_spawning_git() {
+    use grove::config::{RepoEnrollment, UserConfig};
+    use grove::gate::{check_gate0_pure_rust, Gate0Result};
+    use std::os::unix::fs::symlink;
+    use support::canonical;
+
+    let repo = TestRepo::new_local("main");
+    let wt1 = repo.add_worktree("wt1", "feat-1");
+    let wt1_sub = wt1.join("packages/app");
+    fs::create_dir_all(&wt1_sub).unwrap();
+    let main_sub = repo.path.join("src");
+    fs::create_dir_all(&main_sub).unwrap();
+
+    // Enroll repo by writing <common-dir>/grove/id and recording in UserConfig.
+    let repo_id = "test-repo-11111111-2222-4333-8444-555555555555".to_string();
+    let grove_dir = repo.common_dir().join("grove");
+    fs::create_dir_all(&grove_dir).unwrap();
+    fs::write(grove_dir.join("id"), format!("{repo_id}\n")).unwrap();
+
+    let mut cfg = UserConfig::default();
+    cfg.repos.insert(
+        repo_id.clone(),
+        RepoEnrollment {
+            id: repo_id.clone(),
+            canonical_common_dir: repo.common_dir(),
+            ..RepoEnrollment::default()
+        },
+    );
+
+    // Genuine main checkout and nested subdirectory pass Gate 0.
+    match check_gate0_pure_rust(&main_sub, &cfg).unwrap() {
+        Gate0Result::Enrolled {
+            repo_id: got_id,
+            common_dir,
+            gitdir,
+            is_main,
+            ..
+        } => {
+            assert_eq!(got_id, repo_id);
+            assert_eq!(common_dir, repo.common_dir());
+            assert_eq!(gitdir, repo.common_dir());
+            assert!(is_main);
+        }
+        other => panic!("expected Enrolled for main checkout, got {other:?}"),
+    }
+
+    // Genuine linked worktree and nested subdirectory pass Gate 0.
+    let wt1_gitdir = match check_gate0_pure_rust(&wt1_sub, &cfg).unwrap() {
+        Gate0Result::Enrolled {
+            repo_id: got_id,
+            common_dir,
+            gitdir,
+            is_main,
+            ..
+        } => {
+            assert_eq!(got_id, repo_id);
+            assert_eq!(common_dir, repo.common_dir());
+            assert!(gitdir.starts_with(repo.common_dir().join("worktrees")));
+            assert!(!is_main);
+            gitdir
+        }
+        other => panic!("expected Enrolled for linked worktree, got {other:?}"),
+    };
+
+    // Forged `.git` pointer file in an unrelated directory pointing at wt1's gitdir -> ForgedBacklink.
+    let evil_dir = repo.root.join("evil");
+    let evil_nested = evil_dir.join("deep/sub");
+    fs::create_dir_all(&evil_nested).unwrap();
+    fs::write(
+        evil_dir.join(".git"),
+        format!("gitdir: {}\n", wt1_gitdir.display()),
+    )
+    .unwrap();
+    assert_eq!(
+        check_gate0_pure_rust(&evil_dir, &cfg).unwrap(),
+        Gate0Result::ForgedBacklink
+    );
+    assert_eq!(
+        check_gate0_pure_rust(&evil_nested, &cfg).unwrap(),
+        Gate0Result::ForgedBacklink
+    );
+
+    // Forged `.git` pointer file pointing directly at main's `.git` dir -> ForgedBacklink.
+    let evil_main_ptr = repo.root.join("evil-main-ptr");
+    fs::create_dir_all(&evil_main_ptr).unwrap();
+    fs::write(
+        evil_main_ptr.join(".git"),
+        format!("gitdir: {}\n", repo.common_dir().display()),
+    )
+    .unwrap();
+    assert_eq!(
+        check_gate0_pure_rust(&evil_main_ptr, &cfg).unwrap(),
+        Gate0Result::ForgedBacklink
+    );
+
+    // Forged `.git` symlink pointing to wt1's `.git` file -> ForgedBacklink.
+    let evil_symlink = repo.root.join("evil-symlink");
+    fs::create_dir_all(&evil_symlink).unwrap();
+    symlink(wt1.join(".git"), evil_symlink.join(".git")).unwrap();
+    assert_eq!(
+        check_gate0_pure_rust(&evil_symlink, &cfg).unwrap(),
+        Gate0Result::ForgedBacklink
+    );
+
+    // Forged `.git` symlink pointing to main's `.git` dir -> ForgedBacklink.
+    let evil_dir_symlink = repo.root.join("evil-dir-symlink");
+    fs::create_dir_all(&evil_dir_symlink).unwrap();
+    symlink(repo.common_dir(), evil_dir_symlink.join(".git")).unwrap();
+    assert_eq!(
+        check_gate0_pure_rust(&evil_dir_symlink, &cfg).unwrap(),
+        Gate0Result::ForgedBacklink
+    );
+
+    // Moving an enrolled repo preserves <common-dir>/grove/id -> Gate0Result::MovedPath.
+    let moved_repo = TestRepo::new_local("main");
+    let moved_id = "moved-repo-aaaaaaaa".to_string();
+    fs::create_dir_all(moved_repo.common_dir().join("grove")).unwrap();
+    fs::write(moved_repo.common_dir().join("grove/id"), &moved_id).unwrap();
+    let old_common = moved_repo.common_dir();
+    cfg.repos.insert(
+        moved_id.clone(),
+        RepoEnrollment {
+            id: moved_id.clone(),
+            canonical_common_dir: old_common.clone(),
+            ..RepoEnrollment::default()
+        },
+    );
+    let new_repo_path = moved_repo.root.join("repo-renamed");
+    fs::rename(&moved_repo.path, &new_repo_path).unwrap();
+    let new_common = canonical(&new_repo_path.join(".git"));
+    assert_eq!(
+        check_gate0_pure_rust(&new_repo_path, &cfg).unwrap(),
+        Gate0Result::MovedPath {
+            repo_id: moved_id,
+            expected: old_common,
+            actual: new_common,
+        }
+    );
+
+    // Bare repository and its linked worktree both pass pure-Rust Gate 0.
+    let bare = BareTestRepo::new("main");
+    let bare_wt = bare.add_worktree_existing("bare-wt-main", "main");
+    let bare_id = "bare-repo-bbbbbbbb".to_string();
+    fs::create_dir_all(bare.bare_path.join("grove")).unwrap();
+    fs::write(bare.bare_path.join("grove/id"), &bare_id).unwrap();
+    cfg.repos.insert(
+        bare_id.clone(),
+        RepoEnrollment {
+            id: bare_id.clone(),
+            canonical_common_dir: bare.bare_path.clone(),
+            ..RepoEnrollment::default()
+        },
+    );
+    match check_gate0_pure_rust(&bare.bare_path, &cfg).unwrap() {
+        Gate0Result::Enrolled {
+            repo_id: got_id,
+            common_dir,
+            is_main,
+            ..
+        } => {
+            assert_eq!(got_id, bare_id);
+            assert_eq!(common_dir, bare.bare_path);
+            assert!(is_main);
+        }
+        other => panic!("expected Enrolled for bare repo root, got {other:?}"),
+    }
+    match check_gate0_pure_rust(&bare_wt, &cfg).unwrap() {
+        Gate0Result::Enrolled {
+            repo_id: got_id,
+            common_dir,
+            is_main,
+            ..
+        } => {
+            assert_eq!(got_id, bare_id);
+            assert_eq!(common_dir, bare.bare_path);
+            assert!(!is_main);
+        }
+        other => panic!("expected Enrolled for bare linked worktree, got {other:?}"),
+    }
+
+    // Non-repo directory returns Unenrolled.
+    let outside = TempDir::new().unwrap();
+    assert_eq!(
+        check_gate0_pure_rust(outside.path(), &cfg).unwrap(),
+        Gate0Result::Unenrolled
+    );
+}
+
+#[test]
+fn gate0_rejects_replaced_repo_at_same_path_and_normalizes_ssh_https_urls() {
+    use grove::config::{RepoEnrollment, UserConfig};
+    use grove::gate::{
+        check_gate0_pure_rust, check_remote_url_pin, normalize_remote_url, Gate0Result,
+        RemotePinStatus,
+    };
+
+    let repo = TestRepo::new_local("main");
+    let repo_id = "replaced-repo-9999".to_string();
+    fs::create_dir_all(repo.common_dir().join("grove")).unwrap();
+    fs::write(repo.common_dir().join("grove/id"), &repo_id).unwrap();
+
+    let mut cfg = UserConfig::default();
+    cfg.repos.insert(
+        repo_id.clone(),
+        RepoEnrollment {
+            id: repo_id.clone(),
+            canonical_common_dir: repo.common_dir(),
+            ..RepoEnrollment::default()
+        },
+    );
+    assert!(matches!(
+        check_gate0_pure_rust(&repo.path, &cfg).unwrap(),
+        Gate0Result::Enrolled { .. }
+    ));
+
+    // Delete enrolled repo and initialize a brand-new repo at the exact same path -> Unenrolled.
+    fs::remove_dir_all(&repo.path).unwrap();
+    fs::create_dir_all(&repo.path).unwrap();
+    support::git_ok(&repo.path, &["init", "-b", "main"]);
+    assert_eq!(
+        check_gate0_pure_rust(&repo.path, &cfg).unwrap(),
+        Gate0Result::Unenrolled
+    );
+
+    // Remote URL normalization across SSH, ssh://, HTTPS, case, .git suffix, ports, and auth.
+    assert_eq!(
+        normalize_remote_url("git@GitHub.com:Crodris/Grove.git"),
+        normalize_remote_url("https://github.com/crodris/grove")
+    );
+    assert_eq!(
+        normalize_remote_url("git@GitHub.com:Crodris/Grove.git").as_deref(),
+        Some("github.com/crodris/grove")
+    );
+    assert_eq!(
+        normalize_remote_url("ssh://git@GitHub.com:22/Crodris/Grove.git").as_deref(),
+        Some("github.com/crodris/grove")
+    );
+    assert_eq!(
+        normalize_remote_url("https://token@GitHub.com:443/Crodris/Grove.git/").as_deref(),
+        Some("github.com/crodris/grove")
+    );
+    assert_eq!(
+        normalize_remote_url("https://gitlab.example.com/Org/SubGroup/Repo.GIT").as_deref(),
+        Some("gitlab.example.com/org/subgroup/repo")
+    );
+    assert_eq!(normalize_remote_url("/tmp/local-origin.git"), None);
+    assert_eq!(normalize_remote_url("file:///tmp/local-origin.git"), None);
+    assert_eq!(normalize_remote_url(""), None);
+
+    // Remote URL pin verification (Matched, Changed, AddedRemote, and insteadOf).
+    let git = GitRunner::new();
+    let pin_repo = TestRepo::new_local("main");
+    let mut enrollment = RepoEnrollment {
+        id: "pin-test".into(),
+        canonical_common_dir: pin_repo.common_dir(),
+        baseline_ref: Some("refs/remotes/origin/main".into()),
+        baseline_remote_url_normalized: None,
+        ..RepoEnrollment::default()
+    };
+
+    // Local-only repo with no remote -> Matched.
+    assert_eq!(
+        check_remote_url_pin(&git, &pin_repo.common_dir(), &enrollment).unwrap(),
+        RemotePinStatus::Matched
+    );
+
+    // Adding a remote later -> AddedRemote.
+    pin_repo.git(&[
+        "remote",
+        "add",
+        "origin",
+        "git@GitHub.com:Crodris/Grove.git",
+    ]);
+    assert_eq!(
+        check_remote_url_pin(&git, &pin_repo.common_dir(), &enrollment).unwrap(),
+        RemotePinStatus::AddedRemote {
+            actual: "github.com/crodris/grove".to_string(),
+        }
+    );
+
+    // Once pinned -> Matched even when URL switches between SSH and HTTPS.
+    enrollment.baseline_remote_url_normalized = Some("github.com/crodris/grove".into());
+    assert_eq!(
+        check_remote_url_pin(&git, &pin_repo.common_dir(), &enrollment).unwrap(),
+        RemotePinStatus::Matched
+    );
+    pin_repo.git(&[
+        "remote",
+        "set-url",
+        "origin",
+        "https://github.com/crodris/grove",
+    ]);
+    assert_eq!(
+        check_remote_url_pin(&git, &pin_repo.common_dir(), &enrollment).unwrap(),
+        RemotePinStatus::Matched
+    );
+
+    // Changing remote URL to a fork -> Changed.
+    pin_repo.git(&[
+        "remote",
+        "set-url",
+        "origin",
+        "https://github.com/someone-else/grove.git",
+    ]);
+    assert_eq!(
+        check_remote_url_pin(&git, &pin_repo.common_dir(), &enrollment).unwrap(),
+        RemotePinStatus::Changed {
+            expected: "github.com/crodris/grove".to_string(),
+            actual: Some("github.com/someone-else/grove".to_string()),
+        }
+    );
+
+    // insteadOf rewrite resolves cleanly through git remote get-url.
+    pin_repo.git(&["config", "url.https://github.com/.insteadOf", "gh:"]);
+    pin_repo.git(&["remote", "set-url", "origin", "gh:Crodris/Grove.git"]);
+    assert_eq!(
+        check_remote_url_pin(&git, &pin_repo.common_dir(), &enrollment).unwrap(),
+        RemotePinStatus::Matched
+    );
+}

@@ -1,9 +1,11 @@
 pub mod cli;
 pub mod config;
 pub mod exit;
+pub mod gate;
 pub mod git;
 pub mod locks;
 pub mod safe_fs;
+pub mod trust;
 
 use crate::cli::{Cli, Command};
 use crate::exit::{ExitCode, GroveError};
