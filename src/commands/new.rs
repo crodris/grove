@@ -136,6 +136,10 @@ pub fn exec(
         common_dir.as_os_str().to_os_string(),
         OsString::from("-c"),
         OsString::from("core.hooksPath=/dev/null"),
+        OsString::from("-c"),
+        OsString::from("core.fsmonitor=false"),
+        OsString::from("-c"),
+        OsString::from("submodule.recurse=false"),
     ];
     for fa in &filter_args {
         add_args.push(OsString::from(fa));
@@ -159,17 +163,21 @@ pub fn exec(
         add_args.push(wt_path.as_os_str().to_os_string());
         add_args.push(OsString::from(&remote_origin_ref));
     } else {
-        let resolved_base = base.unwrap_or(baseline.ref_name.as_str());
-        if !ref_resolves_to_commit(&git, &common_dir, resolved_base)? {
-            return Err(GroveError::Operational(format!(
-                "base ref '{resolved_base}' does not resolve to a commit"
-            )));
-        }
+        let resolved_base_oid = match base {
+            Some(base_ref) => {
+                resolve_base_commit_oid(&git, &target_dir, base_ref)?.ok_or_else(|| {
+                    GroveError::Operational(format!(
+                        "base ref '{base_ref}' does not resolve to a commit"
+                    ))
+                })?
+            }
+            None => baseline.oid.clone(),
+        };
         add_args.push(OsString::from("--no-track"));
         add_args.push(OsString::from("-b"));
         add_args.push(OsString::from(branch));
         add_args.push(wt_path.as_os_str().to_os_string());
-        add_args.push(OsString::from(resolved_base));
+        add_args.push(OsString::from(resolved_base_oid));
     }
 
     let os_refs: Vec<&OsStr> = add_args.iter().map(OsString::as_os_str).collect();
@@ -226,12 +234,16 @@ pub fn exec(
 
         // Populate working tree safely (§4.1, §6.2):
         // - Always pass `-c core.hooksPath=/dev/null` while holding `worktree.lock`.
-        // - Disable ALL smudge/process/clean filters unless `FullTrust`.
+        // - Disable `core.fsmonitor`, `submodule.recurse`, and ALL smudge/process/clean filters unless `FullTrust`.
         let mut reset_args: Vec<OsString> = vec![
             OsString::from("-c"),
             OsString::from("core.hooksPath=/dev/null"),
         ];
         if !is_full_trust {
+            reset_args.push(OsString::from("-c"));
+            reset_args.push(OsString::from("core.fsmonitor=false"));
+            reset_args.push(OsString::from("-c"));
+            reset_args.push(OsString::from("submodule.recurse=false"));
             let wt_filters = git.disable_all_filter_args(&canon_wt)?;
             for fa in wt_filters {
                 reset_args.push(OsString::from(fa));
@@ -239,6 +251,9 @@ pub fn exec(
         }
         reset_args.push(OsString::from("reset"));
         reset_args.push(OsString::from("--hard"));
+        if !is_full_trust {
+            reset_args.push(OsString::from("--no-recurse-submodules"));
+        }
         reset_args.push(OsString::from("HEAD"));
 
         let reset_refs: Vec<&OsStr> = reset_args.iter().map(OsString::as_os_str).collect();
@@ -282,6 +297,7 @@ pub fn exec(
             match maybe_chain_orig_post_checkout_in_dir(
                 &common_dir,
                 Some(&canon_wt),
+                true,
                 &outcome.trust_state,
                 false,
                 false,
@@ -437,6 +453,31 @@ fn path_collides(candidate: &Path, existing_worktrees: &[WorktreeInfo]) -> bool 
     existing_worktrees
         .iter()
         .any(|wt| wt.path == candidate || wt.path == canon_cand)
+}
+
+fn resolve_base_commit_oid(
+    git: &GitRunner,
+    cwd: &Path,
+    rev: &str,
+) -> Result<Option<String>, GroveError> {
+    let spec = format!("{rev}^{{commit}}");
+    let out = git.run(
+        GitMode::PreTrust,
+        cwd,
+        &[
+            OsStr::new("--no-replace-objects"),
+            OsStr::new("rev-parse"),
+            OsStr::new("--verify"),
+            OsStr::new("--quiet"),
+            OsStr::new("--end-of-options"),
+            OsStr::new(&spec),
+        ],
+    )?;
+    if !out.status.success() {
+        return Ok(None);
+    }
+    let oid = out.stdout_lossy().trim().to_string();
+    Ok((!oid.is_empty()).then_some(oid))
 }
 
 fn ref_resolves_to_commit(

@@ -197,24 +197,14 @@ pub fn run_doctor_to_writer(
         }
     }
 
-    // Legacy .asif detection
-    if let Ok(entries) = fs::read_dir(&home_ro.root) {
-        let asif_count = entries
-            .flatten()
-            .filter(|e| {
-                e.path()
-                    .extension()
-                    .and_then(|x| x.to_str())
-                    .is_some_and(|x| x == "asif")
-            })
-            .count();
-        if asif_count > 0 {
-            writeln!(
-                out,
-                "Notice: found {asif_count} legacy v1 .asif file(s) in {} (v2 ignores them)",
-                home_ro.root.display()
-            )?;
-        }
+    // Legacy .asif detection (bounded depth <= 3 without following symlinks)
+    let asif_count = crate::count_legacy_asif_files(&home_ro.root);
+    if asif_count > 0 {
+        writeln!(
+            out,
+            "Notice: found {asif_count} legacy v1 .asif file(s) in {} (v2 ignores them)",
+            home_ro.root.display()
+        )?;
     }
 
     // Discover repo (read-only / pre-trust)

@@ -34,6 +34,10 @@ pub enum GroveError {
 
     #[error(transparent)]
     Io(#[from] std::io::Error),
+
+    /// Exact exit status propagated from a chained hook such as `post-checkout.grove-orig` (§6.1).
+    #[error("chained hook exited with status {0}")]
+    PassthroughExit(i32),
 }
 
 impl GroveError {
@@ -43,6 +47,8 @@ impl GroveError {
             Self::Usage(_) => ExitCode::Usage,
             Self::SafetyRefusal(_) => ExitCode::SafetyRefusal,
             Self::TrustRefusal(_) => ExitCode::TrustRefusal,
+            Self::PassthroughExit(0) => ExitCode::Success,
+            Self::PassthroughExit(_) => ExitCode::Operational,
         }
     }
 }

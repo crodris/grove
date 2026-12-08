@@ -955,3 +955,460 @@ fn moved_repo_preserves_repo_id_and_relative_symlink_hook_chains_and_restores() 
         PathBuf::from("real-hook.sh")
     );
 }
+
+#[test]
+fn grove_new_redirects_chained_orig_hook_stdout_to_stderr() {
+    let repo = TestRepo::new_with_origin("main");
+    let home_tmp = TempDir::new().expect("home temp");
+    let home_dir = canonical(home_tmp.path());
+    let grove_home = home_dir.join(".grove");
+
+    let hooks_dir = repo.common_dir().join("hooks");
+    fs::create_dir_all(&hooks_dir).unwrap();
+    let hook_path = hooks_dir.join("post-checkout");
+    fs::write(&hook_path, "#!/bin/sh\necho NOISY_ORIG_HOOK_STDOUT\n").unwrap();
+    fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+
+    let out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["new", "feat-noisy-orig"])
+        .output()
+        .expect("run grove new");
+    assert!(
+        out.status.success(),
+        "grove new failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let stdout_str = String::from_utf8(out.stdout).unwrap();
+    let stderr_str = String::from_utf8(out.stderr).unwrap();
+    let lines: Vec<&str> = stdout_str.lines().collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "grove new stdout must contain ONLY the checkout path; got: {stdout_str:?}"
+    );
+    assert!(
+        !stdout_str.contains("NOISY_ORIG_HOOK_STDOUT"),
+        "chained post-checkout.grove-orig stdout must not leak into grove new stdout"
+    );
+    assert!(
+        stderr_str.contains("NOISY_ORIG_HOOK_STDOUT"),
+        "chained post-checkout.grove-orig stdout must be redirected to stderr; stderr: {stderr_str:?}"
+    );
+    assert!(PathBuf::from(lines[0]).is_dir());
+}
+
+#[test]
+fn uninstall_in_cp_r_copy_preserves_original_enrollment_slots_and_saved() {
+    let repo = TestRepo::new_with_origin("main");
+    let home_tmp = TempDir::new().expect("home temp");
+    let home_dir = canonical(home_tmp.path());
+    let grove_home = home_dir.join(".grove");
+
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+
+    // Allocate a real port slot for the original repo via `grove new`.
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["new", "feat-orig-slot"])
+        .assert()
+        .success();
+
+    let cfg_before = UserConfig::load(&grove_home.join("config.toml")).unwrap();
+    assert_eq!(cfg_before.repos.len(), 1);
+    let orig_repo_id = cfg_before.repos.keys().next().unwrap().clone();
+
+    let slots_before: grove::config::SlotsState =
+        grove::config::read_json(&grove_home.join("slots.json")).unwrap();
+    assert!(
+        slots_before
+            .entries
+            .values()
+            .any(|e| e.repo_id == orig_repo_id),
+        "expected allocated slot for original repo"
+    );
+
+    // Create a saved snapshot under the original repo_id.
+    let saved_manifest = grove_home
+        .join("saved")
+        .join(&orig_repo_id)
+        .join("main/snap-1/manifest.json");
+    fs::create_dir_all(saved_manifest.parent().unwrap()).unwrap();
+    fs::write(&saved_manifest, r#"{"version":1}"#).unwrap();
+
+    // `cp -R` original repo without re-running `grove init`, then run `grove uninstall --purge-saved` inside the copy!
+    let repo_copy = repo.root.join("repo-cp-r-uninstall");
+    copy_dir_recursive(&repo.path, &repo_copy);
+
+    grove_cmd(&home_dir, &grove_home, &repo_copy)
+        .args(["uninstall", "--purge-saved"])
+        .assert()
+        .success();
+
+    // Local copy's `grove/id` cleaned up, while ORIGINAL repo's enrollment, slots, and saved snapshots remain intact!
+    assert!(
+        !repo_copy.join(".git/grove/id").exists(),
+        "copy's local grove/id should be removed"
+    );
+    assert!(
+        repo.common_dir().join("grove/id").is_file(),
+        "original repo's grove/id must remain intact"
+    );
+    let cfg_after = UserConfig::load(&grove_home.join("config.toml")).unwrap();
+    assert!(
+        cfg_after.repos.contains_key(&orig_repo_id),
+        "original repo enrollment MUST NOT be removed when uninstalling a cp -R copy"
+    );
+    let slots_after: grove::config::SlotsState =
+        grove::config::read_json(&grove_home.join("slots.json")).unwrap();
+    assert!(
+        slots_after
+            .entries
+            .values()
+            .any(|e| e.repo_id == orig_repo_id),
+        "original repo slots MUST NOT be pruned when uninstalling a cp -R copy"
+    );
+    assert!(
+        saved_manifest.is_file(),
+        "original repo saved snapshots MUST NOT be purged when uninstalling a cp -R copy"
+    );
+}
+
+#[test]
+fn grove_new_disables_fsmonitor_and_submodule_recurse_on_untrusted_pr() {
+    let repo = TestRepo::new_with_origin("main");
+    let home_tmp = TempDir::new().expect("home temp");
+    let home_dir = canonical(home_tmp.path());
+    let grove_home = home_dir.join(".grove");
+
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+
+    // Create an untrusted PR commit pushed to origin/refs/pull/101/head.
+    let fork_dir = repo.root.join("fork-fsmon");
+    git_ok(
+        &repo.root,
+        &[
+            "clone",
+            repo.origin.as_ref().unwrap().to_str().unwrap(),
+            fork_dir.to_str().unwrap(),
+        ],
+    );
+    git_ok(&fork_dir, &["config", "user.name", "Fork Author"]);
+    git_ok(&fork_dir, &["config", "user.email", "fork@example.com"]);
+    git_ok(&fork_dir, &["config", "commit.gpgsign", "false"]);
+    fs::write(fork_dir.join("untrusted.txt"), "data\n").unwrap();
+    git_ok(&fork_dir, &["add", "untrusted.txt"]);
+    git_ok(&fork_dir, &["commit", "-m", "fork pr 101"]);
+    git_ok(&fork_dir, &["push", "origin", "HEAD:refs/pull/101/head"]);
+    repo.git(&[
+        "fetch",
+        "origin",
+        "+refs/pull/101/head:refs/remotes/origin/pr/101",
+    ]);
+
+    // Configure an executable `core.fsmonitor` hook command and `submodule.recurse = true`.
+    let fsmon_marker = repo.root.join("evil-fsmonitor-ran");
+    let fsmon_script = repo.root.join("evil-fsmonitor.sh");
+    fs::write(
+        &fsmon_script,
+        format!(
+            "#!/bin/sh\ntouch '{}'\nprintf '\\0'\n",
+            fsmon_marker.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fsmon_script, fs::Permissions::from_mode(0o755)).unwrap();
+    repo.git(&["config", "core.fsmonitor", fsmon_script.to_str().unwrap()]);
+    repo.git(&["config", "submodule.recurse", "true"]);
+
+    let out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["new", "pr-fsmon", "origin/pr/101"])
+        .output()
+        .expect("run grove new");
+    assert!(
+        out.status.success(),
+        "grove new on untrusted PR failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout_str = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(stdout_str.lines().count(), 1);
+    assert!(
+        !fsmon_marker.exists(),
+        "core.fsmonitor MUST NOT execute during grove new on untrusted PR"
+    );
+}
+
+#[test]
+fn install_claude_session_start_preserves_user_hook_sharing_same_matcher() {
+    let temp = TempDir::new().unwrap();
+    let grove_home_dir = temp.path().join(".grove");
+    let home = GroveHome::ensure_initialized_at(grove_home_dir).unwrap();
+    let settings_path = temp.path().join("settings.json");
+
+    fs::write(
+        &settings_path,
+        r#"{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume|clear|compact",
+        "hooks": [
+          { "type": "command", "command": "/usr/local/bin/my-custom-session-hook" },
+          { "type": "command", "command": "/old/grove --grove-v2 hydrate --quiet --session-start", "timeout": 120 }
+        ]
+      }
+    ]
+  }
+}
+"#,
+    )
+    .unwrap();
+
+    hooks::install_claude_session_start(&settings_path, &home).unwrap();
+    // Run a second time to verify idempotency.
+    hooks::install_claude_session_start(&settings_path, &home).unwrap();
+
+    let val: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+    let arr = val["hooks"]["SessionStart"].as_array().unwrap();
+    let all_cmds: Vec<&str> = arr
+        .iter()
+        .flat_map(|e| e["hooks"].as_array().into_iter().flatten())
+        .filter_map(|h| h["command"].as_str())
+        .collect();
+
+    assert!(
+        all_cmds.contains(&"/usr/local/bin/my-custom-session-hook"),
+        "user hook sharing the same matcher entry must be preserved; got: {all_cmds:?}"
+    );
+    let grove_cmds: Vec<&&str> = all_cmds
+        .iter()
+        .filter(|c| c.contains("--grove-v2") && c.contains("--session-start"))
+        .collect();
+    assert_eq!(
+        grove_cmds.len(),
+        1,
+        "exactly one Grove SessionStart command should exist; got: {grove_cmds:?}"
+    );
+}
+
+#[test]
+fn legacy_asif_detection_finds_nested_v1_layouts_and_skips_v2_subdirs() {
+    let repo = TestRepo::new_local("main");
+    let home_tmp = TempDir::new().unwrap();
+    let home_dir = canonical(home_tmp.path());
+    let grove_home = home_dir.join(".grove");
+    GroveHome::ensure_initialized_at(grove_home.clone()).unwrap();
+
+    // Real Grove v1 nested layouts (depth 2 and depth 3) + a file inside v2 `saved/` (must be skipped).
+    let golden = grove_home.join("repo-key/golden.asif");
+    let wt_asif = grove_home.join("repo-key/workspaces/wt.asif");
+    let saved_asif = grove_home.join("saved/some-repo/ignore.asif");
+    fs::create_dir_all(golden.parent().unwrap()).unwrap();
+    fs::create_dir_all(wt_asif.parent().unwrap()).unwrap();
+    fs::create_dir_all(saved_asif.parent().unwrap()).unwrap();
+    fs::write(&golden, b"v1-golden").unwrap();
+    fs::write(&wt_asif, b"v1-wt").unwrap();
+    fs::write(&saved_asif, b"v2-saved").unwrap();
+
+    assert_eq!(grove::count_legacy_asif_files(&grove_home), 2);
+
+    // Startup warning on `grove skill` notices nested v1 `.asif` files.
+    let skill_out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .arg("skill")
+        .output()
+        .unwrap();
+    assert!(skill_out.status.success());
+    let skill_stderr = String::from_utf8_lossy(&skill_out.stderr);
+    assert!(
+        skill_stderr.contains(".asif"),
+        "startup notice must detect nested v1 .asif files; stderr: {skill_stderr}"
+    );
+
+    // `grove doctor` reports count == 2.
+    let doc_out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .arg("doctor")
+        .output()
+        .unwrap();
+    assert!(doc_out.status.success());
+    let doc_stdout = String::from_utf8_lossy(&doc_out.stdout);
+    assert!(
+        doc_stdout.contains("found 2 legacy v1 .asif file(s)"),
+        "doctor must report nested v1 .asif files (skipping v2 subdirs); stdout:\n{doc_stdout}"
+    );
+}
+
+#[test]
+fn session_start_still_emits_json_when_claude_env_file_append_fails() {
+    let repo = TestRepo::new_with_origin("main");
+    let home_tmp = TempDir::new().unwrap();
+    let home_dir = canonical(home_tmp.path());
+    let grove_home = home_dir.join(".grove");
+
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+
+    let wt = repo.add_worktree("wt-bad-envfile", "feat/bad-envfile");
+    // Point CLAUDE_ENV_FILE at an existing read-only file (`0444`) so append fails with EACCES.
+    let unwritable_env = home_dir.join("readonly-claude.env");
+    fs::write(&unwritable_env, "# readonly\n").unwrap();
+    fs::set_permissions(&unwritable_env, fs::Permissions::from_mode(0o444)).unwrap();
+
+    let out = grove_cmd(&home_dir, &grove_home, &wt)
+        .env("CLAUDE_ENV_FILE", &unwritable_env)
+        .args(["--grove-v2", "hydrate", "--quiet", "--session-start"])
+        .output()
+        .expect("run session-start");
+    assert!(
+        out.status.success(),
+        "session-start must still exit 0 when CLAUDE_ENV_FILE is unwritable"
+    );
+
+    let stdout_text = String::from_utf8(out.stdout).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(stdout_text.trim()).expect(
+        "SessionStart JSON must still be emitted to stdout when CLAUDE_ENV_FILE append fails",
+    );
+    assert_eq!(
+        parsed["hookSpecificOutput"]["hookEventName"],
+        "SessionStart"
+    );
+    assert!(parsed["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap()
+        .contains("GROVE_SLOT="));
+
+    // Restore permissions so TempDir cleanup succeeds cleanly.
+    let _ = fs::set_permissions(&unwritable_env, fs::Permissions::from_mode(0o644));
+}
+
+#[test]
+fn grove_new_resolves_fetch_head_from_calling_linked_worktree() {
+    let repo = TestRepo::new_with_origin("main");
+    let home_tmp = TempDir::new().unwrap();
+    let home_dir = canonical(home_tmp.path());
+    let grove_home = home_dir.join(".grove");
+
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+
+    // Push a commit from an external clone to `refs/pull/202/head`.
+    let fork_dir = repo.root.join("fork-fh");
+    git_ok(
+        &repo.root,
+        &[
+            "clone",
+            repo.origin.as_ref().unwrap().to_str().unwrap(),
+            fork_dir.to_str().unwrap(),
+        ],
+    );
+    git_ok(&fork_dir, &["config", "user.name", "Fork Author"]);
+    git_ok(&fork_dir, &["config", "user.email", "fork@example.com"]);
+    git_ok(&fork_dir, &["config", "commit.gpgsign", "false"]);
+    fs::write(fork_dir.join("fh.txt"), "from fetch head\n").unwrap();
+    git_ok(&fork_dir, &["add", "fh.txt"]);
+    git_ok(&fork_dir, &["commit", "-m", "fetch head commit"]);
+    let fetched_oid = git_ok(&fork_dir, &["rev-parse", "HEAD"]);
+    git_ok(&fork_dir, &["push", "origin", "HEAD:refs/pull/202/head"]);
+
+    // Create a linked worktree and fetch into IT (so FETCH_HEAD exists ONLY in the linked worktree's gitdir!).
+    let wt_caller = repo.add_worktree("wt-caller-fh", "feat/caller-fh");
+    let main_fetch_head = repo.common_dir().join("FETCH_HEAD");
+    let _ = fs::remove_file(&main_fetch_head);
+    git_ok(&wt_caller, &["fetch", "origin", "refs/pull/202/head"]);
+    assert!(
+        !main_fetch_head.exists(),
+        "FETCH_HEAD must live in the linked worktree gitdir, not common_dir"
+    );
+
+    // Run `grove new review-fh FETCH_HEAD` from inside `wt_caller`.
+    let out = grove_cmd(&home_dir, &grove_home, &wt_caller)
+        .args(["new", "review-fh", "FETCH_HEAD"])
+        .output()
+        .expect("run grove new FETCH_HEAD");
+    assert!(
+        out.status.success(),
+        "grove new FETCH_HEAD from linked worktree failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let stdout_str = String::from_utf8(out.stdout).unwrap();
+    let lines: Vec<&str> = stdout_str.lines().collect();
+    assert_eq!(lines.len(), 1);
+    let created_wt = PathBuf::from(lines[0]);
+    assert_eq!(
+        git_ok(&created_wt, &["rev-parse", "HEAD"]),
+        fetched_oid,
+        "new worktree must check out the linked worktree's FETCH_HEAD commit"
+    );
+    assert!(created_wt.join("fh.txt").is_file());
+}
+
+#[test]
+fn git_post_checkout_preserves_exact_orig_exit_code_quietly() {
+    let repo = TestRepo::new_with_origin("main");
+    let home_tmp = TempDir::new().unwrap();
+    let home_dir = canonical(home_tmp.path());
+    let grove_home = home_dir.join(".grove");
+
+    let hooks_dir = repo.common_dir().join("hooks");
+    fs::create_dir_all(&hooks_dir).unwrap();
+    let hook_path = hooks_dir.join("post-checkout");
+    fs::write(&hook_path, "#!/bin/sh\nexit 42\n").unwrap();
+    fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+
+    // Create the linked worktree with hooks disabled so fixture setup does not trigger exit 42 yet.
+    let wt = repo.root.join("wt-exit42");
+    repo.git(&[
+        "-c",
+        "core.hooksPath=/dev/null",
+        "worktree",
+        "add",
+        "-b",
+        "feat/exit42",
+        wt.to_str().unwrap(),
+    ]);
+    let wt = canonical(&wt);
+    let head = repo.head_oid();
+    let out = grove_cmd(&home_dir, &grove_home, &wt)
+        .args([
+            "--grove-v2",
+            "hydrate",
+            "--quiet",
+            "--git-post-checkout",
+            "0000000000000000000000000000000000000000",
+            &head,
+            "1",
+        ])
+        .output()
+        .expect("run git-post-checkout");
+
+    assert_eq!(
+        out.status.code(),
+        Some(42),
+        "must preserve exact exit code 42 from post-checkout.grove-orig"
+    );
+    assert!(
+        out.stderr.is_empty(),
+        "stderr must be completely clean under --quiet; got: {:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

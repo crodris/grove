@@ -85,9 +85,7 @@ pub fn exec(
             ) {
                 Ok(0) => {}
                 Ok(code) => {
-                    return Err(GroveError::Operational(format!(
-                        "post-checkout.grove-orig exited with code {code}"
-                    )));
+                    return Err(GroveError::PassthroughExit(code));
                 }
                 Err(err) => {
                     if !quiet {

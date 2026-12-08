@@ -1,4 +1,4 @@
 fn main() {
-    let code = grove::run(std::env::args_os());
-    std::process::exit(code.as_i32());
+    let code = grove::run_exit_code(std::env::args_os());
+    std::process::exit(code);
 }

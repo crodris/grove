@@ -196,15 +196,31 @@ fn find_repo_id_to_remove(
     existing_nonce: Option<&str>,
 ) -> Option<String> {
     if let Some(nonce) = existing_nonce {
-        if let Some((k, _)) = user_config.repos.get_key_value(nonce) {
-            return Some(k.clone());
-        }
-        if let Some((k, _)) = user_config
-            .repos
-            .iter()
-            .find(|(_, v)| !v.id.is_empty() && v.id == nonce)
-        {
-            return Some(k.clone());
+        let matched = user_config.repos.get_key_value(nonce).or_else(|| {
+            user_config
+                .repos
+                .iter()
+                .find(|(_, v)| !v.id.is_empty() && v.id == nonce)
+        });
+        if let Some((repo_id, entry)) = matched {
+            let expected_canon = canonicalize_best_effort(&entry.canonical_common_dir);
+            if expected_canon == common_dir {
+                return Some(repo_id.clone());
+            }
+            // Guard against `cp -R` copies: if the original enrolled `canonical_common_dir`
+            // still exists on disk and still carries the same `grove/id`, do NOT unenroll
+            // the original repo or touch its slots/saved snapshots.
+            let orig_still_owns_nonce = expected_canon.is_dir()
+                && read_existing_grove_id(&expected_canon)
+                    .ok()
+                    .flatten()
+                    .as_deref()
+                    == Some(nonce);
+            if orig_still_owns_nonce {
+                return None;
+            }
+            // Original directory is gone (moved repo): safe to unenroll.
+            return Some(repo_id.clone());
         }
     }
 

@@ -16,7 +16,7 @@ use crate::cli::{Cli, Command};
 use crate::exit::{ExitCode, GroveError};
 use clap::Parser;
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Static local-git environment variables scrubbed on startup before any
 /// Gate 0 check or Git subprocess invocation (§4.1).
@@ -56,21 +56,60 @@ fn resolve_grove_home() -> Option<PathBuf> {
     std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".grove"))
 }
 
+/// Top-level v2 directories inside `$GROVE_HOME` skipped during bounded legacy `.asif` scans.
+const GROVE_V2_HOME_SUBDIRS: &[&str] = &["bin", "locks", "saved", "quarantine", "tmp", "logs"];
+
+/// Counts legacy Grove v1 `.asif` files inside `grove_home` up to depth 3
+/// (`$GROVE_HOME/*.asif`, `$GROVE_HOME/<key>/*.asif`, `$GROVE_HOME/<key>/workspaces/*.asif`)
+/// without following symlinks and skipping v2 subdirectories.
+pub fn count_legacy_asif_files(grove_home: &Path) -> usize {
+    fn scan(dir: &Path, depth: usize) -> usize {
+        if depth > 3 {
+            return 0;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return 0;
+        };
+        let mut count = 0usize;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                if depth == 1
+                    && entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|n| GROVE_V2_HOME_SUBDIRS.contains(&n))
+                {
+                    continue;
+                }
+                if depth < 3 {
+                    count += scan(&path, depth + 1);
+                }
+            } else if path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("asif"))
+            {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    scan(grove_home, 1)
+}
+
 fn warn_on_legacy_asif() {
     let Some(grove_home) = resolve_grove_home() else {
         return;
     };
-    let Ok(entries) = std::fs::read_dir(&grove_home) else {
-        return;
-    };
-    let has_asif = entries.flatten().any(|entry| {
-        entry
-            .path()
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| ext == "asif")
-    });
-    if has_asif {
+    if count_legacy_asif_files(&grove_home) > 0 {
         eprintln!(
             "grove: notice: found legacy v1 .asif file(s) in {}; v2 uses plain directories and leaves them untouched",
             grove_home.display()
@@ -138,8 +177,9 @@ fn dispatch(cli: Cli) -> Result<(), GroveError> {
     }
 }
 
-/// Shared CLI entrypoint for both `grove` and `git-grove` binaries.
-pub fn run<I, T>(args: I) -> ExitCode
+/// Shared CLI entrypoint returning a raw process exit status, preserving exact
+/// non-zero exit codes passed through from chained hooks such as `post-checkout.grove-orig` (§6.1).
+pub fn run_exit_code<I, T>(args: I) -> i32
 where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
@@ -152,19 +192,38 @@ where
             let code = err.exit_code();
             let _ = err.print();
             return match code {
-                0 => ExitCode::Success,
-                _ => ExitCode::Usage,
+                0 => ExitCode::Success.as_i32(),
+                _ => ExitCode::Usage.as_i32(),
             };
         }
     };
 
-    warn_on_legacy_asif();
+    let quiet_hook = matches!(cli.command, Command::Hydrate { quiet: true, .. });
+    if !quiet_hook {
+        warn_on_legacy_asif();
+    }
 
     match dispatch(cli) {
-        Ok(()) => ExitCode::Success,
+        Ok(()) => ExitCode::Success.as_i32(),
+        Err(GroveError::PassthroughExit(code)) => code,
         Err(err) => {
             eprintln!("grove: {err}");
-            err.exit_code()
+            err.exit_code().as_i32()
         }
+    }
+}
+
+/// Shared CLI entrypoint for library callers expecting a typed [`ExitCode`].
+pub fn run<I, T>(args: I) -> ExitCode
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    match run_exit_code(args) {
+        0 => ExitCode::Success,
+        2 => ExitCode::Usage,
+        3 => ExitCode::SafetyRefusal,
+        10 => ExitCode::TrustRefusal,
+        _ => ExitCode::Operational,
     }
 }

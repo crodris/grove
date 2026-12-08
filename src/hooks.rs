@@ -9,11 +9,11 @@ use serde_json::{json, Map, Value};
 use std::ffi::OsStr;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Sentinel line embedded in every Grove v2-managed Git `post-checkout` hook (§6.1).
@@ -130,20 +130,25 @@ pub fn install_claude_session_start(
 
     let new_entry = build_session_start_entry(home)?;
 
-    let mut replaced = false;
+    let mut inserted_grove = false;
     let mut updated = Vec::with_capacity(session_start_arr.len() + 1);
-    for entry in session_start_arr.drain(..) {
+    for mut entry in session_start_arr.drain(..) {
         if is_grove_session_start_entry(&entry) {
-            if !replaced {
-                updated.push(new_entry.clone());
-                replaced = true;
+            if let Some(inner) = entry.get_mut("hooks").and_then(Value::as_array_mut) {
+                inner.retain(|h| !is_grove_session_start_hook(h));
+                if !inner.is_empty() {
+                    // Preserve non-Grove user hooks that shared the same matcher entry.
+                    updated.push(entry);
+                } else if !inserted_grove {
+                    updated.push(new_entry.clone());
+                    inserted_grove = true;
+                }
             }
-            // Drop duplicate Grove entries if any existed.
         } else {
             updated.push(entry);
         }
     }
-    if !replaced {
+    if !inserted_grove {
         updated.push(new_entry);
     }
     *session_start_arr = updated;
@@ -394,6 +399,7 @@ pub fn maybe_chain_orig_post_checkout(
     maybe_chain_orig_post_checkout_in_dir(
         common_dir,
         None,
+        false,
         trust,
         is_pass_through,
         chain_untrusted,
@@ -402,10 +408,12 @@ pub fn maybe_chain_orig_post_checkout(
 }
 
 /// Variant of [`maybe_chain_orig_post_checkout`] running `post-checkout.grove-orig` in `cwd`
-/// when provided (used by `grove new` to execute in the newly created worktree directory).
+/// when provided (used by `grove new` to execute in the newly created worktree directory
+/// with `redirect_stdout_to_stderr = true` so `grove new` stdout stays strictly path-only).
 pub fn maybe_chain_orig_post_checkout_in_dir(
     common_dir: &Path,
     cwd: Option<&Path>,
+    redirect_stdout_to_stderr: bool,
     trust: &TrustState,
     is_pass_through: bool,
     chain_untrusted: bool,
@@ -431,6 +439,15 @@ pub fn maybe_chain_orig_post_checkout_in_dir(
     cmd.args(args);
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
+    }
+    if redirect_stdout_to_stderr {
+        let dup_fd = unsafe { libc::fcntl(libc::STDERR_FILENO, libc::F_DUPFD_CLOEXEC, 0) };
+        if dup_fd >= 0 {
+            let owned = unsafe { OwnedFd::from_raw_fd(dup_fd) };
+            cmd.stdout(Stdio::from(owned));
+        } else {
+            cmd.stdout(Stdio::null());
+        }
     }
     let status = cmd.status().map_err(|err| {
         GroveError::Operational(format!(
@@ -534,6 +551,7 @@ pub fn emit_session_start_output(
     outcome: &HydrateOutcome,
     claude_env_file: Option<&Path>,
 ) -> Result<(), GroveError> {
+    let mut env_file_err: Option<GroveError> = None;
     if let (Some(ref slot), Some(env_file)) = (&outcome.slot, claude_env_file) {
         if !env_file.as_os_str().is_empty() {
             let caller_rel_dir = std::env::current_dir()
@@ -549,12 +567,19 @@ pub fn emit_session_start_output(
                 })
                 .unwrap_or_default();
             let vars = slot.shell_export_vars(&caller_rel_dir);
-            append_claude_env_file(env_file, &slot.worktree_path, &vars)?;
+            if let Err(err) = append_claude_env_file(env_file, &slot.worktree_path, &vars) {
+                env_file_err = Some(err);
+            }
         }
     }
 
+    // Always emit SessionStart JSON to stdout even if `CLAUDE_ENV_FILE` append failed.
     if let Some(json_line) = format_session_start_json(outcome)? {
         println!("{json_line}");
+    }
+
+    if let Some(err) = env_file_err {
+        return Err(err);
     }
     Ok(())
 }
