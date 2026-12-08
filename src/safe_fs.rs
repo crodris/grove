@@ -543,33 +543,49 @@ impl SafeRoot {
     /// Walks all entries (including regular files, directories, symlinks, and special files
     /// such as FIFOs, sockets, and devices) beneath `rel_dir` without following symlinks,
     /// opening special files, or crossing mount boundaries.
-    pub fn walk_subtree_with_kind(
+    pub fn walk_subtree_with_kind<F>(
         &self,
         rel_dir: &Path,
-        prune: &dyn Fn(&Path, SafeFileType) -> bool,
-    ) -> Result<Vec<(SafeEntry, SafeFileType)>, GroveError> {
+        mut prune: F,
+    ) -> Result<Vec<(SafeEntry, SafeFileType)>, GroveError>
+    where
+        F: FnMut(&Path, SafeFileType) -> Result<bool, GroveError>,
+    {
         let components = validate_rel_path(rel_dir)?;
         let mut results = Vec::new();
         if components.is_empty() {
-            self.walk_dir_typed(self.dir_fd.as_raw_fd(), Path::new(""), prune, &mut results)?;
+            self.walk_dir_typed(
+                self.dir_fd.as_raw_fd(),
+                Path::new(""),
+                &mut prune,
+                &mut results,
+            )?;
         } else {
             let start_fd = self.traverse_dirs(&components, false, rel_dir)?;
             let mut normalized_rel = PathBuf::new();
             for comp in &components {
                 normalized_rel.push(comp);
             }
-            self.walk_dir_typed(start_fd.as_raw_fd(), &normalized_rel, prune, &mut results)?;
+            self.walk_dir_typed(
+                start_fd.as_raw_fd(),
+                &normalized_rel,
+                &mut prune,
+                &mut results,
+            )?;
         }
         Ok(results)
     }
 
-    fn walk_dir_typed(
+    fn walk_dir_typed<F>(
         &self,
         dir_fd: RawFd,
         rel_dir: &Path,
-        prune: &dyn Fn(&Path, SafeFileType) -> bool,
+        prune: &mut F,
         results: &mut Vec<(SafeEntry, SafeFileType)>,
-    ) -> Result<(), GroveError> {
+    ) -> Result<(), GroveError>
+    where
+        F: FnMut(&Path, SafeFileType) -> Result<bool, GroveError>,
+    {
         let mut names = Vec::new();
         {
             let stream = DirStream::open_reopened(dir_fd)?;
@@ -601,7 +617,7 @@ impl SafeRoot {
             let mode = stat_mode_u32(&st) & 0o7777;
             let size = st.st_size as u64;
 
-            if prune(&child_rel, file_type) {
+            if prune(&child_rel, file_type)? {
                 continue;
             }
 

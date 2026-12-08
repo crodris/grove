@@ -9,7 +9,6 @@ use crate::sha256_hex;
 use globset::{GlobBuilder, GlobMatcher};
 use ignore::gitignore::Gitignore;
 use serde::{Deserialize, Serialize};
-use std::cell::RefCell;
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fmt;
@@ -179,7 +178,7 @@ pub fn classify_harness_origin(
             return HarnessOrigin::T3;
         }
     }
-    if let Some(home) = home_dir {
+    if let Some(home) = home_dir.filter(|h| !h.as_os_str().is_empty()) {
         let default_t3 = home.join(".t3").join("worktrees");
         if is_strictly_under(&wt_canon, &default_t3) || is_strictly_under(&wt.path, &default_t3) {
             return HarnessOrigin::T3;
@@ -192,7 +191,7 @@ pub fn classify_harness_origin(
         return HarnessOrigin::Claude;
     }
 
-    if let Some(home) = home_dir {
+    if let Some(home) = home_dir.filter(|h| !h.as_os_str().is_empty()) {
         let codex_dir = home.join(".codex").join("worktrees");
         if is_strictly_under(&wt_canon, &codex_dir) || is_strictly_under(&wt.path, &codex_dir) {
             return HarnessOrigin::Codex;
@@ -363,7 +362,13 @@ pub fn classify_ignored_files(
                 ctx.classify_dir(&rel)?;
             }
             SafeFileType::Regular => ctx.classify_regular_file(&rel, entry.size)?,
-            SafeFileType::Symlink => ctx.record_symlink(&rel)?,
+            SafeFileType::Symlink => {
+                if has_package_store_ancestor(&rel) {
+                    ctx.out.disposable.push(rel);
+                } else {
+                    ctx.record_symlink(&rel)?;
+                }
+            }
             SafeFileType::Fifo => ctx.record_special(&rel, SpecialFileKind::Fifo),
             SafeFileType::Socket => ctx.record_special(&rel, SpecialFileKind::Socket),
             SafeFileType::Device | SafeFileType::Other => {
@@ -376,18 +381,21 @@ pub fn classify_ignored_files(
     // collapsed ignored directories. Scan remaining non-disposable, non-`.git` directories
     // via `SafeRoot` (without ever opening special files) so none can escape detection.
     let extra_specials =
-        wt_root.walk_subtree_with_kind(Path::new("."), &|child, kind| match kind {
+        wt_root.walk_subtree_with_kind(Path::new("."), |child, kind| match kind {
             SafeFileType::Dir => {
-                child.file_name() == Some(OsStr::new(".git"))
+                if child.file_name() == Some(OsStr::new(".git"))
                     || handled_dirs.contains(child)
                     || disposable_matcher.matches(child)
-                    || is_nested_git_or_registered_wt_raw(&wt_root, child, &nested_registered)
+                {
+                    return Ok(true);
+                }
+                is_nested_git_or_registered_wt_raw(&wt_root, child, &nested_registered)
             }
-            SafeFileType::Regular | SafeFileType::Symlink => true,
+            SafeFileType::Regular | SafeFileType::Symlink => Ok(true),
             SafeFileType::Fifo
             | SafeFileType::Socket
             | SafeFileType::Device
-            | SafeFileType::Other => false,
+            | SafeFileType::Other => Ok(false),
         })?;
 
     for (entry, kind) in extra_specials {
@@ -593,11 +601,15 @@ fn has_grove_origin_marker(gitdir: &Path) -> bool {
 }
 
 fn is_strictly_under(candidate: &Path, dir: &Path) -> bool {
+    if dir.as_os_str().is_empty() {
+        return false;
+    }
     let dir_canon = canonicalize_best_effort(dir);
     let check = |base: &Path| {
-        candidate
-            .strip_prefix(base)
-            .is_ok_and(|rest| !rest.as_os_str().is_empty())
+        !base.as_os_str().is_empty()
+            && candidate
+                .strip_prefix(base)
+                .is_ok_and(|rest| !rest.as_os_str().is_empty())
     };
     check(&dir_canon) || check(dir)
 }
@@ -673,7 +685,7 @@ struct ClassifyContext<'a> {
 
 impl ClassifyContext<'_> {
     fn classify_dir(&mut self, rel: &Path) -> Result<(), GroveError> {
-        if self.is_nested_git_or_registered_wt(rel) {
+        if self.is_nested_git_or_registered_wt(rel)? {
             self.record_nested_repo(rel);
             return Ok(());
         }
@@ -689,7 +701,8 @@ impl ClassifyContext<'_> {
     fn classify_bucket1_dir(&mut self, rel: &Path) -> Result<(), GroveError> {
         if is_package_store_dir(rel) {
             // Package stores (`node_modules`, `.venv`, `venv`, `.yarn`, `vendor/bundle`):
-            // top-level `.git` check already ran; check only registered worktrees beneath it.
+            // top-level `.git` check already ran (verifying mount confinement and readability);
+            // check only registered worktrees beneath it.
             let nested_under: Vec<PathBuf> = self
                 .nested_registered
                 .iter()
@@ -708,37 +721,37 @@ impl ClassifyContext<'_> {
 
         // Non-package-store Bucket-1 dir: walk via SafeRoot for nested `.git` repos,
         // registered worktrees, and protected data leaves (skipping inner package stores).
-        let nested_repos_found: RefCell<Vec<PathBuf>> = RefCell::new(Vec::new());
-        let clean_pkg_stores: RefCell<Vec<PathBuf>> = RefCell::new(Vec::new());
+        let mut nested_repos_found: Vec<PathBuf> = Vec::new();
+        let mut clean_pkg_stores: Vec<PathBuf> = Vec::new();
         let wt_root = self.wt_root;
         let nested_registered = self.nested_registered;
 
-        let entries = self.wt_root.walk_subtree_with_kind(rel, &|child, kind| {
+        let entries = self.wt_root.walk_subtree_with_kind(rel, |child, kind| {
             if kind != SafeFileType::Dir {
-                return false;
+                return Ok(false);
             }
-            if is_nested_git_or_registered_wt_raw(wt_root, child, nested_registered) {
-                nested_repos_found.borrow_mut().push(child.to_path_buf());
-                return true;
+            if is_nested_git_or_registered_wt_raw(wt_root, child, nested_registered)? {
+                nested_repos_found.push(child.to_path_buf());
+                return Ok(true);
             }
             if is_package_store_dir(child) {
                 let mut has_nested = false;
                 for reg in nested_registered {
                     if reg.starts_with(child) {
-                        nested_repos_found.borrow_mut().push(reg.clone());
+                        nested_repos_found.push(reg.clone());
                         has_nested = true;
                     }
                 }
                 if !has_nested {
-                    clean_pkg_stores.borrow_mut().push(child.to_path_buf());
+                    clean_pkg_stores.push(child.to_path_buf());
                 }
-                return true;
+                return Ok(true);
             }
-            false
+            Ok(false)
         })?;
 
-        let nested_repos = nested_repos_found.into_inner();
-        let pkg_stores = clean_pkg_stores.into_inner();
+        let nested_repos = nested_repos_found;
+        let pkg_stores = clean_pkg_stores;
 
         let mut promoted_files = Vec::new();
         let mut promoted_symlinks = Vec::new();
@@ -795,31 +808,31 @@ impl ClassifyContext<'_> {
     }
 
     fn classify_non_bucket1_dir(&mut self, rel: &Path) -> Result<(), GroveError> {
-        let nested_repos_found: RefCell<Vec<PathBuf>> = RefCell::new(Vec::new());
-        let bucket1_subdirs_found: RefCell<Vec<PathBuf>> = RefCell::new(Vec::new());
+        let mut nested_repos_found: Vec<PathBuf> = Vec::new();
+        let mut bucket1_subdirs_found: Vec<PathBuf> = Vec::new();
         let wt_root = self.wt_root;
         let nested_registered = self.nested_registered;
         let disposable_matcher = self.disposable_matcher;
 
-        let entries = self.wt_root.walk_subtree_with_kind(rel, &|child, kind| {
+        let entries = self.wt_root.walk_subtree_with_kind(rel, |child, kind| {
             if kind != SafeFileType::Dir {
-                return false;
+                return Ok(false);
             }
-            if is_nested_git_or_registered_wt_raw(wt_root, child, nested_registered) {
-                nested_repos_found.borrow_mut().push(child.to_path_buf());
-                return true;
+            if is_nested_git_or_registered_wt_raw(wt_root, child, nested_registered)? {
+                nested_repos_found.push(child.to_path_buf());
+                return Ok(true);
             }
             if disposable_matcher.matches(child) {
-                bucket1_subdirs_found.borrow_mut().push(child.to_path_buf());
-                return true;
+                bucket1_subdirs_found.push(child.to_path_buf());
+                return Ok(true);
             }
-            false
+            Ok(false)
         })?;
 
-        for repo_rel in nested_repos_found.into_inner() {
+        for repo_rel in nested_repos_found {
             self.record_nested_repo(&repo_rel);
         }
-        for b1_dir in bucket1_subdirs_found.into_inner() {
+        for b1_dir in bucket1_subdirs_found {
             self.classify_bucket1_dir(&b1_dir)?;
         }
 
@@ -842,9 +855,17 @@ impl ClassifyContext<'_> {
     }
 
     fn classify_regular_file(&mut self, rel: &Path, size: u64) -> Result<(), GroveError> {
-        // Bucket 1: Disposable regenerable artifact file
+        // Bucket 1: Disposable regenerable artifact file, enforcing protected-leaf precedence
+        // whenever `rel` is not beneath a package store (e.g. a non-collapsed Bucket-1 dir
+        // containing a tracked `.keep` file alongside `tmp/storage/development.sqlite3`).
         if self.disposable_matcher.matches(rel) {
-            self.out.disposable.push(rel.to_path_buf());
+            if !has_package_store_ancestor(rel)
+                && is_protected_leaf(rel, self.ignore_protected_matcher)
+            {
+                self.record_unknown_file(rel);
+            } else {
+                self.out.disposable.push(rel.to_path_buf());
+            }
             return Ok(());
         }
 
@@ -881,7 +902,7 @@ impl ClassifyContext<'_> {
         }
 
         // Bucket 2(a): unedited local copy matching current `<env_source>`
-        if (is_candidate || is_archive_pattern) && wt_norm_sha.is_some() {
+        if (sum_entry.is_some() || is_candidate || is_archive_pattern) && wt_norm_sha.is_some() {
             if let Some(src_sha) = self.read_env_source_normalized_sha256(rel) {
                 if wt_norm_sha.as_deref() == Some(src_sha.as_str()) {
                     self.out.unedited_copies.push(rel.to_path_buf());
@@ -920,7 +941,7 @@ impl ClassifyContext<'_> {
         Some(normalized_sha256_hex(rel, &bytes))
     }
 
-    fn is_nested_git_or_registered_wt(&self, rel: &Path) -> bool {
+    fn is_nested_git_or_registered_wt(&self, rel: &Path) -> Result<bool, GroveError> {
         is_nested_git_or_registered_wt_raw(self.wt_root, rel, self.nested_registered)
     }
 
@@ -965,11 +986,21 @@ fn is_nested_git_or_registered_wt_raw(
     wt_root: &SafeRoot,
     rel: &Path,
     nested_registered: &HashSet<PathBuf>,
-) -> bool {
+) -> Result<bool, GroveError> {
     if nested_registered.contains(rel) {
-        return true;
+        return Ok(true);
     }
-    matches!(wt_root.lstat(&rel.join(".git")), Ok(Some(_)))
+    match wt_root.lstat(&rel.join(".git")) {
+        Ok(Some(_)) => Ok(true),
+        Ok(None) => Ok(false),
+        Err(GroveError::Io(err))
+            if err.kind() == io::ErrorKind::NotFound
+                || err.raw_os_error() == Some(libc::ENOTDIR) =>
+        {
+            Ok(false)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 fn collect_nested_registered_rels(
@@ -1024,6 +1055,20 @@ fn is_package_store_dir(rel: &Path) -> bool {
     PACKAGE_STORE_NESTED_SUFFIXES
         .iter()
         .any(|suffix| rel.ends_with(Path::new(suffix)))
+}
+
+fn has_package_store_ancestor(rel: &Path) -> bool {
+    let mut cur = rel.parent();
+    while let Some(anc) = cur {
+        if anc.as_os_str().is_empty() {
+            break;
+        }
+        if is_package_store_dir(anc) {
+            return true;
+        }
+        cur = anc.parent();
+    }
+    false
 }
 
 fn is_protected_leaf(rel: &Path, ignore_matcher: &PathPatternMatcher) -> bool {
@@ -1127,12 +1172,16 @@ impl DisposableMatcher {
         };
         let norm = rel_str.trim_start_matches("./").trim_end_matches('/');
 
-        if let Some(name) = rel.file_name().and_then(|n| n.to_str()) {
-            if self.basename_exact.contains(name) {
-                return true;
-            }
-            if self.basename_globs.iter().any(|g| g.is_match(name)) {
-                return true;
+        for comp in rel.components() {
+            if let Component::Normal(part) = comp {
+                if let Some(name) = part.to_str() {
+                    if self.basename_exact.contains(name) {
+                        return true;
+                    }
+                    if self.basename_globs.iter().any(|g| g.is_match(name)) {
+                        return true;
+                    }
+                }
             }
         }
 
@@ -1149,11 +1198,18 @@ impl DisposableMatcher {
             return true;
         }
 
-        if MONOREPO_NESTED_DISPOSABLE_SUFFIXES
-            .iter()
-            .any(|suffix| rel.ends_with(Path::new(suffix)))
-        {
-            return true;
+        let mut cur = Some(rel);
+        while let Some(path) = cur {
+            if path.as_os_str().is_empty() {
+                break;
+            }
+            if MONOREPO_NESTED_DISPOSABLE_SUFFIXES
+                .iter()
+                .any(|suffix| path.ends_with(Path::new(suffix)))
+            {
+                return true;
+            }
+            cur = path.parent();
         }
 
         false
@@ -1689,5 +1745,59 @@ mod tests {
             parsed,
             vec![PathBuf::from("real-ignored.txt"), PathBuf::from("dir")]
         );
+    }
+
+    #[test]
+    fn has_package_store_ancestor_distinguishes_package_stores_from_build_dirs() {
+        assert!(has_package_store_ancestor(Path::new(
+            "vendor/bundle/cacert.pem"
+        )));
+        assert!(has_package_store_ancestor(Path::new(
+            "apps/api/vendor/bundle/gems/a/cert.pem"
+        )));
+        assert!(has_package_store_ancestor(Path::new(
+            "node_modules/pkg/cert.pem"
+        )));
+        assert!(has_package_store_ancestor(Path::new("venv/cacert.pem")));
+        assert!(has_package_store_ancestor(Path::new(
+            ".next/standalone/node_modules/pkg/cert.pem"
+        )));
+        assert!(!has_package_store_ancestor(Path::new(
+            "tmp/storage/development.sqlite3"
+        )));
+        assert!(!has_package_store_ancestor(Path::new(
+            ".next/standalone/data/dev.sqlite"
+        )));
+        assert!(!has_package_store_ancestor(Path::new("build/dev.sqlite")));
+    }
+
+    #[test]
+    fn is_nested_git_or_registered_wt_propagates_permission_and_symlink_errors() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let nm = tmp.path().join("node_modules");
+        std::fs::create_dir_all(&nm).expect("mkdir node_modules");
+        std::fs::set_permissions(&nm, std::fs::Permissions::from_mode(0o000)).expect("chmod 000");
+
+        let root = SafeRoot::open(tmp.path()).expect("open root");
+        let err =
+            is_nested_git_or_registered_wt_raw(&root, Path::new("node_modules"), &HashSet::new())
+                .expect_err("unreadable dir must fail closed");
+
+        // Restore permissions before asserting so TempDir cleanup always succeeds.
+        std::fs::set_permissions(&nm, std::fs::Permissions::from_mode(0o755)).expect("chmod 755");
+        assert!(matches!(
+            err,
+            GroveError::Io(ref io_err) if io_err.kind() == io::ErrorKind::PermissionDenied
+        ));
+
+        // Symlinked package store dir must fail closed with SafetyRefusal.
+        let ext = tempfile::TempDir::new().expect("ext tempdir");
+        let link_path = tmp.path().join("linked_nm");
+        std::os::unix::fs::symlink(ext.path(), &link_path).expect("symlink");
+        let sym_err =
+            is_nested_git_or_registered_wt_raw(&root, Path::new("linked_nm"), &HashSet::new())
+                .expect_err("symlinked dir must fail closed");
+        assert!(matches!(sym_err, GroveError::SafetyRefusal(_)));
     }
 }

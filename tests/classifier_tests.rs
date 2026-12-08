@@ -8,6 +8,7 @@ use grove::config::{
     write_json_atomic, CleanupConfig, LocalSumEntry, LocalSums, STATE_SCHEMA_VERSION,
 };
 use grove::env_sync::normalize_env_bytes;
+use grove::exit::GroveError;
 use grove::git::{
     bare_primary_worktrees, list_worktrees, resolve_baseline, resolved_env_source, GitRunner,
     WorktreeInfo,
@@ -140,7 +141,7 @@ fn harness_origin_classifies_all_six_origins_and_protected_worktrees() {
         HarnessOrigin::Fathom
     );
 
-    // 6. manual fallback (and non-matching subdirs under ~/.t3/other)
+    // 6. manual fallback (and non-matching subdirs under ~/.t3/other, and empty T3_WORKTREES_DIR="")
     let wt_manual = mk_wt(
         root.join("manual-wt"),
         root.join("no-origin-6"),
@@ -148,6 +149,14 @@ fn harness_origin_classifies_all_six_origins_and_protected_worktrees() {
     );
     assert_eq!(
         classify_harness_origin(&wt_manual, Some(&home), Some(&custom_t3)),
+        HarnessOrigin::Manual
+    );
+    assert_eq!(
+        classify_harness_origin(&wt_manual, Some(&home), Some(Path::new(""))),
+        HarnessOrigin::Manual
+    );
+    assert_eq!(
+        classify_harness_origin(&wt_manual, Some(Path::new("")), Some(Path::new(""))),
         HarnessOrigin::Manual
     );
 
@@ -690,4 +699,154 @@ fn flagged_edits_detects_assume_unchanged_skip_worktree_and_lossy_clean_filter()
     fs::rename(&wt, &quar_wt).expect("quarantine rename");
     let quar_report = detect_flagged_edits(&git, &gitdir, &quar_wt).expect("quarantine detect");
     assert_eq!(quar_report, report);
+}
+
+#[test]
+fn non_collapsed_disposable_dirs_enforce_protected_leaves_and_error_propagation() {
+    let repo = TestRepo::new_local("main");
+    let gitignore = concat!(
+        "tmp/storage/*\n",
+        "!tmp/storage/.keep\n",
+        "vendor/bundle/*\n",
+        "!vendor/bundle/.keep\n",
+        "build/*\n",
+        "!build/.keep\n",
+        "node_modules/\n",
+        "former-included.json\n",
+    );
+    repo.commit_file(".gitignore", gitignore, "add gitignore");
+    repo.commit_file("tmp/storage/.keep", "", "keep tmp/storage");
+    repo.commit_file("vendor/bundle/.keep", "", "keep vendor/bundle");
+    repo.commit_file("build/.keep", "", "keep build");
+
+    // Seed <env_source> with a file that was synced earlier via `.worktreeinclude`
+    // before its `.worktreeinclude` rule was removed on this branch.
+    let former_bytes = b"{\"mode\":\"shared\"}\n";
+    fs::write(repo.path.join("former-included.json"), former_bytes)
+        .expect("write main former-included.json");
+
+    let wt = repo.add_worktree("wt-noncollapsed", "feat/noncollapsed");
+    let gitdir = wt_gitdir(&wt);
+
+    // 1. Non-collapsed Bucket-1 dir (`tmp/storage/` has tracked `.keep`):
+    //    `development.sqlite3` MUST promote to Bucket 4; `blob.bin` stays Bucket 1.
+    fs::write(wt.join("tmp/storage/development.sqlite3"), "sqlite-data")
+        .expect("write tmp storage sqlite");
+    fs::write(wt.join("tmp/storage/blob.bin"), "blob-data").expect("write tmp storage blob");
+
+    // 2. Non-collapsed package store (`vendor/bundle/` has tracked `.keep`):
+    //    `cacert.pem` MUST stay Bucket 1 (package store skips inner leaf checks).
+    fs::write(wt.join("vendor/bundle/cacert.pem"), "CA CERT").expect("write vendor cacert");
+
+    // 3. Non-collapsed single-segment Bucket-1 dir (`build/` has tracked `.keep`):
+    //    `build/dev.sqlite` promotes to Bucket 4; `build/XCBuildData/build.db` & `build/app.js` stay Bucket 1.
+    fs::write(wt.join("build/dev.sqlite"), "db").expect("write build sqlite");
+    fs::create_dir_all(wt.join("build/XCBuildData")).expect("mkdir build/XCBuildData");
+    fs::write(wt.join("build/XCBuildData/build.db"), "xc").expect("write xcbuild db");
+    fs::write(wt.join("build/app.js"), "console.log(1)\n").expect("write build js");
+
+    // 4. Former `.worktreeinclude` file present in `grove-local-sums.json` AND still matching `<env_source>`:
+    //    MUST classify as Bucket 2 (`unedited_copies`), NOT Bucket 3 (`auto_archivable`).
+    fs::write(wt.join("former-included.json"), former_bytes)
+        .expect("write wt former-included.json");
+    let mut sums = LocalSums::default();
+    sums.files.insert(
+        "former-included.json".into(),
+        LocalSumEntry {
+            normalized_sha256: sha256_hex_str(former_bytes),
+            synthesized: false,
+        },
+    );
+    write_json_atomic(&gitdir.join("grove-local-sums.json"), &sums, 0o600).expect("write sums");
+
+    let git = GitRunner::new();
+    let classified = classify_ignored_files(
+        &git,
+        &gitdir,
+        &wt,
+        Some(&repo.path),
+        &CleanupConfig::default(),
+        &[repo.path.clone(), wt.clone()],
+    )
+    .expect("classify non-collapsed");
+
+    // Protected-leaf promotion on non-collapsed `tmp/storage/` and `build/`
+    assert!(
+        classified
+            .unknown_or_modified_files
+            .contains(&PathBuf::from("tmp/storage/development.sqlite3")),
+        "expected tmp/storage/development.sqlite3 in Bucket 4, got: {:?}",
+        classified.unknown_or_modified_files
+    );
+    assert!(
+        classified
+            .unknown_or_modified_files
+            .contains(&PathBuf::from("build/dev.sqlite")),
+        "expected build/dev.sqlite in Bucket 4, got: {:?}",
+        classified.unknown_or_modified_files
+    );
+    assert!(!classified
+        .disposable
+        .contains(&PathBuf::from("tmp/storage/development.sqlite3")));
+    assert!(!classified
+        .disposable
+        .contains(&PathBuf::from("build/dev.sqlite")));
+
+    // Non-protected leaves & package store leaf stay Bucket 1
+    assert!(classified
+        .disposable
+        .contains(&PathBuf::from("tmp/storage/blob.bin")));
+    assert!(classified
+        .disposable
+        .contains(&PathBuf::from("vendor/bundle/cacert.pem")));
+    assert!(!classified
+        .unknown_or_modified_files
+        .contains(&PathBuf::from("vendor/bundle/cacert.pem")));
+    assert!(classified
+        .disposable
+        .contains(&PathBuf::from("build/app.js")));
+    assert!(classified
+        .disposable
+        .contains(&PathBuf::from("build/XCBuildData")));
+
+    // Former `.worktreeinclude` file matching `<env_source>` -> Bucket 2 (not Bucket 3)
+    assert!(
+        classified
+            .unedited_copies
+            .contains(&PathBuf::from("former-included.json")),
+        "expected former-included.json in Bucket 2, got unedited={:?} auto_archivable={:?}",
+        classified.unedited_copies,
+        classified.auto_archivable
+    );
+    assert!(!classified
+        .auto_archivable
+        .contains(&PathBuf::from("former-included.json")));
+
+    // 5. Unreadable package store (`node_modules` chmod 000) MUST fail closed instead of
+    //    being marked disposable.
+    let nm = wt.join("node_modules");
+    fs::create_dir_all(&nm).expect("mkdir node_modules");
+    fs::write(nm.join("a.js"), "1").expect("write a.js");
+    fs::set_permissions(&nm, fs::Permissions::from_mode(0o000)).expect("chmod 000 node_modules");
+
+    let err_res = classify_ignored_files(
+        &git,
+        &gitdir,
+        &wt,
+        Some(&repo.path),
+        &CleanupConfig::default(),
+        &[repo.path.clone(), wt.clone()],
+    );
+
+    // Always restore permissions before asserting so TempDir cleanup succeeds.
+    fs::set_permissions(&nm, fs::Permissions::from_mode(0o755)).expect("restore node_modules mode");
+
+    let err = err_res.expect_err("unreadable node_modules must propagate error and fail closed");
+    assert!(
+        matches!(
+            err,
+            GroveError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::PermissionDenied
+        ),
+        "expected PermissionDenied error, got: {err:?}"
+    );
 }
