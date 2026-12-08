@@ -1,0 +1,115 @@
+pub mod cli;
+pub mod exit;
+
+use crate::cli::{Cli, Command};
+use crate::exit::{ExitCode, GroveError};
+use clap::Parser;
+use std::ffi::OsString;
+use std::path::PathBuf;
+
+/// Static local-git environment variables scrubbed on startup before any
+/// Gate 0 check or Git subprocess invocation (§4.1).
+pub const SCRUBBED_GIT_ENV_VARS: &[&str] = &[
+    "GIT_DIR",
+    "GIT_COMMON_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_NAMESPACE",
+    "GIT_PREFIX",
+    "GIT_SUPER_PREFIX",
+    "GIT_GRAFT_FILE",
+    "GIT_SHALLOW_FILE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_QUARANTINE_PATH",
+];
+
+fn scrub_git_env() {
+    for var in SCRUBBED_GIT_ENV_VARS {
+        std::env::remove_var(var);
+    }
+}
+
+fn resolve_grove_home() -> Option<PathBuf> {
+    if let Some(val) = std::env::var_os("GROVE_HOME") {
+        if !val.is_empty() {
+            return Some(PathBuf::from(val));
+        }
+    }
+    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".grove"))
+}
+
+fn warn_on_legacy_asif() {
+    let Some(grove_home) = resolve_grove_home() else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(&grove_home) else {
+        return;
+    };
+    let has_asif = entries.flatten().any(|entry| {
+        entry
+            .path()
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext == "asif")
+    });
+    if has_asif {
+        eprintln!(
+            "grove: notice: found legacy v1 .asif file(s) in {}; v2 uses plain directories and leaves them untouched",
+            grove_home.display()
+        );
+    }
+}
+
+fn dispatch(cli: Cli) -> Result<(), GroveError> {
+    match cli.command {
+        Command::Skill => {
+            println!("grove v2 skill (placeholder)");
+            Ok(())
+        }
+        Command::Init { .. }
+        | Command::Hydrate { .. }
+        | Command::New { .. }
+        | Command::Run { .. }
+        | Command::Ports { .. }
+        | Command::Doctor { .. }
+        | Command::Uninstall { .. } => Err(GroveError::Operational("not yet implemented".into())),
+    }
+}
+
+/// Shared CLI entrypoint for both `grove` and `git-grove` binaries.
+pub fn run<I, T>(args: I) -> ExitCode
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    scrub_git_env();
+
+    let cli = match Cli::try_parse_from(args) {
+        Ok(cli) => cli,
+        Err(err) => {
+            let code = err.exit_code();
+            let _ = err.print();
+            return match code {
+                0 => ExitCode::Success,
+                _ => ExitCode::Usage,
+            };
+        }
+    };
+
+    warn_on_legacy_asif();
+
+    match dispatch(cli) {
+        Ok(()) => ExitCode::Success,
+        Err(err) => {
+            eprintln!("grove: {err}");
+            err.exit_code()
+        }
+    }
+}
