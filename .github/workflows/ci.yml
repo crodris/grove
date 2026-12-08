@@ -13,38 +13,96 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
-jobs:
-  lint:
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@v7
-      # A pinned shellcheck, since each version flags different things.
-      - name: Install shellcheck 0.11.0
-        run: |
-          curl -fsSL "https://github.com/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.linux.$(uname -m).tar.xz" | tar -xJ -C "$RUNNER_TEMP"
-          echo "$RUNNER_TEMP/shellcheck-v0.11.0" >>"$GITHUB_PATH"
-      - name: shellcheck and grove's pipe rules
-        run: ./lint.sh
+env:
+  CARGO_TERM_COLOR: always
 
-  e2e:
-    # grove needs macOS 26 or later for ASIF disk images. Each run gets a fresh
-    # VM, so a stuck disk image service fails only this job.
-    runs-on: macos-26
-    timeout-minutes: 60
+jobs:
+  ci:
+    name: Rust (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+
     steps:
-      - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-        with:
-          version: 12
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 24
-      # The tests commit, and a fresh runner may have no usable git identity.
-      - name: Set a git identity
+      - uses: actions/checkout@v4
+
+      - name: Verify Git >= 2.38
+        shell: bash
         run: |
-          git config --global user.name "grove CI"
-          git config --global user.email "ci@example.invalid"
-      - name: grove-test.sh (pnpm, npm, and shared sections)
-        # The lint job runs lint with a pinned shellcheck; this runner has none.
-        run: GROVE_TEST_LINT=0 GROVE_TEST_PMS="pnpm npm" ./grove-test.sh "$RUNNER_TEMP/grove-test"
+          set -euo pipefail
+          raw=$(git --version)
+          ver=${raw#git version }
+          ver=${ver%% *}
+          major=${ver%%.*}
+          minor=${ver#*.}
+          minor=${minor%%.*}
+          echo "Detected git $ver"
+          if (( major < 2 || (major == 2 && minor < 38) )); then
+            echo "ERROR: git >= 2.38 is required, found $ver" >&2
+            exit 1
+          fi
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Format check
+        run: cargo fmt --check
+
+      - name: Clippy lints
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run full test suite (including Slice 1 acceptance gate)
+        run: cargo test
+
+      - name: Build release binaries and verify --grove-v2
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --bins
+          test -x target/release/grove
+          test -x target/release/git-grove
+          ./target/release/grove --grove-v2 --version
+          ./target/release/git-grove --grove-v2 --version
+
+      - name: Verify Grove v2 sandbox doctor and drive
+        shell: bash
+        run: |
+          set -euo pipefail
+          .claude/skills/verify-grove/scripts/sandbox.sh doctor
+          .claude/skills/verify-grove/scripts/sandbox.sh drive
+
+  framework-smoke:
+    name: Real Next.js + Vite + Husky v9 smoke (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Run real Next.js, Vite, and Husky v9 smoke test
+        shell: bash
+        run: .claude/skills/verify-grove/scripts/framework-smoke.sh

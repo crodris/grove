@@ -1,41 +1,46 @@
-# grove verification map
+# Grove v2 verification map
 
-This directory is the maintained source for verifying grove's user-facing behavior.
-Read this index before driving grove, then use the matching feature file as the recipe.
-Together the files cover every grove command and the full flow from setup to removal.
+This directory is the maintained source for verifying Grove v2's user-facing CLI behavior on macOS and Linux.
+Read this index before driving Grove, then follow the matching feature file or run the scripted `sandbox.sh drive` command.
 
 ## Baseline preconditions
 
-- Build a sandbox with `S=$(.claude/skills/verify-grove/scripts/sandbox.sh create)`.
-- Load its env with `eval "$(.claude/skills/verify-grove/scripts/sandbox.sh env "$S")"`. It sets `S`, `G` (the grove under test), `R` (the sandbox repo), `GROVE_HOME`, and `GROVE_AUTO_SYNC=0`.
-- Run `sandbox.sh doctor "$S"` and require every line to say `OK`.
-- Never drive grove against the user's `~/.grove` or a real repo.
+- Build and launch a disposable sandbox with `S=$(.claude/skills/verify-grove/scripts/sandbox.sh setup)`.
+- Load its isolated environment with `eval "$(.claude/skills/verify-grove/scripts/sandbox.sh env "$S")"`.
+  This sets `S`, `G` (`$S/bin/grove`), `GG` (`$S/bin/git-grove`), `R` (`$S/code/acme-app`), `HOME` (`$S/home`), `GROVE_HOME` (`$S/grove-home`), and `PATH` (including the offline `$S/bin/pnpm` stub).
+- Run `.claude/skills/verify-grove/scripts/sandbox.sh doctor "$S"` and require every line to say `OK`.
+- Never drive Grove against the user's real `~/.grove`, `~/.claude/settings.json`, or real repositories.
 
 ## Driving conventions
 
-- Run grove as `"$G" <command> "$R" ...`.
-- `grove new` prints only the workspace path on stdout, and everything else on stderr. Capture the path with `w=$("$G" new "$R" <branch> 2>/dev/null)`.
-- Workspace paths contain `%2F` for each `/` in the branch name. Always quote them.
-- Commit inside a workspace with `git -C "$w" ...`. The sandbox repo has a committer identity set.
-- Start each recipe from a fresh sandbox unless it says otherwise, and clean it with `sandbox.sh clean "$S"` afterward.
+- Run Grove as `"$G" <command>` (or `"$GG" <command>` for `git-grove`) from inside `"$R"` or a created worktree.
+- `grove new` prints only the created worktree path on stdout and diagnostics on stderr.
+- Start each manual recipe from a fresh sandbox unless stated otherwise, stop any dev server PIDs you started, and remove the sandbox with `.claude/skills/verify-grove/scripts/sandbox.sh cleanup "$S"`.
+- For full pre-PR verification, run `.claude/skills/verify-grove/scripts/sandbox.sh drive`.
 
 ## Proof and skip reporting
 
-- Capture each command, its stdout, stderr, and exit code.
-- Prove each side effect with a second, read-only view: `git -C "$R" for-each-ref refs/grove/`, `git -C "$R" worktree list`, `"$G" ls`, `mount`, `ls -A "$GROVE_HOME"`.
-- Save evidence outside the sandbox, under `${TMPDIR:-/tmp}/verify-grove-evidence/`.
-- Report a recipe you could not run with the command you tried and the precondition that was missing.
-- Do not report a path as verified through a different path.
+- Capture the command, stdout, stderr, and exit code for every step.
+- Verify every side effect with an independent read-only check (`git -C "$R" worktree list --porcelain`, `"$GG" ports --json`, `stat` permissions, `$S/pnpm-invocations.log`, or live HTTP responses).
+- Store proof artifacts outside `$S` under `${TMPDIR:-/tmp}/verify-grove-evidence/<run-id>/` so cleanup never deletes them.
+- Report any skipped recipe with the exact command attempted and the unmet precondition.
 
 ## Feature entry contract
 
-Each feature file starts with an H1 title and one paragraph describing the user-visible behavior.
-It then uses exactly four H2 sections in this order: `Sub-features`, `How to get to it (user POV)`, `Driving it with sandbox.sh`, and `Gotchas`.
+Each feature file starts with an H1 title and one paragraph describing the user-visible behavior, followed by four H2 sections in order: `Sub-features`, `How to get to it (user POV)`, `Driving it with sandbox.sh`, and `Gotchas`.
 
 ## Features
 
-- [Workspaces](./workspaces.md) covers `grove golden`, `grove new` (create and reopen), `.env` copying, and `grove ls`.
-- [Removing a workspace and getting work back](./rm-and-restore.md) covers `grove rm`, saved refs, saved `.env` files, and restoring into a new branch.
-- [Cleaning up finished workspaces](./sync.md) covers `grove sync` by hand and the background sync that `grove new` starts.
-- [Removing a repo](./remove.md) covers `grove remove` for a repo, and for a deleted repo by folder name.
-- [Agent acceptance](./agent-acceptance.md) covers a fresh agent setting grove up and running the whole flow from the README alone.
+### Slice 1 (active)
+
+- [Enrollment and Doctor](./enrollment-and-doctor.md) covers `grove init --yes`, `grove doctor --scan`, `grove skill`, and `grove uninstall`.
+- [Worktrees and Hydration](./worktrees-and-hydration.md) covers `grove new`, `grove hydrate`, `.env*` denylist enforcement, and `0600` file permissions.
+- [Ports and Run](./ports-and-run.md) covers `grove ports`, `git-grove ports`, `grove run` with Next.js `PORT` and Vite `{{VITE_PORT}}`, and parallel HTTP servers.
+- [Untrusted PR Isolation](./untrusted-pr-isolation.md) covers `grove new <branch> origin/pr/99`, baseline `.grove.toml` isolation, zero secret copying, and exit `10` on manual `grove hydrate`.
+
+### Slice 2 (pending)
+
+- `grove ls` (pending Slice 2)
+- `grove sync` (pending Slice 2)
+- `grove rm` (pending Slice 2)
+- `grove restore` (pending Slice 2)
