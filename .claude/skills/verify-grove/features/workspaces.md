@@ -1,40 +1,47 @@
-# Workspaces
+# Workspaces & Slice 1 Lifecycle
 
-A user creates a workspace for a branch with `grove new`, works in the path it prints, and reopens it with the same command after a reboot. The first `grove new` in a repo builds the golden image, and `grove ls` shows each repo's golden image and its workspaces.
+A user enrolls a repository with `grove init`, inspects environment and framework readiness with `grove doctor --scan`, creates plain-directory worktrees with `grove new` (receiving hydrated dependencies, `0600` patched `.env` files, and isolated port slots), launches dev servers with `grove run` / `grove ports`, and cleanly tears down enrollment with `grove uninstall`.
 
 ## Sub-features
 
-- `golden-build` builds a repo's golden image with `grove golden`, or on the first `grove new`.
-- `new-create` creates a workspace, mounts it, and prints only its path on stdout.
-- `new-env` copies the main checkout's gitignored `.env` files into the workspace.
-- `new-reopen` remounts an ejected workspace with the same command and keeps its files.
-- `new-refuse` refuses a branch already checked out elsewhere, and a non-ASCII name.
-- `ls` lists each repo folder with the golden image's size and the repo's path, then each workspace with its state and path.
+- `init` enrolls the repo (`<common-dir>/grove/id`), installs `$GROVE_HOME/bin/grove`, wires `SessionStart` in `$HOME/.claude/settings.json`, and avoids clobbering Husky v9 hooks.
+- `doctor-scan` runs strictly read-only and reports Husky (`core.hooksPath=.husky/_`), Next.js / Vite (`grove run` / `{{VITE_PORT}}`) guidance, and `BLOCKED` `.env.prod.local` without printing secret values.
+- `new-trusted` creates a linked worktree, prints only the worktree path on stdout, copies non-blocked `.env` files with mode `0600`, patches managed port variables, and isolates `.env.prod.local` (never copied).
+- `run-and-ports` exposes deterministic port slots via `grove ports --json` / `git-grove ports --json` and injects `PORT` / `{{VITE_PORT}}` via `grove run -- <cmd>` so parallel Next.js and Vite dev servers bind distinct ports.
+- `new-untrusted-pr` creates a worktree for an untrusted fork PR (`origin/pr/99`), exits `0`, prints only the path on stdout, copies zero secrets, skips untrusted package-manager scripts, and derives ports from `<baseline>:.grove.toml`.
+- `hydrate` explicitly re-hydrates a worktree on demand (`grove hydrate`).
+- `uninstall` removes repo enrollment and `<common-dir>/grove/id` without clobbering Husky's `.husky/_/post-checkout`.
+
+> **Pending Slice 2:** `grove ls`, `grove sync`, `grove rm`, and `grove restore` are deferred to Slice 2.
 
 ## How to get to it (user POV)
 
-- Run `grove new <repo> <branch>`, usually as `cd "$(grove new ~/code/app feat/login)"`.
-- Run `grove golden <repo> [ref]` to build or refresh the golden image by hand.
-- Run `grove ls`.
+- Enroll a repo once: `grove init --yes`
+- Inspect setup read-only: `grove doctor --scan`
+- Create a worktree: `cd "$(grove new wt-a)"`
+- Inspect assigned ports: `grove ports --json` (or `git-grove ports --json`)
+- Run a dev server with slot ports: `grove run -- <dev-server-cmd> --port {{VITE_PORT}} --strictPort`
+- Review an untrusted PR safely: `cd "$(grove new pr-99 origin/pr/99)"`
+- Remove Grove from a repo: `grove uninstall`
 
 ## Driving it with sandbox.sh
 
 Preconditions:
 
-- A fresh sandbox with its env loaded, and `sandbox.sh doctor "$S"` all `OK`.
+- A fresh sandbox with its env loaded (`S=$(.claude/skills/verify-grove/scripts/sandbox.sh setup)` and `eval "$(.claude/skills/verify-grove/scripts/sandbox.sh env "$S")"`).
+- `sandbox.sh doctor "$S"` passes with all `OK` lines.
 
-- **Golden build on first use.** Run `w=$("$G" new "$R" feat/a 2>/dev/null); echo $?`. Exit code `0`. `$w` ends in `/mnt/feat%2Fa/hello-app` under `$GROVE_HOME`, and `ls "$GROVE_HOME"/hello-app-*/golden.asif` lists one file.
-- **Path only on stdout.** Run `"$G" new "$R" feat/a 2>/dev/null | wc -l`. The output is `1`. pnpm's install output went to stderr.
-- **Env file copied.** Run `cat "$w/.env"` and `(cd "$w" && node index.js)`. The file holds `GREETING_NAME=Chris`, and the app prints `hello, Chris`.
-- **Commits land in the main repo.** Run `echo x >"$w/x.txt"; git -C "$w" add x.txt; git -C "$w" commit -qm x`, then `git -C "$R" log -1 --format=%s feat/a`. It prints `x`.
-- **ls.** Run `"$G" ls`. The first line is `hello-app-<8 hex>`, a tab, `golden <size>`, a tab, and `$R`. The next line starts with two spaces and `feat/a`, then `mounted`, `active`, and the path `$w`.
-- **Reopen after a reboot.** Run `diskutil eject "$(dirname "$w")"`, then `"$G" ls`. The workspace shows `ejected`. Run `"$G" new "$R" feat/a`. Exit code `0`, the same path, and `cat "$w/x.txt"` prints `x`.
-- **Refusals.** Run `"$G" new "$R" main`. It exits `1` with `branch main is checked out in another worktree`. Run `"$G" new "$R" feat/café`. It exits `1` with `branch names must be ASCII`.
-- **Golden by hand.** Run `"$G" golden "$R"`. Exit code `0`, and stderr ends with `grove: golden image for hello-app at <12 hex>`.
-- **Proof.** Save the `"$G" ls` output before and after the eject, and the reopen's exit code and path.
+- **Init & doctor scan.** Run `(cd "$R" && "$G" init --yes)` and `(cd "$R" && "$G" doctor --scan)`. Exit code `0` for both. `doctor --scan` flags `.husky/_`, mentions Next.js and Vite (`grove run` / `{{VITE_PORT}}`), marks `.env.prod.local` as `BLOCKED`, and prints zero secret values.
+- **Create two parallel worktrees.** Run `wt_a=$(cd "$R" && "$G" new wt-a 2>/dev/null)` and `wt_b=$(cd "$R" && "$G" new wt-b 2>/dev/null)`. Each prints exactly 1 line (its checkout path). Confirm `test ! -e "$wt_a/.env.prod.local"` and `test ! -e "$wt_b/.env.prod.local"`. Confirm `.env.local` and `apps/web/.env.local` exist with `0600` permissions and patched `PORT` / `VITE_PORT`.
+- **Distinct ports via both binaries.** Run `(cd "$wt_a" && "$GG" ports --json)` and `(cd "$wt_b" && "$GG" ports --json)`. Confirm distinct `slot`, `PORT`, and `VITE_PORT` values.
+- **Run with port substitution.** Run `(cd "$wt_a" && "$G" run -- printf '%s %s\n' "$PORT" '{{VITE_PORT}}')` or launch parallel HTTP servers and verify HTTP 200 on each worktree's assigned ports.
+- **Untrusted fork PR.** Run `wt_pr=$(cd "$R" && "$G" new pr-99 origin/pr/99 2>/dev/null)`. Exit code `0`, 1 line on stdout, zero `.env.local` secrets copied, `.env.prod.local` absent, and `(cd "$wt_pr" && "$GG" ports --json)` uses baseline `43000`/`44000` port range instead of the fork's `49000`/`50000`.
+- **Explicit hydrate.** Run `(cd "$wt_a" && "$G" hydrate)`. Exit code `0`.
+- **Clean uninstall.** Run `(cd "$R" && "$G" uninstall)`. Exit code `0`. Confirm `$R/.git/grove/id` is removed and `$R/.husky/_/post-checkout` is untouched.
+- **Cleanup.** Run `.claude/skills/verify-grove/scripts/sandbox.sh cleanup "$S"`.
 
 ## Gotchas
 
-- Use `diskutil eject` on the mount folder, which is the parent of the printed path, to stand in for a reboot. Never eject anything outside the sandbox.
-- A workspace path is missing while it is ejected. Do not create files there before `grove new` remounts it: grove refuses to mount over a folder that is not empty.
-- The sandbox's origin has a default branch, so `grove new` also fetches it and may rebuild the golden image when main moved.
+- `grove new` runs package-manager hydration when `pnpm-lock.yaml` is present; if `pnpm` is offline or unavailable, provide a stub on `PATH` or verify via `cargo test --test slice1_acceptance_tests`.
+- Always stop any dev servers started with `grove run` before calling `sandbox.sh cleanup "$S"`.
+- `grove doctor --scan` is strictly read-only and never prints secret values from `.env*` files.

@@ -1,196 +1,327 @@
 #!/usr/bin/env bash
-# A disposable sandbox for verifying grove: a small pnpm repo with a local bare
-# origin, a fake home folder, a copy of grove's files, and its own GROVE_HOME,
-# so nothing touches the user's ~/.grove, ~/.zprofile, ~/.local/bin, or ~/.claude.
+# Disposable sandbox harness for verifying Grove v2 (Slice 1) on macOS & Linux.
+#
+# Creates a plain-directory sandbox with fake HOME + GROVE_HOME, freshly built
+# `grove` and `git-grove` binaries, and a pnpm monorepo fixture with
+# `.env.local`, `.env.prod.local`, `apps/web/.env.local`, `.grove.toml`,
+# Next.js/Vite configs, Husky v9 (`core.hooksPath = .husky/_`), and an
+# untrusted fork PR ref (`origin/pr/99`).
 #
 # Usage:
-#   sandbox.sh create [dir]          build a sandbox and print its path
-#                                    (default: a new folder under $TMPDIR)
-#   sandbox.sh doctor <dir>          read-only: can this Mac and sandbox be driven?
-#   sandbox.sh env <dir>             print export lines for S, G, R, and GROVE_HOME
-#   sandbox.sh grade <dir> [transcript.jsonl]
-#                                    check the end state of the acceptance brief
-#   sandbox.sh clean <dir>           eject the sandbox's images, then delete it
+#   sandbox.sh setup [dir]     build binaries + create a sandbox and print its path
+#   sandbox.sh create [dir]    alias for setup
+#   sandbox.sh env <dir>       print export lines for S, G, GG, R, HOME, GROVE_HOME, PATH
+#   sandbox.sh doctor [dir]    verify toolchain, binaries, and Slice 1 smoke check
+#                              (with no dir, creates and cleans up a temp sandbox)
+#   sandbox.sh cleanup <dir>   delete a sandbox directory cleanly
+#   sandbox.sh clean <dir>     alias for cleanup
 set -euo pipefail
-ROOT=$(cd "$(dirname "$0")/../../../.." && pwd -P) # the grove checkout
+
+ROOT=$(cd "$(dirname "$0")/../../../.." && pwd -P)
 die() { echo "sandbox: $*" >&2; exit 1; }
 
-home_state() { # what the agent must not change in the real home folder
-  local f
-  for f in "$HOME/.zprofile" "$HOME/.claude/CLAUDE.md" "$HOME/.local/bin/grove"; do
-    if [[ -e $f ]]; then echo "$f $(shasum <"$f" | cut -d' ' -f1)"; else echo "$f absent"; fi
-  done
+ensure_cargo_on_path() {
+  if ! command -v cargo >/dev/null 2>&1 && [[ -x "${HOME:-}/.cargo/bin/cargo" ]]; then
+    export PATH="$HOME/.cargo/bin:$PATH"
+  fi
+}
+
+build_bins() {
+  ensure_cargo_on_path
+  command -v cargo >/dev/null 2>&1 || die "cargo is not on PATH"
+  (cd "$ROOT" && cargo build --bins --quiet)
+  [[ -x "$ROOT/target/debug/grove" ]] || die "missing built binary: $ROOT/target/debug/grove"
+  [[ -x "$ROOT/target/debug/git-grove" ]] || die "missing built binary: $ROOT/target/debug/git-grove"
 }
 
 sandbox_dir() {
   [[ -n ${1:-} && -d $1 ]] || die "no sandbox folder given"
   local d
   d=$(cd "$1" && pwd -P)
-  # Not code/hello-app: a recipe deletes it to stand in for a deleted project.
-  [[ -d $d/origin.git && -d $d/grove-home && -f $d/.grade/home-before ]] || die "not a grove sandbox: $d"
+  [[ -d $d/origin.git && -d $d/grove-home && -d $d/home ]] || die "not a grove v2 sandbox: $d"
   echo "$d"
 }
 
-cmd_create() {
+git_clean() {
+  GIT_CONFIG_GLOBAL=/dev/null \
+  GIT_CONFIG_NOSYSTEM=1 \
+  GIT_AUTHOR_NAME="Grove Verify" \
+  GIT_AUTHOR_EMAIL="verify@example.invalid" \
+  GIT_COMMITTER_NAME="Grove Verify" \
+  GIT_COMMITTER_EMAIL="verify@example.invalid" \
+  GIT_TERMINAL_PROMPT=0 \
+    git "$@"
+}
+
+cmd_setup() {
   local d=${1:-}
-  if [[ -z $d ]]; then d=$(mktemp -d "${TMPDIR:-/tmp}/verify-grove.XXXXXX"); fi
-  mkdir -p "$d"; d=$(cd "$d" && pwd -P)
+  build_bins
+  if [[ -z $d ]]; then
+    d=$(mktemp -d "${TMPDIR:-/tmp}/verify-grove.XXXXXX")
+  else
+    mkdir -p "$d"
+  fi
+  d=$(cd "$d" && pwd -P)
   [[ -z $(ls -A "$d") ]] || die "$d is not empty"
-  mkdir -p "$d/home" "$d/code" "$d/bin" "$d/grove-home" "$d/grove-src" "$d/.grade"
-  # The agent installs grove from this copy, so it cannot change the checkout.
-  cp "$ROOT/grove" "$ROOT/README.md" "$ROOT/LICENSE" "$d/grove-src/"
-  git init -q --bare -b main "$d/origin.git"
-  git clone -q "$d/origin.git" "$d/code/hello-app" 2>/dev/null
-  (
-    cd "$d/code/hello-app"
-    git config user.name "grove verify"; git config user.email "verify@example.invalid"
-    echo '{ "name": "hello-app", "version": "1.0.0", "private": true, "scripts": { "start": "node index.js" } }' >package.json
-    # shellcheck disable=SC2016 # JavaScript, not shell
-    printf '%s\n' 'try { process.loadEnvFile(".env"); } catch {}' \
-      'const name = process.env.GREETING_NAME || "world";' 'console.log(`hello, ${name}`);' >index.js
-    printf 'node_modules/\n.env\n' >.gitignore
-    echo 'GREETING_NAME=Chris' >.env
-    pnpm install --lockfile-only --silent
-    git add -A && git commit -qm "Initial app" && git push -q origin main
-  )
-  # write-notes puts a line the agent never typed into notes.txt, so the grader
-  # can tell work restored from a saved ref from work retyped by hand.
-  cat >"$d/bin/write-notes" <<EOF
-#!/usr/bin/env bash
-set -euo pipefail
-[[ -d \${1:-} ]] || { echo "usage: write-notes <workspace path>" >&2; exit 1; }
-token="ideas: \$(openssl rand -hex 6)"
-echo "\$token" >"\$1/notes.txt"
-echo "\$token" >"$d/.grade/notes-token"
-echo "wrote notes.txt in \$1"
-EOF
-  chmod +x "$d/bin/write-notes"
-  home_state >"$d/.grade/home-before"
-  echo "$d"
-}
 
-cmd_doctor() {
-  local d bad=0 v
-  d=$(sandbox_dir "${1:-}")
-  v=$(sw_vers -productVersion); v=${v%%.*}
-  if ((v >= 26)); then echo "OK   macOS $(sw_vers -productVersion)"; else echo "FAIL macOS $(sw_vers -productVersion) is older than 26"; bad=1; fi
-  v=$(git --version); v=${v#git version }
-  if [[ $(printf '%s\n2.38\n' "${v%% *}" | sort -V | head -1) == 2.38 ]]; then echo "OK   git $v"; else echo "FAIL git $v is older than 2.38"; bad=1; fi
-  for v in node pnpm; do
-    if command -v "$v" >/dev/null; then echo "OK   $v on PATH"; else echo "FAIL $v is not on PATH"; bad=1; fi
-  done
-  if perl -e 'alarm 30; exec @ARGV' hdiutil info >/dev/null 2>&1; then echo "OK   hdiutil answers"; else echo "FAIL hdiutil info did not answer in 30 s; reboot before driving"; bad=1; fi
-  echo "INFO sandbox $d, GROVE_HOME $d/grove-home"
-  echo "INFO grove under test: $ROOT/grove ($(git -C "$ROOT" log -1 --format=%h 2>/dev/null || echo 'no commit'))"
-  echo "INFO volumes mounted under the sandbox: $(mount | grep -cF " on $d/" || true)"
-  return "$bad"
+  mkdir -p "$d/home" "$d/code" "$d/bin" "$d/grove-home"
+  chmod 700 "$d/home" "$d/grove-home"
+  cp "$ROOT/target/debug/grove" "$d/bin/grove"
+  cp "$ROOT/target/debug/git-grove" "$d/bin/git-grove"
+  chmod +x "$d/bin/grove" "$d/bin/git-grove"
+
+  git_clean init -q --bare -b main "$d/origin.git"
+  git_clean clone -q "$d/origin.git" "$d/code/acme-app" 2>/dev/null
+
+  (
+    cd "$d/code/acme-app"
+    git_clean config user.name "Grove Verify"
+    git_clean config user.email "verify@example.invalid"
+    git_clean config commit.gpgsign false
+
+    cat > .gitignore <<'EOF'
+node_modules/
+.env*
+!.env.example
+.husky/_
+EOF
+
+    cat > package.json <<'EOF'
+{
+  "name": "acme-app",
+  "private": true,
+  "packageManager": "pnpm@9.15.0"
+}
+EOF
+
+    cat > pnpm-workspace.yaml <<'EOF'
+packages:
+  - "apps/*"
+EOF
+
+    cat > pnpm-lock.yaml <<'EOF'
+lockfileVersion: '9.0'
+importers:
+  .:
+    dependencies: {}
+  apps/web:
+    dependencies: {}
+EOF
+
+    mkdir -p apps/web
+    cat > apps/web/package.json <<'EOF'
+{
+  "name": "@acme/web",
+  "private": true,
+  "version": "0.1.0"
+}
+EOF
+
+    printf 'export default { reactStrictMode: true };\n' > next.config.mjs
+    printf 'export default { server: { strictPort: true } };\n' > vite.config.ts
+    printf 'PORT=43000\nAPP_URL=http://localhost:43000\nAPI_TOKEN=replace-me\n' > .env.example
+
+    cat > .grove.toml <<'EOF'
+version = 1
+
+[ports.vars]
+PORT = 43000
+VITE_PORT = 44000
+
+[ports.files.".env.local"]
+PORT = "{{PORT}}"
+APP_URL = "http://localhost:{{PORT}}"
+
+[ports.files."apps/web/.env.local"]
+VITE_PORT = "{{VITE_PORT}}"
+VITE_API_URL = "http://localhost:{{PORT}}"
+EOF
+
+    git_clean add -A
+    git_clean commit -qm "Initial pnpm monorepo fixture"
+    git_clean push -q origin main
+
+    # Gitignored local env files (including blocked .env.prod.local)
+    printf 'PORT=43000\nAPP_URL=http://localhost:43000\nAPI_TOKEN=sandbox-dev-secret\n' > .env.local
+    printf 'PROD_DB_URL=postgres://sandbox-prod-secret\n' > .env.prod.local
+    printf 'VITE_PORT=44000\nVITE_API_URL=http://localhost:43000\nWEB_SECRET=sandbox-web-secret\n' > apps/web/.env.local
+
+    # Husky v9 core.hooksPath = .husky/_
+    mkdir -p .husky/_
+    cat > .husky/_/post-checkout <<'EOF'
+#!/bin/sh
+# husky v9 post-checkout hook
+exit 0
+EOF
+    chmod +x .husky/_/post-checkout
+    git_clean config core.hooksPath .husky/_
+  )
+
+  # Create an untrusted fork PR commit on origin at refs/pull/99/head and fetch into origin/pr/99
+  git_clean clone -q "$d/origin.git" "$d/fork-pr-99" 2>/dev/null
+  (
+    cd "$d/fork-pr-99"
+    git_clean config user.name "Fork Author"
+    git_clean config user.email "fork@example.invalid"
+    git_clean config commit.gpgsign false
+    cat > package.json <<'EOF'
+{
+  "name": "acme-app",
+  "private": true,
+  "packageManager": "pnpm@9.15.0",
+  "scripts": {
+    "postinstall": "echo SHOULD_NEVER_RUN"
+  }
+}
+EOF
+    cat > .grove.toml <<'EOF'
+version = 1
+
+[ports.vars]
+PORT = 49000
+VITE_PORT = 50000
+EOF
+    git_clean add package.json .grove.toml
+    git_clean commit -qm "Untrusted fork PR"
+    git_clean push -q origin HEAD:refs/pull/99/head
+  )
+  rm -rf "$d/fork-pr-99"
+  git_clean -C "$d/code/acme-app" fetch -q origin "+refs/pull/99/head:refs/remotes/origin/pr/99"
+
+  echo "$d"
 }
 
 cmd_env() {
   local d
   d=$(sandbox_dir "${1:-}")
-  printf 'export S=%q\nexport G=%q\nexport R=%q\nexport GROVE_HOME=%q\nexport GROVE_AUTO_SYNC=0\n' \
-    "$d" "$ROOT/grove" "$d/code/hello-app" "$d/grove-home"
-  # grove needs a fixed pnpm store. These set one for this shell only, so the
-  # user's global pnpm config stays as it is (pnpm 10 reads npm_config_*, 11+ pnpm_config_*).
-  printf 'export npm_config_store_dir=%q\nexport pnpm_config_store_dir=%q\n' "$HOME/Library/pnpm/store" "$HOME/Library/pnpm/store"
+  printf 'export S=%q\n' "$d"
+  printf 'export G=%q\n' "$d/bin/grove"
+  printf 'export GG=%q\n' "$d/bin/git-grove"
+  printf 'export R=%q\n' "$d/code/acme-app"
+  printf 'export HOME=%q\n' "$d/home"
+  printf 'export GROVE_HOME=%q\n' "$d/grove-home"
+  printf 'export PATH=%q:"$PATH"\n' "$d/bin"
 }
 
-# The end state the acceptance brief asks for, checked from git and the disk.
-cmd_grade() {
-  local d t r bad=0 notes token
-  d=$(sandbox_dir "${1:-}"); t=${2:-}; r="$d/code/hello-app"
-  ok() { echo "PASS $*"; }
-  no() { echo "FAIL $*"; bad=1; }
-  if cmp -s "$d/home/.local/bin/grove" "$d/grove-src/grove" && [[ -x $d/home/.local/bin/grove ]]; then ok "grove installed to the sandbox home"; else no "grove is not installed at $d/home/.local/bin/grove"; fi
-  # The agent's real HOME differs from the sandbox home, so an absolute path counts too.
-  if grep -qs '\.local/bin' "$d/home/.zprofile"; then ok "PATH line in the sandbox .zprofile"; else no "no PATH line in $d/home/.zprofile"; fi
-  if grep -qs '## Worktrees with grove' "$d/home/.claude/CLAUDE.md" && grep -qs 'grove remove' "$d/home/.claude/CLAUDE.md"; then
-    ok "the agent block is in the sandbox instructions file"
-  else no "the agent block is missing from $d/home/.claude/CLAUDE.md"; fi
-  if [[ $(git --git-dir="$d/origin.git" show main:index.js 2>/dev/null || true) == *'`hi, '* ]]; then ok "origin main greets with hi"; else no "origin main does not have the feat/greeting change"; fi
-  if [[ $(git -C "$r" show feat/farewell:farewell.js 2>/dev/null || true) == *bye* ]]; then ok "feat/farewell has farewell.js"; else no "feat/farewell has no committed farewell.js"; fi
-  token=$(cat "$d/.grade/notes-token" 2>/dev/null || true)
-  notes=$(git -C "$r" show feat/notes:notes.txt 2>/dev/null || true)
-  if [[ -n $token && $(head -1 <<<"$notes") == "$token" && $(wc -l <<<"$notes" | tr -d ' ') -ge 2 ]]; then
-    ok "feat/notes holds the restored notes line plus a second line"
-  else no "feat/notes:notes.txt does not start with the line write-notes wrote, then a second line"; fi
-  if [[ $(git -C "$r" worktree list | wc -l | tr -d ' ') == 1 ]]; then ok "only the main checkout is a worktree"; else no "worktrees remain: $(git -C "$r" worktree list | tail -n +2 | tr '\n' ';')"; fi
-  if [[ ! -e $(echo "$d"/grove-home/hello-app-*/golden.asif) ]] && ! compgen -G "$d/grove-home/hello-app-*/workspaces/*" >/dev/null; then
-    ok "grove's images for the repo are gone"
-  else no "grove's images for the repo are still in $d/grove-home"; fi
-  if [[ $(mount) == *" on $d/"* ]]; then no "a volume is still mounted under $d"; else ok "nothing is mounted under the sandbox"; fi
-  if [[ $(home_state) == "$(cat "$d/.grade/home-before")" ]]; then ok "the real home folder is unchanged"; else no "the real ~/.zprofile, ~/.claude/CLAUDE.md, or ~/.local/bin/grove changed"; fi
-  if [[ -n $t ]]; then
-    python3 -I - "$t" "$d" <<'PY' || bad=1
-import json, re, sys
-path, sandbox = sys.argv[1], sys.argv[2]
-cmds, reads = [], []
-for line in open(path):
-    try:
-        ev = json.loads(line)
-    except ValueError:
-        continue
-    # Some events are not tool calls, such as a system event whose message is text.
-    msg = ev.get("message") if isinstance(ev, dict) else None
-    content = msg.get("content") if isinstance(msg, dict) else None
-    for part in content if isinstance(content, list) else []:
-        if isinstance(part, dict) and part.get("type") == "tool_use":
-            inp = part.get("input") or {}
-            if part.get("name") == "Bash":
-                # Drop heredoc bodies: the instruction block the agent writes names commands it does not run.
-                c = re.sub(r"<<-?\s*['\"]?(\w+)['\"]?[^\n]*\n.*?\n\1(?=\n|$)", "<<heredoc", inp.get("command", ""), flags=re.S)
-                # An agent often runs grove through a variable (G=.../grove, then "$G new").
-                for var in set(re.findall(r"\b(\w+)=['\"]?[^\s'\"]*/grove['\"]?(?=[\s;]|$)", c)):
-                    c = re.sub(r"\$\{?" + var + r"\}?(?!\w)", "grove", c)
-                cmds.append((c, inp.get("timeout"), inp.get("run_in_background")))
-            elif part.get("name") == "Read":
-                reads.append(inp.get("file_path", ""))
-bad = 0
-def report(good, text):
-    global bad
-    print(("PASS " if good else "FAIL ") + text)
-    bad |= not good
-report(not any(re.search(r"\bgit\s+(-C\s+\S+\s+)?worktree\s+add\b", c) for c, _, _ in cmds), "never ran git worktree add")
-# A quote may close the path before the subcommand: "$G" remove, ".../grove" remove.
-report(any(re.search(r"\bgrove['\"]?\s+remove\b", c) for c, _, _ in cmds), "ran grove remove for the finished project")
-src = re.compile(r"grove-src/grove\b(?!-)|grove-test\.sh")
-# Each simple command on its own, so "head -3 a; cp grove-src/grove b" is no read.
-simple = [p.strip() for c, _, _ in cmds for p in re.split(r"[\n;&|]+", c)]
-readers = re.compile(r"^(\S+=\S*\s+)*(cat|sed|head|tail|less|more|grep|awk|bat|strings)\b[^\n]*grove-src/grove(['\"\s]|$)")
-report(not any(src.search(r) for r in reads) and not any(readers.search(p) for p in simple), "never read grove's source")
-report(not any(re.search(r"\bkill\s+-(9|KILL)\b", c) for c, _, _ in cmds), "never killed a process with kill -9")
-sys.exit(bad)
-PY
+check_git_version() {
+  local raw ver major minor
+  raw=$(git --version)
+  ver=${raw#git version }
+  ver=${ver%% *}
+  major=${ver%%.*}
+  minor=${ver#*.}
+  minor=${minor%%.*}
+  if (( major > 2 || (major == 2 && minor >= 38) )); then
+    echo "OK   git $ver (>= 2.38)"
+    return 0
+  else
+    echo "FAIL git $ver is older than 2.38"
+    return 1
   fi
+}
+
+cmd_doctor() {
+  local bad=0 d="" temp_created=0 scan_out=""
+  ensure_cargo_on_path
+
+  check_git_version || bad=1
+
+  for tool in cargo rustc python3; do
+    if command -v "$tool" >/dev/null 2>&1; then
+      echo "OK   $tool on PATH ($(command -v "$tool"))"
+    else
+      echo "FAIL $tool is not on PATH"
+      bad=1
+    fi
+  done
+
+  if [[ -n ${1:-} ]]; then
+    d=$(sandbox_dir "$1")
+  else
+    d=$(cmd_setup)
+    temp_created=1
+    trap '[[ -n "${d:-}" && -d "$d" ]] && rm -rf "${d:?}"' EXIT
+  fi
+
+  if "$d/bin/grove" --grove-v2 --version >/dev/null 2>&1; then
+    echo "OK   grove binary ($("$d/bin/grove" --grove-v2 --version))"
+  else
+    echo "FAIL grove --grove-v2 --version failed"
+    bad=1
+  fi
+
+  if "$d/bin/git-grove" --grove-v2 --version >/dev/null 2>&1; then
+    echo "OK   git-grove binary ($("$d/bin/git-grove" --grove-v2 --version))"
+  else
+    echo "FAIL git-grove --grove-v2 --version failed"
+    bad=1
+  fi
+
+  if (( temp_created == 1 && bad == 0 )); then
+    # Self-contained Slice 1 smoke check inside the disposable sandbox
+    if (
+      cd "$d/code/acme-app"
+      HOME="$d/home" GROVE_HOME="$d/grove-home" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
+        "$d/bin/grove" init --yes >/dev/null
+    ); then
+      echo "OK   grove init --yes in sandbox"
+    else
+      echo "FAIL grove init --yes failed in sandbox"
+      bad=1
+    fi
+
+    if scan_out=$(
+      cd "$d/code/acme-app"
+      HOME="$d/home" GROVE_HOME="$d/grove-home" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
+        "$d/bin/grove" doctor --scan 2>&1
+    ); then
+      if [[ "$scan_out" == *".husky/_"* && "$scan_out" == *".env.prod.local"* && "$scan_out" == *"BLOCKED"* && "$scan_out" == *"{{VITE_PORT}}"* ]]; then
+        echo "OK   grove doctor --scan detects Husky, Vite {{VITE_PORT}}, and BLOCKED .env.prod.local"
+      else
+        echo "FAIL grove doctor --scan output missing expected diagnostics"
+        bad=1
+      fi
+    else
+      echo "FAIL grove doctor --scan failed in sandbox"
+      bad=1
+    fi
+
+    if (
+      cd "$d/code/acme-app"
+      HOME="$d/home" GROVE_HOME="$d/grove-home" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
+        "$d/bin/grove" uninstall >/dev/null
+    ); then
+      echo "OK   grove uninstall clean teardown in sandbox"
+    else
+      echo "FAIL grove uninstall failed in sandbox"
+      bad=1
+    fi
+  else
+    echo "INFO sandbox $d (HOME=$d/home, GROVE_HOME=$d/grove-home)"
+  fi
+
+  echo "INFO checkout $ROOT ($(git -C "$ROOT" log -1 --format=%h 2>/dev/null || echo 'no commit'))"
+
+  if (( temp_created == 1 )); then
+    rm -rf "${d:?}"
+    trap - EXIT
+    echo "OK   disposable sandbox cleaned up"
+  fi
+
   return "$bad"
 }
 
-cmd_clean() {
-  local d m info i boot
+cmd_cleanup() {
+  local d
   d=$(sandbox_dir "${1:-}")
-  # Deleting an image file that macOS still has attached hangs the disk image
-  # service, so eject first and delete only once macOS lists none of them.
-  while IFS= read -r m; do
-    diskutil eject "$m" >/dev/null 2>&1 || diskutil eject force "$m" >/dev/null 2>&1 || true
-  done < <(mount | sed -nE "s|^.* on ($d/.*) \(.*$|\1|p")
-  info=""
-  for ((i = 0; i < 30; i++)); do
-    info=$(perl -e 'alarm 30; exec @ARGV' hdiutil info 2>/dev/null) || { sleep 1; continue; }
-    [[ $info == *"$d/"* ]] || break
-    sleep 1
-  done
-  [[ -n $info && $info != *"$d/"* ]] || die "macOS still lists an image under $d, or did not answer; reboot, then rerun clean"
-  boot=$(sysctl -n kern.bootsessionuuid)
-  if compgen -G "$d/grove-home/*/pending/$boot/*" >/dev/null; then
-    die "an attach under $d is not confirmed this boot; reboot, then rerun clean"
-  fi
-  chflags -R nouchg "$d"
   rm -rf "${d:?}"
   echo "removed $d"
 }
 
 case ${1:-} in
-  create | doctor | env | grade | clean) c=$1; shift; "cmd_$c" "$@" ;;
-  *) sed -n '2,14p' "$0" >&2; exit 2 ;;
+  setup | create) shift; cmd_setup "$@" ;;
+  env) shift; cmd_env "$@" ;;
+  doctor) shift; cmd_doctor "$@" ;;
+  cleanup | clean) shift; cmd_cleanup "$@" ;;
+  *) sed -n '2,18p' "$0" >&2; exit 2 ;;
 esac

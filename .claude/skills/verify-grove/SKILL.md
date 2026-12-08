@@ -1,95 +1,84 @@
 ---
 name: verify-grove
-description: Verify grove, the macOS CLI that gives each git branch its own cloned disk-image workspace, by driving its real commands (golden, new, rm, sync, ls, remove) in a disposable sandbox, and by proving that a fresh agent can set grove up and use it from the README alone. Use before reporting any change to grove, grove-test.sh, or README.md as done, or when asked to verify, e2e test, or prove grove behavior.
+description: Verify Grove v2 (Rust plain-directory worktree CLI: `grove` and `git-grove`) on macOS and Linux by driving its real Slice 1 commands (`init`, `doctor --scan`, `new`, `hydrate`, `run`, `ports`, `uninstall`) in a disposable sandbox with fake `HOME` and `GROVE_HOME`. Use before reporting any change to Grove v2 as done, or when asked to verify, e2e test, or prove Grove behavior.
 ---
 
-# Verify grove
+# Verify Grove v2 (Slice 1)
 
-grove is a bash CLI (`./grove` at the repo root) for macOS 26 or later.
-It turns each branch into a mounted APFS disk image cloned from one golden image per repo.
-A user, or the user's agent, touches only the CLI and the README.
-So verification has two surfaces:
+Grove v2 is a cross-platform Rust CLI (`grove` and `git-grove`) that turns git worktrees into hydrated, port-isolated, plain-directory workspaces on macOS and Linux.
 
-- **The CLI.** Drive each command in a sandbox and check git and the disk afterward.
-- **The README.** Give a fresh agent only the README and check that it sets grove up and runs every command at the right time.
-
-`grove-test.sh` is the regression suite.
-This skill is the user-path proof on top of it.
-Run both for a change to grove's behavior.
+The Rust test suite (`cargo test`, including `tests/slice1_acceptance_tests.rs`) is the automated regression and acceptance suite.
+This skill is the interactive user-path verification harness on top of it.
 
 ## Safety first
 
-Deleting, moving, or overwriting an image file while macOS has it attached hangs the macOS disk image service until a reboot.
-
-- Never `rm` anything under a sandbox's `grove-home` by hand. Use `grove rm`, `grove remove`, or `sandbox.sh clean`, which eject first and delete only once macOS no longer lists the image.
-- Never run grove against the user's real `~/.grove` or real repos. Always `eval` the sandbox's env first, which sets `GROVE_HOME` inside the sandbox.
-- Never kill grove's own session. Stopping the command you started is safe: grove runs on in its own session, and the next command waits for it.
-- Leave the user's other disk images alone, such as the iOS Simulator runtimes. Eject only mounts under the sandbox path.
+- Never run Grove against the user's real `~/.grove`, `~/.claude/settings.json`, or real repositories.
+- Always load the sandbox environment (`eval "$(.claude/skills/verify-grove/scripts/sandbox.sh env "$S")"`) so `HOME`, `GROVE_HOME`, and `PATH` point inside the disposable sandbox directory.
+- Always clean up the sandbox with `sandbox.sh cleanup "$S"` (even after failed runs) so no temporary directories or dev server processes are left behind.
 
 ## Launch
 
-There is no server.
-Launch means building a sandbox:
+Build a fresh sandbox:
 
 ```sh
 V=.claude/skills/verify-grove/scripts
-S=$($V/sandbox.sh create)      # prints the sandbox path under $TMPDIR
-eval "$($V/sandbox.sh env "$S")" # sets S, G (grove under test), R (the sandbox repo), GROVE_HOME
+S=$($V/sandbox.sh setup)          # builds grove & git-grove and prints the sandbox path
+eval "$($V/sandbox.sh env "$S")"  # sets S, G, GG, R, HOME, GROVE_HOME, PATH
 ```
 
-The sandbox holds `code/hello-app`, a small pnpm app with a gitignored `.env`, its bare origin `origin.git`, a fake home folder `home/`, a copy of grove's files in `grove-src/`, and `grove-home/`.
-It is ready when `create` prints its path.
+The sandbox contains:
+- `bin/grove` and `bin/git-grove` compiled from this checkout
+- `home/` (fake `HOME`) and `grove-home/` (isolated `GROVE_HOME`)
+- `origin.git` (local bare remote) and `code/acme-app` (pnpm monorepo fixture with Next.js & Vite configs, `.grove.toml`, `.env.local`, `.env.prod.local`, `apps/web/.env.local`, Husky v9 `core.hooksPath=.husky/_`, and an untrusted fork PR ref `origin/pr/99`).
 
 ## Doctor
+
+Run a self-contained end-to-end health check (creates a disposable sandbox, verifies toolchain & Slice 1 doctor/init/uninstall flow, and removes the temporary sandbox automatically):
+
+```sh
+$V/sandbox.sh doctor
+```
+
+Or run read-only diagnostics against an existing sandbox:
 
 ```sh
 $V/sandbox.sh doctor "$S"
 ```
 
-It is read-only.
-Every line must say `OK`.
-It checks macOS 26 or later, git 2.38 or later, node and pnpm, and that `hdiutil info` answers within 30 seconds.
-It also prints the grove commit under test and how many volumes are mounted under the sandbox.
-If `hdiutil` does not answer, stop: the disk image service is stuck, and only a reboot fixes it.
+Every `OK` line must pass. It checks `git >= 2.38`, `cargo`/`rustc`, `python3`, compiled `grove` and `git-grove` binaries (`--grove-v2 --version`), and clean sandbox isolation.
 
 ## Drive
 
-Run grove as `"$G" <command>`, always with the sandbox env loaded.
-Each command's recipe is in the feature map in `features/`.
-Start with [`features/README.md`](features/README.md).
+Run Grove as `"$G" <command>` (or `"$GG" <command>` for `git-grove`) from inside `"$R"` or a created worktree, always with the sandbox env loaded.
+See [`features/README.md`](features/README.md) and [`features/workspaces.md`](features/workspaces.md) for the full Slice 1 recipes:
 
-To prove the README itself, run the agent acceptance test:
+- `grove init --yes`
+- `grove doctor --scan`
+- `grove new <branch> [ref]` (trusted branches and untrusted `origin/pr/99`)
+- `grove hydrate`
+- `grove run -- <cmd>` (Next.js `PORT` and Vite `--port {{VITE_PORT}} --strictPort`)
+- `grove ports --json` / `git-grove ports --json`
+- `grove uninstall`
 
-```sh
-$V/acceptance.sh --model haiku            # one run, about 3 to 5 minutes
-$V/acceptance.sh --model haiku --runs 3   # passes only if all 3 runs pass
-```
-
-It starts a headless `claude -p` session in a fresh sandbox, with no CLAUDE.md, hooks, memory, or MCP servers, and gives it only [`acceptance/brief.md`](acceptance/brief.md).
-It then grades the end state with `sandbox.sh grade`.
-See [`features/agent-acceptance.md`](features/agent-acceptance.md).
+> **Pending Slice 2:** `grove ls`, `grove sync`, `grove rm`, and `grove restore` are not part of Slice 1 and will be added to this skill in Slice 2.
 
 ## Evidence
 
-- For a CLI recipe, save each command, its stdout, stderr, and exit code, plus the read-back that proves the side effect (`git for-each-ref`, `"$G" ls`, `ls -A "$GROVE_HOME"`, `mount`).
-- Save it under `$E=${TMPDIR:-/tmp}/verify-grove-evidence/<date>/`, which is outside the sandbox, so cleanup keeps it.
-- `acceptance.sh` writes `brief.md`, `transcript.jsonl`, `report.md` (the agent's own report), `grade.txt`, and `doctor.txt` per run into the evidence folder it prints last.
-- Proof means the real user path: grove's CLI and git, never grove's internal functions or test-only variables.
-- `GROVE_AUTO_SYNC=0` is set by `sandbox.sh env` so a background sync never races a recipe. The sync recipe turns it back on for its background step.
+- Capture each command, its stdout, stderr, and exit code, plus read-back verification (`git -C "$R" worktree list`, `grove ports --json`, `ls -la`, `stat` permissions on `.env.local`).
+- Save evidence outside the sandbox under `${TMPDIR:-/tmp}/verify-grove-evidence/<date>/` so sandbox cleanup preserves it.
+- Proof means the real compiled `grove` and `git-grove` binaries, never internal test helpers.
 
 ## Cleanup
 
 ```sh
-$V/sandbox.sh clean "$S"
+$V/sandbox.sh cleanup "$S"
 ```
 
-It ejects every volume mounted under the sandbox, waits until `hdiutil info` lists none of its images, refuses if an attach from this boot is still pending, then unlocks and deletes the sandbox.
-If it refuses, reboot and run it again.
-It never touches the evidence folder.
-Run it after every failed attempt too, so no mounts are left behind.
+Removes the temporary sandbox directory cleanly with zero leftover files.
 
 ## Helpers
 
-- `scripts/sandbox.sh create | doctor | env | grade | clean`: the sandbox. `grade <dir> [transcript.jsonl]` checks the end state the acceptance brief asks for and prints one `PASS` or `FAIL` line per check.
-- `scripts/acceptance.sh [--model haiku|sonnet|opus] [--runs N] [--evidence DIR] [--keep]`: the fresh-agent test. It exits 0 only if every run passes.
-- `$S/bin/write-notes <workspace path>`: writes a random line to `notes.txt`, so the grader can tell restored work from retyped work.
+- `scripts/sandbox.sh setup [dir]` (alias `create`): builds `grove` and `git-grove`, creates a disposable pnpm monorepo sandbox, and prints its path.
+- `scripts/sandbox.sh env <dir>`: prints `export` lines for `S`, `G`, `GG`, `R`, `HOME`, `GROVE_HOME`, and `PATH`.
+- `scripts/sandbox.sh doctor [dir]`: checks toolchain and binaries; with no `<dir>`, runs a self-contained smoke check in a temporary sandbox and cleans it up.
+- `scripts/sandbox.sh cleanup <dir>` (alias `clean`): deletes the sandbox directory.
