@@ -67,8 +67,8 @@ impl SafeRoot {
         Ok(Self {
             root_path: path.to_path_buf(),
             dir_fd,
-            root_dev: st.st_dev as u64,
-            root_ino: st.st_ino as u64,
+            root_dev: stat_dev_u64(&st),
+            root_ino: stat_ino_u64(&st),
             #[cfg(target_os = "linux")]
             root_mnt_id,
         })
@@ -509,7 +509,7 @@ impl SafeRoot {
                     rel_path: rel.to_path_buf(),
                     is_dir: kind == libc::S_IFDIR,
                     is_symlink: kind == libc::S_IFLNK,
-                    mode: (st.st_mode as u32) & 0o7777,
+                    mode: stat_mode_u32(&st) & 0o7777,
                     size: st.st_size as u64,
                 }))
             }
@@ -571,7 +571,7 @@ impl SafeRoot {
             };
 
             let kind = st.st_mode & libc::S_IFMT;
-            let mode = (st.st_mode as u32) & 0o7777;
+            let mode = stat_mode_u32(&st) & 0o7777;
             let size = st.st_size as u64;
 
             match kind {
@@ -579,7 +579,7 @@ impl SafeRoot {
                     if prune(&child_rel, true) {
                         continue;
                     }
-                    if st.st_dev as u64 != self.root_dev {
+                    if stat_dev_u64(&st) != self.root_dev {
                         return Err(GroveError::SafetyRefusal(format!(
                             "refusing mount boundary crossing at {}",
                             child_rel.display()
@@ -611,7 +611,7 @@ impl SafeRoot {
                     if prune(&child_rel, false) {
                         continue;
                     }
-                    if st.st_dev as u64 != self.root_dev {
+                    if stat_dev_u64(&st) != self.root_dev {
                         return Err(GroveError::SafetyRefusal(format!(
                             "refusing mount boundary crossing at {}",
                             child_rel.display()
@@ -787,7 +787,7 @@ impl SafeRoot {
         require_mnt_id: bool,
         rel_for_err: &Path,
     ) -> Result<(), GroveError> {
-        if st.st_dev as u64 != self.root_dev {
+        if stat_dev_u64(st) != self.root_dev {
             return Err(GroveError::SafetyRefusal(format!(
                 "refusing mount boundary crossing at {}",
                 rel_for_err.display()
@@ -1270,6 +1270,21 @@ impl Drop for DirStream {
             libc::closedir(self.ptr);
         }
     }
+}
+
+#[allow(clippy::unnecessary_cast)]
+fn stat_mode_u32(st: &libc::stat) -> u32 {
+    st.st_mode as u32
+}
+
+#[allow(clippy::unnecessary_cast)]
+fn stat_dev_u64(st: &libc::stat) -> u64 {
+    st.st_dev as u64
+}
+
+#[allow(clippy::unnecessary_cast)]
+fn stat_ino_u64(st: &libc::stat) -> u64 {
+    st.st_ino as u64
 }
 
 unsafe fn clear_errno() {
