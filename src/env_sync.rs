@@ -946,7 +946,7 @@ fn normalize_pattern_nfc_lower(pat: &str) -> String {
     trimmed.nfc().collect::<String>().to_lowercase()
 }
 
-fn normalized_sha256_hex(rel: &Path, bytes: &[u8]) -> String {
+pub(crate) fn normalized_sha256_hex(rel: &Path, bytes: &[u8]) -> String {
     if is_dotenv_file(rel) {
         let normalized = normalize_env_bytes(bytes);
         digest_to_hex(Sha256::digest(&normalized))
@@ -959,7 +959,7 @@ fn normalized_sha256_hex(rel: &Path, bytes: &[u8]) -> String {
 // Candidate Discovery, Pruning & `.worktreeinclude`
 // ---------------------------------------------------------------------------
 
-fn is_sync_candidate(rel_path: &Path, worktreeinclude: Option<&Gitignore>) -> bool {
+pub(crate) fn is_sync_candidate(rel_path: &Path, worktreeinclude: Option<&Gitignore>) -> bool {
     if is_dotenv_file(rel_path) {
         return true;
     }
@@ -980,7 +980,7 @@ fn is_sync_candidate(rel_path: &Path, worktreeinclude: Option<&Gitignore>) -> bo
     false
 }
 
-fn is_dotenv_file(rel_path: &Path) -> bool {
+pub(crate) fn is_dotenv_file(rel_path: &Path) -> bool {
     rel_path
         .file_name()
         .and_then(|n| n.to_str())
@@ -1095,36 +1095,81 @@ fn load_worktreeinclude(
     let raw_bytes = if show_out.status.success() {
         Some(show_out.stdout)
     } else {
-        // Fallback: untracked `.worktreeinclude` in `<env_source>` read via `SafeRoot`.
-        let rel = Path::new(".worktreeinclude");
-        match source_root.lstat(rel)? {
-            Some(entry) if !entry.is_dir && !entry.is_symlink => {
-                let tracked = batch_tracked_files(git, env_source_canon, &[rel.to_path_buf()])?;
-                if tracked.contains(rel) {
-                    None
-                } else {
-                    Some(source_root.read_capped(rel, MAX_WORKTREEINCLUDE_BYTES)?)
-                }
+        read_untracked_env_source_worktreeinclude(git, source_root, env_source_canon)?
+    };
+
+    raw_bytes
+        .as_deref()
+        .map(compile_worktreeinclude)
+        .transpose()
+}
+
+/// Strictly read-only `.worktreeinclude` loader using explicit `--git-dir` so it works
+/// on both live and quarantined worktrees without touching `.git` or `<worktree>`.
+pub(crate) fn load_worktreeinclude_readonly(
+    git: &GitRunner,
+    gitdir: &Path,
+    env_source_root: Option<&SafeRoot>,
+    env_source_canon: Option<&Path>,
+) -> Result<Option<Gitignore>, GroveError> {
+    let show_out = git.run(
+        GitMode::ReadOnly,
+        gitdir,
+        &[
+            OsStr::new("--git-dir"),
+            gitdir.as_os_str(),
+            OsStr::new("show"),
+            OsStr::new("HEAD:.worktreeinclude"),
+        ],
+    )?;
+
+    let raw_bytes = if show_out.status.success() {
+        Some(show_out.stdout)
+    } else if let (Some(src_root), Some(src_canon)) = (env_source_root, env_source_canon) {
+        read_untracked_env_source_worktreeinclude(git, src_root, src_canon)?
+    } else {
+        None
+    };
+
+    raw_bytes
+        .as_deref()
+        .map(compile_worktreeinclude)
+        .transpose()
+}
+
+fn read_untracked_env_source_worktreeinclude(
+    git: &GitRunner,
+    source_root: &SafeRoot,
+    env_source_canon: &Path,
+) -> Result<Option<Vec<u8>>, GroveError> {
+    // Fallback: untracked `.worktreeinclude` in `<env_source>` read via `SafeRoot`.
+    let rel = Path::new(".worktreeinclude");
+    match source_root.lstat(rel)? {
+        Some(entry) if !entry.is_dir && !entry.is_symlink => {
+            let tracked = batch_tracked_files(git, env_source_canon, &[rel.to_path_buf()])?;
+            if tracked.contains(rel) {
+                Ok(None)
+            } else {
+                Ok(Some(
+                    source_root.read_capped(rel, MAX_WORKTREEINCLUDE_BYTES)?,
+                ))
             }
-            _ => None,
         }
-    };
+        _ => Ok(None),
+    }
+}
 
-    let Some(bytes) = raw_bytes else {
-        return Ok(None);
-    };
-
-    let content = String::from_utf8_lossy(&bytes);
+fn compile_worktreeinclude(bytes: &[u8]) -> Result<Gitignore, GroveError> {
+    let content = String::from_utf8_lossy(bytes);
     let mut builder = GitignoreBuilder::new("");
     for line in content.lines() {
         let _ = builder.add_line(None, line);
     }
-    let matcher = builder.build().map_err(|err| {
+    builder.build().map_err(|err| {
         GroveError::Operational(format!(
             "failed to compile .worktreeinclude patterns: {err}"
         ))
-    })?;
-    Ok(Some(matcher))
+    })
 }
 
 // ---------------------------------------------------------------------------

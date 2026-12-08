@@ -202,36 +202,25 @@ impl GitRunner {
         args: &[&OsStr],
         stdin_bytes: &[u8],
     ) -> Result<GitOutput, GroveError> {
-        let mut cmd = self.build_command(mode, cwd, args)?;
-        cmd.stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        let cmd = self.build_command(mode, cwd, args)?;
+        spawn_with_stdin(cmd, stdin_bytes)
+    }
 
-        let mut child = cmd.spawn()?;
-        let mut stdin_pipe = child.stdin.take();
-        let output = std::thread::scope(|s| -> std::io::Result<std::process::Output> {
-            let writer = s.spawn(move || -> std::io::Result<()> {
-                if let Some(mut pipe) = stdin_pipe.take() {
-                    pipe.write_all(stdin_bytes)?;
-                }
-                Ok(())
-            });
-            let output = child.wait_with_output()?;
-            let write_res = writer
-                .join()
-                .unwrap_or_else(|_| Err(std::io::Error::other("stdin writer thread panicked")));
-            if let Err(err) = write_res {
-                if err.kind() != std::io::ErrorKind::BrokenPipe {
-                    return Err(err);
-                }
-            }
-            Ok(output)
-        })?;
-        Ok(GitOutput {
-            status: output.status,
-            stdout: output.stdout,
-            stderr: output.stderr,
-        })
+    /// Executes a read-only `git` command with `GIT_OBJECT_DIRECTORY` redirected to a
+    /// private temporary directory and `GIT_ALTERNATE_OBJECT_DIRECTORIES` pointing at
+    /// `<common-dir>/objects`, ensuring zero writes to the repository's object store.
+    pub(crate) fn run_readonly_with_temp_objects_stdin(
+        &self,
+        cwd: &Path,
+        object_dir: &Path,
+        alternate_objects_dir: &Path,
+        args: &[&OsStr],
+        stdin_bytes: &[u8],
+    ) -> Result<GitOutput, GroveError> {
+        let mut cmd = self.build_command(GitMode::ReadOnly, cwd, args)?;
+        cmd.env("GIT_OBJECT_DIRECTORY", object_dir);
+        cmd.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", alternate_objects_dir);
+        spawn_with_stdin(cmd, stdin_bytes)
     }
 
     /// Convenience wrapper around [`Self::run`] accepting UTF-8 `&str` arguments.
@@ -762,7 +751,7 @@ fn resolve_live_worktree_gitdir(wt_path: &Path) -> PathBuf {
 /// Canonicalizes `path` when it exists; otherwise canonicalizes the deepest existing
 /// ancestor prefix and reattaches remaining components so deleted (`prunable`) paths
 /// never fail with `ENOENT`.
-fn canonicalize_best_effort(path: &Path) -> PathBuf {
+pub(crate) fn canonicalize_best_effort(path: &Path) -> PathBuf {
     if let Ok(canon) = fs::canonicalize(path) {
         return canon;
     }
@@ -1154,6 +1143,38 @@ fn resolve_safe_git_binary() -> PathBuf {
         }
     }
     PathBuf::from("git")
+}
+
+fn spawn_with_stdin(mut cmd: Command, stdin_bytes: &[u8]) -> Result<GitOutput, GroveError> {
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn()?;
+    let mut stdin_pipe = child.stdin.take();
+    let output = std::thread::scope(|s| -> std::io::Result<std::process::Output> {
+        let writer = s.spawn(move || -> std::io::Result<()> {
+            if let Some(mut pipe) = stdin_pipe.take() {
+                pipe.write_all(stdin_bytes)?;
+            }
+            Ok(())
+        });
+        let output = child.wait_with_output()?;
+        let write_res = writer
+            .join()
+            .unwrap_or_else(|_| Err(std::io::Error::other("stdin writer thread panicked")));
+        if let Err(err) = write_res {
+            if err.kind() != std::io::ErrorKind::BrokenPipe {
+                return Err(err);
+            }
+        }
+        Ok(output)
+    })?;
+    Ok(GitOutput {
+        status: output.status,
+        stdout: output.stdout,
+        stderr: output.stderr,
+    })
 }
 
 fn bytes_to_trimmed_path(bytes: &[u8]) -> PathBuf {

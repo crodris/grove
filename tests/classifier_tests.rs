@@ -1,0 +1,693 @@
+mod support;
+
+use grove::classifier::{
+    classify_harness_origin, classify_ignored_files, detect_flagged_edits, is_protected_branch,
+    is_protected_worktree, HarnessOrigin, SpecialFileKind,
+};
+use grove::config::{
+    write_json_atomic, CleanupConfig, LocalSumEntry, LocalSums, STATE_SCHEMA_VERSION,
+};
+use grove::env_sync::normalize_env_bytes;
+use grove::git::{
+    bare_primary_worktrees, list_worktrees, resolve_baseline, resolved_env_source, GitRunner,
+    WorktreeInfo,
+};
+use sha2::{Digest, Sha256};
+use std::ffi::CString;
+use std::fs;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{symlink, PermissionsExt};
+use std::path::{Path, PathBuf};
+use support::{canonical, git_ok, BareTestRepo, ReadOnlyGuard, TestRepo};
+use tempfile::TempDir;
+
+fn sha256_hex_str(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn make_fifo(path: &Path) {
+    let c_path = CString::new(path.as_os_str().as_bytes()).expect("cstr path");
+    let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+    assert_eq!(
+        rc,
+        0,
+        "mkfifo({}) failed: {}",
+        path.display(),
+        std::io::Error::last_os_error()
+    );
+}
+
+fn wt_gitdir(wt: &Path) -> PathBuf {
+    let raw = git_ok(wt, &["rev-parse", "--path-format=absolute", "--git-dir"]);
+    canonical(Path::new(&raw))
+}
+
+#[test]
+fn harness_origin_classifies_all_six_origins_and_protected_worktrees() {
+    let tmp = TempDir::new().expect("tempdir");
+    let root = canonical(tmp.path());
+    let home = root.join("home");
+    let custom_t3 = root.join("custom-t3-worktrees");
+    fs::create_dir_all(home.join(".t3/worktrees/repo-a")).expect("mkdir t3");
+    fs::create_dir_all(custom_t3.join("repo-b")).expect("mkdir custom t3");
+    fs::create_dir_all(root.join("project/.claude/worktrees/agent-1")).expect("mkdir claude");
+    fs::create_dir_all(home.join(".codex/worktrees/session-1")).expect("mkdir codex");
+    fs::create_dir_all(root.join("ws/.fathom/task-1")).expect("mkdir fathom");
+    fs::create_dir_all(root.join("manual-wt")).expect("mkdir manual");
+    fs::create_dir_all(root.join("grove-gitdir")).expect("mkdir grove gitdir");
+    fs::write(root.join("grove-gitdir/grove-origin"), "grove\n").expect("write grove-origin");
+
+    let mk_wt = |path: PathBuf, gitdir: PathBuf, branch: Option<&str>| WorktreeInfo {
+        path,
+        gitdir,
+        head_oid: Some("1111111111111111111111111111111111111111".into()),
+        branch: branch.map(ToString::to_string),
+        is_bare: false,
+        is_detached: branch.is_none(),
+        is_prunable: false,
+        is_locked: false,
+        lock_reason: None,
+    };
+
+    // 1. grove-origin wins over path heuristics
+    let wt_grove = mk_wt(
+        root.join("manual-wt"),
+        root.join("grove-gitdir"),
+        Some("feat/grove"),
+    );
+    assert_eq!(
+        classify_harness_origin(&wt_grove, Some(&home), Some(&custom_t3)),
+        HarnessOrigin::Grove
+    );
+
+    // 2. ~/.t3/worktrees/ and $T3_WORKTREES_DIR
+    let wt_t3_default = mk_wt(
+        home.join(".t3/worktrees/repo-a"),
+        root.join("no-origin-1"),
+        Some("feat/t3a"),
+    );
+    assert_eq!(
+        classify_harness_origin(&wt_t3_default, Some(&home), None),
+        HarnessOrigin::T3
+    );
+
+    let wt_t3_env = mk_wt(
+        custom_t3.join("repo-b"),
+        root.join("no-origin-2"),
+        Some("feat/t3b"),
+    );
+    assert_eq!(
+        classify_harness_origin(&wt_t3_env, Some(&home), Some(&custom_t3)),
+        HarnessOrigin::T3
+    );
+
+    // 3. /.claude/worktrees/
+    let wt_claude = mk_wt(
+        root.join("project/.claude/worktrees/agent-1"),
+        root.join("no-origin-3"),
+        Some("feat/claude"),
+    );
+    assert_eq!(
+        classify_harness_origin(&wt_claude, Some(&home), Some(&custom_t3)),
+        HarnessOrigin::Claude
+    );
+
+    // 4. ~/.codex/worktrees/
+    let wt_codex = mk_wt(
+        home.join(".codex/worktrees/session-1"),
+        root.join("no-origin-4"),
+        Some("feat/codex"),
+    );
+    assert_eq!(
+        classify_harness_origin(&wt_codex, Some(&home), Some(&custom_t3)),
+        HarnessOrigin::Codex
+    );
+
+    // 5. /.fathom/
+    let wt_fathom = mk_wt(
+        root.join("ws/.fathom/task-1"),
+        root.join("no-origin-5"),
+        Some("feat/fathom"),
+    );
+    assert_eq!(
+        classify_harness_origin(&wt_fathom, Some(&home), Some(&custom_t3)),
+        HarnessOrigin::Fathom
+    );
+
+    // 6. manual fallback (and non-matching subdirs under ~/.t3/other)
+    let wt_manual = mk_wt(
+        root.join("manual-wt"),
+        root.join("no-origin-6"),
+        Some("feat/manual"),
+    );
+    assert_eq!(
+        classify_harness_origin(&wt_manual, Some(&home), Some(&custom_t3)),
+        HarnessOrigin::Manual
+    );
+
+    let wt_t3_other = mk_wt(
+        home.join(".t3/other/not-a-worktree"),
+        root.join("no-origin-7"),
+        Some("feat/other"),
+    );
+    assert_eq!(
+        classify_harness_origin(&wt_t3_other, Some(&home), Some(&custom_t3)),
+        HarnessOrigin::Manual
+    );
+
+    // Protected branches
+    let globs: Vec<String> = vec![
+        "main".into(),
+        "master".into(),
+        "develop".into(),
+        "release/*".into(),
+    ];
+    assert!(is_protected_branch(Some("main"), &globs));
+    assert!(is_protected_branch(Some("refs/heads/main"), &globs));
+    assert!(is_protected_branch(Some("master"), &globs));
+    assert!(is_protected_branch(Some("develop"), &globs));
+    assert!(is_protected_branch(Some("release/2.0"), &globs));
+    assert!(is_protected_branch(Some("release/2026/q4"), &globs));
+    assert!(!is_protected_branch(Some("feat/release-helper"), &globs));
+    assert!(!is_protected_branch(None, &globs));
+
+    // Protected worktrees: non-bare main + custom env_source + normal feature worktree
+    let git = GitRunner::new();
+    let repo = TestRepo::new_local("main");
+    let wt_env = repo.add_worktree("wt-env", "env-holder");
+    let wt_feat = repo.add_worktree("wt-feat", "feat/work");
+    let all_wts = list_worktrees(&git, &repo.path).expect("list worktrees");
+    let env_src = resolved_env_source(&all_wts, Some(&wt_env));
+    assert_eq!(env_src.as_deref(), Some(wt_env.as_path()));
+
+    let main_info = all_wts.iter().find(|w| w.path == repo.path).expect("main");
+    let env_info = all_wts.iter().find(|w| w.path == wt_env).expect("env");
+    let feat_info = all_wts.iter().find(|w| w.path == wt_feat).expect("feat");
+
+    assert!(is_protected_worktree(
+        main_info,
+        &all_wts,
+        env_src.as_deref(),
+        &[]
+    ));
+    assert!(is_protected_worktree(
+        env_info,
+        &all_wts,
+        env_src.as_deref(),
+        &[]
+    ));
+    assert!(!is_protected_worktree(
+        feat_info,
+        &all_wts,
+        env_src.as_deref(),
+        &[]
+    ));
+
+    // Protected worktrees: bare repo primary checkout + bare entry
+    let bare = BareTestRepo::new("main");
+    let bare_primary = bare.add_worktree_existing("wt-main", "main");
+    let bare_feat = bare.add_worktree_new_branch("wt-feat", "feat/bare", "main");
+    let bare_wts = list_worktrees(&git, &bare.bare_path).expect("list bare worktrees");
+    let baseline = resolve_baseline(&git, &bare.bare_path, None).expect("baseline");
+    let primaries = bare_primary_worktrees(&bare_wts, &baseline, None);
+    assert_eq!(primaries, vec![bare_primary.clone()]);
+
+    let bare_entry = bare_wts.iter().find(|w| w.is_bare).expect("bare entry");
+    let primary_entry = bare_wts
+        .iter()
+        .find(|w| w.path == bare_primary)
+        .expect("primary entry");
+    let bare_feat_entry = bare_wts
+        .iter()
+        .find(|w| w.path == bare_feat)
+        .expect("bare feat entry");
+
+    assert!(is_protected_worktree(
+        bare_entry, &bare_wts, None, &primaries
+    ));
+    assert!(is_protected_worktree(
+        primary_entry,
+        &bare_wts,
+        None,
+        &primaries
+    ));
+    assert!(!is_protected_worktree(
+        bare_feat_entry,
+        &bare_wts,
+        None,
+        &primaries
+    ));
+}
+
+#[test]
+fn classifier_overrides_show_untracked_files_no_and_enforces_protected_leaves() {
+    let repo = TestRepo::new_local("main");
+    let gitignore = concat!(
+        "node_modules/\n",
+        ".next/\n",
+        ".husky/_/\n",
+        "next-env.d.ts\n",
+        "venv/\n",
+        "build/\n",
+        "dist/\n",
+        "log/\n",
+        "tmp/\n",
+        "prisma/*.db\n",
+        ".claude/\n",
+        ".env*\n",
+        "local-include.txt\n",
+        "vendor-nested/\n",
+        "special.fifo\n",
+        "outside-link\n",
+    );
+    repo.commit_file(".gitignore", gitignore, "add gitignore");
+    repo.commit_file(
+        ".worktreeinclude",
+        "local-include.txt\n",
+        "add worktreeinclude",
+    );
+
+    // Force status.showUntrackedFiles=no in repo config to verify classifier overrides it!
+    repo.git(&["config", "status.showUntrackedFiles", "no"]);
+
+    // Seed <env_source> (main repo) files
+    fs::write(repo.path.join(".env"), "DB_HOST=localhost\nPORT=3000\n").expect("write main .env");
+    fs::write(repo.path.join(".env.local"), "BASE_SECRET=orig\n").expect("write main .env.local");
+    fs::write(repo.path.join(".env.rotated"), "TOKEN=v2-rotated\n").expect("write main rotated");
+    fs::write(repo.path.join("local-include.txt"), "claude-copied\n").expect("write local-include");
+    fs::create_dir_all(repo.path.join(".claude")).expect("mkdir main .claude");
+    fs::write(
+        repo.path.join(".claude/settings.local.json"),
+        "{\"permissions\":[\"read\"]}\n",
+    )
+    .expect("write main claude settings");
+
+    let wt = repo.add_worktree("wt-classify", "feat/classify");
+    let gitdir = wt_gitdir(&wt);
+
+    // --- Bucket 1 disposable entries ---
+    fs::create_dir_all(wt.join("node_modules/pkg")).expect("mkdir node_modules");
+    fs::write(wt.join("node_modules/pkg/index.js"), "module.exports={};\n").expect("write nm js");
+    fs::write(wt.join("node_modules/pkg/root.pem"), "CERT").expect("write nm pem");
+
+    fs::create_dir_all(wt.join(".next/cache")).expect("mkdir .next/cache");
+    fs::write(wt.join(".next/cache/chunk.js"), "1").expect("write chunk");
+    fs::create_dir_all(wt.join(".next/standalone/data")).expect("mkdir .next/standalone/data");
+    fs::write(wt.join(".next/standalone/.env.local"), "PORT=3001\n").expect("write standalone env");
+    // NOT exempted! Must promote to Bucket 4:
+    fs::write(wt.join(".next/standalone/data/dev.sqlite"), "sqlite-bytes")
+        .expect("write standalone sqlite");
+
+    fs::create_dir_all(wt.join(".husky/_")).expect("mkdir .husky/_");
+    fs::write(wt.join(".husky/_/husky.sh"), "#!/bin/sh\n").expect("write husky");
+    fs::write(
+        wt.join("next-env.d.ts"),
+        "/// <reference types=\"next\" />\n",
+    )
+    .expect("write next-env");
+
+    // Package store venv: inner .pem MUST NOT promote to Bucket 4
+    fs::create_dir_all(wt.join("venv")).expect("mkdir venv");
+    fs::write(wt.join("venv/cacert.pem"), "CA CERT").expect("write cacert");
+
+    // build/: XCBuildData/build.db is exempted, build/dev.sqlite MUST promote to Bucket 4
+    fs::create_dir_all(wt.join("build/XCBuildData")).expect("mkdir XCBuildData");
+    fs::write(wt.join("build/XCBuildData/build.db"), "xcbuild").expect("write xcbuild db");
+    fs::write(wt.join("build/dev.sqlite"), "app-db").expect("write build dev.sqlite");
+
+    // dist/: custom cleanup.ignore_protected_leaves exempts dist/exempt.db
+    fs::create_dir_all(wt.join("dist")).expect("mkdir dist");
+    fs::write(wt.join("dist/exempt.db"), "cache-db").expect("write exempt db");
+
+    // Rails log/*.log + tmp/{cache,local_secret.txt,restart.txt,screenshots,storage}
+    fs::create_dir_all(wt.join("log")).expect("mkdir log");
+    fs::write(wt.join("log/test.log"), "log line\n").expect("write test.log");
+    fs::create_dir_all(wt.join("tmp/cache")).expect("mkdir tmp/cache");
+    fs::write(wt.join("tmp/cache/entry"), "c").expect("write tmp cache");
+    fs::write(wt.join("tmp/local_secret.txt"), "secret").expect("write local_secret");
+    fs::write(wt.join("tmp/restart.txt"), "").expect("write restart");
+    fs::create_dir_all(wt.join("tmp/screenshots")).expect("mkdir screenshots");
+    fs::write(wt.join("tmp/screenshots/a.png"), "png").expect("write screenshot");
+    fs::create_dir_all(wt.join("tmp/storage")).expect("mkdir storage");
+    fs::write(wt.join("tmp/storage/blob"), "blob").expect("write storage");
+
+    // --- Bucket 4 unknown / modified ---
+    fs::create_dir_all(wt.join("prisma")).expect("mkdir prisma");
+    fs::write(wt.join("prisma/dev.db"), "prisma-sqlite").expect("write prisma db");
+
+    fs::create_dir_all(wt.join(".claude/plans")).expect("mkdir .claude/plans");
+    fs::write(wt.join(".claude/plans/note.md"), "# Plan\n").expect("write plan note");
+    // Bucket 3(a): .claude/settings.local.json differs from <env_source>
+    fs::write(
+        wt.join(".claude/settings.local.json"),
+        "{\"permissions\":[\"read\",\"write\"]}\n",
+    )
+    .expect("write wt claude settings");
+
+    // User-edited .env.local -> Bucket 4
+    fs::write(wt.join(".env.local"), "BASE_SECRET=user-edited\n").expect("write edited .env.local");
+
+    // --- Bucket 2 unedited copies ---
+    // .env with Grove managed port block matching <env_source>/.env after normalization
+    let wt_env_with_ports = concat!(
+        "# >>> grove managed ports >>>\n",
+        "PORT=3001\n",
+        "# <<< grove managed ports <<<\n\n",
+        "DB_HOST=localhost\n",
+        "# [grove-shadowed] PORT=3000\n",
+    );
+    fs::write(wt.join(".env"), wt_env_with_ports).expect("write wt .env");
+    // Claude-copied .worktreeinclude file matching <env_source> (no local-sums entry)
+    fs::write(wt.join("local-include.txt"), "claude-copied\n").expect("write wt local-include");
+
+    // --- Bucket 3(b) outdated unedited Grove copy still matching grove-local-sums.json ---
+    let old_rotated = b"TOKEN=v1-old\n";
+    fs::write(wt.join(".env.rotated"), old_rotated).expect("write wt rotated");
+    let mut sums = LocalSums {
+        version: STATE_SCHEMA_VERSION,
+        ..LocalSums::default()
+    };
+    sums.files.insert(
+        ".env.rotated".into(),
+        LocalSumEntry {
+            normalized_sha256: sha256_hex_str(&normalize_env_bytes(old_rotated)),
+            synthesized: false,
+        },
+    );
+    sums.files.insert(
+        ".env.local".into(),
+        LocalSumEntry {
+            normalized_sha256: sha256_hex_str(b"BASE_SECRET=orig\n"),
+            synthesized: false,
+        },
+    );
+    write_json_atomic(&gitdir.join("grove-local-sums.json"), &sums, 0o600).expect("write sums");
+
+    // --- Nested gitignored .git repo ---
+    let nested = wt.join("vendor-nested/subrepo");
+    fs::create_dir_all(&nested).expect("mkdir nested");
+    git_ok(&nested, &["init", "-b", "main"]);
+    fs::write(nested.join("inside.txt"), "hello\n").expect("write inside");
+
+    // --- Special file (FIFO) ---
+    make_fifo(&wt.join("special.fifo"));
+
+    // --- Ignored symlink ---
+    symlink("/nonexistent/outside/target", wt.join("outside-link")).expect("create symlink");
+
+    let mut cleanup = CleanupConfig::default();
+    cleanup
+        .ignore_protected_leaves
+        .push("dist/exempt.db".into());
+
+    let git = GitRunner::new();
+    let all_wt_paths = vec![repo.path.clone(), wt.clone()];
+
+    // Run under ReadOnlyGuard to prove zero writes to .git or worktree!
+    let classified = {
+        let _ro_repo = ReadOnlyGuard::make_readonly_recursive(&repo.path);
+        let _ro_wt = ReadOnlyGuard::make_readonly_recursive(&wt);
+        classify_ignored_files(
+            &git,
+            &gitdir,
+            &wt,
+            Some(&repo.path),
+            &cleanup,
+            &all_wt_paths,
+        )
+        .expect("classify_ignored_files")
+    };
+
+    // Bucket 1 assertions
+    assert!(
+        classified
+            .disposable
+            .contains(&PathBuf::from("node_modules")),
+        "node_modules disposable: {:?}",
+        classified.disposable
+    );
+    assert!(classified.disposable.contains(&PathBuf::from(".husky/_")));
+    assert!(classified
+        .disposable
+        .contains(&PathBuf::from("next-env.d.ts")));
+    assert!(classified.disposable.contains(&PathBuf::from("venv")));
+    assert!(classified.disposable.contains(&PathBuf::from("dist")));
+    assert!(classified
+        .disposable
+        .contains(&PathBuf::from("log/test.log")));
+    assert!(classified.disposable.contains(&PathBuf::from("tmp/cache")));
+    assert!(classified
+        .disposable
+        .contains(&PathBuf::from("tmp/local_secret.txt")));
+    assert!(classified
+        .disposable
+        .contains(&PathBuf::from("tmp/restart.txt")));
+    assert!(classified
+        .disposable
+        .contains(&PathBuf::from("tmp/screenshots")));
+    assert!(classified
+        .disposable
+        .contains(&PathBuf::from("tmp/storage")));
+    // Exempted leaves inside promoted Bucket-1 dirs must stay disposable and NOT be in Bucket 4
+    assert!(!classified
+        .unknown_or_modified_files
+        .contains(&PathBuf::from("build/XCBuildData/build.db")));
+    assert!(!classified
+        .unknown_or_modified_files
+        .contains(&PathBuf::from(".next/standalone/.env.local")));
+    assert!(!classified
+        .unknown_or_modified_files
+        .contains(&PathBuf::from("venv/cacert.pem")));
+    assert!(!classified
+        .unknown_or_modified_files
+        .contains(&PathBuf::from("node_modules/pkg/root.pem")));
+    assert!(!classified
+        .unknown_or_modified_files
+        .contains(&PathBuf::from("dist/exempt.db")));
+
+    // Bucket 2 assertions
+    assert!(
+        classified.unedited_copies.contains(&PathBuf::from(".env")),
+        "unedited_copies: {:?}",
+        classified.unedited_copies
+    );
+    assert!(classified
+        .unedited_copies
+        .contains(&PathBuf::from("local-include.txt")));
+
+    // Bucket 3 assertions
+    assert!(
+        classified
+            .auto_archivable
+            .contains(&PathBuf::from(".claude/settings.local.json")),
+        "auto_archivable: {:?}",
+        classified.auto_archivable
+    );
+    assert!(
+        classified
+            .auto_archivable
+            .contains(&PathBuf::from(".env.rotated")),
+        "outdated unedited copy must be Bucket 3: {:?}",
+        classified.auto_archivable
+    );
+
+    // Bucket 4 assertions (protected-leaf promotions + unknown/modified)
+    for expected in [
+        "prisma/dev.db",
+        "build/dev.sqlite",
+        ".next/standalone/data/dev.sqlite",
+        ".claude/plans/note.md",
+        ".env.local",
+    ] {
+        assert!(
+            classified
+                .unknown_or_modified_files
+                .contains(&PathBuf::from(expected)),
+            "expected {expected} in Bucket 4, got: {:?}",
+            classified.unknown_or_modified_files
+        );
+    }
+
+    // Nested git repo, symlink, FIFO assertions
+    assert_eq!(
+        classified.nested_git_repos,
+        vec![PathBuf::from("vendor-nested/subrepo")]
+    );
+    assert_eq!(
+        classified.special_files,
+        vec![(PathBuf::from("special.fifo"), SpecialFileKind::Fifo)]
+    );
+    assert_eq!(
+        classified.unknown_or_modified_symlinks,
+        vec![(
+            PathBuf::from("outside-link"),
+            PathBuf::from("/nonexistent/outside/target")
+        )]
+    );
+
+    // Sub-case: synthesized port-only `.env.local` (sha256("")) -> Bucket 2,
+    // AND works inside a quarantined worktree path!
+    let wt2 = repo.add_worktree("wt-synth", "feat/synth");
+    let gitdir2 = wt_gitdir(&wt2);
+    let port_only = concat!(
+        "# >>> grove managed ports >>>\n",
+        "PORT=3002\n",
+        "# <<< grove managed ports <<<\n",
+    );
+    fs::write(wt2.join(".env.local"), port_only).expect("write synthesized .env.local");
+    let mut sums2 = LocalSums::default();
+    sums2.files.insert(
+        ".env.local".into(),
+        LocalSumEntry {
+            normalized_sha256: sha256_hex_str(b""),
+            synthesized: true,
+        },
+    );
+    write_json_atomic(&gitdir2.join("grove-local-sums.json"), &sums2, 0o600)
+        .expect("write synth sums");
+
+    let quar_wt2 = repo.root.join(".grove-quarantine-synth");
+    fs::rename(&wt2, &quar_wt2).expect("quarantine rename wt2");
+    let classified2 = classify_ignored_files(
+        &git,
+        &gitdir2,
+        &quar_wt2,
+        Some(&repo.path),
+        &CleanupConfig::default(),
+        &[repo.path.clone(), wt2],
+    )
+    .expect("classify quarantined wt2");
+    assert_eq!(
+        classified2.unedited_copies,
+        vec![PathBuf::from(".env.local")]
+    );
+    assert!(classified2.unknown_or_modified_files.is_empty());
+}
+
+#[test]
+fn flagged_edits_detects_assume_unchanged_skip_worktree_and_lossy_clean_filter() {
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(
+        ".gitattributes",
+        "*.filtered filter=striplocal\n*.rev filter=reversible\n",
+        "add gitattributes",
+    );
+    repo.commit_file("au-clean.txt", "clean\n", "add au-clean");
+    repo.commit_file("au-mod.txt", "orig\n", "add au-mod");
+    repo.commit_file("au-del.txt", "gone\n", "add au-del");
+    repo.commit_file("au-mode.sh", "#!/bin/sh\necho hi\n", "add au-mode");
+    repo.commit_file("sw-absent.txt", "sparse\n", "add sw-absent");
+    repo.commit_file("sw-clean.txt", "same\n", "add sw-clean");
+    repo.commit_file("sw-mod.txt", "orig-sw\n", "add sw-mod");
+    repo.commit_file("clean.filtered", "keep=1\n", "add clean.filtered");
+    repo.commit_file("lossy.filtered", "keep=1\n", "add lossy.filtered");
+    repo.commit_file("lossy-both.filtered", "keep=1\n", "add lossy-both.filtered");
+    repo.commit_file("sw-lossy.filtered", "keep=1\n", "add sw-lossy.filtered");
+
+    // Configure lossy clean filter that drops lines starting with `LOCAL:`
+    repo.git(&[
+        "config",
+        "filter.striplocal.clean",
+        "grep -v '^LOCAL:' || true",
+    ]);
+    repo.git(&["config", "filter.striplocal.smudge", "cat"]);
+
+    // Configure lossless reversible clean/smudge filter (lowercase <-> uppercase)
+    repo.git(&["config", "filter.reversible.clean", "tr 'a-z' 'A-Z'"]);
+    repo.git(&["config", "filter.reversible.smudge", "tr 'A-Z' 'a-z'"]);
+    repo.commit_file("lossless.rev", "hello\n", "add lossless.rev");
+
+    let wt = repo.add_worktree("wt-flags", "feat/flags");
+    let gitdir = wt_gitdir(&wt);
+
+    // 1. assume-unchanged (`h`): clean, modified, deleted, mode-changed
+    git_ok(
+        &wt,
+        &[
+            "update-index",
+            "--assume-unchanged",
+            "au-clean.txt",
+            "au-mod.txt",
+            "au-del.txt",
+            "au-mode.sh",
+        ],
+    );
+    fs::write(wt.join("au-mod.txt"), "edited\n").expect("edit au-mod");
+    fs::remove_file(wt.join("au-del.txt")).expect("delete au-del");
+    let mut perms = fs::metadata(wt.join("au-mode.sh"))
+        .expect("stat")
+        .permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(wt.join("au-mode.sh"), perms).expect("chmod +x au-mode");
+
+    // 2. skip-worktree (`S`): absent (sparse-safe!), clean on disk, modified on disk
+    git_ok(
+        &wt,
+        &[
+            "update-index",
+            "--skip-worktree",
+            "sw-absent.txt",
+            "sw-clean.txt",
+            "sw-mod.txt",
+            "sw-lossy.filtered",
+            "lossless.rev",
+        ],
+    );
+    fs::remove_file(wt.join("sw-absent.txt")).expect("remove sparse file");
+    fs::write(wt.join("sw-mod.txt"), "edited-sw\n").expect("edit sw-mod");
+
+    // 3. lossy clean filter files:
+    // - clean.filtered: unchanged ("keep=1\n") -> NOT lossy
+    // - lossy.filtered: local-only line stripped by clean filter (cleaned OID == index OID!) -> lossy!
+    fs::write(wt.join("lossy.filtered"), "keep=1\nLOCAL:token=abc\n").expect("write lossy");
+    // - lossy-both.filtered: BOTH canonical and local lines edited -> lossy!
+    fs::write(wt.join("lossy-both.filtered"), "keep=2\nLOCAL:token=xyz\n")
+        .expect("write lossy-both");
+    // - sw-lossy.filtered: skip-worktree + local-only line stripped by clean -> BOTH skip_worktree_modified and lossy!
+    fs::write(wt.join("sw-lossy.filtered"), "keep=1\nLOCAL:sw=1\n").expect("write sw-lossy");
+
+    let git = GitRunner::new();
+
+    // Verify strictly read-only (zero writes to repo/.git or worktree)
+    let report = {
+        let _ro_repo = ReadOnlyGuard::make_readonly_recursive(&repo.path);
+        let _ro_wt = ReadOnlyGuard::make_readonly_recursive(&wt);
+        detect_flagged_edits(&git, &gitdir, &wt).expect("detect_flagged_edits")
+    };
+
+    assert_eq!(
+        report.assume_unchanged_modified,
+        vec![
+            PathBuf::from("au-del.txt"),
+            PathBuf::from("au-mod.txt"),
+            PathBuf::from("au-mode.sh"),
+        ]
+    );
+    assert_eq!(
+        report.skip_worktree_modified,
+        vec![
+            PathBuf::from("sw-lossy.filtered"),
+            PathBuf::from("sw-mod.txt"),
+        ]
+    );
+    assert_eq!(
+        report.lossy_clean_filter_paths,
+        vec![
+            PathBuf::from("lossy-both.filtered"),
+            PathBuf::from("lossy.filtered"),
+            PathBuf::from("sw-lossy.filtered"),
+        ]
+    );
+
+    // Also works when worktree is moved to a quarantined sibling directory
+    let quar_wt = repo.root.join(".grove-quarantine-flags");
+    fs::rename(&wt, &quar_wt).expect("quarantine rename");
+    let quar_report = detect_flagged_edits(&git, &gitdir, &quar_wt).expect("quarantine detect");
+    assert_eq!(quar_report, report);
+}

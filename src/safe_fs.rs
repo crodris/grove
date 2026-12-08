@@ -16,6 +16,19 @@ pub enum WriteOutcome {
     AlreadyExists,
 }
 
+/// File type classification returned by [`SafeRoot::lstat_kind`] and
+/// [`SafeRoot::walk_subtree_with_kind`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SafeFileType {
+    Regular,
+    Dir,
+    Symlink,
+    Fifo,
+    Socket,
+    Device,
+    Other,
+}
+
 /// Metadata for a single entry returned by [`SafeRoot::walk_files`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SafeEntry {
@@ -494,6 +507,14 @@ impl SafeRoot {
     ///
     /// Returns `Ok(None)` if the entry (or a missing intermediate directory) does not exist.
     pub fn lstat(&self, rel: &Path) -> Result<Option<SafeEntry>, GroveError> {
+        Ok(self.lstat_kind(rel)?.map(|(entry, _)| entry))
+    }
+
+    /// Inspects metadata and exact POSIX file type of an entry beneath the root without
+    /// following a leaf symlink or opening special files.
+    ///
+    /// Returns `Ok(None)` if the entry (or a missing intermediate directory) does not exist.
+    pub fn lstat_kind(&self, rel: &Path) -> Result<Option<(SafeEntry, SafeFileType)>, GroveError> {
         let components = validate_non_empty_rel_path(rel)?;
         let (parents, leaf) = split_parent_leaf(&components);
         let parent_fd = match self.traverse_dirs(parents, false, rel) {
@@ -504,18 +525,144 @@ impl SafeRoot {
         let leaf_cstr = os_str_to_cstr(leaf)?;
         match lstat_at(parent_fd.as_raw_fd(), &leaf_cstr) {
             Ok(st) => {
-                let kind = st.st_mode & libc::S_IFMT;
-                Ok(Some(SafeEntry {
+                let file_type = stat_file_type(&st);
+                let entry = SafeEntry {
                     rel_path: rel.to_path_buf(),
-                    is_dir: kind == libc::S_IFDIR,
-                    is_symlink: kind == libc::S_IFLNK,
+                    is_dir: file_type == SafeFileType::Dir,
+                    is_symlink: file_type == SafeFileType::Symlink,
                     mode: stat_mode_u32(&st) & 0o7777,
                     size: st.st_size as u64,
-                }))
+                };
+                Ok(Some((entry, file_type)))
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(err) => Err(err.into()),
         }
+    }
+
+    /// Walks all entries (including regular files, directories, symlinks, and special files
+    /// such as FIFOs, sockets, and devices) beneath `rel_dir` without following symlinks,
+    /// opening special files, or crossing mount boundaries.
+    pub fn walk_subtree_with_kind(
+        &self,
+        rel_dir: &Path,
+        prune: &dyn Fn(&Path, SafeFileType) -> bool,
+    ) -> Result<Vec<(SafeEntry, SafeFileType)>, GroveError> {
+        let components = validate_rel_path(rel_dir)?;
+        let mut results = Vec::new();
+        if components.is_empty() {
+            self.walk_dir_typed(self.dir_fd.as_raw_fd(), Path::new(""), prune, &mut results)?;
+        } else {
+            let start_fd = self.traverse_dirs(&components, false, rel_dir)?;
+            let mut normalized_rel = PathBuf::new();
+            for comp in &components {
+                normalized_rel.push(comp);
+            }
+            self.walk_dir_typed(start_fd.as_raw_fd(), &normalized_rel, prune, &mut results)?;
+        }
+        Ok(results)
+    }
+
+    fn walk_dir_typed(
+        &self,
+        dir_fd: RawFd,
+        rel_dir: &Path,
+        prune: &dyn Fn(&Path, SafeFileType) -> bool,
+        results: &mut Vec<(SafeEntry, SafeFileType)>,
+    ) -> Result<(), GroveError> {
+        let mut names = Vec::new();
+        {
+            let stream = DirStream::open_reopened(dir_fd)?;
+            for entry_res in stream {
+                let (name_cstr, _d_type) = entry_res?;
+                if is_dot_or_dotdot(&name_cstr) {
+                    continue;
+                }
+                names.push(name_cstr);
+            }
+        }
+        names.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+
+        for name_cstr in names {
+            let name_os = OsStr::from_bytes(name_cstr.as_bytes());
+            let child_rel = if rel_dir.as_os_str().is_empty() {
+                PathBuf::from(name_os)
+            } else {
+                rel_dir.join(name_os)
+            };
+
+            let st = match lstat_at(dir_fd, &name_cstr) {
+                Ok(st) => st,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err.into()),
+            };
+
+            let file_type = stat_file_type(&st);
+            let mode = stat_mode_u32(&st) & 0o7777;
+            let size = st.st_size as u64;
+
+            if prune(&child_rel, file_type) {
+                continue;
+            }
+
+            match file_type {
+                SafeFileType::Dir => {
+                    if stat_dev_u64(&st) != self.root_dev {
+                        return Err(GroveError::SafetyRefusal(format!(
+                            "refusing mount boundary crossing at {}",
+                            child_rel.display()
+                        )));
+                    }
+                    let child_fd = self.open_child_dir(dir_fd, &name_cstr, false, &child_rel)?;
+                    results.push((
+                        SafeEntry {
+                            rel_path: child_rel.clone(),
+                            is_dir: true,
+                            is_symlink: false,
+                            mode,
+                            size,
+                        },
+                        SafeFileType::Dir,
+                    ));
+                    self.walk_dir_typed(child_fd.as_raw_fd(), &child_rel, prune, results)?;
+                }
+                SafeFileType::Regular => {
+                    if stat_dev_u64(&st) != self.root_dev {
+                        return Err(GroveError::SafetyRefusal(format!(
+                            "refusing mount boundary crossing at {}",
+                            child_rel.display()
+                        )));
+                    }
+                    results.push((
+                        SafeEntry {
+                            rel_path: child_rel,
+                            is_dir: false,
+                            is_symlink: false,
+                            mode,
+                            size,
+                        },
+                        SafeFileType::Regular,
+                    ));
+                }
+                SafeFileType::Symlink
+                | SafeFileType::Fifo
+                | SafeFileType::Socket
+                | SafeFileType::Device
+                | SafeFileType::Other => {
+                    results.push((
+                        SafeEntry {
+                            rel_path: child_rel,
+                            is_dir: false,
+                            is_symlink: file_type == SafeFileType::Symlink,
+                            mode,
+                            size,
+                        },
+                        file_type,
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Walks all regular files, symlinks, and non-pruned directories beneath the root,
@@ -1269,6 +1416,18 @@ impl Drop for DirStream {
         unsafe {
             libc::closedir(self.ptr);
         }
+    }
+}
+
+fn stat_file_type(st: &libc::stat) -> SafeFileType {
+    match st.st_mode & libc::S_IFMT {
+        libc::S_IFREG => SafeFileType::Regular,
+        libc::S_IFDIR => SafeFileType::Dir,
+        libc::S_IFLNK => SafeFileType::Symlink,
+        libc::S_IFIFO => SafeFileType::Fifo,
+        libc::S_IFSOCK => SafeFileType::Socket,
+        libc::S_IFBLK | libc::S_IFCHR => SafeFileType::Device,
+        _ => SafeFileType::Other,
     }
 }
 
