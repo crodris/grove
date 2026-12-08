@@ -1,5 +1,5 @@
 use crate::exit::GroveError;
-use crate::{trim_line_endings, SCRUBBED_GIT_ENV_VARS};
+use crate::{scrub_git_command_env, trim_line_endings};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -147,9 +147,7 @@ impl GitRunner {
         args: &[&OsStr],
     ) -> Result<Command, GroveError> {
         let mut cmd = Command::new(&self.git_bin);
-        for var in SCRUBBED_GIT_ENV_VARS {
-            cmd.env_remove(var);
-        }
+        scrub_git_command_env(&mut cmd);
         cmd.current_dir(cwd);
 
         match mode {
@@ -1165,6 +1163,8 @@ fn bytes_to_trimmed_path(bytes: &[u8]) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::SCRUBBED_GIT_ENV_VARS;
+    use tempfile::TempDir;
 
     #[test]
     fn validate_filter_driver_name_rejects_equals_newlines_and_nul() {
@@ -1179,6 +1179,34 @@ mod tests {
                 ),
                 "expected Operational error for {bad:?}"
             );
+        }
+    }
+
+    #[test]
+    fn git_runner_scrubs_all_git_env_vars_for_every_mode() {
+        let tmp = TempDir::new().expect("tempdir");
+        let runner = GitRunner::new();
+        let init = runner
+            .run_strs(GitMode::Mutating, tmp.path(), &["init", "-b", "main"])
+            .expect("git init");
+        assert!(
+            init.status.success(),
+            "git init failed: {}",
+            init.stderr_lossy()
+        );
+
+        for mode in [GitMode::ReadOnly, GitMode::PreTrust, GitMode::Mutating] {
+            let cmd = runner
+                .build_command(mode, tmp.path(), &[OsStr::new("status")])
+                .expect("build_command");
+            let envs: HashMap<&OsStr, Option<&OsStr>> = cmd.get_envs().collect();
+            for var in SCRUBBED_GIT_ENV_VARS {
+                assert_eq!(
+                    envs.get(OsStr::new(var)),
+                    Some(&None),
+                    "GitRunner mode {mode:?} must remove inherited {var} from child Command"
+                );
+            }
         }
     }
 }

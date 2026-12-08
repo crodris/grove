@@ -1068,3 +1068,195 @@ fn normalize_env_bytes_respects_multiline_quoted_dotenv_values() {
         unquoted_orig.as_bytes()
     );
 }
+
+#[test]
+fn normalize_env_bytes_and_sync_preserve_grove_markers_inside_quoted_values() {
+    let original = concat!(
+        "CERT=\"-----BEGIN CERT-----\n",
+        "# >>> grove managed ports >>>\n",
+        "INSIDE_DOUBLE=original\n",
+        "# <<< grove managed ports <<<\n",
+        "-----END CERT-----\"\n",
+        "RAW='line1\n",
+        "# >>> grove managed ports >>>\n",
+        "INSIDE_SINGLE=original\n",
+        "# <<< grove managed ports <<<\n",
+        "line2'\n",
+        "TMPL=`start\n",
+        "# >>> grove managed ports >>>\n",
+        "INSIDE_BACKTICK=original\n",
+        "# <<< grove managed ports <<<\n",
+        "end`\n",
+        "PORT=3000\n",
+    );
+    let patched = format!(
+        "# >>> grove managed ports >>>\nPORT=3001\n# <<< grove managed ports <<<\n\n{}",
+        original.replace("PORT=3000\n", "# [grove-shadowed] PORT=3000\n")
+    );
+    assert_eq!(normalize_env_bytes(patched.as_bytes()), original.as_bytes());
+
+    // Editing between markers inside a quoted value must be detected as a user edit by sync_local_files.
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(".gitignore", ".env*\n", "ignore env");
+    fs::write(repo.path.join(".env.local"), original).expect("write source .env.local");
+
+    let wt = repo.add_worktree("wt-quoted-markers", "feat/quoted-markers");
+    let gitdir = worktree_gitdir(&repo, &wt);
+    let params = EnvSyncParams {
+        git: GitRunner::new(),
+        trust_state: full_trust(),
+        env_source: Some(repo.path.clone()),
+        worktree_path: wt.clone(),
+        gitdir,
+        env_config: EnvConfig::default(),
+    };
+
+    let r1 = sync_local_files(&params).expect("initial sync");
+    assert_eq!(r1.copied, vec![PathBuf::from(".env.local")]);
+
+    // Edit text between markers inside the double-quoted value in the target worktree.
+    let user_edited = original.replace("INSIDE_DOUBLE=original", "INSIDE_DOUBLE=user-edit");
+    fs::write(wt.join(".env.local"), &user_edited).expect("write user-edited target");
+    // Advance source so sync attempts a refresh.
+    let updated_src = original.replace("PORT=3000", "PORT=3000\nEXTRA=1");
+    fs::write(repo.path.join(".env.local"), &updated_src).expect("write updated source");
+
+    let r2 = sync_local_files(&params).expect("second sync");
+    assert!(r2.refreshed.is_empty());
+    assert_eq!(r2.kept_edited, vec![PathBuf::from(".env.local")]);
+    assert_eq!(
+        fs::read_to_string(wt.join(".env.local")).unwrap(),
+        user_edited
+    );
+}
+
+#[test]
+fn pending_refresh_reconciles_interrupted_ledger_or_dir_sync_and_preserves_user_edits() {
+    use sha2::{Digest, Sha256};
+
+    let sha_hex = |bytes: &[u8]| -> String {
+        let digest = Sha256::digest(normalize_env_bytes(bytes));
+        let mut hex = String::with_capacity(digest.len() * 2);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        hex
+    };
+
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(".gitignore", ".env*\n", "ignore env");
+    let v1 = b"API_KEY=v1\n";
+    let v2 = b"API_KEY=v2\n";
+    let v3 = b"API_KEY=v3\n";
+    let v1_sha = sha_hex(v1);
+    let v2_sha = sha_hex(v2);
+    let v3_sha = sha_hex(v3);
+    fs::write(repo.path.join(".env.local"), v1).expect("write v1");
+
+    let wt = repo.add_worktree("wt-pending-recover", "feat/pending-recover");
+    let gd = worktree_gitdir(&repo, &wt);
+    let sums_path = gd.join("grove-local-sums.json");
+    let pending_path = gd.join("grove-local-sums-pending.json");
+
+    let params = EnvSyncParams {
+        git: GitRunner::new(),
+        trust_state: full_trust(),
+        env_source: Some(repo.path.clone()),
+        worktree_path: wt.clone(),
+        gitdir: gd.clone(),
+        env_config: EnvConfig::default(),
+    };
+
+    // Initial copy of v1 leaves no pending journal.
+    let r1 = sync_local_files(&params).expect("initial sync");
+    assert_eq!(r1.copied, vec![PathBuf::from(".env.local")]);
+    assert!(!pending_path.exists());
+
+    // Case 1: File published (v2), ledger NOT committed (still v1), pending records {old: v1, target: v2}.
+    fs::write(repo.path.join(".env.local"), v2).expect("write source v2");
+    fs::write(wt.join(".env.local"), v2).expect("simulate published target v2");
+    let pending_v1_v2 = serde_json::json!({
+        "version": STATE_SCHEMA_VERSION,
+        "files": {
+            ".env.local": {
+                "old_normalized_sha256": v1_sha,
+                "target_normalized_sha256": v2_sha,
+            }
+        }
+    });
+    fs::write(
+        &pending_path,
+        serde_json::to_string_pretty(&pending_v1_v2).unwrap(),
+    )
+    .expect("write pending v1->v2");
+
+    let r2 = sync_local_files(&params).expect("retry after ledger-commit failure");
+    assert_eq!(r2.refreshed, vec![PathBuf::from(".env.local")]);
+    assert!(r2.kept_edited.is_empty());
+    assert!(!pending_path.exists());
+    let sums2: LocalSums = read_json(&sums_path).expect("read sums after case 1");
+    assert_eq!(sums2.files[".env.local"].normalized_sha256, v2_sha);
+
+    // Case 2: Ledger persisted (v3), directory sync failed so disk still has v2, pending records {old: v2, target: v3}.
+    fs::write(repo.path.join(".env.local"), v3).expect("write source v3");
+    fs::write(wt.join(".env.local"), v2).expect("simulate disk reverted to v2");
+    let mut sums_v3 = sums2.clone();
+    sums_v3.files.insert(
+        ".env.local".to_string(),
+        LocalSumEntry {
+            normalized_sha256: v3_sha.clone(),
+            synthesized: false,
+        },
+    );
+    write_json_atomic(&sums_path, &sums_v3, 0o600).expect("persist v3 ledger");
+    let pending_v2_v3 = serde_json::json!({
+        "version": STATE_SCHEMA_VERSION,
+        "files": {
+            ".env.local": {
+                "old_normalized_sha256": v2_sha,
+                "target_normalized_sha256": v3_sha,
+            }
+        }
+    });
+    fs::write(
+        &pending_path,
+        serde_json::to_string_pretty(&pending_v2_v3).unwrap(),
+    )
+    .expect("write pending v2->v3");
+
+    let r3 = sync_local_files(&params).expect("retry after dir-sync failure");
+    assert_eq!(r3.refreshed, vec![PathBuf::from(".env.local")]);
+    assert!(r3.kept_edited.is_empty());
+    assert_eq!(fs::read(wt.join(".env.local")).unwrap(), v3);
+    assert!(!pending_path.exists());
+    let sums3: LocalSums = read_json(&sums_path).expect("read sums after case 2");
+    assert_eq!(sums3.files[".env.local"].normalized_sha256, v3_sha);
+
+    // Case 3: Pending record exists, but target has unrelated user edit -> must preserve as kept_edited!
+    let v4 = b"API_KEY=v4\n";
+    let v4_sha = sha_hex(v4);
+    let user_edit = b"API_KEY=custom-user-value\n";
+    fs::write(repo.path.join(".env.local"), v4).expect("write source v4");
+    fs::write(wt.join(".env.local"), user_edit).expect("write user edit");
+    let pending_v3_v4 = serde_json::json!({
+        "version": STATE_SCHEMA_VERSION,
+        "files": {
+            ".env.local": {
+                "old_normalized_sha256": v3_sha,
+                "target_normalized_sha256": v4_sha,
+            }
+        }
+    });
+    fs::write(
+        &pending_path,
+        serde_json::to_string_pretty(&pending_v3_v4).unwrap(),
+    )
+    .expect("write pending v3->v4");
+
+    let r4 = sync_local_files(&params).expect("retry with user edit");
+    assert!(r4.refreshed.is_empty());
+    assert_eq!(r4.kept_edited, vec![PathBuf::from(".env.local")]);
+    assert_eq!(fs::read(wt.join(".env.local")).unwrap(), user_edit);
+    assert!(!pending_path.exists());
+}

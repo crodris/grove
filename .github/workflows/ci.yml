@@ -18,15 +18,20 @@ env:
 
 jobs:
   ci:
-    name: Rust (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    name: Rust (Linux)
+    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || (github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association))) && vars.RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 25
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
 
     steps:
+      - name: Initialize step timer
+        shell: bash
+        run: |
+          set -euo pipefail
+          timer_file="${RUNNER_TEMP}/ci-timings.tsv"
+          : > "$timer_file"
+          echo "CI_JOB_START=$(date +%s)" >> "$GITHUB_ENV"
+          echo "CI_TIMER_FILE=$timer_file" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@v4
 
       - name: Verify Git >= 2.38
@@ -45,6 +50,18 @@ jobs:
             exit 1
           fi
 
+      - name: Ensure rustup is installed
+        shell: bash
+        run: |
+          set -euo pipefail
+          t0=$(date +%s)
+          export PATH="$HOME/.cargo/bin:$PATH"
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none --profile minimal
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          echo -e "Ensure rustup\t$(($(date +%s) - t0))" >> "$CI_TIMER_FILE"
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -54,38 +71,98 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Format check
-        run: cargo fmt --check
+        shell: bash
+        run: |
+          set -euo pipefail
+          t0=$(date +%s)
+          cargo fmt --check
+          echo -e "cargo fmt --check\t$(($(date +%s) - t0))" >> "$CI_TIMER_FILE"
 
       - name: Clippy lints
-        run: cargo clippy --all-targets -- -D warnings
+        shell: bash
+        run: |
+          set -euo pipefail
+          t0=$(date +%s)
+          cargo clippy --all-targets -- -D warnings
+          echo -e "cargo clippy\t$(($(date +%s) - t0))" >> "$CI_TIMER_FILE"
 
       - name: Run full test suite (including Slice 1 acceptance gate)
-        run: cargo test
+        shell: bash
+        run: |
+          set -euo pipefail
+          t0=$(date +%s)
+          cargo test
+          echo -e "cargo test\t$(($(date +%s) - t0))" >> "$CI_TIMER_FILE"
 
       - name: Build release binaries and verify --grove-v2
         shell: bash
         run: |
           set -euo pipefail
+          t0=$(date +%s)
           cargo build --release --bins
           test -x target/release/grove
           test -x target/release/git-grove
           ./target/release/grove --grove-v2 --version
           ./target/release/git-grove --grove-v2 --version
+          echo -e "cargo build --release + smoke\t$(($(date +%s) - t0))" >> "$CI_TIMER_FILE"
 
       - name: Verify Grove v2 sandbox doctor and drive
         shell: bash
         run: |
           set -euo pipefail
+          t0=$(date +%s)
           .claude/skills/verify-grove/scripts/sandbox.sh doctor
           .claude/skills/verify-grove/scripts/sandbox.sh drive
+          echo -e "sandbox doctor + drive\t$(($(date +%s) - t0))" >> "$CI_TIMER_FILE"
+
+      - name: Report CI timing summary
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          start="${CI_JOB_START:-$(date +%s)}"
+          total=$(($(date +%s) - start))
+          {
+            echo "### Rust (Linux) timings on \`${RUNNER_NAME:-unknown}\`"
+            echo ""
+            echo "| Step | Elapsed |"
+            echo "| --- | ---: |"
+            if [ -n "${CI_TIMER_FILE:-}" ] && [ -f "$CI_TIMER_FILE" ]; then
+              while IFS=$'\t' read -r label secs; do
+                printf '| %s | %ss |\n' "$label" "$secs"
+              done < "$CI_TIMER_FILE"
+            fi
+            printf '| **Total job** | **%ss** |\n' "$total"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
 
   framework-smoke:
-    name: Real Next.js + Vite + Husky v9 smoke (ubuntu-latest)
-    runs-on: ubuntu-latest
+    name: JS compatibility fixture smoke (Linux)
+    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || (github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association))) && vars.RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 15
 
     steps:
+      - name: Initialize step timer
+        shell: bash
+        run: |
+          set -euo pipefail
+          timer_file="${RUNNER_TEMP}/smoke-timings.tsv"
+          : > "$timer_file"
+          echo "SMOKE_JOB_START=$(date +%s)" >> "$GITHUB_ENV"
+          echo "SMOKE_TIMER_FILE=$timer_file" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@v4
+
+      - name: Ensure rustup is installed
+        shell: bash
+        run: |
+          set -euo pipefail
+          t0=$(date +%s)
+          export PATH="$HOME/.cargo/bin:$PATH"
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none --profile minimal
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          echo -e "Ensure rustup\t$(($(date +%s) - t0))" >> "$SMOKE_TIMER_FILE"
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -93,16 +170,40 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v4
-        with:
-          version: 9
-
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: 22
 
-      - name: Run real Next.js, Vite, and Husky v9 smoke test
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - name: Run JS compatibility fixture smoke test
         shell: bash
-        run: .claude/skills/verify-grove/scripts/framework-smoke.sh
+        run: |
+          set -euo pipefail
+          t0=$(date +%s)
+          .claude/skills/verify-grove/scripts/framework-smoke.sh
+          echo -e "framework-smoke.sh\t$(($(date +%s) - t0))" >> "$SMOKE_TIMER_FILE"
+
+      - name: Report framework-smoke timing summary
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          start="${SMOKE_JOB_START:-$(date +%s)}"
+          total=$(($(date +%s) - start))
+          {
+            echo "### Framework smoke timings on \`${RUNNER_NAME:-unknown}\`"
+            echo ""
+            echo "| Step | Elapsed |"
+            echo "| --- | ---: |"
+            if [ -n "${SMOKE_TIMER_FILE:-}" ] && [ -f "$SMOKE_TIMER_FILE" ]; then
+              while IFS=$'\t' read -r label secs; do
+                printf '| %s | %ss |\n' "$label" "$secs"
+              done < "$SMOKE_TIMER_FILE"
+            fi
+            printf '| **Total job** | **%ss** |\n' "$total"
+          } | tee -a "$GITHUB_STEP_SUMMARY"

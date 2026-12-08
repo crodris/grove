@@ -17,9 +17,14 @@ use crate::git::{
     resolved_env_source, GitMode, GitRunner,
 };
 use crate::hydrate::load_tracked_grove_toml;
-use crate::ports::{validate_ports_config, validate_ports_files_against_env_config, SlotRequest};
+use crate::ports::{
+    validate_port_env_key, validate_ports_config, validate_ports_files_against_env_config,
+    SlotRequest,
+};
 use crate::trust::{evaluate_trust, TrustContext};
 use crate::{canonicalize_best_effort, resolve_target_dir};
+use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -102,6 +107,7 @@ pub struct ResolvedWorktreeContext {
     pub is_primary: bool,
     pub effective_config: EffectiveConfig,
     pub caller_rel_dir: PathBuf,
+    pub baseline_error: Option<String>,
 }
 
 impl ResolvedWorktreeContext {
@@ -115,6 +121,51 @@ impl ResolvedWorktreeContext {
             lock_deadline,
         }
     }
+
+    pub(crate) fn baseline_error(&self) -> Option<GroveError> {
+        self.baseline_error
+            .as_ref()
+            .map(|msg| GroveError::Operational(msg.clone()))
+    }
+
+    /// Returns `true` when baseline resolution failed and a `stored_vars_match` check
+    /// alone cannot prove that tracked `.grove.toml` configuration is unnecessary.
+    pub(crate) fn requires_baseline_for_stored_match(&self) -> bool {
+        self.baseline_error.is_some()
+            && (self.is_primary || self.worktree_path.join(".grove.toml").exists())
+    }
+}
+
+/// Collects validated Grove-exported keys from a prior worktree's `GROVE_WORKTREE` /
+/// `GROVE_EXPORTED_KEYS` metadata when switching to a different worktree (§6.1, §6.2).
+pub(crate) fn collect_stale_exported_keys(
+    prev_worktree: Option<&OsStr>,
+    prev_exported_keys: Option<&str>,
+    current_worktree: &Path,
+) -> BTreeSet<String> {
+    let mut stale = BTreeSet::new();
+    let Some(prev_wt) = prev_worktree else {
+        return stale;
+    };
+    if prev_wt.is_empty() {
+        return stale;
+    }
+    let prev_canon = canonicalize_best_effort(Path::new(prev_wt));
+    if prev_canon == current_worktree {
+        return stale;
+    }
+    if let Some(prev_keys) = prev_exported_keys {
+        for raw_key in prev_keys.split(',') {
+            let key = raw_key.trim();
+            if key.is_empty() {
+                continue;
+            }
+            if key == "GROVE_SLOT" || validate_port_env_key(key).is_ok() {
+                stale.insert(key.to_string());
+            }
+        }
+    }
+    stale
 }
 
 /// Resolves the enrolled repository and worktree context for `target_path` (or `global_repo`,
@@ -152,15 +203,12 @@ pub fn resolve_worktree_context(
     let prelim_effective =
         EffectiveConfig::merge(&user_config, Some(&repo_id), None, &CliOverrides::default());
 
-    let baseline = if writable_home {
-        Some(resolve_baseline(
-            &git,
-            &common_dir,
-            enrollment.default_branch.as_deref(),
-        )?)
-    } else {
-        resolve_baseline(&git, &common_dir, enrollment.default_branch.as_deref()).ok()
-    };
+    let (baseline, baseline_error) =
+        match resolve_baseline(&git, &common_dir, enrollment.default_branch.as_deref()) {
+            Ok(resolved) => (Some(resolved), None),
+            Err(err) if writable_home => return Err(err),
+            Err(err) => (None, Some(err.to_string())),
+        };
 
     let env_source = resolved_env_source(&worktrees, enrollment.env_source.as_deref());
     let mut is_primary = is_main || env_source.as_deref() == Some(worktree_path.as_path());
@@ -212,6 +260,7 @@ pub fn resolve_worktree_context(
         is_primary,
         effective_config,
         caller_rel_dir,
+        baseline_error,
     })
 }
 

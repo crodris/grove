@@ -1,4 +1,7 @@
-use crate::config::{read_json_optional, write_json_atomic, EnvConfig, LocalSumEntry, LocalSums};
+use crate::config::{
+    read_json_optional, write_json_atomic, EnvConfig, LocalSumEntry, LocalSums, VersionedState,
+    STATE_SCHEMA_VERSION,
+};
 use crate::exit::GroveError;
 use crate::git::{list_worktrees, parse_nul_paths, GitMode, GitRunner};
 use crate::safe_fs::{SafeRoot, WriteOutcome};
@@ -6,8 +9,9 @@ use crate::trust::TrustState;
 use crate::{canonicalize_best_effort, digest_to_hex, trim_line_endings};
 use globset::GlobBuilder;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
@@ -31,6 +35,38 @@ pub const PORT_BLOCK_END: &[u8] = b"# <<< grove managed ports <<<";
 
 /// Prefix used to shadow duplicate env assignments below the managed port block (§6.5).
 pub const SHADOWED_LINE_PREFIX: &[u8] = b"# [grove-shadowed] ";
+
+/// Crash-recovery journal filename stored under `<gitdir>` for in-flight env-sync refreshes.
+const PENDING_REFRESH_FILE: &str = "grove-local-sums-pending.json";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PendingRefreshEntry {
+    pub old_normalized_sha256: String,
+    pub target_normalized_sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PendingLocalRefreshes {
+    pub version: u32,
+    #[serde(default)]
+    pub files: BTreeMap<String, PendingRefreshEntry>,
+}
+
+impl Default for PendingLocalRefreshes {
+    fn default() -> Self {
+        Self {
+            version: STATE_SCHEMA_VERSION,
+            files: BTreeMap::new(),
+        }
+    }
+}
+
+impl VersionedState for PendingLocalRefreshes {
+    const SCHEMA_NAME: &'static str = PENDING_REFRESH_FILE;
+    fn schema_version(&self) -> u32 {
+        self.version
+    }
+}
 
 /// Heavy gitignored build / package-store directory names pruned during `<env_source>` walks (§6.4).
 const PRUNED_BUILD_DIRS: &[&str] = &[
@@ -205,17 +241,27 @@ pub fn check_denylist(rel_path: &Path, env_cfg: &EnvConfig) -> DenylistVerdict {
 /// Strips `# >>> grove managed ports >>>` ... `# <<< grove managed ports <<<` blocks
 /// (and a single blank separator line after each end marker), returning the remaining
 /// line slices and whether any managed block was stripped.
+///
+/// Tracks dotenv multiline quote state so marker lines appearing inside quoted values
+/// are preserved verbatim rather than stripped.
 pub(crate) fn strip_managed_port_blocks(bytes: &[u8]) -> (Vec<&[u8]>, bool) {
     let mut out = Vec::new();
     let mut in_block = false;
     let mut just_exited_block = false;
     let mut stripped_any = false;
+    let mut in_quote: Option<u8> = None;
     let mut pending: Vec<&[u8]> = Vec::new();
 
     for line in bytes.split_inclusive(|&b| b == b'\n') {
         let trimmed = trim_line_endings(line);
+        if in_quote.is_some() {
+            out.push(line);
+            advance_dotenv_quote_state(trimmed, &mut in_quote);
+            continue;
+        }
         if !in_block && trimmed == PORT_BLOCK_START {
             in_block = true;
+            just_exited_block = false;
             pending.push(line);
             continue;
         }
@@ -237,6 +283,9 @@ pub(crate) fn strip_managed_port_blocks(bytes: &[u8]) -> (Vec<&[u8]>, bool) {
             }
         }
         out.push(line);
+        if let Some((_, val)) = parse_env_assignment(line) {
+            advance_dotenv_quote_state(val, &mut in_quote);
+        }
     }
 
     if in_block {
@@ -443,6 +492,11 @@ pub fn sync_local_files(params: &EnvSyncParams) -> Result<EnvSyncReport, GroveEr
     }
 
     if candidates.is_empty() {
+        let pending_path = params.gitdir.join(PENDING_REFRESH_FILE);
+        if pending_path.exists() {
+            let empty_pending = PendingLocalRefreshes::default();
+            save_pending_refreshes(&params.gitdir, &pending_path, &empty_pending)?;
+        }
         return Ok(EnvSyncReport::default());
     }
 
@@ -453,7 +507,10 @@ pub fn sync_local_files(params: &EnvSyncParams) -> Result<EnvSyncReport, GroveEr
     let tracked_in_target = batch_tracked_files(&params.git, &target_canon, &candidate_paths)?;
 
     let sums_path = params.gitdir.join("grove-local-sums.json");
+    let pending_path = params.gitdir.join(PENDING_REFRESH_FILE);
     let mut sums = read_json_optional::<LocalSums>(&sums_path)?.unwrap_or_default();
+    let mut pending =
+        read_json_optional::<PendingLocalRefreshes>(&pending_path)?.unwrap_or_default();
     let mut report = EnvSyncReport::default();
 
     for entry in candidates {
@@ -515,7 +572,7 @@ pub fn sync_local_files(params: &EnvSyncParams) -> Result<EnvSyncReport, GroveEr
                 {
                     (WriteOutcome::Created, sync_err) => {
                         sums.files.insert(
-                            rel_key,
+                            rel_key.clone(),
                             LocalSumEntry {
                                 normalized_sha256: src_norm_sha,
                                 synthesized: false,
@@ -526,9 +583,19 @@ pub fn sync_local_files(params: &EnvSyncParams) -> Result<EnvSyncReport, GroveEr
                             return Err(err.into());
                         }
                         write_json_atomic(&sums_path, &sums, 0o600)?;
+                        if pending.files.remove(&rel_key).is_some() {
+                            save_pending_refreshes(&params.gitdir, &pending_path, &pending)?;
+                        }
                         report.copied.push(rel.clone());
                     }
                     (WriteOutcome::AlreadyExists, _) => {
+                        let mut ledger = RefreshLedger {
+                            gitdir: &params.gitdir,
+                            sums_path: &sums_path,
+                            pending_path: &pending_path,
+                            sums: &mut sums,
+                            pending: &mut pending,
+                        };
                         handle_existing_target(
                             &target_root,
                             rel,
@@ -537,8 +604,7 @@ pub fn sync_local_files(params: &EnvSyncParams) -> Result<EnvSyncReport, GroveEr
                             &src_norm_sha,
                             write_mode,
                             is_secret,
-                            &sums_path,
-                            &mut sums,
+                            &mut ledger,
                             &mut report,
                         )?;
                     }
@@ -557,6 +623,13 @@ pub fn sync_local_files(params: &EnvSyncParams) -> Result<EnvSyncReport, GroveEr
                         rel.display()
                     )));
                 }
+                let mut ledger = RefreshLedger {
+                    gitdir: &params.gitdir,
+                    sums_path: &sums_path,
+                    pending_path: &pending_path,
+                    sums: &mut sums,
+                    pending: &mut pending,
+                };
                 handle_existing_target(
                     &target_root,
                     rel,
@@ -565,15 +638,103 @@ pub fn sync_local_files(params: &EnvSyncParams) -> Result<EnvSyncReport, GroveEr
                     &src_norm_sha,
                     write_mode,
                     is_secret,
-                    &sums_path,
-                    &mut sums,
+                    &mut ledger,
                     &mut report,
                 )?;
             }
         }
     }
 
+    if !pending.files.is_empty() {
+        pending.files.clear();
+        save_pending_refreshes(&params.gitdir, &pending_path, &pending)?;
+    }
+
     Ok(report)
+}
+
+struct RefreshLedger<'a> {
+    gitdir: &'a Path,
+    sums_path: &'a Path,
+    pending_path: &'a Path,
+    sums: &'a mut LocalSums,
+    pending: &'a mut PendingLocalRefreshes,
+}
+
+fn save_pending_refreshes(
+    gitdir: &Path,
+    pending_path: &Path,
+    pending: &PendingLocalRefreshes,
+) -> Result<(), GroveError> {
+    if pending.files.is_empty() {
+        let gitdir_root = SafeRoot::open(gitdir)?;
+        gitdir_root.unlink_file_beneath(Path::new(PENDING_REFRESH_FILE))?;
+        Ok(())
+    } else {
+        write_json_atomic(pending_path, pending, 0o600)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn publish_and_commit_refresh(
+    target_root: &SafeRoot,
+    rel: &Path,
+    rel_key: &str,
+    src_bytes: &[u8],
+    src_norm_sha: &str,
+    write_mode: u32,
+    is_secret: bool,
+    ledger: &mut RefreshLedger<'_>,
+) -> Result<(), GroveError> {
+    publish_and_commit_refresh_with(
+        rel_key,
+        src_norm_sha,
+        ledger,
+        || target_root.write_atomic_replace_reporting_sync(rel, src_bytes, write_mode, is_secret),
+        |sums_path, sums| write_json_atomic(sums_path, sums, 0o600),
+    )
+}
+
+fn publish_and_commit_refresh_with<FPublish, FCommit>(
+    rel_key: &str,
+    src_norm_sha: &str,
+    ledger: &mut RefreshLedger<'_>,
+    publish: FPublish,
+    commit_ledger: FCommit,
+) -> Result<(), GroveError>
+where
+    FPublish: FnOnce() -> Result<Option<std::io::Error>, GroveError>,
+    FCommit: FnOnce(&Path, &LocalSums) -> Result<(), GroveError>,
+{
+    let sync_err = publish()?;
+    if let Some(err) = sync_err {
+        // Preserve the pending refresh record on disk so a retry reconciles whether
+        // the old or new target version survived after a directory-sync failure.
+        return Err(err.into());
+    }
+
+    let prev_entry = ledger.sums.files.insert(
+        rel_key.to_string(),
+        LocalSumEntry {
+            normalized_sha256: src_norm_sha.to_string(),
+            synthesized: false,
+        },
+    );
+    if let Err(err) = commit_ledger(ledger.sums_path, ledger.sums) {
+        match prev_entry {
+            Some(old) => {
+                ledger.sums.files.insert(rel_key.to_string(), old);
+            }
+            None => {
+                ledger.sums.files.remove(rel_key);
+            }
+        }
+        return Err(err);
+    }
+
+    ledger.pending.files.remove(rel_key);
+    save_pending_refreshes(ledger.gitdir, ledger.pending_path, ledger.pending)?;
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -585,15 +746,78 @@ fn handle_existing_target(
     src_norm_sha: &str,
     write_mode: u32,
     is_secret: bool,
-    sums_path: &Path,
-    sums: &mut LocalSums,
+    ledger: &mut RefreshLedger<'_>,
     report: &mut EnvSyncReport,
 ) -> Result<(), GroveError> {
     let target_bytes = target_root.read_capped(rel, MAX_ENV_FILE_BYTES)?;
     let target_norm_sha = normalized_sha256_hex(rel, &target_bytes);
+    let pending_entry = ledger.pending.files.get(rel_key).cloned();
 
-    match sums.files.get(rel_key).cloned() {
+    match ledger.sums.files.get(rel_key).cloned() {
         Some(existing) => {
+            if let Some(pending) = pending_entry {
+                let is_known = |sha: &str| {
+                    sha == existing.normalized_sha256
+                        || sha == pending.old_normalized_sha256
+                        || sha == pending.target_normalized_sha256
+                };
+                if !is_known(&target_norm_sha) {
+                    ledger.pending.files.remove(rel_key);
+                    save_pending_refreshes(ledger.gitdir, ledger.pending_path, ledger.pending)?;
+                    report.kept_edited.push(rel.to_path_buf());
+                    return Ok(());
+                }
+
+                // Re-verify target checksum immediately before reconciling / replacing (§4.3, §6.4).
+                let recheck_bytes = target_root.read_capped(rel, MAX_ENV_FILE_BYTES)?;
+                let recheck_norm_sha = normalized_sha256_hex(rel, &recheck_bytes);
+                if !is_known(&recheck_norm_sha) {
+                    ledger.pending.files.remove(rel_key);
+                    save_pending_refreshes(ledger.gitdir, ledger.pending_path, ledger.pending)?;
+                    report.kept_edited.push(rel.to_path_buf());
+                    return Ok(());
+                }
+
+                if recheck_norm_sha == src_norm_sha && existing.normalized_sha256 == src_norm_sha {
+                    if recheck_bytes == src_bytes {
+                        let sync_err = target_root.write_atomic_replace_reporting_sync(
+                            rel, src_bytes, write_mode, is_secret,
+                        )?;
+                        if let Some(err) = sync_err {
+                            return Err(err.into());
+                        }
+                    }
+                    ledger.pending.files.remove(rel_key);
+                    save_pending_refreshes(ledger.gitdir, ledger.pending_path, ledger.pending)?;
+                    report.unchanged.push(rel.to_path_buf());
+                    return Ok(());
+                }
+
+                if pending.target_normalized_sha256 != src_norm_sha {
+                    ledger.pending.files.insert(
+                        rel_key.to_string(),
+                        PendingRefreshEntry {
+                            old_normalized_sha256: recheck_norm_sha,
+                            target_normalized_sha256: src_norm_sha.to_string(),
+                        },
+                    );
+                    save_pending_refreshes(ledger.gitdir, ledger.pending_path, ledger.pending)?;
+                }
+
+                publish_and_commit_refresh(
+                    target_root,
+                    rel,
+                    rel_key,
+                    src_bytes,
+                    src_norm_sha,
+                    write_mode,
+                    is_secret,
+                    ledger,
+                )?;
+                report.refreshed.push(rel.to_path_buf());
+                return Ok(());
+            }
+
             if target_norm_sha != existing.normalized_sha256 {
                 report.kept_edited.push(rel.to_path_buf());
                 return Ok(());
@@ -610,33 +834,45 @@ fn handle_existing_target(
                 return Ok(());
             }
 
-            let sync_err = target_root
-                .write_atomic_replace_reporting_sync(rel, src_bytes, write_mode, is_secret)?;
-            sums.files.insert(
+            // Persist a pending refresh record containing old and intended checksums before
+            // publishing the replacement file so any post-publish ledger or dir-sync failure
+            // reconciles cleanly on retry.
+            ledger.pending.files.insert(
                 rel_key.to_string(),
-                LocalSumEntry {
-                    normalized_sha256: src_norm_sha.to_string(),
-                    synthesized: false,
+                PendingRefreshEntry {
+                    old_normalized_sha256: existing.normalized_sha256,
+                    target_normalized_sha256: src_norm_sha.to_string(),
                 },
             );
-            if let Some(err) = sync_err {
-                let _ = write_json_atomic(sums_path, sums, 0o600);
-                return Err(err.into());
-            }
-            write_json_atomic(sums_path, sums, 0o600)?;
+            save_pending_refreshes(ledger.gitdir, ledger.pending_path, ledger.pending)?;
+
+            publish_and_commit_refresh(
+                target_root,
+                rel,
+                rel_key,
+                src_bytes,
+                src_norm_sha,
+                write_mode,
+                is_secret,
+                ledger,
+            )?;
             report.refreshed.push(rel.to_path_buf());
         }
         None => {
+            if pending_entry.is_some() {
+                ledger.pending.files.remove(rel_key);
+                save_pending_refreshes(ledger.gitdir, ledger.pending_path, ledger.pending)?;
+            }
             if target_norm_sha == src_norm_sha {
                 // Adopt pre-existing copy matching `<env_source>` (e.g. Claude-copied `.worktreeinclude`).
-                sums.files.insert(
+                ledger.sums.files.insert(
                     rel_key.to_string(),
                     LocalSumEntry {
                         normalized_sha256: src_norm_sha.to_string(),
                         synthesized: false,
                     },
                 );
-                write_json_atomic(sums_path, sums, 0o600)?;
+                write_json_atomic(ledger.sums_path, ledger.sums, 0o600)?;
                 report.adopted.push(rel.to_path_buf());
             } else {
                 report.kept_edited.push(rel.to_path_buf());
@@ -1029,4 +1265,189 @@ fn rel_path_key(rel: &Path) -> Result<String, GroveError> {
     rel.to_str()
         .map(ToString::to_string)
         .ok_or_else(|| GroveError::SafetyRefusal("non-UTF-8 relative path in env sync".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn strip_managed_port_blocks_preserves_markers_inside_multiline_quotes() {
+        let content = concat!(
+            "# >>> grove managed ports >>>\n",
+            "PORT=3001\n",
+            "# <<< grove managed ports <<<\n\n",
+            "DOC=\"before\n",
+            "# >>> grove managed ports >>>\n",
+            "KEEP_DOUBLE=1\n",
+            "# <<< grove managed ports <<<\n",
+            "after\"\n",
+            "SINGLE='before\n",
+            "# >>> grove managed ports >>>\n",
+            "KEEP_SINGLE=1\n",
+            "# <<< grove managed ports <<<\n",
+            "after'\n",
+            "BACKTICK=`before\n",
+            "# >>> grove managed ports >>>\n",
+            "KEEP_BACKTICK=1\n",
+            "# <<< grove managed ports <<<\n",
+            "after`\n",
+        );
+
+        let (lines, stripped_any) = strip_managed_port_blocks(content.as_bytes());
+        assert!(stripped_any);
+        let joined: Vec<u8> = lines.into_iter().flatten().copied().collect();
+        let expected = concat!(
+            "DOC=\"before\n",
+            "# >>> grove managed ports >>>\n",
+            "KEEP_DOUBLE=1\n",
+            "# <<< grove managed ports <<<\n",
+            "after\"\n",
+            "SINGLE='before\n",
+            "# >>> grove managed ports >>>\n",
+            "KEEP_SINGLE=1\n",
+            "# <<< grove managed ports <<<\n",
+            "after'\n",
+            "BACKTICK=`before\n",
+            "# >>> grove managed ports >>>\n",
+            "KEEP_BACKTICK=1\n",
+            "# <<< grove managed ports <<<\n",
+            "after`\n",
+        );
+        assert_eq!(String::from_utf8(joined).unwrap(), expected);
+    }
+
+    #[test]
+    fn publish_and_commit_refresh_keeps_pending_record_on_ledger_and_dir_sync_failures() {
+        let tmp = TempDir::new().expect("tempdir");
+        let gitdir = tmp.path().join("gitdir");
+        let wt = tmp.path().join("wt");
+        fs::create_dir_all(&gitdir).expect("mkdir gitdir");
+        fs::create_dir_all(&wt).expect("mkdir wt");
+
+        let rel = Path::new(".env.local");
+        let rel_key = ".env.local";
+        let v1 = b"API_KEY=v1\n";
+        let v2 = b"API_KEY=v2\n";
+        let v1_sha = normalized_sha256_hex(rel, v1);
+        let v2_sha = normalized_sha256_hex(rel, v2);
+
+        fs::write(wt.join(rel), v1).expect("write v1");
+        let sums_path = gitdir.join("grove-local-sums.json");
+        let pending_path = gitdir.join(PENDING_REFRESH_FILE);
+
+        let mut sums = LocalSums::default();
+        sums.files.insert(
+            rel_key.to_string(),
+            LocalSumEntry {
+                normalized_sha256: v1_sha.clone(),
+                synthesized: false,
+            },
+        );
+        write_json_atomic(&sums_path, &sums, 0o600).expect("write v1 sums");
+
+        let mut pending = PendingLocalRefreshes::default();
+        pending.files.insert(
+            rel_key.to_string(),
+            PendingRefreshEntry {
+                old_normalized_sha256: v1_sha.clone(),
+                target_normalized_sha256: v2_sha.clone(),
+            },
+        );
+        save_pending_refreshes(&gitdir, &pending_path, &pending).expect("write pending");
+
+        let target_root = SafeRoot::open(&wt).expect("open wt");
+
+        // 1. Simulate file published (v2) + ledger commit failure.
+        {
+            let mut ledger = RefreshLedger {
+                gitdir: &gitdir,
+                sums_path: &sums_path,
+                pending_path: &pending_path,
+                sums: &mut sums,
+                pending: &mut pending,
+            };
+            let err = publish_and_commit_refresh_with(
+                rel_key,
+                &v2_sha,
+                &mut ledger,
+                || target_root.write_atomic_replace_reporting_sync(rel, v2, 0o600, true),
+                |_, _| {
+                    Err(GroveError::Operational(
+                        "simulated ledger write failure".into(),
+                    ))
+                },
+            )
+            .expect_err("ledger failure must propagate");
+            assert!(err.to_string().contains("simulated ledger write failure"));
+        }
+
+        // File is v2, ledger is still v1, and pending record remains on disk.
+        assert_eq!(fs::read(wt.join(rel)).unwrap(), v2);
+        let persisted_sums: LocalSums =
+            read_json_optional(&sums_path).unwrap().expect("sums exist");
+        assert_eq!(persisted_sums.files[rel_key].normalized_sha256, v1_sha);
+        assert!(pending_path.exists());
+
+        // Retry via handle_existing_target reconciles v2 without treating it as a user edit.
+        let mut report = EnvSyncReport::default();
+        {
+            let mut ledger = RefreshLedger {
+                gitdir: &gitdir,
+                sums_path: &sums_path,
+                pending_path: &pending_path,
+                sums: &mut sums,
+                pending: &mut pending,
+            };
+            handle_existing_target(
+                &target_root,
+                rel,
+                rel_key,
+                v2,
+                &v2_sha,
+                0o600,
+                true,
+                &mut ledger,
+                &mut report,
+            )
+            .expect("retry after ledger failure");
+        }
+        assert_eq!(report.refreshed, vec![rel.to_path_buf()]);
+        assert!(report.kept_edited.is_empty());
+        assert!(!pending_path.exists());
+
+        // 2. Simulate target-directory sync failure during v2 -> v3 refresh.
+        let v3 = b"API_KEY=v3\n";
+        let v3_sha = normalized_sha256_hex(rel, v3);
+        pending.files.insert(
+            rel_key.to_string(),
+            PendingRefreshEntry {
+                old_normalized_sha256: v2_sha.clone(),
+                target_normalized_sha256: v3_sha.clone(),
+            },
+        );
+        save_pending_refreshes(&gitdir, &pending_path, &pending).expect("write v2->v3 pending");
+
+        {
+            let mut ledger = RefreshLedger {
+                gitdir: &gitdir,
+                sums_path: &sums_path,
+                pending_path: &pending_path,
+                sums: &mut sums,
+                pending: &mut pending,
+            };
+            let err = publish_and_commit_refresh_with(
+                rel_key,
+                &v3_sha,
+                &mut ledger,
+                || Ok(Some(std::io::Error::other("simulated dir fsync failure"))),
+                |sums_path, sums| write_json_atomic(sums_path, sums, 0o600),
+            )
+            .expect_err("dir sync failure must propagate");
+            assert!(err.to_string().contains("simulated dir fsync failure"));
+        }
+        assert!(pending_path.exists());
+        assert_eq!(sums.files[rel_key].normalized_sha256, v2_sha);
+    }
 }

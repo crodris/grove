@@ -10,10 +10,10 @@ use crate::{canonicalize_best_effort, home_dir, sha256_hex, trim_line_endings};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
-use std::ffi::{CString, OsStr};
+use std::ffi::{CStr, CString, OsStr};
 use std::fs::{self, DirBuilder};
-use std::io::{self, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -163,10 +163,30 @@ fn is_same_file_or_path(canon_a: &Path, b: &Path) -> bool {
 /// - Sets matcher `"startup|resume|clear|compact"` and timeout `300`.
 /// - Probes `"${GROVE_HOME:-$HOME/.grove}/bin/grove"` FIRST with `--grove-v2` (never `$PATH`).
 /// - Idempotent on repeated invocations and preserves all other settings and hooks.
+/// - Serializes concurrent Grove writers across processes via an advisory `flock` on the
+///   resolved target's parent directory (creating no lockfiles in `~/.claude`).
+/// - Uses a best-effort pre-rename snapshot comparison and retry loop to detect concurrent
+///   edits from external editors that do not participate in Grove's directory lock. Because
+///   POSIX `renameat` cannot be made atomic with a preceding content comparison against
+///   non-participating writers, this check narrows the race window rather than guaranteeing
+///   that an external save landing immediately before `renameat` will not be overwritten.
 pub fn install_claude_session_start(
     settings_path: &Path,
     home: &GroveHome,
 ) -> Result<(), GroveError> {
+    install_claude_session_start_with_hooks(settings_path, home, || {}, || {})
+}
+
+fn install_claude_session_start_with_hooks<F1, F2>(
+    settings_path: &Path,
+    home: &GroveHome,
+    mut after_open_before_lock: F1,
+    mut before_commit: F2,
+) -> Result<(), GroveError>
+where
+    F1: FnMut(),
+    F2: FnMut(),
+{
     let _write_guard = SETTINGS_WRITE_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -174,8 +194,23 @@ pub fn install_claude_session_start(
 
     for _attempt in 0..SETTINGS_CAS_MAX_ATTEMPTS {
         let target_path = resolve_symlink_target(settings_path)?;
-        let existing_mode = existing_file_mode(&target_path).unwrap_or(0o644);
-        let before = read_file_snapshot(&target_path)?;
+        let (parent, file_name) = split_target_parent_and_name(&target_path)?;
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            fs::create_dir_all(parent)?;
+        }
+        let dir_fd = open_dir_fd(parent)?;
+        after_open_before_lock();
+        let _dir_lock = acquire_dir_flock_exclusive(&dir_fd)?;
+        if !configured_path_resolves_to_dir(settings_path, &dir_fd, file_name)? {
+            continue;
+        }
+
+        let existing_mode = existing_file_mode_in_dir(&dir_fd, file_name).unwrap_or(0o644);
+        let before = match read_file_snapshot_in_dir(&dir_fd, file_name)? {
+            DirSnapshot::Missing => None,
+            DirSnapshot::File(snap, raw) => Some((snap, raw)),
+            DirSnapshot::Symlink => continue,
+        };
         let before_snap = before.as_ref().map(|(s, _)| s.clone());
 
         let mut root_val =
@@ -227,8 +262,13 @@ pub fn install_claude_session_start(
         }
         *session_start_arr = updated;
 
-        if write_json_value_atomic_if_unchanged(
+        before_commit();
+
+        if write_json_value_atomic_if_unchanged_in_dir(
+            &dir_fd,
+            settings_path,
             &target_path,
+            file_name,
             &root_val,
             existing_mode,
             before_snap.as_ref(),
@@ -245,8 +285,26 @@ pub fn install_claude_session_start(
 /// Removes Grove's `SessionStart` hook entry from `settings_path`, preserving symlinks
 /// and all other user settings and hooks (§6.2).
 ///
+/// Serializes concurrent Grove writers across processes via an advisory `flock` on the
+/// resolved target's parent directory (creating no lockfiles in `~/.claude`), and uses
+/// a best-effort pre-rename snapshot comparison with retries to detect concurrent edits
+/// from non-participating external editors (without guaranteeing that an external save
+/// landing immediately before `renameat` cannot be overwritten).
+///
 /// Returns `Ok(true)` if an entry was removed, `Ok(false)` if none existed.
 pub fn remove_claude_session_start(settings_path: &Path) -> Result<bool, GroveError> {
+    remove_claude_session_start_with_hooks(settings_path, || {}, || {})
+}
+
+fn remove_claude_session_start_with_hooks<F1, F2>(
+    settings_path: &Path,
+    mut after_open_before_lock: F1,
+    mut before_commit: F2,
+) -> Result<bool, GroveError>
+where
+    F1: FnMut(),
+    F2: FnMut(),
+{
     let _write_guard = SETTINGS_WRITE_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -256,10 +314,24 @@ pub fn remove_claude_session_start(settings_path: &Path) -> Result<bool, GroveEr
             return Ok(false);
         }
         let target_path = resolve_symlink_target(settings_path)?;
-        let Some((before_snap, raw)) = read_file_snapshot(&target_path)? else {
-            return Ok(false);
+        let (parent, file_name) = split_target_parent_and_name(&target_path)?;
+        let dir_fd = match open_dir_fd(parent) {
+            Ok(fd) => fd,
+            Err(GroveError::Io(err)) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(err),
         };
-        let existing_mode = existing_file_mode(&target_path).unwrap_or(0o644);
+        after_open_before_lock();
+        let _dir_lock = acquire_dir_flock_exclusive(&dir_fd)?;
+        if !configured_path_resolves_to_dir(settings_path, &dir_fd, file_name)? {
+            continue;
+        }
+
+        let (before_snap, raw) = match read_file_snapshot_in_dir(&dir_fd, file_name)? {
+            DirSnapshot::File(snap, raw) => (snap, raw),
+            DirSnapshot::Missing => return Ok(false),
+            DirSnapshot::Symlink => continue,
+        };
+        let existing_mode = existing_file_mode_in_dir(&dir_fd, file_name).unwrap_or(0o644);
 
         let mut root_val = parse_json_object_or_empty(&target_path, Some(&raw))?;
         let Some(root_obj) = root_val.as_object_mut() else {
@@ -304,8 +376,13 @@ pub fn remove_claude_session_start(settings_path: &Path) -> Result<bool, GroveEr
 
         *session_arr = kept;
 
-        if write_json_value_atomic_if_unchanged(
+        before_commit();
+
+        if write_json_value_atomic_if_unchanged_in_dir(
+            &dir_fd,
+            settings_path,
             &target_path,
+            file_name,
             &root_val,
             existing_mode,
             Some(&before_snap),
@@ -406,77 +483,137 @@ pub fn install_post_checkout_hook(
                 });
             }
 
-            // Stage the wrapper first via a single directory fd, then move `post-checkout`
-            // -> `post-checkout.grove-orig`, then publish the staged wrapper. If publish
-            // fails, restore `post-checkout.grove-orig` -> `post-checkout` without clobbering
-            // any concurrent hook (`linkat` fails safely with `EEXIST`).
+            install_post_checkout_with_backup_hooks(
+                &hooks_dir,
+                &hook_path,
+                &orig_path,
+                &wrapper,
+                || {},
+                || {},
+            )
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
             let dir_fd = open_dir_fd(&hooks_dir)?;
             let hook_cstr = os_str_to_cstring(OsStr::new("post-checkout"))?;
-            let orig_cstr = os_str_to_cstring(OsStr::new("post-checkout.grove-orig"))?;
             let tmp_cstr = stage_temp_file_in_dir(
                 &dir_fd,
                 OsStr::new("post-checkout"),
                 wrapper.as_bytes(),
                 0o755,
             )?;
-
-            let move_orig_rc = unsafe {
-                libc::renameat(
-                    dir_fd.as_raw_fd(),
-                    hook_cstr.as_ptr(),
-                    dir_fd.as_raw_fd(),
-                    orig_cstr.as_ptr(),
-                )
-            };
-            if move_orig_rc < 0 {
-                let err = io::Error::last_os_error();
-                unsafe {
-                    libc::unlinkat(dir_fd.as_raw_fd(), tmp_cstr.as_ptr(), 0);
-                }
-                return Err(err.into());
-            }
-
-            let publish_rc = unsafe {
-                libc::renameat(
-                    dir_fd.as_raw_fd(),
-                    tmp_cstr.as_ptr(),
-                    dir_fd.as_raw_fd(),
-                    hook_cstr.as_ptr(),
-                )
-            };
-            if publish_rc < 0 {
-                let err = io::Error::last_os_error();
-                let restore_rc = unsafe {
-                    libc::linkat(
-                        dir_fd.as_raw_fd(),
-                        orig_cstr.as_ptr(),
-                        dir_fd.as_raw_fd(),
-                        hook_cstr.as_ptr(),
-                        0,
-                    )
-                };
-                if restore_rc == 0 {
+            let published = match rename_noreplace_in_dir(&dir_fd, &tmp_cstr, &hook_cstr) {
+                Ok(published) => published,
+                Err(err) => {
                     unsafe {
-                        libc::unlinkat(dir_fd.as_raw_fd(), orig_cstr.as_ptr(), 0);
+                        libc::unlinkat(dir_fd.as_raw_fd(), tmp_cstr.as_ptr(), 0);
                     }
+                    return Err(err);
                 }
+            };
+            if !published {
                 unsafe {
                     libc::unlinkat(dir_fd.as_raw_fd(), tmp_cstr.as_ptr(), 0);
-                    libc::fsync(dir_fd.as_raw_fd());
                 }
-                return Err(err.into());
+                return Err(GroveError::Operational(format!(
+                    "refusing to replace concurrently installed hook at {}",
+                    hook_path.display()
+                )));
             }
-
             unsafe {
                 libc::fsync(dir_fd.as_raw_fd());
             }
-            Ok(HookInstallOutcome::InstalledWithBackup { orig_path })
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            write_file_atomic_direct(&hook_path, wrapper.as_bytes(), 0o755, false)?;
             Ok(HookInstallOutcome::Installed)
         }
         Err(err) => Err(err.into()),
+    }
+}
+
+/// Stages the Grove `post-checkout` wrapper and publishes both the backup move
+/// (`post-checkout` -> `post-checkout.grove-orig`) and the wrapper installation
+/// (`tmp` -> `post-checkout`) using no-replace directory operations so concurrent
+/// hook managers can never have their hooks overwritten.
+fn install_post_checkout_with_backup_hooks<F1, F2>(
+    hooks_dir: &Path,
+    hook_path: &Path,
+    orig_path: &Path,
+    wrapper: &str,
+    before_backup_move: F1,
+    before_wrapper_publish: F2,
+) -> Result<HookInstallOutcome, GroveError>
+where
+    F1: FnOnce(),
+    F2: FnOnce(),
+{
+    let dir_fd = open_dir_fd(hooks_dir)?;
+    let hook_cstr = os_str_to_cstring(OsStr::new("post-checkout"))?;
+    let orig_cstr = os_str_to_cstring(OsStr::new("post-checkout.grove-orig"))?;
+    let tmp_cstr = stage_temp_file_in_dir(
+        &dir_fd,
+        OsStr::new("post-checkout"),
+        wrapper.as_bytes(),
+        0o755,
+    )?;
+
+    before_backup_move();
+
+    let backup_moved = match rename_noreplace_in_dir(&dir_fd, &hook_cstr, &orig_cstr) {
+        Ok(moved) => moved,
+        Err(err) => {
+            unsafe {
+                libc::unlinkat(dir_fd.as_raw_fd(), tmp_cstr.as_ptr(), 0);
+            }
+            return Err(err);
+        }
+    };
+    if !backup_moved {
+        unsafe {
+            libc::unlinkat(dir_fd.as_raw_fd(), tmp_cstr.as_ptr(), 0);
+            libc::fsync(dir_fd.as_raw_fd());
+        }
+        return Err(GroveError::Operational(format!(
+            "refusing to replace concurrently created backup hook at {}; preserved both {} and {}",
+            orig_path.display(),
+            hook_path.display(),
+            orig_path.display()
+        )));
+    }
+
+    before_wrapper_publish();
+
+    match rename_noreplace_in_dir(&dir_fd, &tmp_cstr, &hook_cstr) {
+        Ok(true) => {
+            unsafe {
+                libc::fsync(dir_fd.as_raw_fd());
+            }
+            Ok(HookInstallOutcome::InstalledWithBackup {
+                orig_path: orig_path.to_path_buf(),
+            })
+        }
+        Ok(false) => {
+            // Another writer installed `post-checkout` after we moved the original to
+            // `post-checkout.grove-orig`. Remove only our staged wrapper and retain BOTH
+            // the concurrent `post-checkout` and the saved `post-checkout.grove-orig`.
+            unsafe {
+                libc::unlinkat(dir_fd.as_raw_fd(), tmp_cstr.as_ptr(), 0);
+                libc::fsync(dir_fd.as_raw_fd());
+            }
+            Err(GroveError::Operational(format!(
+                "refusing to replace concurrently installed hook at {}; preserved both {} and saved backup {}",
+                hook_path.display(),
+                hook_path.display(),
+                orig_path.display()
+            )))
+        }
+        Err(err) => {
+            // Non-conflict publish error: attempt no-replace rollback of the backup back to
+            // `post-checkout` without clobbering any concurrent hook.
+            let _ = rename_noreplace_in_dir(&dir_fd, &orig_cstr, &hook_cstr);
+            unsafe {
+                libc::unlinkat(dir_fd.as_raw_fd(), tmp_cstr.as_ptr(), 0);
+                libc::fsync(dir_fd.as_raw_fd());
+            }
+            Err(err)
+        }
     }
 }
 
@@ -1111,24 +1248,95 @@ fn resolve_symlink_target(path: &Path) -> Result<PathBuf, GroveError> {
     )))
 }
 
-fn existing_file_mode(path: &Path) -> Option<u32> {
-    fs::symlink_metadata(path)
-        .ok()
-        .filter(|m| m.is_file())
-        .map(|m| m.permissions().mode() & 0o777)
+enum DirSnapshot {
+    Missing,
+    File(FileSnapshot, Vec<u8>),
+    Symlink,
 }
 
-fn read_file_snapshot(path: &Path) -> Result<Option<(FileSnapshot, Vec<u8>)>, GroveError> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err.into()),
+#[allow(clippy::unnecessary_cast)]
+fn stat_mode_u32(st: &libc::stat) -> u32 {
+    st.st_mode as u32
+}
+
+#[allow(clippy::unnecessary_cast)]
+fn stat_dev_u64(st: &libc::stat) -> u64 {
+    st.st_dev as u64
+}
+
+#[allow(clippy::unnecessary_cast)]
+fn stat_ino_u64(st: &libc::stat) -> u64 {
+    st.st_ino as u64
+}
+
+fn fstatat_nofollow_in_dir(
+    dir_fd: &OwnedFd,
+    leaf_cstr: &CStr,
+) -> Result<Option<libc::stat>, GroveError> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::fstatat(
+            dir_fd.as_raw_fd(),
+            leaf_cstr.as_ptr(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
     };
-    let raw = match fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err.into()),
+    if rc == 0 {
+        return Ok(Some(st));
+    }
+    let err = io::Error::last_os_error();
+    if err.kind() == io::ErrorKind::NotFound {
+        Ok(None)
+    } else {
+        Err(err.into())
+    }
+}
+
+fn existing_file_mode_in_dir(dir_fd: &OwnedFd, file_name: &OsStr) -> Option<u32> {
+    let leaf_cstr = os_str_to_cstring(file_name).ok()?;
+    let st = fstatat_nofollow_in_dir(dir_fd, &leaf_cstr).ok()??;
+    if (st.st_mode & libc::S_IFMT) == libc::S_IFREG {
+        Some(stat_mode_u32(&st) & 0o777)
+    } else {
+        None
+    }
+}
+
+fn read_file_snapshot_in_dir(
+    dir_fd: &OwnedFd,
+    file_name: &OsStr,
+) -> Result<DirSnapshot, GroveError> {
+    let leaf_cstr = os_str_to_cstring(file_name)?;
+    let raw_fd = loop {
+        let fd = unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                leaf_cstr.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd >= 0 {
+            break fd;
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        if err.kind() == io::ErrorKind::NotFound {
+            return Ok(DirSnapshot::Missing);
+        }
+        if err.raw_os_error() == Some(libc::ELOOP) {
+            return Ok(DirSnapshot::Symlink);
+        }
+        return Err(err.into());
     };
+
+    let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    let mut file = fs::File::from(owned);
+    let meta = file.metadata()?;
+    let mut raw = Vec::new();
+    file.read_to_end(&mut raw)?;
     let snap = FileSnapshot {
         dev: meta.dev(),
         ino: meta.ino(),
@@ -1137,7 +1345,55 @@ fn read_file_snapshot(path: &Path) -> Result<Option<(FileSnapshot, Vec<u8>)>, Gr
         mtime_nsec: meta.mtime_nsec(),
         content_sha256: sha256_hex(&raw),
     };
-    Ok(Some((snap, raw)))
+    Ok(DirSnapshot::File(snap, raw))
+}
+
+fn dir_fd_identity(dir_fd: &OwnedFd) -> Result<(u64, u64), GroveError> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::fstat(dir_fd.as_raw_fd(), &mut st) };
+    if rc < 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    Ok((stat_dev_u64(&st), stat_ino_u64(&st)))
+}
+
+fn path_dir_identity(dir: &Path) -> Result<Option<(u64, u64)>, GroveError> {
+    let effective_dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    let dir_cstr = os_str_to_cstring(effective_dir.as_os_str())?;
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::stat(dir_cstr.as_ptr(), &mut st) };
+    if rc < 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::NotFound || err.raw_os_error() == Some(libc::ENOTDIR) {
+            return Ok(None);
+        }
+        return Err(err.into());
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        return Ok(None);
+    }
+    Ok(Some((stat_dev_u64(&st), stat_ino_u64(&st))))
+}
+
+fn configured_path_resolves_to_dir(
+    configured_settings_path: &Path,
+    dir_fd: &OwnedFd,
+    expected_file_name: &OsStr,
+) -> Result<bool, GroveError> {
+    let resolved = resolve_symlink_target(configured_settings_path)?;
+    let (parent, file_name) = split_target_parent_and_name(&resolved)?;
+    if file_name != expected_file_name {
+        return Ok(false);
+    }
+    let expected_id = dir_fd_identity(dir_fd)?;
+    let Some(current_id) = path_dir_identity(parent)? else {
+        return Ok(false);
+    };
+    Ok(current_id == expected_id)
 }
 
 fn parse_json_object_or_empty(path: &Path, raw: Option<&[u8]>) -> Result<Value, GroveError> {
@@ -1328,20 +1584,7 @@ fn is_grove_managed_hook(hook_path: &Path, meta: &fs::Metadata) -> bool {
             .unwrap_or(false)
 }
 
-fn write_json_value_atomic_if_unchanged(
-    target_path: &Path,
-    value: &Value,
-    mode: u32,
-    expected_snapshot: Option<&FileSnapshot>,
-) -> Result<bool, GroveError> {
-    let mut bytes = serde_json::to_vec_pretty(value).map_err(|err| {
-        GroveError::Operational(format!(
-            "failed to serialize {}: {err}",
-            target_path.display()
-        ))
-    })?;
-    bytes.push(b'\n');
-
+fn split_target_parent_and_name(target_path: &Path) -> Result<(&Path, &OsStr), GroveError> {
     let parent = target_path.parent().ok_or_else(|| {
         GroveError::Operational(format!(
             "target path has no parent directory: {}",
@@ -1354,17 +1597,183 @@ fn write_json_value_atomic_if_unchanged(
             target_path.display()
         ))
     })?;
+    Ok((parent, file_name))
+}
 
-    if !parent.as_os_str().is_empty() && !parent.exists() {
-        fs::create_dir_all(parent)?;
+struct DirFlockGuard<'a> {
+    dir_fd: &'a OwnedFd,
+    locked: bool,
+}
+
+impl Drop for DirFlockGuard<'_> {
+    fn drop(&mut self) {
+        if self.locked {
+            unsafe {
+                libc::flock(self.dir_fd.as_raw_fd(), libc::LOCK_UN);
+            }
+        }
+    }
+}
+
+/// Acquires an exclusive cross-process advisory `flock` on `dir_fd` to serialize
+/// concurrent Grove writers without creating lockfiles inside user directories.
+fn acquire_dir_flock_exclusive(dir_fd: &OwnedFd) -> Result<DirFlockGuard<'_>, GroveError> {
+    loop {
+        let rc = unsafe { libc::flock(dir_fd.as_raw_fd(), libc::LOCK_EX) };
+        if rc == 0 {
+            return Ok(DirFlockGuard {
+                dir_fd,
+                locked: true,
+            });
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        if matches!(
+            err.raw_os_error(),
+            Some(libc::EOPNOTSUPP) | Some(libc::ENOSYS) | Some(libc::ENOLCK)
+        ) {
+            return Ok(DirFlockGuard {
+                dir_fd,
+                locked: false,
+            });
+        }
+        return Err(err.into());
+    }
+}
+
+/// Moves `src` to `dst` within `dir_fd` without replacing an existing `dst`.
+///
+/// Returns `Ok(true)` if `src` was moved to `dst`, `Ok(false)` if `dst` already
+/// existed (`EEXIST`), or `Err(...)` for any other OS error.
+fn rename_noreplace_in_dir(dir_fd: &OwnedFd, src: &CStr, dst: &CStr) -> Result<bool, GroveError> {
+    let raw_fd = dir_fd.as_raw_fd();
+
+    #[cfg(target_os = "macos")]
+    {
+        let rc = unsafe {
+            libc::renameatx_np(
+                raw_fd,
+                src.as_ptr(),
+                raw_fd,
+                dst.as_ptr(),
+                libc::RENAME_EXCL,
+            )
+        };
+        if rc == 0 {
+            return Ok(true);
+        }
+        let err = io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(libc::EEXIST) => Ok(false),
+            Some(libc::ENOTSUP) | Some(libc::EINVAL) | Some(libc::ENOSYS) => {
+                linkat_unlink_noreplace(raw_fd, src, dst)
+            }
+            _ => Err(err.into()),
+        }
     }
 
-    let dir_fd = open_dir_fd(parent)?;
-    let leaf_cstr = os_str_to_cstring(file_name)?;
-    let tmp_cstr = stage_temp_file_in_dir(&dir_fd, file_name, &bytes, mode)?;
+    #[cfg(target_os = "linux")]
+    {
+        let rc = loop {
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_renameat2,
+                    raw_fd,
+                    src.as_ptr(),
+                    raw_fd,
+                    dst.as_ptr(),
+                    libc::RENAME_NOREPLACE,
+                )
+            };
+            if rc < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break rc;
+        };
+        if rc == 0 {
+            return Ok(true);
+        }
+        let err = io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(libc::EEXIST) => Ok(false),
+            Some(libc::ENOSYS)
+            | Some(libc::EINVAL)
+            | Some(libc::EOPNOTSUPP)
+            | Some(libc::EPERM) => linkat_unlink_noreplace(raw_fd, src, dst),
+            _ => Err(err.into()),
+        }
+    }
 
-    let current_snap = match read_file_snapshot(target_path) {
-        Ok(opt) => opt.map(|(s, _)| s),
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        linkat_unlink_noreplace(raw_fd, src, dst)
+    }
+}
+
+fn linkat_unlink_noreplace(dir_fd: RawFd, src: &CStr, dst: &CStr) -> Result<bool, GroveError> {
+    let rc = unsafe { libc::linkat(dir_fd, src.as_ptr(), dir_fd, dst.as_ptr(), 0) };
+    if rc == 0 {
+        let unlink_rc = unsafe { libc::unlinkat(dir_fd, src.as_ptr(), 0) };
+        if unlink_rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::NotFound {
+                return Err(err.into());
+            }
+        }
+        Ok(true)
+    } else {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::AlreadyExists {
+            Ok(false)
+        } else {
+            Err(err.into())
+        }
+    }
+}
+
+/// Atomically replaces `file_name` inside `dir_fd` after a best-effort snapshot check
+/// relative to `dir_fd` and a directory-identity check against `configured_settings_path`.
+///
+/// Concurrent Grove writers are serialized by the caller's directory `flock`; the
+/// pre-rename snapshot comparison additionally catches edits made by external writers
+/// before the check, and the `(st_dev, st_ino)` directory check ensures that a moved or
+/// replaced settings directory triggers a retry from path resolution instead of writing
+/// into a stale directory descriptor. POSIX `renameat` still cannot make these checks
+/// atomic against a non-participating external mutation landing immediately before `renameat`.
+fn write_json_value_atomic_if_unchanged_in_dir(
+    dir_fd: &OwnedFd,
+    configured_settings_path: &Path,
+    target_path: &Path,
+    file_name: &OsStr,
+    value: &Value,
+    mode: u32,
+    expected_snapshot: Option<&FileSnapshot>,
+) -> Result<bool, GroveError> {
+    let mut bytes = serde_json::to_vec_pretty(value).map_err(|err| {
+        GroveError::Operational(format!(
+            "failed to serialize {}: {err}",
+            target_path.display()
+        ))
+    })?;
+    bytes.push(b'\n');
+
+    let leaf_cstr = os_str_to_cstring(file_name)?;
+    let tmp_cstr = stage_temp_file_in_dir(dir_fd, file_name, &bytes, mode)?;
+
+    // Best-effort check for external writers that do not take Grove's directory flock,
+    // read strictly relative to `dir_fd` so a snapshot from another directory can never
+    // authorize a rename into `dir_fd`.
+    let current_snap = match read_file_snapshot_in_dir(dir_fd, file_name) {
+        Ok(DirSnapshot::Missing) => None,
+        Ok(DirSnapshot::File(s, _)) => Some(s),
+        Ok(DirSnapshot::Symlink) => {
+            unsafe {
+                libc::unlinkat(dir_fd.as_raw_fd(), tmp_cstr.as_ptr(), 0);
+            }
+            return Ok(false);
+        }
         Err(err) => {
             unsafe {
                 libc::unlinkat(dir_fd.as_raw_fd(), tmp_cstr.as_ptr(), 0);
@@ -1377,6 +1786,24 @@ fn write_json_value_atomic_if_unchanged(
             libc::unlinkat(dir_fd.as_raw_fd(), tmp_cstr.as_ptr(), 0);
         }
         return Ok(false);
+    }
+
+    // Immediately before publishing via `renameat`, confirm the configured settings path
+    // still resolves to the exact same `(st_dev, st_ino)` directory and leaf name as `dir_fd`.
+    match configured_path_resolves_to_dir(configured_settings_path, dir_fd, file_name) {
+        Ok(true) => {}
+        Ok(false) => {
+            unsafe {
+                libc::unlinkat(dir_fd.as_raw_fd(), tmp_cstr.as_ptr(), 0);
+            }
+            return Ok(false);
+        }
+        Err(err) => {
+            unsafe {
+                libc::unlinkat(dir_fd.as_raw_fd(), tmp_cstr.as_ptr(), 0);
+            }
+            return Err(err);
+        }
     }
 
     let rename_rc = unsafe {
@@ -1457,4 +1884,355 @@ fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
     out.push_str(&s[..end]);
     out.push_str(ellipsis);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        acquire_dir_flock_exclusive, has_claude_session_start,
+        install_claude_session_start_with_hooks, install_post_checkout_with_backup_hooks,
+        open_dir_fd, read_file_snapshot_in_dir, remove_claude_session_start_with_hooks,
+        write_json_value_atomic_if_unchanged_in_dir, DirSnapshot, GROVE_HOOK_SENTINEL,
+    };
+    use crate::config::GroveHome;
+    use serde_json::json;
+    use std::ffi::OsStr;
+    use std::fs;
+    use std::os::fd::AsRawFd;
+    use std::path::Path;
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+    use tempfile::TempDir;
+
+    fn list_temp_files(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".grove-tmp-"))
+            .collect()
+    }
+
+    #[test]
+    fn backup_move_does_not_replace_concurrently_created_grove_orig() {
+        let temp = TempDir::new().unwrap();
+        let hooks_dir = temp.path().join("hooks");
+        fs::create_dir_all(&hooks_dir).unwrap();
+        let hook_path = hooks_dir.join("post-checkout");
+        let orig_path = hooks_dir.join("post-checkout.grove-orig");
+
+        let original_hook = "#!/bin/sh\necho original-user-hook\n";
+        let concurrent_orig = "#!/bin/sh\necho concurrent-backup-hook\n";
+        let wrapper = format!("#!/bin/sh\n{GROVE_HOOK_SENTINEL}\nexit 0\n");
+        fs::write(&hook_path, original_hook).unwrap();
+
+        let err = install_post_checkout_with_backup_hooks(
+            &hooks_dir,
+            &hook_path,
+            &orig_path,
+            &wrapper,
+            || {
+                fs::write(&orig_path, concurrent_orig).unwrap();
+            },
+            || {},
+        )
+        .expect_err("must refuse to overwrite concurrently created post-checkout.grove-orig");
+
+        assert!(
+            err.to_string().contains("post-checkout.grove-orig"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(fs::read_to_string(&hook_path).unwrap(), original_hook);
+        assert_eq!(fs::read_to_string(&orig_path).unwrap(), concurrent_orig);
+        assert!(
+            list_temp_files(&hooks_dir).is_empty(),
+            "staged temp wrapper must be cleaned up on conflict"
+        );
+    }
+
+    #[test]
+    fn wrapper_publish_does_not_replace_concurrently_installed_hook() {
+        let temp = TempDir::new().unwrap();
+        let hooks_dir = temp.path().join("hooks");
+        fs::create_dir_all(&hooks_dir).unwrap();
+        let hook_path = hooks_dir.join("post-checkout");
+        let orig_path = hooks_dir.join("post-checkout.grove-orig");
+
+        let original_hook = "#!/bin/sh\necho original-user-hook\n";
+        let concurrent_hook = "#!/bin/sh\necho concurrent-manager-hook\n";
+        let wrapper = format!("#!/bin/sh\n{GROVE_HOOK_SENTINEL}\nexit 0\n");
+        fs::write(&hook_path, original_hook).unwrap();
+
+        let err = install_post_checkout_with_backup_hooks(
+            &hooks_dir,
+            &hook_path,
+            &orig_path,
+            &wrapper,
+            || {},
+            || {
+                fs::write(&hook_path, concurrent_hook).unwrap();
+            },
+        )
+        .expect_err("must refuse to overwrite concurrently installed post-checkout");
+
+        assert!(
+            err.to_string().contains("post-checkout"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            fs::read_to_string(&hook_path).unwrap(),
+            concurrent_hook,
+            "concurrent post-checkout must be preserved"
+        );
+        assert_eq!(
+            fs::read_to_string(&orig_path).unwrap(),
+            original_hook,
+            "saved post-checkout.grove-orig must be preserved"
+        );
+        assert!(
+            list_temp_files(&hooks_dir).is_empty(),
+            "staged temp wrapper must be cleaned up on conflict"
+        );
+    }
+
+    #[test]
+    fn settings_dir_flock_serializes_writers_without_stray_lockfiles() {
+        let temp = TempDir::new().unwrap();
+        let dir = temp.path().join("claude");
+        fs::create_dir_all(&dir).unwrap();
+
+        let fd1 = open_dir_fd(&dir).unwrap();
+        let guard1 = acquire_dir_flock_exclusive(&fd1).unwrap();
+        assert!(guard1.locked, "directory flock should succeed on local fs");
+
+        // Non-blocking flock on a separate open file description must report EWOULDBLOCK.
+        let fd2 = open_dir_fd(&dir).unwrap();
+        let nonblock_rc = unsafe { libc::flock(fd2.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        assert!(
+            nonblock_rc < 0,
+            "second open fd must not acquire exclusive dir flock while first holds it"
+        );
+        drop(fd2);
+
+        // Blocking acquire in another thread must wait until guard1 drops.
+        let (tx, rx) = mpsc::channel();
+        let dir_clone = dir.clone();
+        let waiter = thread::spawn(move || {
+            let fd = open_dir_fd(&dir_clone).unwrap();
+            let _guard = acquire_dir_flock_exclusive(&fd).unwrap();
+            tx.send(()).unwrap();
+        });
+
+        assert!(
+            rx.recv_timeout(Duration::from_millis(80)).is_err(),
+            "second writer must block while first holds directory flock"
+        );
+
+        drop(guard1);
+        drop(fd1);
+
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("second writer must acquire flock after first releases");
+        waiter.join().unwrap();
+
+        let entries: Vec<_> = fs::read_dir(&dir).unwrap().collect();
+        assert!(
+            entries.is_empty(),
+            "directory flock must not create any lockfiles"
+        );
+    }
+
+    #[test]
+    fn settings_snapshot_check_detects_external_edit_before_rename() {
+        let temp = TempDir::new().unwrap();
+        let settings_path = temp.path().join("settings.json");
+        fs::write(&settings_path, "{\"theme\":\"light\"}\n").unwrap();
+
+        let dir_fd = open_dir_fd(temp.path()).unwrap();
+        let before_snap =
+            match read_file_snapshot_in_dir(&dir_fd, OsStr::new("settings.json")).unwrap() {
+                DirSnapshot::File(snap, _) => snap,
+                _ => panic!("expected regular file snapshot"),
+            };
+
+        // Simulate an external editor saving settings.json before our commit check.
+        let external_body = "{\"theme\":\"dark\",\"editor\":\"external\"}\n";
+        fs::write(&settings_path, external_body).unwrap();
+
+        let committed = write_json_value_atomic_if_unchanged_in_dir(
+            &dir_fd,
+            &settings_path,
+            &settings_path,
+            OsStr::new("settings.json"),
+            &json!({"theme": "light", "hooks": {}}),
+            0o644,
+            Some(&before_snap),
+        )
+        .unwrap();
+
+        assert!(
+            !committed,
+            "snapshot mismatch must abort rename and request retry"
+        );
+        assert_eq!(fs::read_to_string(&settings_path).unwrap(), external_body);
+        assert!(list_temp_files(temp.path()).is_empty());
+    }
+
+    #[test]
+    fn settings_dir_replacement_aborts_stale_dir_fd_and_retries_from_path_resolution() {
+        let temp = TempDir::new().unwrap();
+        let claude_dir = temp.path().join("claude");
+        let old_dir = temp.path().join("claude-old");
+        fs::create_dir_all(&claude_dir).unwrap();
+
+        let settings_path = claude_dir.join("settings.json");
+        let old_body = "{\"dir\":\"old\",\"theme\":\"light\"}\n";
+        let new_body = "{\"dir\":\"new\",\"theme\":\"dark\"}\n";
+        fs::write(&settings_path, old_body).unwrap();
+
+        // 1. Direct write_json_value_atomic_if_unchanged_in_dir check:
+        //    Even though `dir_fd`'s own file still matches `before_snap`, replacing
+        //    `claude_dir` must cause publication to abort and clean up its temp file.
+        let stale_dir_fd = open_dir_fd(&claude_dir).unwrap();
+        let before_snap =
+            match read_file_snapshot_in_dir(&stale_dir_fd, OsStr::new("settings.json")).unwrap() {
+                DirSnapshot::File(snap, _) => snap,
+                _ => panic!("expected regular file snapshot in old dir"),
+            };
+
+        fs::rename(&claude_dir, &old_dir).unwrap();
+        fs::create_dir_all(&claude_dir).unwrap();
+        fs::write(&settings_path, new_body).unwrap();
+
+        let committed = write_json_value_atomic_if_unchanged_in_dir(
+            &stale_dir_fd,
+            &settings_path,
+            &settings_path,
+            OsStr::new("settings.json"),
+            &json!({"dir": "old", "theme": "light", "hooks": {}}),
+            0o644,
+            Some(&before_snap),
+        )
+        .unwrap();
+
+        assert!(
+            !committed,
+            "directory replacement must abort rename into stale dir_fd and request retry"
+        );
+        assert_eq!(
+            fs::read_to_string(old_dir.join("settings.json")).unwrap(),
+            old_body,
+            "old directory settings.json must remain untouched"
+        );
+        assert_eq!(
+            fs::read_to_string(&settings_path).unwrap(),
+            new_body,
+            "new directory settings.json must remain untouched"
+        );
+        assert!(list_temp_files(&old_dir).is_empty());
+        assert!(list_temp_files(&claude_dir).is_empty());
+        drop(stale_dir_fd);
+
+        // 2. End-to-end CAS retry when settings directory is replaced right before commit:
+        let grove_home = GroveHome::ensure_initialized_at(temp.path().join("grove-home")).unwrap();
+        let old_dir_2 = temp.path().join("claude-old-2");
+        let new_body_2 = "{\"dir\":\"replaced-before-commit\",\"keep\":true}\n";
+        let mut swapped_before_commit = false;
+
+        install_claude_session_start_with_hooks(
+            &settings_path,
+            &grove_home,
+            || {},
+            || {
+                if !swapped_before_commit {
+                    swapped_before_commit = true;
+                    fs::rename(&claude_dir, &old_dir_2).unwrap();
+                    fs::create_dir_all(&claude_dir).unwrap();
+                    fs::write(&settings_path, new_body_2).unwrap();
+                }
+            },
+        )
+        .expect("install must retry from path resolution and succeed in new dir");
+
+        assert!(swapped_before_commit);
+        assert_eq!(
+            fs::read_to_string(old_dir_2.join("settings.json")).unwrap(),
+            new_body,
+            "replaced old directory must never receive hook write"
+        );
+        assert!(list_temp_files(&old_dir_2).is_empty());
+
+        let installed_val: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+        assert_eq!(installed_val["dir"], "replaced-before-commit");
+        assert_eq!(installed_val["keep"], true);
+        assert!(has_claude_session_start(&settings_path));
+
+        // 3. End-to-end CAS retry when settings directory is replaced while waiting for lock
+        //    (after open_dir_fd, before flock):
+        let old_dir_3 = temp.path().join("claude-old-3");
+        let new_body_3 = "{\"dir\":\"replaced-before-lock\",\"preserve\":42}\n";
+        let mut swapped_before_lock = false;
+
+        install_claude_session_start_with_hooks(
+            &settings_path,
+            &grove_home,
+            || {
+                if !swapped_before_lock {
+                    swapped_before_lock = true;
+                    fs::rename(&claude_dir, &old_dir_3).unwrap();
+                    fs::create_dir_all(&claude_dir).unwrap();
+                    fs::write(&settings_path, new_body_3).unwrap();
+                }
+            },
+            || {},
+        )
+        .expect("install must detect directory replacement after lock acquisition and retry");
+
+        assert!(swapped_before_lock);
+        assert!(list_temp_files(&old_dir_3).is_empty());
+        let old_3_val: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(old_dir_3.join("settings.json")).unwrap())
+                .unwrap();
+        assert_eq!(old_3_val["dir"], "replaced-before-commit");
+
+        let new_3_val: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+        assert_eq!(new_3_val["dir"], "replaced-before-lock");
+        assert_eq!(new_3_val["preserve"], 42);
+        assert!(has_claude_session_start(&settings_path));
+
+        // 4. End-to-end CAS retry on remove_claude_session_start when directory is replaced:
+        let old_dir_4 = temp.path().join("claude-old-4");
+        let before_remove_snapshot = fs::read_to_string(&settings_path).unwrap();
+        let mut swapped_on_remove = false;
+
+        let removed = remove_claude_session_start_with_hooks(
+            &settings_path,
+            || {},
+            || {
+                if !swapped_on_remove {
+                    swapped_on_remove = true;
+                    fs::rename(&claude_dir, &old_dir_4).unwrap();
+                    fs::create_dir_all(&claude_dir).unwrap();
+                    fs::write(&settings_path, &before_remove_snapshot).unwrap();
+                }
+            },
+        )
+        .expect("remove must retry from path resolution and succeed in new dir");
+
+        assert!(swapped_on_remove);
+        assert!(removed);
+        assert!(
+            has_claude_session_start(&old_dir_4.join("settings.json")),
+            "old directory settings.json must not have its hook removed"
+        );
+        assert!(
+            !has_claude_session_start(&settings_path),
+            "new directory settings.json must have its hook removed"
+        );
+        assert!(list_temp_files(&old_dir_4).is_empty());
+        assert!(list_temp_files(&claude_dir).is_empty());
+    }
 }

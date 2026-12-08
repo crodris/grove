@@ -14,9 +14,12 @@ use grove::hooks::{
 };
 use grove::hydrate::{
     check_clean_tree_guard, check_clean_tree_guard_with_env, check_runtime_pin_abi,
-    check_runtime_pin_abi_in_dir, query_process_start_id, recover_crashed_install, run_hydrate,
-    run_hydrate_with_io, AbiCheck, Ecosystem, HydrateOptions, SanitizedToolEnv,
+    check_runtime_pin_abi_in_dir, is_process_active, is_process_instance_active,
+    query_process_start_id, recover_crashed_install, run_hydrate, run_hydrate_with_io,
+    run_hydrate_with_overrides, AbiCheck, Ecosystem, HydrateOptions, HydrateRunOverrides,
+    SanitizedToolEnv,
 };
+use grove::locks::LockManager;
 use grove::trust::{FullTrustSource, TrustState};
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -2433,4 +2436,4105 @@ fn hook_wrappers_skip_non_v2_executable_and_fall_through_to_v2_or_orig() {
             "post-checkout wrapper must fall through to post-checkout.grove-orig when no v2 candidate matches"
         );
     }
+}
+
+#[test]
+fn npm_ci_backup_includes_workspace_with_other_ecosystem_and_excludes_non_workspace_app() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(
+        ".gitignore",
+        "node_modules/\npackages/*/node_modules/\nservices/api/node_modules/\napps/standalone/node_modules/\n.venv/\npackages/ui/.venv/\nservices/api/.venv/\n.env.local\n",
+        "gitignore",
+    );
+    repo.commit_file(
+        ".grove.toml",
+        "version = 1\n\n[hydrate]\ndirs = [\".\", \"packages/ui\", \"services/api\"]\n",
+        "grove.toml with uv targets",
+    );
+    // Object-form npm workspaces with negation.
+    repo.commit_file(
+        "package.json",
+        "{\"name\":\"root-app\",\"workspaces\":{\"packages\":[\"packages/*\",\"!packages/excluded\"]}}\n",
+        "root package.json",
+    );
+    repo.commit_file(
+        "package-lock.json",
+        "{\"name\":\"root-app\",\"lockfileVersion\":3}\n",
+        "root package-lock.json",
+    );
+    // packages/ui: BOTH a root npm workspace AND a configured uv target (no JS lockfile) -> MUST be backed up!
+    repo.commit_file(
+        "packages/ui/package.json",
+        "{\"name\":\"@root/ui\"}\n",
+        "workspace ui package.json",
+    );
+    repo.commit_file(
+        "packages/ui/uv.lock",
+        "version = 1\n",
+        "workspace ui uv.lock",
+    );
+    // packages/excluded: explicitly excluded by `!packages/excluded` -> MUST NOT be backed up.
+    repo.commit_file(
+        "packages/excluded/package.json",
+        "{\"name\":\"@root/excluded\"}\n",
+        "excluded workspace package.json",
+    );
+    // services/api: configured uv target OUTSIDE npm workspaces (no JS lockfile) -> MUST NOT be backed up.
+    repo.commit_file(
+        "services/api/package.json",
+        "{\"name\":\"separate-api\"}\n",
+        "separate api package.json",
+    );
+    repo.commit_file("services/api/uv.lock", "version = 1\n", "api uv.lock");
+    // apps/standalone: outside npm workspaces with no lockfile at all -> MUST NOT be backed up.
+    repo.commit_file(
+        "apps/standalone/package.json",
+        "{\"name\":\"standalone\"}\n",
+        "standalone package.json",
+    );
+
+    let wt = repo.add_worktree("wt-npm-ws-uv", "feat/npm-ws-uv");
+
+    fs::create_dir_all(wt.join("node_modules")).unwrap();
+    fs::write(wt.join("node_modules/root-keep.txt"), "root-orig\n").unwrap();
+    fs::create_dir_all(wt.join("packages/ui/node_modules")).unwrap();
+    fs::write(wt.join("packages/ui/node_modules/ui-keep.txt"), "ui-orig\n").unwrap();
+    fs::create_dir_all(wt.join("packages/excluded/node_modules")).unwrap();
+    fs::write(
+        wt.join("packages/excluded/node_modules/excl-keep.txt"),
+        "excl-orig\n",
+    )
+    .unwrap();
+    fs::create_dir_all(wt.join("services/api/node_modules")).unwrap();
+    fs::write(
+        wt.join("services/api/node_modules/api-keep.txt"),
+        "api-orig\n",
+    )
+    .unwrap();
+    fs::create_dir_all(wt.join("apps/standalone/node_modules")).unwrap();
+    fs::write(
+        wt.join("apps/standalone/node_modules/standalone-keep.txt"),
+        "standalone-orig\n",
+    )
+    .unwrap();
+
+    let fake_bin = home_tmp.path().join("bin-npm-ws-uv");
+    let check_marker = home_tmp.path().join("npm-ws-uv-check.ok");
+    write_executable(
+        &fake_bin,
+        "npm",
+        &format!(
+            "#!/bin/sh\nif [ ! -e node_modules ] && [ ! -e packages/ui/node_modules ] && [ -f packages/excluded/node_modules/excl-keep.txt ] && [ -f services/api/node_modules/api-keep.txt ] && [ -f apps/standalone/node_modules/standalone-keep.txt ]; then\n  echo ok > '{}'\nfi\nmkdir -p node_modules packages/ui/node_modules\necho partial > node_modules/partial.txt\necho partial > packages/ui/node_modules/partial.txt\nexit 1\n",
+            check_marker.display()
+        ),
+    );
+    write_executable(&fake_bin, "uv", "#!/bin/sh\nmkdir -p .venv\nexit 0\n");
+
+    enroll_repo(
+        &home,
+        &repo,
+        "npm-ws-uv-0001",
+        vec![fake_bin.clone()],
+        HydrateConfigPatch::default(),
+    );
+
+    let new_path = base_path_with(&fake_bin);
+    let _env = EnvGuard::set(&[
+        ("GROVE_HOME", Some(home.root.as_os_str())),
+        ("PATH", Some(&new_path)),
+    ]);
+
+    let outcome = run_hydrate(&HydrateOptions {
+        target_path: Some(wt.clone()),
+        global_repo: None,
+        quiet: true,
+        git_post_checkout: None,
+        session_start: false,
+        trust: false,
+        allow_dirty: false,
+    })
+    .expect("run_hydrate with npm workspace + uv target");
+
+    assert!(
+        outcome.failed_ecosystems.iter().any(|(k, _)| k == ".:js"),
+        "expected root .:js failure, got: {:?}",
+        outcome.failed_ecosystems
+    );
+    assert!(
+        check_marker.exists(),
+        "root + packages/ui (npm workspace + uv target) must be backed up while non-workspace/excluded dirs remain untouched"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("node_modules/root-keep.txt")).unwrap(),
+        "root-orig\n"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("packages/ui/node_modules/ui-keep.txt")).unwrap(),
+        "ui-orig\n"
+    );
+    assert!(!wt.join("node_modules/partial.txt").exists());
+    assert!(!wt.join("packages/ui/node_modules/partial.txt").exists());
+    assert_eq!(
+        fs::read_to_string(wt.join("packages/excluded/node_modules/excl-keep.txt")).unwrap(),
+        "excl-orig\n"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("services/api/node_modules/api-keep.txt")).unwrap(),
+        "api-orig\n"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("apps/standalone/node_modules/standalone-keep.txt")).unwrap(),
+        "standalone-orig\n"
+    );
+}
+
+#[test]
+fn npm_ci_zero_exit_terminates_remaining_helpers_before_committing_backup_and_marker() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(".gitignore", "node_modules/\n.env.local\n", "gitignore");
+    repo.commit_file(
+        "package.json",
+        "{\"name\":\"zero-helper\"}\n",
+        "package.json",
+    );
+    repo.commit_file(
+        "package-lock.json",
+        "{\"name\":\"zero-helper\",\"lockfileVersion\":3}\n",
+        "package-lock.json",
+    );
+
+    let wt = repo.add_worktree("wt-zero-helper", "feat/zero-helper");
+    let gitdir = worktree_gitdir(&wt);
+    fs::create_dir_all(wt.join("node_modules")).unwrap();
+    fs::write(wt.join("node_modules/old.txt"), "old-deps\n").unwrap();
+
+    let fake_bin = home_tmp.path().join("bin-zero-helper");
+    let helper_pid_file = home_tmp.path().join("helper.pid");
+    let helper_ready_file = home_tmp.path().join("helper.ready");
+    let helper_saw_uncommitted = home_tmp.path().join("helper-saw-uncommitted.txt");
+    let active_json = gitdir.join("grove-active-install.json");
+    let backup_json = gitdir.join("grove-npm-backup.json");
+    let hydrated_json = gitdir.join("grove-hydrated.json");
+
+    // Fake `npm` creates new node_modules, spawns a background helper that traps SIGTERM
+    // (staying alive past leader exit 0 until SIGKILL) and checks that Grove has NOT deleted
+    // the active/backup journals or written grove-hydrated.json while the helper is alive.
+    write_executable(
+        &fake_bin,
+        "npm",
+        &format!(
+            "#!/bin/sh\nmkdir -p node_modules\necho fresh > node_modules/fresh.txt\n(\n  trap '' TERM\n  echo ready > '{helper_ready}'\n  sleep 0.12\n  if [ -f '{active}' ] && [ -f '{backup}' ] && [ ! -e '{hydrated}' ]; then\n    echo held > '{saw}'\n  fi\n  sleep 30\n) &\necho $! > '{helper_pid}'\nwhile [ ! -s '{helper_ready}' ]; do sleep 0.01; done\nexit 0\n",
+            helper_ready = helper_ready_file.display(),
+            helper_pid = helper_pid_file.display(),
+            active = active_json.display(),
+            backup = backup_json.display(),
+            hydrated = hydrated_json.display(),
+            saw = helper_saw_uncommitted.display(),
+        ),
+    );
+
+    enroll_repo(
+        &home,
+        &repo,
+        "zero-helper-0001",
+        vec![fake_bin.clone()],
+        HydrateConfigPatch::default(),
+    );
+
+    let new_path = base_path_with(&fake_bin);
+    let _env = EnvGuard::set(&[
+        ("GROVE_HOME", Some(home.root.as_os_str())),
+        ("PATH", Some(&new_path)),
+    ]);
+
+    let outcome = run_hydrate(&HydrateOptions {
+        target_path: Some(wt.clone()),
+        global_repo: None,
+        quiet: true,
+        git_post_checkout: None,
+        session_start: false,
+        trust: false,
+        allow_dirty: false,
+    })
+    .expect("run_hydrate after zero-exit leader with lingering helper");
+
+    assert!(
+        outcome.hydrated_ecosystems.iter().any(|k| k == ".:js"),
+        "expected .:js to commit after helper process group stopped, got: {:?}",
+        outcome.hydrated_ecosystems
+    );
+    assert_eq!(
+        fs::read_to_string(&helper_saw_uncommitted).unwrap_or_default().trim(),
+        "held",
+        "Grove must keep active/backup journals and omit grove-hydrated.json while helper is still alive after exit 0"
+    );
+
+    let helper_pid: u32 = fs::read_to_string(&helper_pid_file)
+        .expect("read helper pid")
+        .trim()
+        .parse()
+        .expect("parse helper pid");
+    assert!(
+        !is_process_active(helper_pid),
+        "remaining helper pid {helper_pid} must be terminated (exited or zombie) before commit completes"
+    );
+    assert!(!active_json.exists());
+    assert!(!backup_json.exists());
+    assert!(hydrated_json.exists());
+    assert_eq!(
+        fs::read_to_string(wt.join("node_modules/fresh.txt")).unwrap(),
+        "fresh\n"
+    );
+}
+
+#[test]
+fn recover_crashed_install_handles_reaped_leader_survivors_without_signaling_reused_pgid() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (home_tmp, _home) = setup_grove_home();
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(".gitignore", "node_modules/\n", "gitignore");
+    let wt = repo.add_worktree("wt-survivor-rec", "feat/survivor-rec");
+    let gitdir = worktree_gitdir(&wt);
+    let wt_parent = wt.parent().expect("worktree parent");
+
+    let stage_backup = |tag: &str, original_text: &str| -> PathBuf {
+        let _ = fs::remove_dir_all(wt.join("node_modules"));
+        let backup_dir = wt_parent.join(format!(".grove-npm-backup-88888-{tag}"));
+        let _ = fs::remove_dir_all(&backup_dir);
+        fs::create_dir_all(backup_dir.join("0")).unwrap();
+        fs::write(backup_dir.join("0/keep.txt"), original_text).unwrap();
+        fs::create_dir_all(wt.join("node_modules")).unwrap();
+        fs::write(wt.join("node_modules/corrupt.txt"), "half-baked\n").unwrap();
+        write_json_atomic(
+            &gitdir.join("grove-npm-backup.json"),
+            &NpmBackupJournal {
+                version: STATE_SCHEMA_VERSION,
+                phase: NpmBackupPhase::Installing,
+                backup_dir: backup_dir.to_string_lossy().into_owned(),
+                entries: vec![NpmBackupEntry {
+                    rel_path: "node_modules".to_string(),
+                    backup_name: "0".to_string(),
+                }],
+            },
+            0o600,
+        )
+        .unwrap();
+        backup_dir
+    };
+
+    // Case A: Leader exited & was reaped, leaving a live helper in leaderless PGID `P`,
+    // with helper identity recorded in `surviving_members`. Recovery must verify & terminate
+    // the helper group, then restore the npm backup.
+    let helper_pid_file = home_tmp.path().join("case-a-helper.pid");
+    let mut leader_cmd = Command::new("/bin/sh");
+    leader_cmd
+        .args([
+            "-c",
+            &format!(
+                "/bin/sleep 60 &\necho $! > '{}'\nexit 0\n",
+                helper_pid_file.display()
+            ),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    unsafe {
+        leader_cmd.pre_exec(|| {
+            if libc::setpgid(0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut leader = leader_cmd.spawn().expect("spawn case A leader");
+    let leader_pgid = leader.id();
+    let _ = leader.wait().expect("reap case A leader");
+    let wait_deadline = Instant::now() + Duration::from_secs(3);
+    while fs::read_to_string(&helper_pid_file)
+        .unwrap_or_default()
+        .trim()
+        .is_empty()
+        && Instant::now() < wait_deadline
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let helper_pid: u32 = fs::read_to_string(&helper_pid_file)
+        .expect("read helper pid")
+        .trim()
+        .parse()
+        .expect("parse helper pid");
+    let helper_start = query_process_start_id(helper_pid).expect("query surviving helper start id");
+    assert!(
+        query_process_start_id(leader_pgid).is_none(),
+        "leader PID {leader_pgid} should already be reaped"
+    );
+
+    let backup_a = stage_backup("caseaa", "case-a-original\n");
+    let survivor_json = serde_json::json!({
+        "version": STATE_SCHEMA_VERSION,
+        "pgid": leader_pgid,
+        "started_at_os": "dead-leader-token",
+        "helpers_survived": true,
+        "surviving_members": [
+            { "pid": helper_pid, "started_at_os": helper_start }
+        ]
+    });
+    fs::write(
+        gitdir.join("grove-active-install.json"),
+        serde_json::to_vec_pretty(&survivor_json).unwrap(),
+    )
+    .unwrap();
+
+    let notes_a = recover_crashed_install(&gitdir, &wt)
+        .expect("recovery must terminate verified helper and restore backup");
+    assert!(
+        notes_a.iter().any(|n| n.contains("terminated surviving")),
+        "expected termination note, got: {notes_a:?}"
+    );
+    let kill_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if !is_process_instance_active(helper_pid, &helper_start) {
+            break;
+        }
+        assert!(
+            Instant::now() < kill_deadline,
+            "verified surviving helper pid {helper_pid} was not terminated"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        fs::read_to_string(wt.join("node_modules/keep.txt")).unwrap(),
+        "case-a-original\n"
+    );
+    assert!(!backup_a.exists());
+    assert!(!gitdir.join("grove-active-install.json").exists());
+    assert!(!gitdir.join("grove-npm-backup.json").exists());
+
+    // Case B: Unverified survivor journal (`helpers_survived: true`, no matching member) whose
+    // saved PGID is currently occupied by an unrelated live process. Recovery MUST NOT signal
+    // that PGID and MUST retain both journals + refuse rollback until the group is gone.
+    let mut unrelated_cmd = Command::new("/bin/sleep");
+    unrelated_cmd
+        .arg("60")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    unsafe {
+        unrelated_cmd.pre_exec(|| {
+            if libc::setpgid(0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut unrelated = unrelated_cmd.spawn().expect("spawn unrelated process");
+    let unrelated_pgid = unrelated.id();
+
+    let backup_b = stage_backup("casebb", "case-b-original\n");
+    let unverified_json = serde_json::json!({
+        "version": STATE_SCHEMA_VERSION,
+        "pgid": unrelated_pgid,
+        "started_at_os": "old-reaped-leader",
+        "helpers_survived": true,
+        "surviving_members": []
+    });
+    fs::write(
+        gitdir.join("grove-active-install.json"),
+        serde_json::to_vec_pretty(&unverified_json).unwrap(),
+    )
+    .unwrap();
+
+    let err = recover_crashed_install(&gitdir, &wt)
+        .expect_err("must refuse rollback while unverified survivor group is still active");
+    assert!(
+        matches!(err, GroveError::Operational(_)),
+        "expected Operational error, got: {err:?}"
+    );
+    assert!(
+        unrelated.try_wait().unwrap().is_none(),
+        "unrelated process in potentially reused PGID {unrelated_pgid} must NEVER be signaled"
+    );
+    assert!(
+        gitdir.join("grove-active-install.json").exists(),
+        "grove-active-install.json must be retained while unverified"
+    );
+    assert!(
+        gitdir.join("grove-npm-backup.json").exists(),
+        "grove-npm-backup.json must be retained while unverified"
+    );
+    assert!(backup_b.exists(), "backup dir must remain intact");
+    assert!(
+        wt.join("node_modules/corrupt.txt").exists(),
+        "backup must NOT be restored while unverified"
+    );
+
+    // Once the process group is genuinely gone (`ESRCH`), recovery restores normally.
+    let _ = unrelated.kill();
+    let _ = unrelated.wait();
+
+    let notes_b = recover_crashed_install(&gitdir, &wt)
+        .expect("recovery must restore backup once surviving group is proven gone");
+    assert!(
+        notes_b.iter().any(|n| n.contains("has exited")),
+        "expected exit verification note, got: {notes_b:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("node_modules/keep.txt")).unwrap(),
+        "case-b-original\n"
+    );
+    assert!(!backup_b.exists());
+    assert!(!gitdir.join("grove-active-install.json").exists());
+    assert!(!gitdir.join("grove-npm-backup.json").exists());
+}
+
+#[test]
+fn oversized_lockfile_honors_on_switch_false_while_remaining_uncached() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(".gitignore", "node_modules/\n.env.local\n", "gitignore");
+    repo.commit_file("package.json", "{\"name\":\"big-lock\"}\n", "package.json");
+    // >32 MiB lockfile triggers incomplete fingerprint omission from `ecosystem_hashes`.
+    let oversized_lock = format!(
+        "lockfileVersion: '9.0'\n# {}\n",
+        "x".repeat(33 * 1024 * 1024)
+    );
+    repo.commit_file(
+        "pnpm-lock.yaml",
+        &oversized_lock,
+        "add >32 MiB pnpm-lock.yaml",
+    );
+
+    let wt = repo.add_worktree("wt-big-lock", "feat/big-lock-a");
+    let gitdir = worktree_gitdir(&wt);
+    let prev_head = git_ok(&wt, &["rev-parse", "HEAD"]);
+    // Create a second commit on another branch in the same repo.
+    git_ok(&wt, &["checkout", "-b", "feat/big-lock-b"]);
+    fs::write(wt.join("README.md"), "branch b\n").unwrap();
+    git_ok(&wt, &["add", "README.md"]);
+    git_ok(&wt, &["commit", "-m", "branch b commit"]);
+    let new_head = git_ok(&wt, &["rev-parse", "HEAD"]);
+
+    let fake_bin = home_tmp.path().join("bin-big-lock");
+    let run_log = home_tmp.path().join("pnpm-runs.log");
+    write_executable(
+        &fake_bin,
+        "pnpm",
+        &format!(
+            "#!/bin/sh\necho ran >> '{}'\nmkdir -p node_modules\necho ok > node_modules/.ok\nexit 0\n",
+            run_log.display()
+        ),
+    );
+
+    enroll_repo(
+        &home,
+        &repo,
+        "big-lock-0001",
+        vec![fake_bin.clone()],
+        HydrateConfigPatch {
+            on_switch: Some(false),
+            ..HydrateConfigPatch::default()
+        },
+    );
+
+    let new_path = base_path_with(&fake_bin);
+    let _env = EnvGuard::set(&[
+        ("GROVE_HOME", Some(home.root.as_os_str())),
+        ("PATH", Some(&new_path)),
+    ]);
+
+    // 1. Initial hydrate runs pnpm, omits incomplete hash from ecosystem_hashes, and records
+    //    the successful install independently.
+    let out1 = run_hydrate(&HydrateOptions {
+        target_path: Some(wt.clone()),
+        global_repo: None,
+        quiet: true,
+        git_post_checkout: None,
+        session_start: false,
+        trust: false,
+        allow_dirty: false,
+    })
+    .expect("initial hydrate with oversized lockfile");
+    assert!(out1.hydrated_ecosystems.iter().any(|k| k == ".:js"));
+    assert!(
+        out1.warnings
+            .iter()
+            .any(|w| w.contains("exceeded the hashing cap")),
+        "expected incomplete hash warning, got: {:?}",
+        out1.warnings
+    );
+    assert_eq!(
+        fs::read_to_string(&run_log).unwrap().lines().count(),
+        1,
+        "pnpm should run once on initial hydrate"
+    );
+
+    let marker_path = gitdir.join("grove-hydrated.json");
+    let marker: HydratedMarker = read_json(&marker_path).expect("read HydratedMarker");
+    assert!(
+        marker.ecosystem_hashes.is_empty(),
+        "incomplete fingerprint must NOT be cached in ecosystem_hashes, got: {:?}",
+        marker.ecosystem_hashes
+    );
+    let raw_marker: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&marker_path).unwrap()).unwrap();
+    assert_eq!(
+        raw_marker["installed_ecosystems"],
+        serde_json::json!([".:js"])
+    );
+
+    // 2. Existing branch switch (`--git-post-checkout` with non-zero prev) must honor
+    //    `hydrate.on_switch = false` and NOT re-run pnpm even though ecosystem_hashes is empty.
+    let out_switch = run_hydrate(&HydrateOptions {
+        target_path: Some(wt.clone()),
+        global_repo: None,
+        quiet: true,
+        git_post_checkout: Some((prev_head, new_head, "1".to_string())),
+        session_start: false,
+        trust: false,
+        allow_dirty: false,
+    })
+    .expect("branch switch hydrate with on_switch = false");
+    assert!(
+        out_switch.hydrated_ecosystems.is_empty(),
+        "branch switch with on_switch=false must not re-run installer"
+    );
+    assert!(
+        out_switch
+            .warnings
+            .iter()
+            .any(|w| w.contains("lockfile changed on branch switch")),
+        "expected lockfile-changed hint on branch switch, got: {:?}",
+        out_switch.warnings
+    );
+    assert_eq!(
+        fs::read_to_string(&run_log).unwrap().lines().count(),
+        1,
+        "pnpm must NOT run on existing branch switch when on_switch=false"
+    );
+
+    // 3. Explicit manual hydrate must STILL treat the incomplete fingerprint as ineligible for
+    //    cache hits and run pnpm again.
+    let out_manual = run_hydrate(&HydrateOptions {
+        target_path: Some(wt.clone()),
+        global_repo: None,
+        quiet: true,
+        git_post_checkout: None,
+        session_start: false,
+        trust: false,
+        allow_dirty: false,
+    })
+    .expect("manual hydrate after oversized lockfile");
+    assert!(out_manual.hydrated_ecosystems.iter().any(|k| k == ".:js"));
+    assert_eq!(
+        fs::read_to_string(&run_log).unwrap().lines().count(),
+        2,
+        "incomplete fingerprint must stay ineligible for cache hits on manual hydrate"
+    );
+}
+
+#[test]
+fn pre_trust_timeout_after_worktree_lock_sets_trust_evaluated_false() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (_home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_local("main");
+    let wt = repo.add_worktree("wt-pretrust-to", "feat/pretrust-to");
+    let gitdir = worktree_gitdir(&wt);
+
+    // Configure 1s manual timeout.
+    enroll_repo(
+        &home,
+        &repo,
+        "pretrust-to-0001",
+        Vec::new(),
+        HydrateConfigPatch {
+            manual_timeout_secs: Some(1),
+            ..HydrateConfigPatch::default()
+        },
+    );
+
+    // Spawn a SIGTERM-ignoring process in its own PGID and record grove-active-install.json so
+    // `recover_crashed_install` takes ~300ms (PGID_SIGTERM_GRACE) before SIGKILLing it.
+    let mut sleeper_cmd = Command::new("/bin/sh");
+    sleeper_cmd
+        .args(["-c", "trap '' TERM; sleep 60"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    unsafe {
+        sleeper_cmd.pre_exec(|| {
+            if libc::setpgid(0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut survivor = sleeper_cmd
+        .spawn()
+        .expect("spawn SIGTERM-ignoring survivor");
+    let survivor_pgid = survivor.id();
+    let started_at_os = query_process_start_id(survivor_pgid).expect("query survivor start id");
+    // Give the shell a brief moment to install its `trap '' TERM` before recovery runs.
+    std::thread::sleep(Duration::from_millis(80));
+    write_json_atomic(
+        &gitdir.join("grove-active-install.json"),
+        &ActiveInstall {
+            version: STATE_SCHEMA_VERSION,
+            pgid: survivor_pgid,
+            started_at_os,
+        },
+        0o600,
+    )
+    .expect("write active-install");
+
+    // Hold `worktree.lock` on a background thread for 800ms (succeeding before the 1s deadline),
+    // then `recover_crashed_install` pushes past the 1s deadline right BEFORE `evaluate_trust`!
+    let locks = LockManager::from_home(&home);
+    let wt_lock = locks
+        .acquire_worktree_path(&gitdir, None)
+        .expect("acquire worktree.lock on test thread");
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(800));
+        drop(wt_lock);
+    });
+
+    let _env = EnvGuard::set(&[("GROVE_HOME", Some(home.root.as_os_str()))]);
+    let outcome = run_hydrate(&HydrateOptions {
+        target_path: Some(wt.clone()),
+        global_repo: None,
+        quiet: true,
+        git_post_checkout: None,
+        session_start: false,
+        trust: false,
+        allow_dirty: false,
+    })
+    .expect("run_hydrate should return timed-out outcome");
+
+    let _ = releaser.join();
+    let _ = survivor.wait();
+
+    assert!(outcome.timed_out, "expected outcome.timed_out == true");
+    assert!(
+        !outcome.trust_evaluated,
+        "timeout before evaluate_trust must report trust_evaluated == false, warnings={:?}",
+        outcome.warnings
+    );
+    assert!(
+        outcome.warnings.iter().any(|w| {
+            w.contains("after acquiring worktree.lock") || w.contains("after crash recovery")
+        }),
+        "expected pre-trust timeout stage warning, got: {:?}",
+        outcome.warnings
+    );
+}
+
+#[test]
+fn npm_ci_backup_matches_real_npm_leading_bang_workspace_resolution() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(".gitignore", "node_modules/\n.env.local\n", "gitignore");
+    repo.commit_file(
+        "package.json",
+        r#"{
+  "name": "bang-root",
+  "private": true,
+  "workspaces": [
+    "packages/*",
+    "!!packages/ui",
+    "!packages/excluded",
+    "!!!packages/triple"
+  ]
+}
+"#,
+        "root package.json with leading-bang workspaces",
+    );
+    repo.commit_file(
+        "package-lock.json",
+        "{\"name\":\"bang-root\",\"lockfileVersion\":3}\n",
+        "root lockfile",
+    );
+    for name in ["a", "excluded", "ui", "triple"] {
+        repo.commit_file(
+            &format!("packages/{name}/package.json"),
+            &format!("{{\"name\":\"@bang/{name}\",\"version\":\"1.0.0\"}}\n"),
+            &format!("add packages/{name}"),
+        );
+    }
+
+    let wt = repo.add_worktree("wt-bang-ws", "feat/bang-ws");
+
+    // When real `npm` is installed on PATH, verify its actual `@npmcli/map-workspaces`
+    // resolution matches our expected leading-bang parity set: `@bang/a` and `@bang/ui`
+    // included, `@bang/excluded` and `@bang/triple` excluded.
+    if let Ok(real_npm_out) = Command::new("npm")
+        .args(["pkg", "get", "name", "--workspaces", "--json"])
+        .current_dir(&wt)
+        .output()
+    {
+        if real_npm_out.status.success() {
+            let parsed: serde_json::Value = serde_json::from_slice(&real_npm_out.stdout)
+                .expect("parse real npm workspaces json");
+            let obj = parsed.as_object().expect("workspaces object");
+            let mut resolved: Vec<&str> = obj.keys().map(String::as_str).collect();
+            resolved.sort();
+            assert_eq!(
+                resolved,
+                vec!["@bang/a", "@bang/ui"],
+                "real npm must treat !!packages/ui as positive and !/!!! as negative"
+            );
+        }
+    }
+
+    // Populate node_modules in root and all four packages.
+    for (rel, sentinel) in [
+        ("node_modules/keep.txt", "root-orig\n"),
+        ("packages/a/node_modules/keep.txt", "a-orig\n"),
+        ("packages/ui/node_modules/keep.txt", "ui-orig\n"),
+        ("packages/excluded/node_modules/keep.txt", "excluded-orig\n"),
+        ("packages/triple/node_modules/keep.txt", "triple-orig\n"),
+    ] {
+        let p = wt.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, sentinel).unwrap();
+    }
+
+    let fake_bin = home_tmp.path().join("bin-bang-ws");
+    let verified_marker = home_tmp.path().join("bang-ws-verified.txt");
+    write_executable(
+        &fake_bin,
+        "npm",
+        &format!(
+            "#!/bin/sh\nif [ ! -e node_modules ] && [ ! -e packages/a/node_modules ] && [ ! -e packages/ui/node_modules ] && [ -f packages/excluded/node_modules/keep.txt ] && [ -f packages/triple/node_modules/keep.txt ]; then\n  echo ok > '{}'\nfi\nmkdir -p node_modules packages/ui/node_modules\necho partial > node_modules/partial.txt\necho partial > packages/ui/node_modules/partial.txt\nexit 1\n",
+            verified_marker.display()
+        ),
+    );
+
+    enroll_repo(
+        &home,
+        &repo,
+        "bang-ws-0001",
+        vec![fake_bin.clone()],
+        HydrateConfigPatch::default(),
+    );
+
+    let new_path = base_path_with(&fake_bin);
+    let _env = EnvGuard::set(&[
+        ("GROVE_HOME", Some(home.root.as_os_str())),
+        ("PATH", Some(&new_path)),
+    ]);
+
+    let outcome = run_hydrate(&HydrateOptions {
+        target_path: Some(wt.clone()),
+        global_repo: None,
+        quiet: true,
+        git_post_checkout: None,
+        session_start: false,
+        trust: false,
+        allow_dirty: false,
+    })
+    .expect("run_hydrate with leading-bang workspaces");
+
+    assert!(
+        outcome.failed_ecosystems.iter().any(|(k, _)| k == ".:js"),
+        "expected root .:js failure, got: {:?}",
+        outcome.failed_ecosystems
+    );
+    assert!(
+        verified_marker.exists(),
+        "Grove must back up root, packages/a, and !!packages/ui while leaving !packages/excluded and !!!packages/triple untouched"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("node_modules/keep.txt")).unwrap(),
+        "root-orig\n"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("packages/a/node_modules/keep.txt")).unwrap(),
+        "a-orig\n"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("packages/ui/node_modules/keep.txt")).unwrap(),
+        "ui-orig\n"
+    );
+    assert!(!wt.join("packages/ui/node_modules/partial.txt").exists());
+    assert_eq!(
+        fs::read_to_string(wt.join("packages/excluded/node_modules/keep.txt")).unwrap(),
+        "excluded-orig\n"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("packages/triple/node_modules/keep.txt")).unwrap(),
+        "triple-orig\n"
+    );
+}
+
+#[test]
+fn recover_crashed_install_handles_pre_write_crash_with_inherited_group_lock() {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (home_tmp, _home) = setup_grove_home();
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(".gitignore", "node_modules/\n", "gitignore");
+    let wt = repo.add_worktree("wt-lock-crash", "feat/lock-crash");
+    let gitdir = worktree_gitdir(&wt);
+    let wt_parent = wt.parent().expect("worktree parent");
+
+    let stage_backup = |tag: &str, original_text: &str| -> PathBuf {
+        let _ = fs::remove_dir_all(wt.join("node_modules"));
+        let backup_dir = wt_parent.join(format!(".grove-npm-backup-77777-{tag}"));
+        let _ = fs::remove_dir_all(&backup_dir);
+        fs::create_dir_all(backup_dir.join("0")).unwrap();
+        fs::write(backup_dir.join("0/keep.txt"), original_text).unwrap();
+        fs::create_dir_all(wt.join("node_modules")).unwrap();
+        fs::write(wt.join("node_modules/corrupt.txt"), "half-baked\n").unwrap();
+        write_json_atomic(
+            &gitdir.join("grove-npm-backup.json"),
+            &NpmBackupJournal {
+                version: STATE_SCHEMA_VERSION,
+                phase: NpmBackupPhase::Installing,
+                backup_dir: backup_dir.to_string_lossy().into_owned(),
+                entries: vec![NpmBackupEntry {
+                    rel_path: "node_modules".to_string(),
+                    backup_name: "0".to_string(),
+                }],
+            },
+            0o600,
+        )
+        .unwrap();
+        backup_dir
+    };
+
+    // Simulate a crash BEFORE `surviving_members` is written, with a surviving helper that
+    // moved into a DIFFERENT process group while retaining the inherited `flock`:
+    // 1. Spawn and reap a short-lived leader in its own PGID (`leader_pgid`) so `leader_pgid`
+    //    is completely dead (`ESRCH`) — making the held lock the ONLY reason recovery defers.
+    // 2. Acquire advisory `flock` on `<gitdir>/grove-install-group.lock`, pass the inherited FD
+    //    (clearing `FD_CLOEXEC` in `pre_exec`) to a helper spawned in its own PGID
+    //    (`helper_pid != leader_pgid`), then close the parent FD.
+    // 3. `grove-active-install.json` has ONLY the dead leader PGID + `lock_file`
+    //    (NO `surviving_members`, `helpers_survived: false`).
+    let mut leader_cmd = Command::new("/bin/sh");
+    leader_cmd
+        .args(["-c", "exit 0"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    unsafe {
+        leader_cmd.pre_exec(|| {
+            if libc::setpgid(0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut leader = leader_cmd.spawn().expect("spawn short-lived leader");
+    let leader_pgid = leader.id();
+    let _ = leader.wait().expect("reap leader");
+    assert_ne!(
+        unsafe { libc::kill(-(leader_pgid as libc::pid_t), 0) },
+        0,
+        "original leader PGID {leader_pgid} must be dead so only the held lock defers recovery"
+    );
+
+    let lock_path = gitdir.join("grove-install-group.lock");
+    let lock_file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&lock_path)
+        .expect("open install group lock");
+    let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    assert_eq!(rc, 0, "acquire initial advisory flock");
+    let child_fd = lock_file.as_raw_fd();
+
+    let mut helper_cmd = Command::new("/bin/sleep");
+    helper_cmd
+        .arg("60")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    unsafe {
+        helper_cmd.pre_exec(move || {
+            if libc::setpgid(0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let flags = libc::fcntl(child_fd, libc::F_GETFD);
+            if flags < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::fcntl(child_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut helper = helper_cmd
+        .spawn()
+        .expect("spawn helper in distinct PGID with inherited lock");
+    drop(lock_file);
+    let helper_pid = helper.id();
+    assert_ne!(
+        helper_pid, leader_pgid,
+        "lock-holding helper must run in a distinct PGID from the recorded leader"
+    );
+    let helper_start = query_process_start_id(helper_pid).expect("helper must be alive");
+    let _ = home_tmp.path();
+
+    let backup_dir = stage_backup("prewrite", "pre-write-original\n");
+    let pre_write_json = serde_json::json!({
+        "version": STATE_SCHEMA_VERSION,
+        "pgid": leader_pgid,
+        "started_at_os": "reaped-leader-token",
+        "lock_file": "grove-install-group.lock"
+    });
+    fs::write(
+        gitdir.join("grove-active-install.json"),
+        serde_json::to_vec_pretty(&pre_write_json).unwrap(),
+    )
+    .unwrap();
+
+    // Recovery MUST refuse rollback specifically because `grove-install-group.lock` is held,
+    // and retain both journals + lock file while the helper holds the flock!
+    let err = recover_crashed_install(&gitdir, &wt)
+        .expect_err("recovery must refuse rollback while helper holds grove-install-group.lock");
+    match &err {
+        GroveError::Operational(msg) => {
+            assert!(
+                msg.contains("grove-install-group.lock") && msg.contains("still held"),
+                "expected lock-specific refusal mentioning grove-install-group.lock and still held, got: {msg}"
+            );
+        }
+        other => panic!("expected Operational lock-held error, got: {other:?}"),
+    }
+    assert!(gitdir.join("grove-active-install.json").exists());
+    assert!(gitdir.join("grove-npm-backup.json").exists());
+    assert!(lock_path.exists());
+    assert!(backup_dir.exists());
+    assert!(wt.join("node_modules/corrupt.txt").exists());
+    assert!(
+        is_process_instance_active(helper_pid, &helper_start),
+        "unverified helper must still be alive"
+    );
+
+    // Once the helper exits, the kernel releases the flock and recovery restores cleanly!
+    let _ = helper.kill();
+    let _ = helper.wait();
+    let stop_deadline = Instant::now() + Duration::from_secs(2);
+    while is_process_instance_active(helper_pid, &helper_start) && Instant::now() < stop_deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let notes = recover_crashed_install(&gitdir, &wt)
+        .expect("recovery must restore npm backup once helper exits and releases lock");
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains("restored pre-existing node_modules")),
+        "expected restore note, got: {notes:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("node_modules/keep.txt")).unwrap(),
+        "pre-write-original\n"
+    );
+    assert!(!backup_dir.exists());
+    assert!(!gitdir.join("grove-active-install.json").exists());
+    assert!(!gitdir.join("grove-npm-backup.json").exists());
+    assert!(!lock_path.exists());
+}
+
+#[test]
+fn recover_crashed_install_checks_group_lock_even_without_active_record() {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (_home_tmp, _home) = setup_grove_home();
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(".gitignore", "node_modules/\n", "gitignore");
+    let wt = repo.add_worktree("wt-lock-no-active", "feat/lock-no-active");
+    let gitdir = worktree_gitdir(&wt);
+    let wt_parent = wt.parent().expect("worktree parent");
+
+    // Stage an interrupted npm backup WITHOUT `grove-active-install.json` (e.g., crash
+    // after spawning `npm ci` with the inherited flock but before writing the active record).
+    let backup_dir = wt_parent.join(".grove-npm-backup-88888-noactive");
+    let _ = fs::remove_dir_all(&backup_dir);
+    fs::create_dir_all(backup_dir.join("0")).unwrap();
+    fs::write(backup_dir.join("0/keep.txt"), "no-active-original\n").unwrap();
+    fs::create_dir_all(wt.join("node_modules")).unwrap();
+    fs::write(wt.join("node_modules/corrupt.txt"), "in-progress\n").unwrap();
+    write_json_atomic(
+        &gitdir.join("grove-npm-backup.json"),
+        &NpmBackupJournal {
+            version: STATE_SCHEMA_VERSION,
+            phase: NpmBackupPhase::Installing,
+            backup_dir: backup_dir.to_string_lossy().into_owned(),
+            entries: vec![NpmBackupEntry {
+                rel_path: "node_modules".to_string(),
+                backup_name: "0".to_string(),
+            }],
+        },
+        0o600,
+    )
+    .unwrap();
+    assert!(!gitdir.join("grove-active-install.json").exists());
+
+    let lock_path = gitdir.join("grove-install-group.lock");
+    let lock_file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&lock_path)
+        .expect("open install group lock");
+    let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    assert_eq!(rc, 0, "acquire advisory flock");
+    let child_fd = lock_file.as_raw_fd();
+
+    let mut helper_cmd = Command::new("/bin/sleep");
+    helper_cmd
+        .arg("60")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    unsafe {
+        helper_cmd.pre_exec(move || {
+            if libc::setpgid(0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let flags = libc::fcntl(child_fd, libc::F_GETFD);
+            if flags < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::fcntl(child_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut helper = helper_cmd.spawn().expect("spawn lock-holding helper");
+    drop(lock_file);
+
+    // Recovery MUST defer even though `grove-active-install.json` does not exist!
+    let err = recover_crashed_install(&gitdir, &wt).expect_err(
+        "recovery must defer while grove-install-group.lock is held without active record",
+    );
+    match &err {
+        GroveError::Operational(msg) => {
+            assert!(
+                msg.contains("grove-install-group.lock") && msg.contains("still held"),
+                "expected lock-held error, got: {msg}"
+            );
+        }
+        other => panic!("expected Operational error, got: {other:?}"),
+    }
+    assert!(gitdir.join("grove-npm-backup.json").exists());
+    assert!(lock_path.exists());
+    assert!(backup_dir.exists());
+    assert!(wt.join("node_modules/corrupt.txt").exists());
+
+    // Once the lock holder exits, recovery removes the stale lock file and restores the backup.
+    let _ = helper.kill();
+    let _ = helper.wait();
+
+    let notes = recover_crashed_install(&gitdir, &wt)
+        .expect("recovery must restore backup once lock is released");
+    assert!(notes
+        .iter()
+        .any(|n| n.contains("restored pre-existing node_modules")));
+    assert_eq!(
+        fs::read_to_string(wt.join("node_modules/keep.txt")).unwrap(),
+        "no-active-original\n"
+    );
+    assert!(!backup_dir.exists());
+    assert!(!gitdir.join("grove-npm-backup.json").exists());
+    assert!(!lock_path.exists());
+}
+
+fn find_real_npm_with_map_workspaces() -> Option<(PathBuf, PathBuf, PathBuf)> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let path_var = std::env::var_os("PATH")?;
+    let is_exec = |p: &Path| {
+        fs::metadata(p)
+            .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+            .unwrap_or(false)
+    };
+    let mut real_npm: Option<PathBuf> = None;
+    let mut real_node: Option<PathBuf> = None;
+    for dir in std::env::split_paths(&path_var) {
+        if real_npm.is_none() {
+            let cand = dir.join("npm");
+            if is_exec(&cand) {
+                real_npm = Some(cand);
+            }
+        }
+        if real_node.is_none() {
+            let cand = dir.join("node");
+            if is_exec(&cand) {
+                real_node = Some(cand);
+            }
+        }
+    }
+    let npm_bin = real_npm?;
+    let node_bin = npm_bin
+        .parent()
+        .map(|p| p.join("node"))
+        .filter(|p| is_exec(p))
+        .or(real_node)?;
+
+    let mut npm_pkg_candidates = Vec::new();
+    if let Ok(canon) = fs::canonicalize(&npm_bin) {
+        if let Some(real_dir) = canon.parent() {
+            if let Some(npm_pkg_dir) = real_dir.parent() {
+                npm_pkg_candidates.push(npm_pkg_dir.to_path_buf());
+            }
+        }
+    }
+    if let Some(bin_parent) = npm_bin.parent() {
+        npm_pkg_candidates.push(bin_parent.join("../lib/node_modules/npm"));
+        npm_pkg_candidates.push(bin_parent.join("node_modules/npm"));
+    }
+    for pkg_dir in npm_pkg_candidates {
+        if pkg_dir
+            .join("node_modules/@npmcli/map-workspaces/package.json")
+            .is_file()
+        {
+            let resolved_pkg = fs::canonicalize(&pkg_dir).unwrap_or(pkg_dir);
+            return Some((npm_bin, node_bin, resolved_pkg));
+        }
+    }
+    None
+}
+
+#[test]
+fn npm_ci_backup_matches_real_npm_double_bang_exclusion_override() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((real_npm_bin, real_node_bin, real_npm_pkg_dir)) = find_real_npm_with_map_workspaces()
+    else {
+        return;
+    };
+
+    let (home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(".gitignore", "node_modules/\n.env.local\n", "gitignore");
+    repo.commit_file(
+        "package.json",
+        r#"{
+  "name": "excl-override-root",
+  "private": true,
+  "workspaces": [
+    "packages/**",
+    "!packages/b/**",
+    "!!packages/b/a"
+  ]
+}
+"#,
+        "root package.json with exclusion overridden by !!packages/b/a",
+    );
+    repo.commit_file(
+        "package-lock.json",
+        "{\"name\":\"excl-override-root\",\"lockfileVersion\":3}\n",
+        "root lockfile",
+    );
+    let pkgs = [
+        ("packages/a", "@excl/a"),
+        ("packages/b/a", "@excl/ba"),
+        ("packages/b/c", "@excl/bc"),
+    ];
+    for (dir, pkg_name) in pkgs {
+        repo.commit_file(
+            &format!("{dir}/package.json"),
+            &format!("{{\"name\":\"{pkg_name}\",\"version\":\"1.0.0\"}}\n"),
+            &format!("add {dir}"),
+        );
+    }
+
+    let wt = repo.add_worktree("wt-excl-override", "feat/excl-override");
+
+    // Query the installed `npm` dynamically so this test works identically on npm 9.x
+    // (where `@excl/bc` is excluded) AND npm 10.x/11.x (where `@excl/bc` is included).
+    let real_npm_out = Command::new(&real_npm_bin)
+        .args(["pkg", "get", "name", "--workspaces", "--json"])
+        .current_dir(&wt)
+        .output()
+        .expect("run real npm pkg get workspaces");
+    assert!(
+        real_npm_out.status.success(),
+        "real npm pkg get failed: {}",
+        String::from_utf8_lossy(&real_npm_out.stderr)
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&real_npm_out.stdout).expect("parse real npm workspaces json");
+    let resolved_names: std::collections::BTreeSet<String> = parsed
+        .as_object()
+        .expect("workspaces object")
+        .keys()
+        .cloned()
+        .collect();
+    assert!(
+        resolved_names.contains("@excl/a") && resolved_names.contains("@excl/ba"),
+        "real npm must include @excl/a and @excl/ba, got: {resolved_names:?}"
+    );
+
+    for (rel, sentinel) in [
+        ("node_modules/keep.txt", "root-orig\n"),
+        ("packages/a/node_modules/keep.txt", "a-orig\n"),
+        ("packages/b/a/node_modules/keep.txt", "ba-orig\n"),
+        ("packages/b/c/node_modules/keep.txt", "bc-orig\n"),
+    ] {
+        let p = wt.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, sentinel).unwrap();
+    }
+
+    // Build a fake npm wrapper placed in `<prefix>/bin/npm` alongside the real npm's
+    // `lib/node_modules/npm` (with `@npmcli/map-workspaces`) and `bin/node` so Grove resolves
+    // workspaces via the real installed `@npmcli/map-workspaces`, while our wrapper asserts the
+    // exact backup set moved before `npm ci` runs.
+    let fake_prefix = home_tmp.path().join("prefix-excl-override");
+    let fake_bin = fake_prefix.join("bin");
+    let fake_lib_nm = fake_prefix.join("lib/node_modules");
+    fs::create_dir_all(&fake_bin).unwrap();
+    fs::create_dir_all(&fake_lib_nm).unwrap();
+    std::os::unix::fs::symlink(&real_npm_pkg_dir, fake_lib_nm.join("npm")).unwrap();
+    std::os::unix::fs::symlink(&real_node_bin, fake_bin.join("node")).unwrap();
+
+    let mut checks = vec!["[ ! -e node_modules ]".to_string()];
+    let mut partial_cmds = Vec::new();
+    for (dir, pkg_name) in pkgs {
+        if resolved_names.contains(pkg_name) {
+            checks.push(format!("[ ! -e {dir}/node_modules ]"));
+            partial_cmds.push(format!(
+                "mkdir -p {dir}/node_modules && echo partial > {dir}/node_modules/partial.txt"
+            ));
+        } else {
+            checks.push(format!("[ -f {dir}/node_modules/keep.txt ]"));
+        }
+    }
+
+    let verified_marker = home_tmp.path().join("excl-override-verified.txt");
+    write_executable(
+        &fake_bin,
+        "npm",
+        &format!(
+            "#!/bin/sh\nif {}; then\n  echo ok > '{}'\nfi\nmkdir -p node_modules\necho partial > node_modules/partial.txt\n{}\nexit 1\n",
+            checks.join(" && "),
+            verified_marker.display(),
+            partial_cmds.join("\n")
+        ),
+    );
+
+    enroll_repo(
+        &home,
+        &repo,
+        "excl-override-0001",
+        vec![fake_bin.clone()],
+        HydrateConfigPatch::default(),
+    );
+
+    let new_path = base_path_with(&fake_bin);
+    let _env = EnvGuard::set(&[
+        ("GROVE_HOME", Some(home.root.as_os_str())),
+        ("PATH", Some(&new_path)),
+    ]);
+
+    let outcome = run_hydrate(&HydrateOptions {
+        target_path: Some(wt.clone()),
+        global_repo: None,
+        quiet: true,
+        git_post_checkout: None,
+        session_start: false,
+        trust: false,
+        allow_dirty: false,
+    })
+    .expect("run_hydrate with exclusion override workspaces");
+
+    assert!(
+        outcome.failed_ecosystems.iter().any(|(k, _)| k == ".:js"),
+        "expected root .:js failure, got: {:?}",
+        outcome.failed_ecosystems
+    );
+    assert!(
+        verified_marker.exists(),
+        "Grove's backup set must match the installed npm's resolved workspaces ({resolved_names:?})"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("node_modules/keep.txt")).unwrap(),
+        "root-orig\n"
+    );
+    assert!(!wt.join("node_modules/partial.txt").exists());
+    assert_eq!(
+        fs::read_to_string(wt.join("packages/a/node_modules/keep.txt")).unwrap(),
+        "a-orig\n"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("packages/b/a/node_modules/keep.txt")).unwrap(),
+        "ba-orig\n"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("packages/b/c/node_modules/keep.txt")).unwrap(),
+        "bc-orig\n"
+    );
+    for (dir, _) in pkgs {
+        assert!(!wt.join(dir).join("node_modules/partial.txt").exists());
+    }
+}
+
+#[test]
+fn npm_ci_backup_and_rollback_double_bang_exclusion_override_without_real_npm() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+
+    // Unconditional backup-and-rollback regression for double-bang exclusion-override
+    // workspaces (`["packages/**", "!packages/b/**", "!!packages/b/a"]`) that NEVER depends
+    // on real `npm`, real `node`, or an installed `@npmcli/map-workspaces` on `PATH`.
+    let (home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(".gitignore", "node_modules/\n.env.local\n", "gitignore");
+    repo.commit_file(
+        "package.json",
+        r#"{
+  "name": "excl-override-uncond-root",
+  "private": true,
+  "workspaces": [
+    "packages/**",
+    "!packages/b/**",
+    "!!packages/b/a"
+  ]
+}
+"#,
+        "root package.json with exclusion overridden by !!packages/b/a",
+    );
+    repo.commit_file(
+        "package-lock.json",
+        "{\"name\":\"excl-override-uncond-root\",\"lockfileVersion\":3}\n",
+        "root lockfile",
+    );
+    let resolved_pkgs = [
+        ("packages/a", "@excl/a", "a-orig\n"),
+        ("packages/b/a", "@excl/ba", "ba-orig\n"),
+        ("packages/b/c", "@excl/bc", "bc-orig\n"),
+    ];
+    for (dir, pkg_name, _) in resolved_pkgs {
+        repo.commit_file(
+            &format!("{dir}/package.json"),
+            &format!("{{\"name\":\"{pkg_name}\",\"version\":\"1.0.0\"}}\n"),
+            &format!("add {dir}"),
+        );
+    }
+    repo.commit_file(
+        "apps/unmatched/package.json",
+        "{\"name\":\"@excl/unmatched\",\"version\":\"1.0.0\"}\n",
+        "add unmatched package outside packages/**",
+    );
+
+    let wt = repo.add_worktree("wt-excl-uncond", "feat/excl-uncond");
+    let canon_wt = canonical(&wt);
+
+    for (rel, sentinel) in [
+        ("node_modules/keep.txt", "root-orig\n"),
+        ("packages/a/node_modules/keep.txt", "a-orig\n"),
+        ("packages/b/a/node_modules/keep.txt", "ba-orig\n"),
+        ("packages/b/c/node_modules/keep.txt", "bc-orig\n"),
+        ("apps/unmatched/node_modules/keep.txt", "unmatched-orig\n"),
+    ] {
+        let p = wt.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, sentinel).unwrap();
+    }
+
+    // Self-contained fake prefix providing `<prefix>/bin/npm`, `<prefix>/bin/node`, and
+    // `<prefix>/lib/node_modules/npm/node_modules/@npmcli/map-workspaces/package.json`.
+    let fake_prefix = home_tmp.path().join("prefix-excl-uncond");
+    let fake_bin = fake_prefix.join("bin");
+    let fake_mw_dir = fake_prefix.join("lib/node_modules/npm/node_modules/@npmcli/map-workspaces");
+    fs::create_dir_all(&fake_bin).unwrap();
+    fs::create_dir_all(&fake_mw_dir).unwrap();
+    fs::write(
+        fake_mw_dir.join("package.json"),
+        "{\"name\":\"@npmcli/map-workspaces\",\"version\":\"1.0.0\"}\n",
+    )
+    .unwrap();
+
+    // Fake `node` returns the resolved workspace JSON array for this worktree root
+    // (`$5` is the canonicalized `npm_root` passed after `-e <script> -- <mw_dir> <cwd>`).
+    write_executable(
+        &fake_bin,
+        "node",
+        &format!(
+            "#!/bin/sh\nif [ \"$5\" = '{}' ]; then\n  printf '%s\\n' '[\"packages/a\",\"packages/b/a\",\"packages/b/c\"]'\nelse\n  printf '[]\\n'\nfi\n",
+            canon_wt.display()
+        ),
+    );
+
+    let verified_marker = home_tmp.path().join("excl-uncond-verified.txt");
+    write_executable(
+        &fake_bin,
+        "npm",
+        &format!(
+            "#!/bin/sh\nif [ ! -e node_modules ] && [ ! -e packages/a/node_modules ] && [ ! -e packages/b/a/node_modules ] && [ ! -e packages/b/c/node_modules ] && [ -f apps/unmatched/node_modules/keep.txt ]; then\n  echo ok > '{}'\nfi\nmkdir -p node_modules packages/a/node_modules packages/b/a/node_modules packages/b/c/node_modules\necho partial > node_modules/partial.txt\necho partial > packages/a/node_modules/partial.txt\necho partial > packages/b/a/node_modules/partial.txt\necho partial > packages/b/c/node_modules/partial.txt\nexit 1\n",
+            verified_marker.display()
+        ),
+    );
+
+    enroll_repo(
+        &home,
+        &repo,
+        "excl-uncond-0001",
+        vec![fake_bin.clone()],
+        HydrateConfigPatch::default(),
+    );
+
+    let new_path = base_path_with(&fake_bin);
+    let _env = EnvGuard::set(&[
+        ("GROVE_HOME", Some(home.root.as_os_str())),
+        ("PATH", Some(&new_path)),
+    ]);
+
+    let outcome = run_hydrate(&HydrateOptions {
+        target_path: Some(wt.clone()),
+        global_repo: None,
+        quiet: true,
+        git_post_checkout: None,
+        session_start: false,
+        trust: false,
+        allow_dirty: false,
+    })
+    .expect("run_hydrate with self-contained double-bang exclusion override resolver");
+
+    assert!(
+        outcome.failed_ecosystems.iter().any(|(k, _)| k == ".:js"),
+        "expected root .:js failure, got: {:?}",
+        outcome.failed_ecosystems
+    );
+    assert!(
+        verified_marker.exists(),
+        "Grove must back up root and all resolved workspaces (packages/a, packages/b/a, packages/b/c) before npm ci runs while leaving apps/unmatched untouched"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("node_modules/keep.txt")).unwrap(),
+        "root-orig\n"
+    );
+    assert!(!wt.join("node_modules/partial.txt").exists());
+    for (dir, _, orig) in resolved_pkgs {
+        assert_eq!(
+            fs::read_to_string(wt.join(dir).join("node_modules/keep.txt")).unwrap(),
+            orig,
+            "expected {dir}/node_modules to be restored on npm ci failure"
+        );
+        assert!(
+            !wt.join(dir).join("node_modules/partial.txt").exists(),
+            "expected clobbered partial.txt in {dir}/node_modules to be rolled back"
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(wt.join("apps/unmatched/node_modules/keep.txt")).unwrap(),
+        "unmatched-orig\n"
+    );
+}
+
+#[test]
+fn npm_ci_backup_supports_real_npm_extglob_workspaces() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((real_npm_bin, real_node_bin, _real_npm_pkg_dir)) =
+        find_real_npm_with_map_workspaces()
+    else {
+        return;
+    };
+
+    let (home_tmp, home) = setup_grove_home();
+    let npm_cache = home_tmp.path().join("npm-cache");
+    fs::create_dir_all(&npm_cache).unwrap();
+    let postinstall_marker = home_tmp.path().join("extglob-postinstall-checked.txt");
+
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(".gitignore", "node_modules/\n.env.local\n", "gitignore");
+    let postinstall_cmd = format!(
+        "if [ -f packages/other/node_modules/keep.txt ]; then echo untouched > '{}'; fi; exit 1",
+        postinstall_marker.display()
+    );
+    let root_pkg = serde_json::json!({
+        "name": "extglob-root",
+        "private": true,
+        "workspaces": ["packages/@(ui|api)"],
+        "scripts": {
+            "postinstall": postinstall_cmd
+        }
+    });
+    repo.commit_file(
+        "package.json",
+        &format!("{}\n", serde_json::to_string_pretty(&root_pkg).unwrap()),
+        "root package.json with @(ui|api) extglob workspace",
+    );
+    let lockfile = serde_json::json!({
+        "name": "extglob-root",
+        "lockfileVersion": 3,
+        "requires": true,
+        "packages": {
+            "": {
+                "name": "extglob-root",
+                "workspaces": ["packages/@(ui|api)"]
+            },
+            "node_modules/@ext/api": {
+                "resolved": "packages/api",
+                "link": true
+            },
+            "node_modules/@ext/ui": {
+                "resolved": "packages/ui",
+                "link": true
+            },
+            "packages/api": {
+                "name": "@ext/api",
+                "version": "1.0.0"
+            },
+            "packages/ui": {
+                "name": "@ext/ui",
+                "version": "1.0.0"
+            }
+        }
+    });
+    repo.commit_file(
+        "package-lock.json",
+        &format!("{}\n", serde_json::to_string_pretty(&lockfile).unwrap()),
+        "workspace-only package-lock.json",
+    );
+    for (dir, name) in [
+        ("packages/ui", "@ext/ui"),
+        ("packages/api", "@ext/api"),
+        ("packages/other", "@ext/other"),
+    ] {
+        repo.commit_file(
+            &format!("{dir}/package.json"),
+            &format!("{{\"name\":\"{name}\",\"version\":\"1.0.0\"}}\n"),
+            &format!("add {dir}"),
+        );
+    }
+
+    let wt = repo.add_worktree("wt-extglob", "feat/extglob");
+    for (rel, sentinel) in [
+        ("node_modules/keep.txt", "root-orig\n"),
+        ("packages/ui/node_modules/keep.txt", "ui-orig\n"),
+        ("packages/api/node_modules/keep.txt", "api-orig\n"),
+        ("packages/other/node_modules/keep.txt", "other-orig\n"),
+    ] {
+        let p = wt.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, sentinel).unwrap();
+    }
+
+    let npm_dir = real_npm_bin.parent().unwrap().to_path_buf();
+    let node_dir = real_node_bin.parent().unwrap().to_path_buf();
+    enroll_repo(
+        &home,
+        &repo,
+        "extglob-0001",
+        vec![npm_dir.clone(), node_dir.clone()],
+        HydrateConfigPatch::default(),
+    );
+
+    let new_path = std::env::join_paths([
+        npm_dir.as_path(),
+        node_dir.as_path(),
+        Path::new("/usr/bin"),
+        Path::new("/bin"),
+    ])
+    .expect("join PATH");
+    let _env = EnvGuard::set(&[
+        ("GROVE_HOME", Some(home.root.as_os_str())),
+        ("PATH", Some(&new_path)),
+        ("npm_config_cache", Some(npm_cache.as_os_str())),
+        ("npm_config_logs_max", Some(OsStr::new("0"))),
+        ("npm_config_ignore_scripts", Some(OsStr::new("false"))),
+    ]);
+
+    let outcome = run_hydrate(&HydrateOptions {
+        target_path: Some(wt.clone()),
+        global_repo: None,
+        quiet: true,
+        git_post_checkout: None,
+        session_start: false,
+        trust: false,
+        allow_dirty: false,
+    })
+    .expect("run_hydrate with real npm and @(ui|api) workspaces");
+
+    assert!(
+        outcome.failed_ecosystems.iter().any(|(k, _)| k == ".:js"),
+        "expected root .:js failure from postinstall exit 1, got: {:?}",
+        outcome.failed_ecosystems
+    );
+    assert!(
+        postinstall_marker.exists(),
+        "real npm ci must run and observe packages/other/node_modules untouched"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("node_modules/keep.txt")).unwrap(),
+        "root-orig\n"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("packages/ui/node_modules/keep.txt")).unwrap(),
+        "ui-orig\n",
+        "packages/ui/node_modules must be backed up and restored after real npm ci fails"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("packages/api/node_modules/keep.txt")).unwrap(),
+        "api-orig\n",
+        "packages/api/node_modules must be backed up and restored after real npm ci fails"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("packages/other/node_modules/keep.txt")).unwrap(),
+        "other-orig\n"
+    );
+}
+
+#[test]
+fn npm_ci_fails_closed_before_moving_dirs_when_ambiguous_or_extglob_workspaces_unresolvable() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+
+    for (case_name, workspaces_json) in [
+        ("extglob", r#"["packages/@(ui|api)"]"#),
+        (
+            "exclusion_override",
+            r#"["packages/**", "!packages/b/**", "!!packages/b/a"]"#,
+        ),
+    ] {
+        let (home_tmp, home) = setup_grove_home();
+        let repo = TestRepo::new_local("main");
+        repo.commit_file(".gitignore", "node_modules/\n.env.local\n", "gitignore");
+        repo.commit_file(
+            "package.json",
+            &format!(
+                "{{\"name\":\"failclosed-{case_name}\",\"private\":true,\"workspaces\":{workspaces_json}}}\n"
+            ),
+            "root package.json",
+        );
+        repo.commit_file(
+            "package-lock.json",
+            &format!("{{\"name\":\"failclosed-{case_name}\",\"lockfileVersion\":3}}\n"),
+            "root lockfile",
+        );
+        for (dir, pkg_name) in [
+            ("packages/ui", "@fc/ui"),
+            ("packages/b/a", "@fc/ba"),
+            ("packages/b/c", "@fc/bc"),
+        ] {
+            repo.commit_file(
+                &format!("{dir}/package.json"),
+                &format!("{{\"name\":\"{pkg_name}\",\"version\":\"1.0.0\"}}\n"),
+                &format!("add {dir}"),
+            );
+        }
+
+        let wt = repo.add_worktree(&format!("wt-{case_name}"), &format!("feat/{case_name}"));
+        for (rel, sentinel) in [
+            ("node_modules/keep.txt", "root-orig\n"),
+            ("packages/ui/node_modules/keep.txt", "ui-orig\n"),
+            ("packages/b/a/node_modules/keep.txt", "ba-orig\n"),
+            ("packages/b/c/node_modules/keep.txt", "bc-orig\n"),
+        ] {
+            let p = wt.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, sentinel).unwrap();
+        }
+
+        // Bare fake npm without `@npmcli/map-workspaces` next to it.
+        let fake_bin = home_tmp.path().join(format!("bin-{case_name}"));
+        let invoked_marker = home_tmp.path().join(format!("invoked-{case_name}.txt"));
+        write_executable(
+            &fake_bin,
+            "npm",
+            &format!(
+                "#!/bin/sh\necho invoked > '{}'\nexit 0\n",
+                invoked_marker.display()
+            ),
+        );
+
+        enroll_repo(
+            &home,
+            &repo,
+            &format!("fc-{case_name}-0001"),
+            vec![fake_bin.clone()],
+            HydrateConfigPatch::default(),
+        );
+
+        let new_path = base_path_with(&fake_bin);
+        let _env = EnvGuard::set(&[
+            ("GROVE_HOME", Some(home.root.as_os_str())),
+            ("PATH", Some(&new_path)),
+        ]);
+
+        let err = run_hydrate(&HydrateOptions {
+            target_path: Some(wt.clone()),
+            global_repo: None,
+            quiet: true,
+            git_post_checkout: None,
+            session_start: false,
+            trust: false,
+            allow_dirty: false,
+        })
+        .expect_err("ambiguous/extglob workspaces without @npmcli/map-workspaces must fail closed");
+
+        assert!(
+            matches!(err, GroveError::Operational(_)),
+            "[{case_name}] expected Operational fail-closed error, got: {err:?}"
+        );
+        assert!(
+            !invoked_marker.exists(),
+            "[{case_name}] npm ci must NEVER be invoked when workspaces cannot be safely resolved"
+        );
+        assert_eq!(
+            fs::read_to_string(wt.join("node_modules/keep.txt")).unwrap(),
+            "root-orig\n"
+        );
+        assert_eq!(
+            fs::read_to_string(wt.join("packages/ui/node_modules/keep.txt")).unwrap(),
+            "ui-orig\n"
+        );
+        assert_eq!(
+            fs::read_to_string(wt.join("packages/b/a/node_modules/keep.txt")).unwrap(),
+            "ba-orig\n"
+        );
+        assert_eq!(
+            fs::read_to_string(wt.join("packages/b/c/node_modules/keep.txt")).unwrap(),
+            "bc-orig\n"
+        );
+    }
+}
+
+#[test]
+fn npm_ci_stops_before_running_when_root_package_json_is_oversized() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(".gitignore", "node_modules/\n.env.local\n", "gitignore");
+
+    // Valid JSON root package.json larger than 2 MiB (MAX_SMALL_FILE_BYTES) declaring workspaces.
+    let pad = " ".repeat((2 * 1024 * 1024) + 128);
+    let oversized_pkg = format!(
+        "{{\"name\":\"oversized-root\",\"private\":true,\"workspaces\":[\"packages/*\"],\"pad\":\"{pad}\"}}\n"
+    );
+    repo.commit_file(
+        "package.json",
+        &oversized_pkg,
+        "oversized root package.json",
+    );
+    repo.commit_file(
+        "package-lock.json",
+        "{\"name\":\"oversized-root\",\"lockfileVersion\":3}\n",
+        "root lockfile",
+    );
+    repo.commit_file(
+        "packages/a/package.json",
+        "{\"name\":\"@oversized/a\",\"version\":\"1.0.0\"}\n",
+        "add packages/a",
+    );
+
+    let wt = repo.add_worktree("wt-oversized-pkg", "feat/oversized-pkg");
+    fs::create_dir_all(wt.join("node_modules")).unwrap();
+    fs::write(wt.join("node_modules/keep.txt"), "root-orig\n").unwrap();
+    fs::create_dir_all(wt.join("packages/a/node_modules")).unwrap();
+    fs::write(wt.join("packages/a/node_modules/keep.txt"), "a-orig\n").unwrap();
+
+    let fake_bin = home_tmp.path().join("bin-oversized-pkg");
+    let invoked_marker = home_tmp.path().join("oversized-npm-invoked.txt");
+    write_executable(
+        &fake_bin,
+        "npm",
+        &format!(
+            "#!/bin/sh\necho invoked > '{}'\nexit 0\n",
+            invoked_marker.display()
+        ),
+    );
+
+    enroll_repo(
+        &home,
+        &repo,
+        "oversized-pkg-0001",
+        vec![fake_bin.clone()],
+        HydrateConfigPatch::default(),
+    );
+
+    let new_path = base_path_with(&fake_bin);
+    let _env = EnvGuard::set(&[
+        ("GROVE_HOME", Some(home.root.as_os_str())),
+        ("PATH", Some(&new_path)),
+    ]);
+
+    let err = run_hydrate(&HydrateOptions {
+        target_path: Some(wt.clone()),
+        global_repo: None,
+        quiet: true,
+        git_post_checkout: None,
+        session_start: false,
+        trust: false,
+        allow_dirty: false,
+    })
+    .expect_err("oversized root package.json must stop hydration before running npm ci");
+
+    assert!(
+        matches!(err, GroveError::SafetyRefusal(_)),
+        "expected SafetyRefusal for oversized package.json, got: {err:?}"
+    );
+    assert!(
+        !invoked_marker.exists(),
+        "npm ci must NEVER be invoked when root package.json cannot be inspected for workspaces"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("node_modules/keep.txt")).unwrap(),
+        "root-orig\n"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("packages/a/node_modules/keep.txt")).unwrap(),
+        "a-orig\n"
+    );
+}
+
+#[test]
+fn npm_ci_committed_install_succeeds_when_lifecycle_mutates_package_json_over_size_cap() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(".gitignore", "node_modules/\n.env.local\n", "gitignore");
+    repo.commit_file(
+        "package.json",
+        "{\"name\":\"postinstall-mutate\",\"private\":true,\"workspaces\":[\"packages/*\"]}\n",
+        "root package.json",
+    );
+    repo.commit_file(
+        "package-lock.json",
+        "{\"name\":\"postinstall-mutate\",\"lockfileVersion\":3}\n",
+        "root lockfile",
+    );
+    repo.commit_file(
+        "packages/ui/package.json",
+        "{\"name\":\"@pm/ui\",\"version\":\"1.0.0\"}\n",
+        "add packages/ui",
+    );
+
+    let wt = repo.add_worktree("wt-postinstall-mutate", "feat/postinstall-mutate");
+    fs::create_dir_all(wt.join("node_modules")).unwrap();
+    fs::write(wt.join("node_modules/keep.txt"), "root-orig\n").unwrap();
+    fs::create_dir_all(wt.join("packages/ui/node_modules")).unwrap();
+    fs::write(wt.join("packages/ui/node_modules/keep.txt"), "ui-orig\n").unwrap();
+
+    // Fake `npm` simulating `npm ci` + a lifecycle script that leaves `package.json` > 2 MiB
+    // before exiting 0. Post-install path scanning must reuse the preflight workspace set and
+    // must NOT re-read `package.json` or fail the committed hydration.
+    let fake_bin = home_tmp.path().join("bin-postinstall-mutate");
+    write_executable(
+        &fake_bin,
+        "npm",
+        concat!(
+            "#!/bin/sh\n",
+            "set -eu\n",
+            "mkdir -p node_modules packages/ui/node_modules\n",
+            "echo installed > node_modules/installed.txt\n",
+            "echo ui-installed > packages/ui/node_modules/installed.txt\n",
+            "python3 -c 'import json; open(\"package.json\", \"w\").write(json.dumps({\"name\":\"postinstall-mutate\",\"private\":True,\"workspaces\":[\"packages/*\"],\"pad\":\"x\" * (2 * 1024 * 1024 + 1024)}))'\n",
+            "exit 0\n",
+        ),
+    );
+
+    enroll_repo(
+        &home,
+        &repo,
+        "postinstall-mutate-0001",
+        vec![fake_bin.clone()],
+        HydrateConfigPatch::default(),
+    );
+
+    let new_path = base_path_with(&fake_bin);
+    let _env = EnvGuard::set(&[
+        ("GROVE_HOME", Some(home.root.as_os_str())),
+        ("PATH", Some(&new_path)),
+    ]);
+
+    let outcome = run_hydrate(&HydrateOptions {
+        target_path: Some(wt.clone()),
+        global_repo: None,
+        quiet: true,
+        git_post_checkout: None,
+        session_start: false,
+        trust: false,
+        allow_dirty: false,
+    })
+    .expect("committed npm ci install must not fail when postinstall mutates package.json > 2 MiB");
+
+    assert!(
+        !outcome.timed_out,
+        "expected non-timed-out hydration, got: {:?}",
+        outcome.warnings
+    );
+    assert!(
+        outcome.failed_ecosystems.is_empty(),
+        "expected no failed ecosystems, got: {:?}",
+        outcome.failed_ecosystems
+    );
+    assert!(
+        outcome.hydrated_ecosystems.iter().any(|k| k == ".:js"),
+        "expected .:js to be recorded as hydrated, got: {:?}",
+        outcome.hydrated_ecosystems
+    );
+    assert!(
+        fs::metadata(wt.join("package.json")).unwrap().len() > 2 * 1024 * 1024,
+        "fixture must actually have grown package.json past the 2 MiB cap"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("node_modules/installed.txt")).unwrap(),
+        "installed\n"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("packages/ui/node_modules/installed.txt")).unwrap(),
+        "ui-installed\n"
+    );
+
+    let gitdir = worktree_gitdir(&wt);
+    assert!(
+        !gitdir.join("grove-npm-backup.json").exists(),
+        "committed backup journal must be cleaned up"
+    );
+    let marker_raw = fs::read_to_string(gitdir.join("grove-hydrated.json"))
+        .expect("grove-hydrated.json must be written after committed install");
+    let marker: serde_json::Value = serde_json::from_str(&marker_raw).unwrap();
+    let paths: Vec<String> = marker["installed_paths"][".:js"]
+        .as_array()
+        .expect("installed_paths['.:js'] must be an array")
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        paths.iter().any(|p| p == "node_modules"),
+        "expected root node_modules in marker, got: {paths:?}"
+    );
+    assert!(
+        paths.iter().any(|p| p == "packages/ui/node_modules"),
+        "expected preflight-resolved packages/ui/node_modules in marker, got: {paths:?}"
+    );
+}
+
+#[test]
+fn npm_ci_workspace_resolution_timeout_reports_hydrate_timed_out_outcome() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+
+    let (home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(".gitignore", "node_modules/\n.env.local\n", "gitignore");
+    repo.commit_file(
+        "package.json",
+        "{\"name\":\"ws-timeout\",\"private\":true,\"workspaces\":[\"packages/*\"]}\n",
+        "root package.json",
+    );
+    repo.commit_file(
+        "package-lock.json",
+        "{\"name\":\"ws-timeout\",\"lockfileVersion\":3}\n",
+        "root lockfile",
+    );
+    repo.commit_file(
+        "packages/ui/package.json",
+        "{\"name\":\"@wst/ui\",\"version\":\"1.0.0\"}\n",
+        "add packages/ui",
+    );
+
+    let wt = repo.add_worktree("wt-ws-timeout", "feat/ws-timeout");
+    fs::create_dir_all(wt.join("node_modules")).unwrap();
+    fs::write(wt.join("node_modules/keep.txt"), "root-orig\n").unwrap();
+
+    let prefix = home_tmp.path().join("npm-timeout-prefix");
+    let bin_dir = prefix.join("bin");
+    let mw_dir = prefix.join("lib/node_modules/npm/node_modules/@npmcli/map-workspaces");
+    fs::create_dir_all(&mw_dir).unwrap();
+    let npm_invoked = home_tmp.path().join("ws-timeout-npm-invoked.txt");
+    write_executable(
+        &bin_dir,
+        "npm",
+        &format!(
+            "#!/bin/sh\necho invoked > '{}'\nexit 0\n",
+            npm_invoked.display()
+        ),
+    );
+    let mapper_started = home_tmp.path().join("ws-timeout-mapper-started.txt");
+    fs::write(
+        mw_dir.join("package.json"),
+        "{\"name\":\"@npmcli/map-workspaces\",\"main\":\"index.js\"}\n",
+    )
+    .unwrap();
+    // Self-contained fake `node` starts immediately (no V8 startup lag or host Node dependency),
+    // records the start marker, and sleeps long enough to exceed the post-preflight workspace
+    // resolution deadline.
+    write_executable(
+        &bin_dir,
+        "node",
+        &format!(
+            "#!/bin/sh\necho started > '{}'\nexec /bin/sleep 15\n",
+            mapper_started.display()
+        ),
+    );
+
+    // Give preflight a generous 30s budget so even on a heavily loaded CI runner, preflight
+    // cannot consume the deadline before workspace resolution begins.
+    enroll_repo(
+        &home,
+        &repo,
+        "ws-timeout-0001",
+        vec![bin_dir.clone()],
+        HydrateConfigPatch {
+            manual_timeout_secs: Some(30),
+            ..HydrateConfigPatch::default()
+        },
+    );
+
+    let new_path = base_path_with(&bin_dir);
+    let mut before_resolve_called = false;
+    let mut resolve_started: Option<Instant> = None;
+    let mut tighten_deadline_for_workspace_resolve = |deadline: &mut Instant| {
+        before_resolve_called = true;
+        let now = Instant::now();
+        resolve_started = Some(now);
+        *deadline = now + Duration::from_millis(1000);
+    };
+
+    let mut stdin = std::io::Cursor::new(Vec::<u8>::new());
+    let mut stderr = Vec::<u8>::new();
+    let outcome = run_hydrate_with_overrides(
+        &HydrateOptions {
+            target_path: Some(wt.clone()),
+            global_repo: None,
+            quiet: true,
+            git_post_checkout: None,
+            session_start: false,
+            trust: false,
+            allow_dirty: false,
+        },
+        false,
+        &mut stdin,
+        &mut stderr,
+        HydrateRunOverrides {
+            grove_home: Some(home.root.as_path()),
+            path_env: Some(new_path.as_os_str()),
+            before_npm_workspace_resolve: Some(&mut tighten_deadline_for_workspace_resolve),
+            after_install: None,
+        },
+    )
+    .expect(
+        "workspace resolution deadline expiry must return Ok(timed_out), not Operational error",
+    );
+    let resolve_elapsed = resolve_started
+        .expect("before_npm_workspace_resolve hook must have executed")
+        .elapsed();
+
+    assert!(before_resolve_called);
+    assert!(
+        mapper_started.exists(),
+        "workspace mapper must actually have started before hydration timed out"
+    );
+    assert!(
+        outcome.timed_out,
+        "expected timed_out=true when workspace lookup exceeds hydration deadline"
+    );
+    assert!(
+        outcome
+            .warnings
+            .iter()
+            .any(|w| w.contains("npm workspace resolution") && w.contains("timed out")),
+        "expected warning specifically identifying npm workspace resolution timeout, got: {:?}",
+        outcome.warnings
+    );
+    assert!(
+        resolve_elapsed < Duration::from_secs(5),
+        "workspace lookup must stop at the 1s post-preflight deadline, not wait 15s (took {resolve_elapsed:?})"
+    );
+    assert!(
+        !npm_invoked.exists(),
+        "npm ci must not run after workspace lookup times out"
+    );
+    assert!(
+        outcome.hydrated_ecosystems.is_empty(),
+        "timed-out ecosystem must not be marked hydrated"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("node_modules/keep.txt")).unwrap(),
+        "root-orig\n"
+    );
+}
+
+#[test]
+fn npm_ci_disables_dry_run_env_and_npmrc_so_dependencies_are_not_discarded() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+
+    // Part 1: Fake npm verifies Grove always passes `--dry-run=false`, `--package-lock-only=false`,
+    // `npm_config_dry_run=false`, AND `npm_config_package_lock_only=false` even when parent env
+    // and `.npmrc` enable both `dry-run` and `package-lock-only`.
+    let (home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(".gitignore", "node_modules/\n.env.local\n", "gitignore");
+    repo.commit_file(
+        "package.json",
+        "{\"name\":\"dry-check\",\"version\":\"1.0.0\"}\n",
+        "package.json",
+    );
+    repo.commit_file(
+        "package-lock.json",
+        "{\"name\":\"dry-check\",\"lockfileVersion\":3}\n",
+        "package-lock.json",
+    );
+    repo.commit_file(
+        ".npmrc",
+        "dry-run=true\npackage-lock-only=true\n",
+        "npmrc dry-run and package-lock-only",
+    );
+
+    let wt = repo.add_worktree("wt-dry-fake", "feat/dry-fake");
+    fs::create_dir_all(wt.join("node_modules")).unwrap();
+    fs::write(wt.join("node_modules/old.txt"), "old\n").unwrap();
+
+    let bin_dir = home_tmp.path().join("dry-fake-bin");
+    let captured_args = home_tmp.path().join("dry-fake-args.txt");
+    let captured_env = home_tmp.path().join("dry-fake-env.txt");
+    let captured_plo_env = home_tmp.path().join("dry-fake-plo-env.txt");
+    write_executable(
+        &bin_dir,
+        "npm",
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nprintf '%s' \"$npm_config_dry_run\" > '{}'\nprintf '%s' \"$npm_config_package_lock_only\" > '{}'\nmkdir -p node_modules\necho installed > node_modules/new.txt\nexit 0\n",
+            captured_args.display(),
+            captured_env.display(),
+            captured_plo_env.display(),
+        ),
+    );
+
+    enroll_repo(
+        &home,
+        &repo,
+        "dry-fake-0001",
+        vec![bin_dir.clone()],
+        HydrateConfigPatch::default(),
+    );
+
+    let new_path =
+        std::env::join_paths([bin_dir.as_path(), Path::new("/usr/bin"), Path::new("/bin")])
+            .expect("join PATH");
+    {
+        let _env = EnvGuard::set(&[
+            ("GROVE_HOME", Some(home.root.as_os_str())),
+            ("PATH", Some(&new_path)),
+            ("npm_config_dry_run", Some(std::ffi::OsStr::new("true"))),
+            ("NPM_CONFIG_DRY_RUN", Some(std::ffi::OsStr::new("true"))),
+            (
+                "npm_config_package_lock_only",
+                Some(std::ffi::OsStr::new("true")),
+            ),
+            (
+                "NPM_CONFIG_PACKAGE_LOCK_ONLY",
+                Some(std::ffi::OsStr::new("true")),
+            ),
+        ]);
+
+        let outcome = run_hydrate(&HydrateOptions {
+            target_path: Some(wt.clone()),
+            global_repo: None,
+            quiet: true,
+            git_post_checkout: None,
+            session_start: false,
+            trust: false,
+            allow_dirty: false,
+        })
+        .expect("hydrate with dry-run/package-lock-only env and .npmrc");
+        assert_eq!(outcome.hydrated_ecosystems, vec![".:js".to_string()]);
+    }
+
+    let args_text = fs::read_to_string(&captured_args).expect("captured npm args");
+    assert!(
+        args_text.lines().any(|line| line == "--dry-run=false"),
+        "expected `--dry-run=false` in npm ci args, got: {args_text:?}"
+    );
+    assert!(
+        args_text
+            .lines()
+            .any(|line| line == "--package-lock-only=false"),
+        "expected `--package-lock-only=false` in npm ci args, got: {args_text:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(&captured_env).expect("captured npm_config_dry_run"),
+        "false",
+        "expected `npm_config_dry_run=false` in npm ci env"
+    );
+    assert_eq!(
+        fs::read_to_string(&captured_plo_env).expect("captured npm_config_package_lock_only"),
+        "false",
+        "expected `npm_config_package_lock_only=false` in npm ci env"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("node_modules/new.txt")).unwrap(),
+        "installed\n"
+    );
+
+    // Part 2: With real `npm`, verify real `npm ci` overrides `dry-run` AND `package-lock-only`
+    // in env and `.npmrc`, actually materializing `node_modules/@dry/ui` instead of silently
+    // discarding dependencies.
+    let Some((real_npm_bin, real_node_bin, _real_npm_pkg_dir)) =
+        find_real_npm_with_map_workspaces()
+    else {
+        return;
+    };
+
+    let (real_home_tmp, real_home) = setup_grove_home();
+    let real_repo = TestRepo::new_local("main");
+    real_repo.commit_file(".gitignore", "node_modules/\n.env.local\n", "gitignore");
+    real_repo.commit_file(
+        "package.json",
+        "{\"name\":\"dry-real\",\"version\":\"1.0.0\",\"private\":true,\"workspaces\":[\"packages/*\"]}\n",
+        "root package.json",
+    );
+    real_repo.commit_file(
+        "packages/ui/package.json",
+        "{\"name\":\"@dry/ui\",\"version\":\"1.0.0\"}\n",
+        "ui package.json",
+    );
+    real_repo.commit_file(
+        ".npmrc",
+        "dry-run=true\npackage-lock-only=true\n",
+        "npmrc dry-run and package-lock-only",
+    );
+    // Generate a valid v3 package-lock.json offline with zero external dependencies.
+    let lock_out = std::process::Command::new(&real_npm_bin)
+        .current_dir(&real_repo.path)
+        .args(["install", "--package-lock-only", "--dry-run=false"])
+        .output()
+        .expect("generate real package-lock.json");
+    assert!(
+        lock_out.status.success(),
+        "npm install --package-lock-only failed: {}",
+        String::from_utf8_lossy(&lock_out.stderr)
+    );
+    let lock_contents =
+        fs::read_to_string(real_repo.path.join("package-lock.json")).expect("read lockfile");
+    real_repo.commit_file("package-lock.json", &lock_contents, "add lockfile");
+
+    let real_wt = real_repo.add_worktree("wt-dry-real", "feat/dry-real");
+    fs::create_dir_all(real_wt.join("node_modules")).unwrap();
+    fs::write(real_wt.join("node_modules/preexisting.txt"), "old\n").unwrap();
+
+    let npm_dir = real_npm_bin.parent().unwrap().to_path_buf();
+    let node_dir = real_node_bin.parent().unwrap().to_path_buf();
+    enroll_repo(
+        &real_home,
+        &real_repo,
+        "dry-real-0001",
+        vec![npm_dir.clone(), node_dir.clone()],
+        HydrateConfigPatch {
+            offline_only: Some(true),
+            ..HydrateConfigPatch::default()
+        },
+    );
+    let real_path = std::env::join_paths([
+        npm_dir.as_path(),
+        node_dir.as_path(),
+        Path::new("/usr/bin"),
+        Path::new("/bin"),
+    ])
+    .expect("join PATH");
+    let _real_env = EnvGuard::set(&[
+        ("GROVE_HOME", Some(real_home.root.as_os_str())),
+        ("PATH", Some(&real_path)),
+        ("npm_config_dry_run", Some(std::ffi::OsStr::new("true"))),
+        ("NPM_CONFIG_DRY_RUN", Some(std::ffi::OsStr::new("true"))),
+        (
+            "npm_config_package_lock_only",
+            Some(std::ffi::OsStr::new("true")),
+        ),
+        (
+            "NPM_CONFIG_PACKAGE_LOCK_ONLY",
+            Some(std::ffi::OsStr::new("true")),
+        ),
+    ]);
+    let _ = real_home_tmp;
+
+    let real_outcome = run_hydrate(&HydrateOptions {
+        target_path: Some(real_wt.clone()),
+        global_repo: None,
+        quiet: true,
+        git_post_checkout: None,
+        session_start: false,
+        trust: false,
+        allow_dirty: false,
+    })
+    .expect("real npm ci must succeed and ignore dry-run and package-lock-only");
+    assert_eq!(real_outcome.hydrated_ecosystems, vec![".:js".to_string()]);
+    assert!(
+        real_wt.join("node_modules/@dry/ui").exists(),
+        "real npm ci must materialize workspace link instead of discarding node_modules in dry-run/package-lock-only mode"
+    );
+}
+
+#[test]
+fn hydrate_dirs_nested_npm_workspace_backs_up_root_and_siblings_while_standalone_stays_scoped() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(
+        ".gitignore",
+        "node_modules/\npackages/*/node_modules/\napps/*/node_modules/\n.env.local\n",
+        "gitignore",
+    );
+    repo.commit_file(
+        "package.json",
+        "{\"name\":\"ws-root\",\"private\":true,\"workspaces\":[\"packages/*\"]}\n",
+        "root package.json",
+    );
+    repo.commit_file(
+        "packages/ui/package.json",
+        "{\"name\":\"@ws/ui\",\"version\":\"1.0.0\"}\n",
+        "ui package.json",
+    );
+    repo.commit_file(
+        "packages/ui/package-lock.json",
+        "{\"name\":\"@ws/ui\",\"lockfileVersion\":3}\n",
+        "ui lockfile",
+    );
+    repo.commit_file(
+        "packages/api/package.json",
+        "{\"name\":\"@ws/api\",\"version\":\"1.0.0\"}\n",
+        "api package.json",
+    );
+    repo.commit_file(
+        "apps/standalone/package.json",
+        "{\"name\":\"standalone\",\"version\":\"1.0.0\"}\n",
+        "standalone package.json",
+    );
+    repo.commit_file(
+        "apps/standalone/package-lock.json",
+        "{\"name\":\"standalone\",\"lockfileVersion\":3}\n",
+        "standalone lockfile",
+    );
+
+    let wt = repo.add_worktree("wt-nested-ws", "feat/nested-ws");
+    fs::create_dir_all(wt.join("node_modules")).unwrap();
+    fs::create_dir_all(wt.join("packages/ui/node_modules")).unwrap();
+    fs::create_dir_all(wt.join("packages/api/node_modules")).unwrap();
+    fs::create_dir_all(wt.join("apps/standalone/node_modules")).unwrap();
+    fs::write(wt.join("node_modules/keep.txt"), "root-orig\n").unwrap();
+    fs::write(wt.join("packages/ui/node_modules/keep.txt"), "ui-orig\n").unwrap();
+    fs::write(wt.join("packages/api/node_modules/keep.txt"), "api-orig\n").unwrap();
+    fs::write(
+        wt.join("apps/standalone/node_modules/keep.txt"),
+        "standalone-orig\n",
+    )
+    .unwrap();
+
+    let bin_dir = home_tmp.path().join("nested-ws-bin");
+    let partial_marker = home_tmp.path().join("nested-ws-reached-partial.txt");
+    // Fake npm simulates npm 10.9.4 promoting its prefix from `packages/ui` to the root workspace
+    // and failing mid-install after clearing root + sibling `node_modules`.
+    write_executable(
+        &bin_dir,
+        "npm",
+        &format!(
+            "#!/bin/sh\nset -e\nif [ -e '{wt}/node_modules' ]; then echo 'root nm not backed up' >&2; exit 61; fi\nif [ -e '{wt}/packages/ui/node_modules' ]; then echo 'ui nm not backed up' >&2; exit 62; fi\nif [ -e '{wt}/packages/api/node_modules' ]; then echo 'api sibling nm not backed up' >&2; exit 63; fi\nif [ ! -f '{wt}/apps/standalone/node_modules/keep.txt' ]; then echo 'standalone should not be backed up' >&2; exit 64; fi\nmkdir -p '{wt}/node_modules' '{wt}/packages/api/node_modules'\necho broken > '{wt}/node_modules/keep.txt'\necho broken > '{wt}/packages/api/node_modules/keep.txt'\necho reached > '{marker}'\nexit 1\n",
+            wt = wt.display(),
+            marker = partial_marker.display(),
+        ),
+    );
+
+    enroll_repo(
+        &home,
+        &repo,
+        "nested-ws-0001",
+        vec![bin_dir.clone()],
+        HydrateConfigPatch {
+            dirs: Some(vec!["packages/ui".to_string()]),
+            ..HydrateConfigPatch::default()
+        },
+    );
+
+    let new_path =
+        std::env::join_paths([bin_dir.as_path(), Path::new("/usr/bin"), Path::new("/bin")])
+            .expect("join PATH");
+    let _env = EnvGuard::set(&[
+        ("GROVE_HOME", Some(home.root.as_os_str())),
+        ("PATH", Some(&new_path)),
+    ]);
+
+    let outcome = run_hydrate(&HydrateOptions {
+        target_path: Some(wt.clone()),
+        global_repo: None,
+        quiet: true,
+        git_post_checkout: None,
+        session_start: false,
+        trust: false,
+        allow_dirty: false,
+    })
+    .expect("hydrate with failing nested workspace npm ci");
+    assert_eq!(outcome.failed_ecosystems.len(), 1);
+    assert_eq!(outcome.failed_ecosystems[0].0, "packages/ui:js");
+    assert!(
+        partial_marker.exists(),
+        "fake npm must pass all backup preconditions and reach partial writes before exiting 1"
+    );
+    assert!(
+        outcome.failed_ecosystems[0].1.ends_with("exit status: 1")
+            || outcome.failed_ecosystems[0].1.contains("exit status: 1:"),
+        "expected intentional exit status 1, got: {}",
+        outcome.failed_ecosystems[0].1
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("node_modules/keep.txt")).unwrap(),
+        "root-orig\n",
+        "root node_modules must be restored after nested workspace npm ci fails"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("packages/ui/node_modules/keep.txt")).unwrap(),
+        "ui-orig\n",
+        "selected workspace node_modules must be restored"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("packages/api/node_modules/keep.txt")).unwrap(),
+        "api-orig\n",
+        "sibling workspace node_modules must be restored"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("apps/standalone/node_modules/keep.txt")).unwrap(),
+        "standalone-orig\n",
+        "unselected standalone app node_modules must remain untouched"
+    );
+}
+
+#[test]
+fn hydrate_dirs_promoted_npm_workspace_invalidates_cache_when_root_lockfile_changes() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(
+        ".gitignore",
+        "node_modules/\npackages/*/node_modules/\n.env.local\n",
+        "gitignore",
+    );
+    repo.commit_file(
+        "package.json",
+        "{\"name\":\"ws-root\",\"private\":true,\"workspaces\":[\"packages/*\"]}\n",
+        "root package.json",
+    );
+    repo.commit_file(
+        "package-lock.json",
+        "{\"name\":\"ws-root\",\"lockfileVersion\":3,\"rev\":\"A\"}\n",
+        "root lockfile rev A",
+    );
+    repo.commit_file(
+        "packages/ui/package.json",
+        "{\"name\":\"@ws/ui\",\"version\":\"1.0.0\"}\n",
+        "ui package.json",
+    );
+    repo.commit_file(
+        "packages/ui/package-lock.json",
+        "{\"name\":\"@ws/ui\",\"lockfileVersion\":3,\"rev\":\"child-static\"}\n",
+        "ui lockfile",
+    );
+
+    let wt = repo.add_worktree("wt-promoted-cache", "feat/promoted-cache");
+    let bin_dir = home_tmp.path().join("promoted-cache-bin");
+    let npm_log = home_tmp.path().join("promoted-npm-runs.log");
+    write_executable(
+        &bin_dir,
+        "npm",
+        &format!(
+            "#!/bin/sh\nset -e\necho run >> '{}'\nmkdir -p '{wt}/node_modules' '{wt}/packages/ui/node_modules'\nif [ -f '{wt}/npm-shrinkwrap.json' ]; then\n  cp '{wt}/npm-shrinkwrap.json' '{wt}/node_modules/root-lock.txt'\nelse\n  cp '{wt}/package-lock.json' '{wt}/node_modules/root-lock.txt'\nfi\nexit 0\n",
+            npm_log.display(),
+            wt = wt.display(),
+        ),
+    );
+
+    enroll_repo(
+        &home,
+        &repo,
+        "promoted-cache-0001",
+        vec![bin_dir.clone()],
+        HydrateConfigPatch {
+            dirs: Some(vec!["packages/ui".to_string()]),
+            ..HydrateConfigPatch::default()
+        },
+    );
+
+    let new_path =
+        std::env::join_paths([bin_dir.as_path(), Path::new("/usr/bin"), Path::new("/bin")])
+            .expect("join PATH");
+    let _env = EnvGuard::set(&[
+        ("GROVE_HOME", Some(home.root.as_os_str())),
+        ("PATH", Some(&new_path)),
+    ]);
+
+    let opts = HydrateOptions {
+        target_path: Some(wt.clone()),
+        global_repo: None,
+        quiet: true,
+        git_post_checkout: None,
+        session_start: false,
+        trust: false,
+        allow_dirty: false,
+    };
+
+    // 1. Initial hydrate installs `packages/ui:js` (promoted to root `.`).
+    let out1 = run_hydrate(&opts).expect("initial hydrate");
+    assert_eq!(out1.hydrated_ecosystems, vec!["packages/ui:js".to_string()]);
+    assert_eq!(
+        fs::read_to_string(&npm_log).unwrap().lines().count(),
+        1,
+        "initial hydrate should invoke npm once"
+    );
+    assert!(fs::read_to_string(wt.join("node_modules/root-lock.txt"))
+        .unwrap()
+        .contains("\"rev\":\"A\""));
+
+    // 2. Re-running with unchanged root lockfile and intact inventory must be a cache hit.
+    let out2 = run_hydrate(&opts).expect("second hydrate with unchanged lockfile");
+    assert!(
+        out2.hydrated_ecosystems.is_empty(),
+        "unchanged effective root lockfile must cache-hit, got: {:?}",
+        out2.hydrated_ecosystems
+    );
+    assert_eq!(
+        fs::read_to_string(&npm_log).unwrap().lines().count(),
+        1,
+        "cache hit must not invoke npm again"
+    );
+
+    // 3. Change ONLY the root `package-lock.json` (leave `packages/ui/*` completely untouched)
+    //    on main and fast-forward the worktree so it stays FullTrust + clean.
+    repo.commit_file(
+        "package-lock.json",
+        "{\"name\":\"ws-root\",\"lockfileVersion\":3,\"rev\":\"B\"}\n",
+        "root lockfile rev B",
+    );
+    git_ok(&wt, &["merge", "--ff-only", "main"]);
+
+    let out3 = run_hydrate(&opts).expect("hydrate after root lockfile change");
+    assert_eq!(
+        out3.hydrated_ecosystems,
+        vec!["packages/ui:js".to_string()],
+        "changing only the promoted root lockfile must invalidate cache and re-hydrate"
+    );
+    assert_eq!(
+        fs::read_to_string(&npm_log).unwrap().lines().count(),
+        2,
+        "npm must run again after promoted root lockfile changed"
+    );
+    assert!(fs::read_to_string(wt.join("node_modules/root-lock.txt"))
+        .unwrap()
+        .contains("\"rev\":\"B\""));
+
+    // 4. Add root `npm-shrinkwrap.json` (leaving `package-lock.json` and `packages/ui/*`
+    //    untouched) -> must invalidate cache and re-hydrate.
+    repo.commit_file(
+        "npm-shrinkwrap.json",
+        "{\"name\":\"ws-root\",\"lockfileVersion\":3,\"rev\":\"S1\"}\n",
+        "root shrinkwrap rev S1",
+    );
+    git_ok(&wt, &["merge", "--ff-only", "main"]);
+
+    let out4 = run_hydrate(&opts).expect("hydrate after adding root shrinkwrap");
+    assert_eq!(
+        out4.hydrated_ecosystems,
+        vec!["packages/ui:js".to_string()],
+        "adding promoted root npm-shrinkwrap.json must invalidate cache and re-hydrate"
+    );
+    assert_eq!(fs::read_to_string(&npm_log).unwrap().lines().count(), 3);
+    assert!(fs::read_to_string(wt.join("node_modules/root-lock.txt"))
+        .unwrap()
+        .contains("\"rev\":\"S1\""));
+
+    // 5. Re-running with unchanged `npm-shrinkwrap.json` must be a cache hit.
+    let out5 = run_hydrate(&opts).expect("hydrate with unchanged root shrinkwrap");
+    assert!(
+        out5.hydrated_ecosystems.is_empty(),
+        "unchanged effective root npm-shrinkwrap.json must cache-hit, got: {:?}",
+        out5.hydrated_ecosystems
+    );
+    assert_eq!(fs::read_to_string(&npm_log).unwrap().lines().count(), 3);
+
+    // 6. Change ONLY root `npm-shrinkwrap.json` -> must trigger re-hydration.
+    repo.commit_file(
+        "npm-shrinkwrap.json",
+        "{\"name\":\"ws-root\",\"lockfileVersion\":3,\"rev\":\"S2\"}\n",
+        "root shrinkwrap rev S2",
+    );
+    git_ok(&wt, &["merge", "--ff-only", "main"]);
+
+    let out6 = run_hydrate(&opts).expect("hydrate after updating root shrinkwrap");
+    assert_eq!(
+        out6.hydrated_ecosystems,
+        vec!["packages/ui:js".to_string()],
+        "changing only promoted root npm-shrinkwrap.json must invalidate cache and re-hydrate"
+    );
+    assert_eq!(fs::read_to_string(&npm_log).unwrap().lines().count(), 4);
+    assert!(fs::read_to_string(wt.join("node_modules/root-lock.txt"))
+        .unwrap()
+        .contains("\"rev\":\"S2\""));
+
+    // 7. Re-running with unchanged `npm-shrinkwrap.json` rev S2 must cache-hit again.
+    let out7 = run_hydrate(&opts).expect("hydrate cache hit on shrinkwrap rev S2");
+    assert!(out7.hydrated_ecosystems.is_empty());
+    assert_eq!(fs::read_to_string(&npm_log).unwrap().lines().count(), 4);
+}
+
+#[test]
+fn hydrate_reinstalls_skipped_pnpm_target_removed_by_root_npm_workspace_install() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(
+        ".gitignore",
+        "node_modules/\npackages/*/node_modules/\n.env.local\n",
+        "gitignore",
+    );
+    repo.commit_file(
+        "package.json",
+        "{\"name\":\"mixed-root\",\"private\":true,\"workspaces\":[\"packages/*\"]}\n",
+        "root package.json",
+    );
+    repo.commit_file(
+        "package-lock.json",
+        "{\"name\":\"mixed-root\",\"lockfileVersion\":3,\"rev\":\"A\"}\n",
+        "root lockfile rev A",
+    );
+    repo.commit_file(
+        "packages/ui/package.json",
+        "{\"name\":\"@mixed/ui\",\"version\":\"1.0.0\"}\n",
+        "ui package.json",
+    );
+    repo.commit_file(
+        "packages/ui/pnpm-lock.yaml",
+        "lockfileVersion: '9.0'\n",
+        "ui pnpm lockfile",
+    );
+
+    let wt = repo.add_worktree("wt-mixed-pm", "feat/mixed-pm");
+    let bin_dir = home_tmp.path().join("mixed-pm-bin");
+    let npm_log = home_tmp.path().join("mixed-npm.log");
+    let pnpm_log = home_tmp.path().join("mixed-pnpm.log");
+    // Fake root `npm ci` creates only root `node_modules` (simulating npm hoisting and clearing
+    // workspace `packages/ui/node_modules`, which Grove backed up and committed).
+    write_executable(
+        &bin_dir,
+        "npm",
+        &format!(
+            "#!/bin/sh\nset -e\necho npm-run >> '{}'\nmkdir -p '{wt}/node_modules'\ncp '{wt}/package-lock.json' '{wt}/node_modules/root-ver.txt'\nexit 0\n",
+            npm_log.display(),
+            wt = wt.display(),
+        ),
+    );
+    // Fake `pnpm install` populates `packages/ui/node_modules`.
+    write_executable(
+        &bin_dir,
+        "pnpm",
+        &format!(
+            "#!/bin/sh\nset -e\necho pnpm-run >> '{}'\nmkdir -p node_modules\necho pnpm-tree > node_modules/pnpm-marker.txt\nexit 0\n",
+            pnpm_log.display(),
+        ),
+    );
+
+    enroll_repo(
+        &home,
+        &repo,
+        "mixed-pm-0001",
+        vec![bin_dir.clone()],
+        HydrateConfigPatch {
+            dirs: Some(vec![".".to_string(), "packages/ui".to_string()]),
+            ..HydrateConfigPatch::default()
+        },
+    );
+
+    let new_path =
+        std::env::join_paths([bin_dir.as_path(), Path::new("/usr/bin"), Path::new("/bin")])
+            .expect("join PATH");
+    let _env = EnvGuard::set(&[
+        ("GROVE_HOME", Some(home.root.as_os_str())),
+        ("PATH", Some(&new_path)),
+    ]);
+
+    let opts = HydrateOptions {
+        target_path: Some(wt.clone()),
+        global_repo: None,
+        quiet: true,
+        git_post_checkout: None,
+        session_start: false,
+        trust: false,
+        allow_dirty: false,
+    };
+
+    // 1. Initial hydrate installs both root (npm) and packages/ui (pnpm).
+    let out1 = run_hydrate(&opts).expect("initial mixed-pm hydrate");
+    assert_eq!(
+        out1.hydrated_ecosystems,
+        vec![".:js".to_string(), "packages/ui:js".to_string()]
+    );
+    assert!(out1.failed_ecosystems.is_empty());
+    assert_eq!(
+        fs::read_to_string(wt.join("packages/ui/node_modules/pnpm-marker.txt")).unwrap(),
+        "pnpm-tree\n"
+    );
+
+    // 2. Update ONLY root `package-lock.json` so `packages/ui:js` is initially skipped as a cache
+    //    hit while `.:js` runs `npm ci`, backs up & commits `packages/ui/node_modules`, and leaves
+    //    it absent. Grove MUST detect that `packages/ui/node_modules` was removed and reinstall it
+    //    via `pnpm` before returning success!
+    repo.commit_file(
+        "package-lock.json",
+        "{\"name\":\"mixed-root\",\"lockfileVersion\":3,\"rev\":\"B\"}\n",
+        "root lockfile rev B",
+    );
+    git_ok(&wt, &["merge", "--ff-only", "main"]);
+
+    let out2 = run_hydrate(&opts).expect("hydrate after root lockfile change");
+    assert!(
+        out2.failed_ecosystems.is_empty(),
+        "unexpected failed ecosystems: {:?}",
+        out2.failed_ecosystems
+    );
+    assert_eq!(
+        out2.hydrated_ecosystems,
+        vec![".:js".to_string(), "packages/ui:js".to_string()],
+        "skipped pnpm target removed by root npm workspace install must be re-hydrated"
+    );
+    assert!(fs::read_to_string(wt.join("node_modules/root-ver.txt"))
+        .unwrap()
+        .contains("\"rev\":\"B\""));
+    assert_eq!(
+        fs::read_to_string(wt.join("packages/ui/node_modules/pnpm-marker.txt")).unwrap(),
+        "pnpm-tree\n",
+        "packages/ui/node_modules must be present after pnpm re-hydration"
+    );
+    assert_eq!(fs::read_to_string(&npm_log).unwrap().lines().count(), 2);
+    assert_eq!(fs::read_to_string(&pnpm_log).unwrap().lines().count(), 2);
+
+    // 3. Subsequent hydrate with no changes must cache-hit both targets.
+    let out3 = run_hydrate(&opts).expect("third hydrate should cache hit");
+    assert!(out3.hydrated_ecosystems.is_empty());
+    assert_eq!(fs::read_to_string(&npm_log).unwrap().lines().count(), 2);
+    assert_eq!(fs::read_to_string(&pnpm_log).unwrap().lines().count(), 2);
+}
+
+#[test]
+fn hydrate_refreshes_npm_workspace_ownership_and_fingerprint_after_earlier_script_edits_manifest() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(
+        ".gitignore",
+        "node_modules/\ntools/prep/node_modules/\npackages/*/node_modules/\n.env.local\n",
+        "gitignore",
+    );
+    repo.commit_file(
+        "tools/prep/package.json",
+        "{\"name\":\"prep\",\"version\":\"1.0.0\"}\n",
+        "prep package.json",
+    );
+    repo.commit_file(
+        "tools/prep/pnpm-lock.yaml",
+        "lockfileVersion: '9.0'\n",
+        "prep pnpm lockfile",
+    );
+    repo.commit_file(
+        "package.json",
+        "{\"name\":\"root\",\"private\":true,\"workspaces\":[\"packages/ui\"]}\n",
+        "root package.json without packages/api",
+    );
+    repo.commit_file(
+        "package-lock.json",
+        "{\"name\":\"root\",\"lockfileVersion\":3,\"rev\":\"A\"}\n",
+        "root lockfile rev A",
+    );
+    repo.commit_file(
+        "packages/ui/package.json",
+        "{\"name\":\"@t/ui\",\"version\":\"1.0.0\"}\n",
+        "ui package.json",
+    );
+    repo.commit_file(
+        "packages/api/package.json",
+        "{\"name\":\"@t/api\",\"version\":\"1.0.0\"}\n",
+        "api package.json",
+    );
+
+    let wt = repo.add_worktree("wt-dynamic-ws", "feat/dynamic-ws");
+    fs::create_dir_all(wt.join("node_modules")).unwrap();
+    fs::create_dir_all(wt.join("packages/ui/node_modules")).unwrap();
+    fs::create_dir_all(wt.join("packages/api/node_modules")).unwrap();
+    fs::write(wt.join("node_modules/keep.txt"), "root-orig\n").unwrap();
+    fs::write(wt.join("packages/ui/node_modules/keep.txt"), "ui-orig\n").unwrap();
+    fs::write(wt.join("packages/api/node_modules/keep.txt"), "api-orig\n").unwrap();
+
+    let bin_dir = home_tmp.path().join("dynamic-ws-bin");
+    let npm_log = home_tmp.path().join("dynamic-ws-npm.log");
+    let npm_mode = home_tmp.path().join("dynamic-ws-npm-mode.txt");
+    let npm_reached_partial = home_tmp.path().join("dynamic-ws-partial.txt");
+    fs::write(&npm_mode, "fail\n").unwrap();
+
+    // Earlier `pnpm` target's lifecycle script adds `packages/api` to root `package.json`'s
+    // `workspaces` AND updates root `package-lock.json` to rev B before the root npm target runs.
+    write_executable(
+        &bin_dir,
+        "pnpm",
+        &format!(
+            "#!/bin/sh\nset -e\nmkdir -p node_modules\necho prep-done > node_modules/prep.txt\nprintf '%s\\n' '{{\"name\":\"root\",\"private\":true,\"workspaces\":[\"packages/ui\",\"packages/api\"]}}' > '{wt}/package.json'\nprintf '%s\\n' '{{\"name\":\"root\",\"lockfileVersion\":3,\"rev\":\"B\"}}' > '{wt}/package-lock.json'\nexit 0\n",
+            wt = wt.display(),
+        ),
+    );
+    // Later `npm` target verifies `packages/api/node_modules` WAS freshly backed up (absent
+    // before `npm ci` runs), then either fails after clobbering it or succeeds.
+    write_executable(
+        &bin_dir,
+        "npm",
+        &format!(
+            "#!/bin/sh\nset -e\necho run >> '{log}'\nif [ -e '{wt}/packages/api/node_modules' ]; then\n  echo 'packages/api/node_modules was NOT backed up after workspace edit' >&2\n  exit 88\nfi\nmode=$(cat '{mode}')\nif [ \"$mode\" = 'fail' ]; then\n  mkdir -p '{wt}/node_modules' '{wt}/packages/api/node_modules'\n  echo partial-corrupted > '{wt}/packages/api/node_modules/keep.txt'\n  echo reached > '{partial}'\n  exit 1\nfi\nmkdir -p '{wt}/node_modules' '{wt}/packages/ui/node_modules' '{wt}/packages/api/node_modules'\necho root-new > '{wt}/node_modules/keep.txt'\necho ui-new > '{wt}/packages/ui/node_modules/keep.txt'\necho api-new > '{wt}/packages/api/node_modules/keep.txt'\nexit 0\n",
+            log = npm_log.display(),
+            wt = wt.display(),
+            mode = npm_mode.display(),
+            partial = npm_reached_partial.display(),
+        ),
+    );
+
+    enroll_repo(
+        &home,
+        &repo,
+        "dynamic-ws-0001",
+        vec![bin_dir.clone()],
+        HydrateConfigPatch {
+            dirs: Some(vec!["tools/prep".to_string(), ".".to_string()]),
+            ..HydrateConfigPatch::default()
+        },
+    );
+
+    let new_path = base_path_with(&bin_dir);
+    let _env = EnvGuard::set(&[
+        ("GROVE_HOME", Some(home.root.as_os_str())),
+        ("PATH", Some(&new_path)),
+    ]);
+
+    let opts = HydrateOptions {
+        target_path: Some(wt.clone()),
+        global_repo: None,
+        quiet: true,
+        git_post_checkout: None,
+        session_start: false,
+        trust: false,
+        allow_dirty: false,
+    };
+
+    // Part 1: Earlier `tools/prep` edits root `package.json` to add `packages/api`, then root
+    // `npm ci` fails after clobbering `packages/api/node_modules`. Grove MUST have refreshed
+    // workspace ownership before backup creation and restored `packages/api/node_modules`!
+    let out_fail =
+        run_hydrate(&opts).expect("hydrate with failing npm after dynamic workspace edit");
+    assert!(
+        npm_reached_partial.exists(),
+        "fake npm must observe packages/api/node_modules already backed up before exiting 1"
+    );
+    assert!(
+        out_fail.failed_ecosystems.iter().any(|(k, _)| k == ".:js"),
+        "expected .:js failure, got: {:?}",
+        out_fail.failed_ecosystems
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("packages/api/node_modules/keep.txt")).unwrap(),
+        "api-orig\n",
+        "newly added workspace packages/api/node_modules must be restored after npm ci fails"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("node_modules/keep.txt")).unwrap(),
+        "root-orig\n"
+    );
+
+    // Part 2: Reset tracked files to rev A, force `tools/prep` to run again by removing its
+    // `node_modules`, switch fake `npm` to succeed, and verify the cached fingerprint recorded
+    // for `.:js` matches the UPDATED `package.json` / `package-lock.json` rev B!
+    git_ok(
+        &wt,
+        &["checkout", "--", "package.json", "package-lock.json"],
+    );
+    fs::remove_dir_all(wt.join("tools/prep/node_modules")).unwrap();
+    fs::write(&npm_mode, "ok\n").unwrap();
+
+    let out_ok = run_hydrate(&opts).expect("hydrate succeeding after dynamic workspace edit");
+    assert!(
+        out_ok.failed_ecosystems.is_empty(),
+        "unexpected failed ecosystems: {:?}",
+        out_ok.failed_ecosystems
+    );
+    assert!(out_ok.hydrated_ecosystems.contains(&".:js".to_string()));
+    assert_eq!(fs::read_to_string(&npm_log).unwrap().lines().count(), 2);
+    assert_eq!(
+        fs::read_to_string(wt.join("packages/api/node_modules/keep.txt")).unwrap(),
+        "api-new\n"
+    );
+
+    // Re-running with `--allow-dirty` (keeping the updated rev B manifest/lockfile on disk) MUST
+    // cache-hit `.:js`, proving the marker fingerprint was refreshed after re-resolution.
+    let out_cached = run_hydrate(&HydrateOptions {
+        allow_dirty: true,
+        ..opts
+    })
+    .expect("second hydrate with updated rev B manifest on disk");
+    assert!(
+        out_cached.hydrated_ecosystems.is_empty(),
+        "cached fingerprint must match updated manifest/lockfile rev B, got: {:?}",
+        out_cached.hydrated_ecosystems
+    );
+    assert_eq!(
+        fs::read_to_string(&npm_log).unwrap().lines().count(),
+        2,
+        "cache hit must not invoke npm again"
+    );
+}
+
+#[test]
+fn git_post_checkout_on_switch_false_skips_npm_workspace_resolution_before_timeout() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(".gitignore", "node_modules/\n.env.local\n", "gitignore");
+    repo.commit_file(
+        "package.json",
+        "{\"name\":\"switch-skip\",\"private\":true,\"workspaces\":[\"packages/*\"]}\n",
+        "root package.json",
+    );
+    repo.commit_file(
+        "package-lock.json",
+        "{\"name\":\"switch-skip\",\"lockfileVersion\":3,\"rev\":\"A\"}\n",
+        "root lockfile rev A",
+    );
+    repo.commit_file(
+        "packages/ui/package.json",
+        "{\"name\":\"@sw/ui\",\"version\":\"1.0.0\"}\n",
+        "ui package.json",
+    );
+
+    let wt = repo.add_worktree("wt-switch-skip", "feat/switch-skip");
+    let prefix = home_tmp.path().join("switch-skip-prefix");
+    let bin_dir = prefix.join("bin");
+    let npm_log = home_tmp.path().join("switch-skip-npm.log");
+    write_executable(
+        &bin_dir,
+        "npm",
+        &format!(
+            "#!/bin/sh\nset -e\necho run >> '{}'\nmkdir -p node_modules\necho ok > node_modules/ok.txt\nexit 0\n",
+            npm_log.display(),
+        ),
+    );
+
+    let mut extra_bins = vec![bin_dir.clone()];
+    let real_node_dir = find_real_npm_with_map_workspaces()
+        .map(|(_, node_bin, _)| node_bin.parent().unwrap().to_path_buf());
+    if let Some(ref node_dir) = real_node_dir {
+        extra_bins.push(node_dir.clone());
+    }
+
+    enroll_repo(
+        &home,
+        &repo,
+        "switch-skip-0001",
+        extra_bins.clone(),
+        HydrateConfigPatch {
+            on_switch: Some(false),
+            post_checkout_timeout_secs: Some(2),
+            ..HydrateConfigPatch::default()
+        },
+    );
+
+    let mut path_entries: Vec<&Path> = vec![bin_dir.as_path()];
+    if let Some(ref node_dir) = real_node_dir {
+        path_entries.push(node_dir.as_path());
+    }
+    path_entries.push(Path::new("/usr/bin"));
+    path_entries.push(Path::new("/bin"));
+    let new_path = std::env::join_paths(path_entries).expect("join PATH");
+    let _env = EnvGuard::set(&[
+        ("GROVE_HOME", Some(home.root.as_os_str())),
+        ("PATH", Some(&new_path)),
+    ]);
+
+    // 1. Initial hydrate succeeds and records a successful install marker.
+    let out1 = run_hydrate(&HydrateOptions {
+        target_path: Some(wt.clone()),
+        global_repo: None,
+        quiet: true,
+        git_post_checkout: None,
+        session_start: false,
+        trust: false,
+        allow_dirty: false,
+    })
+    .expect("initial hydrate");
+    assert_eq!(out1.hydrated_ecosystems, vec![".:js".to_string()]);
+    assert_eq!(fs::read_to_string(&npm_log).unwrap().lines().count(), 1);
+
+    // 2. Now install a hanging `@npmcli/map-workspaces` next to `npm` (if node is available) AND
+    //    update the branch with an extglob workspace + changed lockfile so ANY attempt to run npm
+    //    workspace resolution would either hang past the 2s hook budget or fail closed!
+    let mapper_started = home_tmp.path().join("switch-skip-mapper-started.txt");
+    if real_node_dir.is_some() {
+        let mw_dir = prefix.join("lib/node_modules/npm/node_modules/@npmcli/map-workspaces");
+        fs::create_dir_all(&mw_dir).unwrap();
+        fs::write(
+            mw_dir.join("package.json"),
+            "{\"name\":\"@npmcli/map-workspaces\",\"main\":\"index.js\"}\n",
+        )
+        .unwrap();
+        fs::write(
+            mw_dir.join("index.js"),
+            format!(
+                "const fs = require('fs');\nmodule.exports = async () => {{\n  fs.writeFileSync({}, 'started\\n');\n  await new Promise((r) => setTimeout(r, 15000));\n  return new Map();\n}};\n",
+                serde_json::to_string(&mapper_started.to_string_lossy()).unwrap(),
+            ),
+        )
+        .unwrap();
+    }
+
+    let prev_head = git_ok(&wt, &["rev-parse", "HEAD"]);
+    repo.commit_file(
+        "package.json",
+        "{\"name\":\"switch-skip\",\"private\":true,\"workspaces\":[\"packages/!(ignored)\"]}\n",
+        "extglob workspace on switched branch",
+    );
+    repo.commit_file(
+        "package-lock.json",
+        "{\"name\":\"switch-skip\",\"lockfileVersion\":3,\"rev\":\"B\"}\n",
+        "root lockfile rev B",
+    );
+    git_ok(&wt, &["merge", "--ff-only", "main"]);
+    let new_head = git_ok(&wt, &["rev-parse", "HEAD"]);
+
+    // 3. Existing-checkout `--git-post-checkout` with `on_switch = false` MUST return cleanly
+    //    with `timed_out = false` WITHOUT invoking npm workspace resolution!
+    let started = Instant::now();
+    let out_switch = run_hydrate(&HydrateOptions {
+        target_path: Some(wt.clone()),
+        global_repo: None,
+        quiet: true,
+        git_post_checkout: Some((prev_head, new_head, "1".to_string())),
+        session_start: false,
+        trust: false,
+        allow_dirty: false,
+    })
+    .expect("existing branch switch with on_switch=false must succeed without running resolver");
+    assert!(
+        !out_switch.timed_out,
+        "branch switch with on_switch=false must not time out in npm workspace resolution; warnings={:?}",
+        out_switch.warnings
+    );
+    assert!(
+        !mapper_started.exists(),
+        "npm workspace resolver must NOT be invoked on an on_switch=false existing-checkout switch"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "branch switch skip should finish promptly without blocking in resolver"
+    );
+    assert!(out_switch.hydrated_ecosystems.is_empty());
+    assert!(out_switch.failed_ecosystems.is_empty());
+    assert!(
+        out_switch
+            .warnings
+            .iter()
+            .any(|w| w.contains("lockfile changed on branch switch")),
+        "expected advisory lockfile warning, got: {:?}",
+        out_switch.warnings
+    );
+    assert_eq!(fs::read_to_string(&npm_log).unwrap().lines().count(), 1);
+}
+
+#[test]
+fn hydrate_schedules_npm_repairs_before_pnpm_in_three_target_workspace() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(
+        ".gitignore",
+        "node_modules/\npackages/*/node_modules/\n.env.local\n",
+        "gitignore",
+    );
+    repo.commit_file(
+        "package.json",
+        "{\"name\":\"tri-ws\",\"private\":true,\"workspaces\":[\"packages/*\"]}\n",
+        "root package.json",
+    );
+    repo.commit_file(
+        "package-lock.json",
+        "{\"name\":\"tri-ws\",\"lockfileVersion\":3,\"rev\":\"root-1\"}\n",
+        "root lockfile",
+    );
+    repo.commit_file(
+        "packages/a/package.json",
+        "{\"name\":\"@tri/a\",\"version\":\"1.0.0\"}\n",
+        "a package.json",
+    );
+    repo.commit_file(
+        "packages/a/package-lock.json",
+        "{\"name\":\"@tri/a\",\"lockfileVersion\":3,\"rev\":\"A1\"}\n",
+        "a lockfile rev A1",
+    );
+    repo.commit_file(
+        "packages/ui/package.json",
+        "{\"name\":\"@tri/ui\",\"version\":\"1.0.0\"}\n",
+        "ui package.json",
+    );
+    repo.commit_file(
+        "packages/ui/pnpm-lock.yaml",
+        "lockfileVersion: '9.0'\n",
+        "ui pnpm lockfile",
+    );
+    repo.commit_file(
+        "packages/b/package.json",
+        "{\"name\":\"@tri/b\",\"version\":\"1.0.0\"}\n",
+        "b package.json",
+    );
+    repo.commit_file(
+        "packages/b/package-lock.json",
+        "{\"name\":\"@tri/b\",\"lockfileVersion\":3,\"rev\":\"B1\"}\n",
+        "b lockfile rev B1",
+    );
+
+    let wt = repo.add_worktree("wt-tri-ws", "feat/tri-ws");
+    let bin_dir = home_tmp.path().join("tri-ws-bin");
+    let run_log = home_tmp.path().join("tri-ws-order.log");
+    // Fake `npm`: running in `packages/a` creates only root `node_modules` (leaving both
+    // `packages/ui/node_modules` and `packages/b/node_modules` missing after Grove commits the
+    // backup); running in `packages/b` creates root `node_modules` and `packages/b/node_modules`
+    // (still leaving `packages/ui/node_modules` missing).
+    write_executable(
+        &bin_dir,
+        "npm",
+        &format!(
+            "#!/bin/sh\nset -e\nbase=$(basename \"$PWD\")\necho \"npm:packages/$base\" >> '{log}'\nmkdir -p '{wt}/node_modules'\necho root-ok > '{wt}/node_modules/root.txt'\nif [ \"$base\" = 'b' ]; then\n  mkdir -p '{wt}/packages/b/node_modules'\n  echo b-ok > '{wt}/packages/b/node_modules/b.txt'\nfi\nexit 0\n",
+            log = run_log.display(),
+            wt = wt.display(),
+        ),
+    );
+    write_executable(
+        &bin_dir,
+        "pnpm",
+        &format!(
+            "#!/bin/sh\nset -e\necho \"pnpm:packages/ui\" >> '{log}'\nmkdir -p node_modules\necho pnpm-tree > node_modules/pnpm-marker.txt\nexit 0\n",
+            log = run_log.display(),
+        ),
+    );
+
+    enroll_repo(
+        &home,
+        &repo,
+        "tri-ws-0001",
+        vec![bin_dir.clone()],
+        HydrateConfigPatch {
+            dirs: Some(vec![
+                "packages/a".to_string(),
+                "packages/ui".to_string(),
+                "packages/b".to_string(),
+            ]),
+            ..HydrateConfigPatch::default()
+        },
+    );
+
+    let new_path = base_path_with(&bin_dir);
+    let _env = EnvGuard::set(&[
+        ("GROVE_HOME", Some(home.root.as_os_str())),
+        ("PATH", Some(&new_path)),
+    ]);
+
+    let opts = HydrateOptions {
+        target_path: Some(wt.clone()),
+        global_repo: None,
+        quiet: true,
+        git_post_checkout: None,
+        session_start: false,
+        trust: false,
+        allow_dirty: false,
+    };
+
+    // 1. Initial hydrate populates all three targets cleanly.
+    let out1 = run_hydrate(&opts).expect("initial 3-target hydrate");
+    assert!(
+        out1.failed_ecosystems.is_empty(),
+        "unexpected failures on run 1: {:?}",
+        out1.failed_ecosystems
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("packages/ui/node_modules/pnpm-marker.txt")).unwrap(),
+        "pnpm-tree\n"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("packages/b/node_modules/b.txt")).unwrap(),
+        "b-ok\n"
+    );
+
+    // 2. Make ONLY `packages/a` stale while `packages/ui` (pnpm) and `packages/b` (npm sharing
+    //    effective root `.`) are cached. `packages/a` invalidates BOTH cached targets; Grove MUST
+    //    run `packages/b` (npm) BEFORE repairing `packages/ui` (pnpm) so `packages/ui/node_modules`
+    //    is NOT wiped by `packages/b` and left missing!
+    fs::write(&run_log, "").unwrap();
+    repo.commit_file(
+        "packages/a/package-lock.json",
+        "{\"name\":\"@tri/a\",\"lockfileVersion\":3,\"rev\":\"A2\"}\n",
+        "a lockfile rev A2",
+    );
+    git_ok(&wt, &["merge", "--ff-only", "main"]);
+
+    let out2 = run_hydrate(&opts).expect("second 3-target hydrate");
+    assert!(
+        out2.failed_ecosystems.is_empty(),
+        "unexpected failures on run 2: {:?}",
+        out2.failed_ecosystems
+    );
+    let run2_order: Vec<String> = fs::read_to_string(&run_log)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        run2_order,
+        vec![
+            "npm:packages/a".to_string(),
+            "npm:packages/b".to_string(),
+            "pnpm:packages/ui".to_string(),
+        ],
+        "npm repair for packages/b must run before pnpm repair for packages/ui"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("packages/ui/node_modules/pnpm-marker.txt")).unwrap(),
+        "pnpm-tree\n",
+        "packages/ui/node_modules must be present after both npm installs and pnpm repair"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("packages/b/node_modules/b.txt")).unwrap(),
+        "b-ok\n"
+    );
+
+    // 3. Subsequent hydrate with no changes must cache-hit all three targets.
+    fs::write(&run_log, "").unwrap();
+    let out3 = run_hydrate(&opts).expect("third hydrate should cache hit");
+    assert!(out3.hydrated_ecosystems.is_empty());
+    assert!(out3.failed_ecosystems.is_empty());
+    assert!(fs::read_to_string(&run_log).unwrap().is_empty());
+}
+
+#[test]
+fn hydrate_reports_failure_when_overlapping_npm_installs_exceed_repair_cap() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(
+        ".gitignore",
+        "node_modules/\npackages/*/node_modules/\n.env.local\n",
+        "gitignore",
+    );
+    repo.commit_file(
+        "package.json",
+        "{\"name\":\"overlap-cap\",\"private\":true,\"workspaces\":[\"packages/*\"]}\n",
+        "root package.json",
+    );
+    repo.commit_file(
+        "package-lock.json",
+        "{\"name\":\"overlap-cap\",\"lockfileVersion\":3}\n",
+        "root lockfile",
+    );
+    repo.commit_file(
+        "packages/a/package.json",
+        "{\"name\":\"@cap/a\",\"version\":\"1.0.0\"}\n",
+        "a package.json",
+    );
+    repo.commit_file(
+        "packages/a/package-lock.json",
+        "{\"name\":\"@cap/a\",\"lockfileVersion\":3}\n",
+        "a lockfile",
+    );
+    repo.commit_file(
+        "packages/b/package.json",
+        "{\"name\":\"@cap/b\",\"version\":\"1.0.0\"}\n",
+        "b package.json",
+    );
+    repo.commit_file(
+        "packages/b/package-lock.json",
+        "{\"name\":\"@cap/b\",\"lockfileVersion\":3}\n",
+        "b lockfile",
+    );
+
+    let wt = repo.add_worktree("wt-overlap-cap", "feat/overlap-cap");
+    let bin_dir = home_tmp.path().join("overlap-cap-bin");
+    let npm_log = home_tmp.path().join("overlap-cap-npm.log");
+    // Each workspace install creates root `node_modules` and ONLY its own `$PWD/node_modules`,
+    // leaving the sibling workspace's `node_modules` deleted (backed up & committed by Grove).
+    // That forces repeated mutual invalidation beyond the retry bound.
+    write_executable(
+        &bin_dir,
+        "npm",
+        &format!(
+            "#!/bin/sh\nset -e\necho \"$(basename \"$PWD\")\" >> '{log}'\nmkdir -p '{wt}/node_modules' \"$PWD/node_modules\"\necho ok > \"$PWD/node_modules/ok.txt\"\nexit 0\n",
+            log = npm_log.display(),
+            wt = wt.display(),
+        ),
+    );
+
+    enroll_repo(
+        &home,
+        &repo,
+        "overlap-cap-0001",
+        vec![bin_dir.clone()],
+        HydrateConfigPatch {
+            dirs: Some(vec!["packages/a".to_string(), "packages/b".to_string()]),
+            ..HydrateConfigPatch::default()
+        },
+    );
+
+    let new_path = base_path_with(&bin_dir);
+    let _env = EnvGuard::set(&[
+        ("GROVE_HOME", Some(home.root.as_os_str())),
+        ("PATH", Some(&new_path)),
+    ]);
+
+    let out = run_hydrate(&HydrateOptions {
+        target_path: Some(wt.clone()),
+        global_repo: None,
+        quiet: true,
+        git_post_checkout: None,
+        session_start: false,
+        trust: false,
+        allow_dirty: false,
+    })
+    .expect("overlapping invalidation beyond cap must return bounded outcome, not hang");
+
+    // Must terminate cleanly within bounded attempts (initial 2 + at most 1 repair each = 4).
+    let invocations = fs::read_to_string(&npm_log).unwrap().lines().count();
+    assert!(
+        invocations <= 4,
+        "repair retry bound must prevent unbounded looping, got {invocations} npm runs"
+    );
+    assert!(
+        out.failed_ecosystems
+            .iter()
+            .any(|(k, _)| k == "packages/a:js"),
+        "repeatedly invalidated target must be reported in failed_ecosystems instead of success, got: {:?}",
+        out.failed_ecosystems
+    );
+    assert!(
+        !out.hydrated_ecosystems
+            .contains(&"packages/a:js".to_string()),
+        "unsatisfied target must not be reported as hydrated, got: {:?}",
+        out.hydrated_ecosystems
+    );
+
+    let gitdir = worktree_gitdir(&wt);
+    let marker: HydratedMarker =
+        read_json(&gitdir.join("grove-hydrated.json")).expect("read hydrated marker");
+    assert!(
+        !marker.ecosystem_hashes.contains_key("packages/a:js"),
+        "unsatisfied target's cache hash must be invalidated in grove-hydrated.json"
+    );
+}
+
+#[test]
+fn committing_npm_backup_recovery_clears_stale_pnpm_cache_hash() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(
+        ".gitignore",
+        "node_modules/\npackages/*/node_modules/\n.env.local\n",
+        "gitignore",
+    );
+    repo.commit_file(
+        "package.json",
+        "{\"name\":\"crash-commit\",\"private\":true,\"workspaces\":[\"packages/*\"]}\n",
+        "root package.json",
+    );
+    repo.commit_file(
+        "package-lock.json",
+        "{\"name\":\"crash-commit\",\"lockfileVersion\":3}\n",
+        "root lockfile",
+    );
+    repo.commit_file(
+        "packages/ui/package.json",
+        "{\"name\":\"@cc/ui\",\"version\":\"1.0.0\"}\n",
+        "ui package.json",
+    );
+    repo.commit_file(
+        "packages/ui/pnpm-lock.yaml",
+        "lockfileVersion: '9.0'\n",
+        "ui pnpm lockfile",
+    );
+
+    let wt = repo.add_worktree("wt-crash-commit", "feat/crash-commit");
+    let bin_dir = home_tmp.path().join("crash-commit-bin");
+    let pnpm_log = home_tmp.path().join("crash-commit-pnpm.log");
+    write_executable(
+        &bin_dir,
+        "npm",
+        &format!(
+            "#!/bin/sh\nset -e\nmkdir -p '{wt}/node_modules'\necho root-ok > '{wt}/node_modules/root.txt'\nexit 0\n",
+            wt = wt.display(),
+        ),
+    );
+    write_executable(
+        &bin_dir,
+        "pnpm",
+        &format!(
+            "#!/bin/sh\nset -e\necho pnpm-run >> '{}'\nmkdir -p node_modules\necho pnpm-tree > node_modules/pnpm-marker.txt\nexit 0\n",
+            pnpm_log.display(),
+        ),
+    );
+
+    enroll_repo(
+        &home,
+        &repo,
+        "crash-commit-0001",
+        vec![bin_dir.clone()],
+        HydrateConfigPatch {
+            dirs: Some(vec![".".to_string(), "packages/ui".to_string()]),
+            ..HydrateConfigPatch::default()
+        },
+    );
+
+    let new_path = base_path_with(&bin_dir);
+    let _env = EnvGuard::set(&[
+        ("GROVE_HOME", Some(home.root.as_os_str())),
+        ("PATH", Some(&new_path)),
+    ]);
+
+    let opts = HydrateOptions {
+        target_path: Some(wt.clone()),
+        global_repo: None,
+        quiet: true,
+        git_post_checkout: None,
+        session_start: false,
+        trust: false,
+        allow_dirty: false,
+    };
+
+    // 1. Initial hydrate populates both `.` (npm) and `packages/ui` (pnpm) and caches both hashes.
+    let out1 = run_hydrate(&opts).expect("initial hydrate");
+    assert!(out1.failed_ecosystems.is_empty());
+    assert_eq!(fs::read_to_string(&pnpm_log).unwrap().lines().count(), 1);
+
+    let gitdir = worktree_gitdir(&wt);
+    let marker_before: HydratedMarker =
+        read_json(&gitdir.join("grove-hydrated.json")).expect("read marker after run 1");
+    assert!(marker_before
+        .ecosystem_hashes
+        .contains_key("packages/ui:js"));
+
+    // 2. Simulate a hard stop (SIGKILL / power loss) immediately after `ActiveNpmBackup` wrote
+    //    `phase: "committing"` to `grove-npm-backup.json` and before peer marker invalidation:
+    //    - Move the real pnpm `packages/ui/node_modules` into the sibling backup dir,
+    //    - Leave an npm-created `packages/ui/node_modules` on disk (matching recorded paths!),
+    //    - Keep the stale `packages/ui:js` hash still present in `grove-hydrated.json`.
+    let wt_parent = wt.parent().unwrap();
+    let backup_dir = wt_parent.join(".grove-npm-backup-999999-cafe01");
+    fs::create_dir_all(&backup_dir).unwrap();
+    fs::rename(wt.join("packages/ui/node_modules"), backup_dir.join("0")).unwrap();
+    fs::create_dir_all(wt.join("packages/ui/node_modules")).unwrap();
+    fs::write(
+        wt.join("packages/ui/node_modules/npm-created.txt"),
+        "from-npm\n",
+    )
+    .unwrap();
+    let journal = NpmBackupJournal {
+        version: STATE_SCHEMA_VERSION,
+        phase: NpmBackupPhase::Committing,
+        backup_dir: backup_dir.to_string_lossy().into_owned(),
+        entries: vec![NpmBackupEntry {
+            rel_path: "packages/ui/node_modules".to_string(),
+            backup_name: "0".to_string(),
+        }],
+    };
+    write_json_atomic(&gitdir.join("grove-npm-backup.json"), &journal, 0o600).unwrap();
+
+    // 3. Reconfigure `hydrate.dirs` to select ONLY `packages/ui` (the pnpm target). Recovery of
+    //    the `Committing` journal MUST clear the stale `packages/ui:js` hash BEFORE removing the
+    //    backup so this run does NOT take a false pnpm cache hit on the npm-created tree!
+    enroll_repo(
+        &home,
+        &repo,
+        "crash-commit-0001",
+        vec![bin_dir.clone()],
+        HydrateConfigPatch {
+            dirs: Some(vec!["packages/ui".to_string()]),
+            ..HydrateConfigPatch::default()
+        },
+    );
+
+    let out2 = run_hydrate(&opts).expect("hydrate selecting only pnpm target after crash");
+    assert!(out2.failed_ecosystems.is_empty());
+    assert_eq!(
+        out2.hydrated_ecosystems,
+        vec!["packages/ui:js".to_string()],
+        "pnpm target MUST NOT take a cache hit after recovering a Committing npm backup journal"
+    );
+    assert_eq!(
+        fs::read_to_string(&pnpm_log).unwrap().lines().count(),
+        2,
+        "pnpm must re-run after Committing npm backup recovery"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("packages/ui/node_modules/pnpm-marker.txt")).unwrap(),
+        "pnpm-tree\n",
+        "pnpm dependencies must be reinstalled"
+    );
+    assert!(!gitdir.join("grove-npm-backup.json").exists());
+    assert!(!backup_dir.exists());
+}
+
+#[test]
+fn git_post_checkout_on_switch_false_compares_promoted_npm_fingerprints_without_resolver() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(
+        ".gitignore",
+        "node_modules/\npackages/*/node_modules/\n.env.local\n",
+        "gitignore",
+    );
+    repo.commit_file(
+        "package.json",
+        "{\"name\":\"promo-sw\",\"private\":true,\"workspaces\":[\"packages/*\"]}\n",
+        "root package.json",
+    );
+    repo.commit_file(
+        "package-lock.json",
+        "{\"name\":\"promo-sw\",\"lockfileVersion\":3,\"rev\":\"A\"}\n",
+        "root lockfile rev A",
+    );
+    repo.commit_file(
+        "packages/ui/package.json",
+        "{\"name\":\"@promo/ui\",\"version\":\"1.0.0\"}\n",
+        "ui package.json",
+    );
+    repo.commit_file(
+        "packages/ui/package-lock.json",
+        "{\"name\":\"@promo/ui\",\"lockfileVersion\":3,\"rev\":\"UI1\"}\n",
+        "ui lockfile",
+    );
+
+    let wt = repo.add_worktree("wt-promo-sw", "feat/promo-sw");
+    let prefix = home_tmp.path().join("promo-sw-prefix");
+    let bin_dir = prefix.join("bin");
+    let npm_log = home_tmp.path().join("promo-sw-npm.log");
+    write_executable(
+        &bin_dir,
+        "npm",
+        &format!(
+            "#!/bin/sh\nset -e\necho run >> '{log}'\nmkdir -p '{wt}/node_modules' '{wt}/packages/ui/node_modules'\necho ok > '{wt}/node_modules/ok.txt'\nexit 0\n",
+            log = npm_log.display(),
+            wt = wt.display(),
+        ),
+    );
+
+    let mut extra_bins = vec![bin_dir.clone()];
+    let real_node_dir = find_real_npm_with_map_workspaces()
+        .map(|(_, node_bin, _)| node_bin.parent().unwrap().to_path_buf());
+    if let Some(ref node_dir) = real_node_dir {
+        extra_bins.push(node_dir.clone());
+    }
+
+    enroll_repo(
+        &home,
+        &repo,
+        "promo-sw-0001",
+        extra_bins,
+        HydrateConfigPatch {
+            dirs: Some(vec!["packages/ui".to_string()]),
+            on_switch: Some(false),
+            post_checkout_timeout_secs: Some(2),
+            ..HydrateConfigPatch::default()
+        },
+    );
+
+    let mut path_entries: Vec<&Path> = vec![bin_dir.as_path()];
+    if let Some(ref node_dir) = real_node_dir {
+        path_entries.push(node_dir.as_path());
+    }
+    path_entries.push(Path::new("/usr/bin"));
+    path_entries.push(Path::new("/bin"));
+    let new_path = std::env::join_paths(path_entries).expect("join PATH");
+    let _env = EnvGuard::set(&[
+        ("GROVE_HOME", Some(home.root.as_os_str())),
+        ("PATH", Some(&new_path)),
+    ]);
+
+    // 1. Initial hydrate installs `packages/ui` promoted to worktree root `.`.
+    let out1 = run_hydrate(&HydrateOptions {
+        target_path: Some(wt.clone()),
+        global_repo: None,
+        quiet: true,
+        git_post_checkout: None,
+        session_start: false,
+        trust: false,
+        allow_dirty: false,
+    })
+    .expect("initial promoted hydrate");
+    assert_eq!(out1.hydrated_ecosystems, vec!["packages/ui:js".to_string()]);
+    assert_eq!(fs::read_to_string(&npm_log).unwrap().lines().count(), 1);
+
+    // Install a sentinel `@npmcli/map-workspaces` next to `npm` so any attempt to invoke
+    // the resolver during branch-switch skip is caught immediately.
+    let mapper_started = home_tmp.path().join("promo-sw-mapper-started.txt");
+    if real_node_dir.is_some() {
+        let mw_dir = prefix.join("lib/node_modules/npm/node_modules/@npmcli/map-workspaces");
+        fs::create_dir_all(&mw_dir).unwrap();
+        fs::write(
+            mw_dir.join("package.json"),
+            "{\"name\":\"@npmcli/map-workspaces\",\"main\":\"index.js\"}\n",
+        )
+        .unwrap();
+        fs::write(
+            mw_dir.join("index.js"),
+            format!(
+                "const fs = require('fs');\nmodule.exports = async () => {{\n  fs.writeFileSync({}, 'started\\n');\n  await new Promise((r) => setTimeout(r, 15000));\n  return new Map();\n}};\n",
+                serde_json::to_string(&mapper_started.to_string_lossy()).unwrap(),
+            ),
+        )
+        .unwrap();
+    }
+
+    // 2. Switch to another commit with IDENTICAL manifests/lockfiles -> MUST NOT emit a
+    //    false "lockfile changed on branch switch" warning and MUST NOT spawn the resolver.
+    let head1 = git_ok(&wt, &["rev-parse", "HEAD"]);
+    repo.commit_file("README.md", "docs only\n", "docs-only commit");
+    git_ok(&wt, &["merge", "--ff-only", "main"]);
+    let head2 = git_ok(&wt, &["rev-parse", "HEAD"]);
+
+    let out_same = run_hydrate(&HydrateOptions {
+        target_path: Some(wt.clone()),
+        global_repo: None,
+        quiet: true,
+        git_post_checkout: Some((head1, head2.clone(), "1".to_string())),
+        session_start: false,
+        trust: false,
+        allow_dirty: false,
+    })
+    .expect("on_switch=false with identical manifests on promoted workspace");
+    assert!(!out_same.timed_out);
+    assert!(
+        !mapper_started.exists(),
+        "resolver must NOT be invoked on on_switch=false"
+    );
+    assert!(
+        !out_same
+            .warnings
+            .iter()
+            .any(|w| w.contains("lockfile changed on branch switch")),
+        "identical manifests on promoted workspace must NOT emit false lockfile warning; warnings={:?}",
+        out_same.warnings
+    );
+
+    // 3. Switch to a commit where the governing ROOT `package-lock.json` changed -> MUST emit
+    //    the advisory warning, STILL without spawning the resolver!
+    repo.commit_file(
+        "package-lock.json",
+        "{\"name\":\"promo-sw\",\"lockfileVersion\":3,\"rev\":\"B\"}\n",
+        "root lockfile rev B",
+    );
+    git_ok(&wt, &["merge", "--ff-only", "main"]);
+    let head3 = git_ok(&wt, &["rev-parse", "HEAD"]);
+
+    let out_changed = run_hydrate(&HydrateOptions {
+        target_path: Some(wt.clone()),
+        global_repo: None,
+        quiet: true,
+        git_post_checkout: Some((head2, head3, "1".to_string())),
+        session_start: false,
+        trust: false,
+        allow_dirty: false,
+    })
+    .expect("on_switch=false with changed root lockfile on promoted workspace");
+    assert!(!out_changed.timed_out);
+    assert!(
+        !mapper_started.exists(),
+        "resolver must STILL NOT be invoked when root lockfile changed under on_switch=false"
+    );
+    assert!(
+        out_changed
+            .warnings
+            .iter()
+            .any(|w| w.contains("lockfile changed on branch switch")),
+        "changed root lockfile must emit advisory warning; warnings={:?}",
+        out_changed.warnings
+    );
+    assert_eq!(fs::read_to_string(&npm_log).unwrap().lines().count(), 1);
+}
+
+#[test]
+fn hydrate_revalidates_cached_npm_target_when_earlier_installer_mutates_root_manifest() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(
+        ".gitignore",
+        "node_modules/\ntools/prep/node_modules/\npackages/*/node_modules/\n.env.local\n",
+        "gitignore",
+    );
+    repo.commit_file(
+        "tools/prep/package.json",
+        "{\"name\":\"prep\",\"version\":\"1.0.0\"}\n",
+        "prep package.json",
+    );
+    repo.commit_file(
+        "tools/prep/pnpm-lock.yaml",
+        "lockfileVersion: '9.0'\nrev: 1\n",
+        "prep lockfile rev 1",
+    );
+    repo.commit_file(
+        "package.json",
+        "{\"name\":\"reval-root\",\"private\":true,\"workspaces\":[\"packages/ui\"]}\n",
+        "root package.json",
+    );
+    repo.commit_file(
+        "package-lock.json",
+        "{\"name\":\"reval-root\",\"lockfileVersion\":3,\"rev\":\"A\"}\n",
+        "root lockfile rev A",
+    );
+    repo.commit_file(
+        "packages/ui/package.json",
+        "{\"name\":\"@reval/ui\",\"version\":\"1.0.0\"}\n",
+        "ui package.json",
+    );
+    repo.commit_file(
+        "packages/api/package.json",
+        "{\"name\":\"@reval/api\",\"version\":\"1.0.0\"}\n",
+        "api package.json",
+    );
+
+    let wt = repo.add_worktree("wt-reval-npm", "feat/reval-npm");
+    let bin_dir = home_tmp.path().join("reval-npm-bin");
+    let npm_log = home_tmp.path().join("reval-npm.log");
+    let prep_mode = home_tmp.path().join("reval-prep-mode.txt");
+    fs::write(&prep_mode, "noop\n").unwrap();
+
+    // Fake `pnpm` for `tools/prep`: in `noop` mode leaves root untouched; in `mutate` mode
+    // updates root `package.json` and `package-lock.json` to rev B.
+    write_executable(
+        &bin_dir,
+        "pnpm",
+        &format!(
+            "#!/bin/sh\nset -e\nmkdir -p node_modules\necho prep-ok > node_modules/prep.txt\nmode=$(cat '{mode}')\nif [ \"$mode\" = 'mutate' ]; then\n  printf '%s\\n' '{{\"name\":\"reval-root\",\"private\":true,\"workspaces\":[\"packages/ui\",\"packages/api\"]}}' > '{wt}/package.json'\n  printf '%s\\n' '{{\"name\":\"reval-root\",\"lockfileVersion\":3,\"rev\":\"B\"}}' > '{wt}/package-lock.json'\nfi\nexit 0\n",
+            mode = prep_mode.display(),
+            wt = wt.display(),
+        ),
+    );
+    write_executable(
+        &bin_dir,
+        "npm",
+        &format!(
+            "#!/bin/sh\nset -e\necho run >> '{log}'\nmkdir -p '{wt}/node_modules'\ncp '{wt}/package-lock.json' '{wt}/node_modules/installed-lock.json'\nexit 0\n",
+            log = npm_log.display(),
+            wt = wt.display(),
+        ),
+    );
+
+    enroll_repo(
+        &home,
+        &repo,
+        "reval-npm-0001",
+        vec![bin_dir.clone()],
+        HydrateConfigPatch {
+            dirs: Some(vec!["tools/prep".to_string(), ".".to_string()]),
+            ..HydrateConfigPatch::default()
+        },
+    );
+
+    let new_path = base_path_with(&bin_dir);
+    let _env = EnvGuard::set(&[
+        ("GROVE_HOME", Some(home.root.as_os_str())),
+        ("PATH", Some(&new_path)),
+    ]);
+
+    let opts = HydrateOptions {
+        target_path: Some(wt.clone()),
+        global_repo: None,
+        quiet: true,
+        git_post_checkout: None,
+        session_start: false,
+        trust: false,
+        allow_dirty: false,
+    };
+
+    // 1. Initial hydrate caches both `tools/prep:js` and `.:js` (at rev A).
+    let out1 = run_hydrate(&opts).expect("initial hydrate");
+    assert!(out1.failed_ecosystems.is_empty());
+    assert_eq!(fs::read_to_string(&npm_log).unwrap().lines().count(), 1);
+    assert!(
+        fs::read_to_string(wt.join("node_modules/installed-lock.json"))
+            .unwrap()
+            .contains("\"rev\":\"A\"")
+    );
+
+    // 2. Make ONLY `tools/prep` stale while `prep_mode = noop` -> cached root npm target MUST
+    //    preserve its cache hit (npm NOT invoked).
+    repo.commit_file(
+        "tools/prep/pnpm-lock.yaml",
+        "lockfileVersion: '9.0'\nrev: 2\n",
+        "prep lockfile rev 2",
+    );
+    git_ok(&wt, &["merge", "--ff-only", "main"]);
+
+    let out2 = run_hydrate(&opts).expect("hydrate with non-mutating prep");
+    assert!(out2.failed_ecosystems.is_empty());
+    assert_eq!(out2.hydrated_ecosystems, vec!["tools/prep:js".to_string()]);
+    assert_eq!(
+        fs::read_to_string(&npm_log).unwrap().lines().count(),
+        1,
+        "unchanged root npm target must keep its cache hit when prep does not touch root inputs"
+    );
+
+    // 3. Make ONLY `tools/prep` stale while `prep_mode = mutate` -> `tools/prep` edits root
+    //    `package.json` and `package-lock.json` to rev B; Grove MUST revalidate the cached
+    //    root npm target and re-install it instead of leaving it silently cached at rev A!
+    fs::write(&prep_mode, "mutate\n").unwrap();
+    repo.commit_file(
+        "tools/prep/pnpm-lock.yaml",
+        "lockfileVersion: '9.0'\nrev: 3\n",
+        "prep lockfile rev 3",
+    );
+    git_ok(&wt, &["merge", "--ff-only", "main"]);
+
+    let out3 = run_hydrate(&opts).expect("hydrate with mutating prep");
+    assert!(
+        out3.failed_ecosystems.is_empty(),
+        "unexpected failures: {:?}",
+        out3.failed_ecosystems
+    );
+    assert!(
+        out3.hydrated_ecosystems.contains(&".:js".to_string()),
+        "cached root npm target must be revalidated and re-installed after tools/prep mutated root manifest/lockfile; hydrated={:?}",
+        out3.hydrated_ecosystems
+    );
+    assert_eq!(
+        fs::read_to_string(&npm_log).unwrap().lines().count(),
+        2,
+        "root npm target must re-run after its inputs changed"
+    );
+    assert!(
+        fs::read_to_string(wt.join("node_modules/installed-lock.json"))
+            .unwrap()
+            .contains("\"rev\":\"B\""),
+        "root node_modules must reflect the updated rev B lockfile"
+    );
+}
+
+#[test]
+fn hydrate_does_not_restore_cleared_same_root_npm_peer_hash_when_tree_changes() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(
+        ".gitignore",
+        "node_modules/\npackages/*/node_modules/\n.env.local\n",
+        "gitignore",
+    );
+    repo.commit_file(
+        "package.json",
+        "{\"name\":\"peer-tree\",\"private\":true,\"workspaces\":[\"packages/*\"]}\n",
+        "root package.json",
+    );
+    repo.commit_file(
+        "package-lock.json",
+        "{\"name\":\"peer-tree\",\"lockfileVersion\":3,\"rev\":\"R1\"}\n",
+        "root lockfile",
+    );
+    repo.commit_file(
+        "packages/a/package.json",
+        "{\"name\":\"@peer/a\",\"version\":\"1.0.0\"}\n",
+        "a package.json",
+    );
+    repo.commit_file(
+        "packages/a/package-lock.json",
+        "{\"name\":\"@peer/a\",\"lockfileVersion\":3,\"rev\":\"A1\"}\n",
+        "a lockfile",
+    );
+    repo.commit_file(
+        "packages/b/package.json",
+        "{\"name\":\"@peer/b\",\"version\":\"1.0.0\"}\n",
+        "b package.json",
+    );
+    repo.commit_file(
+        "packages/b/package-lock.json",
+        "{\"name\":\"@peer/b\",\"lockfileVersion\":3,\"rev\":\"B1\"}\n",
+        "b lockfile",
+    );
+
+    let wt = repo.add_worktree("wt-peer-tree", "feat/peer-tree");
+    let bin_dir = home_tmp.path().join("peer-tree-bin");
+    // Both `packages/a` and `packages/b` share effective root `.` and BOTH create root
+    // `node_modules` (so neither leaves any recorded path missing!), EXCEPT `packages/a` and
+    // `packages/b` write DIFFERENT contents into `node_modules/dep.txt`.
+    write_executable(
+        &bin_dir,
+        "npm",
+        &format!(
+            "#!/bin/sh\nset -e\nbase=$(basename \"$PWD\")\nmkdir -p '{wt}/node_modules'\necho \"from-$base\" > '{wt}/node_modules/dep.txt'\nexit 0\n",
+            wt = wt.display(),
+        ),
+    );
+
+    enroll_repo(
+        &home,
+        &repo,
+        "peer-tree-0001",
+        vec![bin_dir.clone()],
+        HydrateConfigPatch {
+            dirs: Some(vec!["packages/a".to_string(), "packages/b".to_string()]),
+            ..HydrateConfigPatch::default()
+        },
+    );
+
+    let new_path = base_path_with(&bin_dir);
+    let _env = EnvGuard::set(&[
+        ("GROVE_HOME", Some(home.root.as_os_str())),
+        ("PATH", Some(&new_path)),
+    ]);
+
+    let out = run_hydrate(&HydrateOptions {
+        target_path: Some(wt.clone()),
+        global_repo: None,
+        quiet: true,
+        git_post_checkout: None,
+        session_start: false,
+        trust: false,
+        allow_dirty: false,
+    })
+    .expect("overlapping same-root installs with changing tree must terminate cleanly");
+
+    // Because each install changes `node_modules/dep.txt`, `commit()` clears the peer's hash
+    // on disk and the success-path marker write MUST NOT restore that cleared hash!
+    assert!(
+        out.failed_ecosystems
+            .iter()
+            .any(|(k, _)| k == "packages/a:js"),
+        "conflicting same-root peer whose tree changed must not silently pass as cached; failed={:?}",
+        out.failed_ecosystems
+    );
+    let gitdir = worktree_gitdir(&wt);
+    let marker: HydratedMarker =
+        read_json(&gitdir.join("grove-hydrated.json")).expect("read hydrated marker");
+    assert!(
+        !marker.ecosystem_hashes.contains_key("packages/a:js"),
+        "success-path marker write must NOT restore packages/a:js hash that commit() cleared; hashes={:?}",
+        marker.ecosystem_hashes
+    );
+}
+
+#[test]
+fn hydrate_does_not_cache_npm_lockfile_mutated_by_its_own_postinstall() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(".gitignore", "node_modules/\n.env.local\n", "gitignore");
+    repo.commit_file(
+        "package.json",
+        "{\"name\":\"self-mutate\",\"version\":\"1.0.0\"}\n",
+        "root package.json",
+    );
+    repo.commit_file(
+        "package-lock.json",
+        "{\"name\":\"self-mutate\",\"lockfileVersion\":3,\"rev\":\"A\"}\n",
+        "root lockfile rev A",
+    );
+
+    let wt = repo.add_worktree("wt-self-mutate", "feat/self-mutate");
+    let bin_dir = home_tmp.path().join("self-mutate-bin");
+    let npm_log = home_tmp.path().join("self-mutate-npm.log");
+    // Fake `npm ci`: installs deps from whatever lockfile was present at start, and its
+    // `postinstall` rewrites `package-lock.json` from rev A to rev B.
+    write_executable(
+        &bin_dir,
+        "npm",
+        &format!(
+            "#!/bin/sh\nset -e\necho run >> '{log}'\nmkdir -p node_modules\ncp package-lock.json node_modules/installed-from.json\nprintf '%s\\n' '{{\"name\":\"self-mutate\",\"lockfileVersion\":3,\"rev\":\"B\"}}' > package-lock.json\nexit 0\n",
+            log = npm_log.display(),
+        ),
+    );
+
+    enroll_repo(
+        &home,
+        &repo,
+        "self-mutate-0001",
+        vec![bin_dir.clone()],
+        HydrateConfigPatch::default(),
+    );
+
+    let new_path = base_path_with(&bin_dir);
+    let _env = EnvGuard::set(&[
+        ("GROVE_HOME", Some(home.root.as_os_str())),
+        ("PATH", Some(&new_path)),
+    ]);
+
+    let opts = HydrateOptions {
+        target_path: Some(wt.clone()),
+        global_repo: None,
+        quiet: true,
+        git_post_checkout: None,
+        session_start: false,
+        trust: false,
+        allow_dirty: false,
+    };
+
+    // 1. First hydrate succeeds (installing rev A deps while postinstall writes rev B),
+    //    records installed_paths, warns, and MUST NOT cache rev B's hash in grove-hydrated.json!
+    let out1 = run_hydrate(&opts).expect("first hydrate with self-mutating postinstall");
+    assert!(out1.failed_ecosystems.is_empty());
+    assert_eq!(out1.hydrated_ecosystems, vec![".:js".to_string()]);
+    assert!(
+        out1.warnings
+            .iter()
+            .any(|w| w.contains("modified its own manifest or lockfile")),
+        "expected warning when installer mutates its own lockfile; warnings={:?}",
+        out1.warnings
+    );
+    assert!(
+        fs::read_to_string(wt.join("node_modules/installed-from.json"))
+            .unwrap()
+            .contains("\"rev\":\"A\"")
+    );
+    let gitdir = worktree_gitdir(&wt);
+    let marker1: HydratedMarker =
+        read_json(&gitdir.join("grove-hydrated.json")).expect("read hydrated marker");
+    assert!(
+        !marker1.ecosystem_hashes.contains_key(".:js"),
+        "rev B lockfile mutated by npm postinstall must NOT be cached beside rev A deps; hashes={:?}",
+        marker1.ecosystem_hashes
+    );
+    assert!(
+        marker1
+            .installed_paths
+            .get(".:js")
+            .is_some_and(|paths| paths.iter().any(|p| p == "node_modules")),
+        "successful install must still record installed_paths: {:?}",
+        marker1.installed_paths
+    );
+
+    // 2. Subsequent `grove hydrate --allow-dirty` MUST NOT falsely skip npm! It runs npm
+    //    against rev B (which now leaves rev B unchanged) and caches rev B once installed.
+    let out2 = run_hydrate(&HydrateOptions {
+        allow_dirty: true,
+        ..opts
+    })
+    .expect("second hydrate --allow-dirty must not falsely skip npm");
+    assert!(out2.failed_ecosystems.is_empty());
+    assert_eq!(
+        out2.hydrated_ecosystems,
+        vec![".:js".to_string()],
+        "second hydrate must re-run npm instead of falsely cache-hitting rev B"
+    );
+    assert_eq!(fs::read_to_string(&npm_log).unwrap().lines().count(), 2);
+    assert!(
+        fs::read_to_string(wt.join("node_modules/installed-from.json"))
+            .unwrap()
+            .contains("\"rev\":\"B\"")
+    );
+    let marker2: HydratedMarker =
+        read_json(&gitdir.join("grove-hydrated.json")).expect("read updated hydrated marker");
+    assert!(
+        marker2.ecosystem_hashes.contains_key(".:js"),
+        "once npm runs against rev B without changing it, rev B should be cached"
+    );
 }
