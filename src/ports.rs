@@ -1,10 +1,11 @@
 use crate::config::{
     read_json_optional, write_json_atomic, EnvConfig, GroveHome, LocalSumEntry, LocalSums,
-    PortsConfig, SlotEntry, SlotsState,
+    PortsConfig, SlotEntry, SlotsState, VersionedState, STATE_SCHEMA_VERSION,
 };
 use crate::env_sync::{
-    check_denylist, normalize_env_bytes, strip_managed_port_blocks, DenylistVerdict,
-    PORT_BLOCK_END, PORT_BLOCK_START, SHADOWED_LINE_PREFIX,
+    advance_dotenv_quote_state, check_denylist, normalize_env_bytes, parse_env_assignment,
+    strip_managed_port_blocks, DenylistVerdict, PORT_BLOCK_END, PORT_BLOCK_START,
+    SHADOWED_LINE_PREFIX,
 };
 use crate::exit::GroveError;
 use crate::git::{GitMode, GitRunner};
@@ -381,8 +382,9 @@ fn validate_ports_file_path(rel: &Path, env_cfg: Option<&EnvConfig>) -> Result<(
         )));
     }
 
+    let norm_rel: PathBuf = comps.iter().collect();
     match env_cfg {
-        Some(cfg) => match check_denylist(rel, cfg) {
+        Some(cfg) => match check_denylist(&norm_rel, cfg) {
             DenylistVerdict::Allowed => Ok(()),
             DenylistVerdict::BlockedImmutable(reason)
             | DenylistVerdict::BlockedOverridable(reason) => {
@@ -392,7 +394,7 @@ fn validate_ports_file_path(rel: &Path, env_cfg: Option<&EnvConfig>) -> Result<(
                 )))
             }
         },
-        None => match check_denylist(rel, &EnvConfig::default()) {
+        None => match check_denylist(&norm_rel, &EnvConfig::default()) {
             DenylistVerdict::BlockedImmutable(reason) => Err(GroveError::SafetyRefusal(format!(
                 "disallowed [ports.files] target path '{}': {reason}",
                 rel.display()
@@ -400,6 +402,34 @@ fn validate_ports_file_path(rel: &Path, env_cfg: Option<&EnvConfig>) -> Result<(
             DenylistVerdict::Allowed | DenylistVerdict::BlockedOverridable(_) => Ok(()),
         },
     }
+}
+
+/// Validates an explicit `--env-file` selection against `ports_config` before any slot
+/// allocation or reallocation mutates on-disk state (§6.2).
+pub fn validate_run_env_file_selection(
+    ports_config: &PortsConfig,
+    env_file: Option<&Path>,
+    _caller_rel_dir: &Path,
+) -> Result<(), GroveError> {
+    let Some(rel) = env_file else {
+        return Ok(());
+    };
+    let norm_key = normalize_rel_key(rel)?;
+    if ports_config.files.is_empty() {
+        if norm_key == ".env.local" {
+            return Ok(());
+        }
+    } else {
+        for configured_rel in ports_config.files.keys() {
+            if normalize_rel_key(Path::new(configured_rel))? == norm_key {
+                return Ok(());
+            }
+        }
+    }
+    Err(GroveError::Usage(format!(
+        "env file '{}' is not configured under [ports.files]",
+        rel.display()
+    )))
 }
 
 fn render_file_template(
@@ -1011,18 +1041,28 @@ pub struct ReadonlySlotLookup {
     pub stored_vars_match: bool,
 }
 
+/// Detailed outcome of a read-only slot lookup distinguishing a missing saved slot
+/// from a saved slot that is no longer valid under the current `[ports]` configuration.
+#[derive(Debug)]
+pub enum ExistingSlotLookup {
+    Valid(ReadonlySlotLookup),
+    InvalidSavedSlot(GroveError),
+    Missing,
+}
+
 /// Reads an existing slot assignment strictly read-only (zero writes, zero lockfile creation),
-/// also reporting whether the stored `slots.json` `vars`/`ports` match `req.ports_config`.
-pub fn lookup_existing_slot_readonly(
+/// distinguishing a missing entry from a saved slot that fails rendering/validation under
+/// `req.ports_config`.
+pub fn lookup_existing_slot_status(
     home: &GroveHome,
     req: &SlotRequest,
-) -> Result<Option<ReadonlySlotLookup>, GroveError> {
+) -> Result<ExistingSlotLookup, GroveError> {
     validate_ports_config(&req.ports_config)?;
     let canon_gitdir = canonicalize_best_effort(&req.gitdir);
     let canon_wt = canonicalize_best_effort(&req.worktree_path);
 
     if req.is_primary {
-        return Ok(Some(ReadonlySlotLookup {
+        return Ok(ExistingSlotLookup::Valid(ReadonlySlotLookup {
             assignment: build_primary_assignment(
                 &req.repo_id,
                 &canon_gitdir,
@@ -1036,22 +1076,47 @@ pub fn lookup_existing_slot_readonly(
     let gitdir_key = path_to_utf8_key(&canon_gitdir)?;
     let slots = read_json_optional::<SlotsState>(&home.slots_path())?.unwrap_or_default();
     let Some(entry) = slots.entries.get(&gitdir_key) else {
-        return Ok(None);
+        return Ok(ExistingSlotLookup::Missing);
     };
 
-    let assignment = build_assignment_for_slot(
+    if !(MIN_SLOT..=MAX_SLOT).contains(&entry.slot) {
+        return Ok(ExistingSlotLookup::InvalidSavedSlot(
+            GroveError::Operational(format!(
+                "saved slot {} is out of valid range {MIN_SLOT}..={MAX_SLOT} for repository '{}'",
+                entry.slot, req.repo_id
+            )),
+        ));
+    }
+
+    let assignment = match build_assignment_for_slot(
         &req.repo_id,
         &canon_gitdir,
         &canon_wt,
         entry.slot,
         &req.ports_config,
         entry.previous_ports.clone(),
-    )?;
+    ) {
+        Ok(assignment) => assignment,
+        Err(err) => return Ok(ExistingSlotLookup::InvalidSavedSlot(err)),
+    };
     let stored_vars_match = entry.vars == assignment.vars && entry.ports == assignment.ports;
-    Ok(Some(ReadonlySlotLookup {
+    Ok(ExistingSlotLookup::Valid(ReadonlySlotLookup {
         assignment,
         stored_vars_match,
     }))
+}
+
+/// Reads an existing slot assignment strictly read-only (zero writes, zero lockfile creation),
+/// also reporting whether the stored `slots.json` `vars`/`ports` match `req.ports_config`.
+pub fn lookup_existing_slot_readonly(
+    home: &GroveHome,
+    req: &SlotRequest,
+) -> Result<Option<ReadonlySlotLookup>, GroveError> {
+    match lookup_existing_slot_status(home, req)? {
+        ExistingSlotLookup::Valid(found) => Ok(Some(found)),
+        ExistingSlotLookup::InvalidSavedSlot(err) => Err(err),
+        ExistingSlotLookup::Missing => Ok(None),
+    }
 }
 
 /// Reads an existing slot assignment strictly read-only (zero writes, zero lockfile creation).
@@ -1098,50 +1163,55 @@ pub fn allocate_or_get_slot(
     if let Some(ref entry) = existing {
         if (MIN_SLOT..=MAX_SLOT).contains(&entry.slot) {
             if let Some((vars, ports)) = compute_slot_vars(&req.ports_config, entry.slot) {
-                let reserved = collect_reserved_ports(
-                    &slots,
-                    Some(&gitdir_key),
-                    &req.ports_config,
-                    &entry.previous_ports,
-                );
-                let repo_slot_taken = slots.entries.iter().any(|(k, e)| {
-                    k != &gitdir_key && e.repo_id == req.repo_id && e.slot == entry.slot
-                });
-                let owned: HashSet<u16> = entry.ports.iter().copied().collect();
-
-                let no_reserved_collision =
-                    !repo_slot_taken && ports.iter().all(|p| !reserved.contains(p));
-                let new_ports_free = no_reserved_collision
-                    && ports
-                        .iter()
-                        .filter(|p| !owned.contains(p))
-                        .all(|&p| probe_loopback_port(p) != PortProbeStatus::InUse);
-
-                if no_reserved_collision && new_ports_free {
-                    let wt_str = path_to_utf8_key(&canon_wt)?;
-                    let updated_entry = SlotEntry {
-                        repo_id: req.repo_id.clone(),
-                        worktree_path: wt_str,
-                        slot: entry.slot,
-                        vars: vars.clone(),
-                        ports: ports.clone(),
-                        previous_ports: entry.previous_ports.clone(),
-                    };
-                    if updated_entry != *entry {
-                        slots.entries.insert(gitdir_key.clone(), updated_entry);
-                        dirty = true;
-                    }
-                    if dirty {
-                        write_json_atomic(&home.slots_path(), &slots, 0o600)?;
-                    }
-                    return build_assignment_for_slot(
-                        &req.repo_id,
-                        &canon_gitdir,
-                        &canon_wt,
-                        entry.slot,
+                if let Ok(rendered_files) = render_ports_files(&req.ports_config, entry.slot, &vars)
+                {
+                    let reserved = collect_reserved_ports(
+                        &slots,
+                        Some(&gitdir_key),
                         &req.ports_config,
-                        entry.previous_ports.clone(),
+                        &entry.previous_ports,
                     );
+                    let repo_slot_taken = slots.entries.iter().any(|(k, e)| {
+                        k != &gitdir_key && e.repo_id == req.repo_id && e.slot == entry.slot
+                    });
+                    let owned: HashSet<u16> = entry.ports.iter().copied().collect();
+
+                    let no_reserved_collision =
+                        !repo_slot_taken && ports.iter().all(|p| !reserved.contains(p));
+                    let new_ports_free = no_reserved_collision
+                        && ports
+                            .iter()
+                            .filter(|p| !owned.contains(p))
+                            .all(|&p| probe_loopback_port(p) != PortProbeStatus::InUse);
+
+                    if no_reserved_collision && new_ports_free {
+                        let wt_str = path_to_utf8_key(&canon_wt)?;
+                        let updated_entry = SlotEntry {
+                            repo_id: req.repo_id.clone(),
+                            worktree_path: wt_str,
+                            slot: entry.slot,
+                            vars: vars.clone(),
+                            ports: ports.clone(),
+                            previous_ports: entry.previous_ports.clone(),
+                        };
+                        if updated_entry != *entry {
+                            slots.entries.insert(gitdir_key.clone(), updated_entry);
+                            dirty = true;
+                        }
+                        if dirty {
+                            write_json_atomic(&home.slots_path(), &slots, 0o600)?;
+                        }
+                        return Ok(SlotAssignment {
+                            repo_id: req.repo_id.clone(),
+                            gitdir: canon_gitdir,
+                            worktree_path: canon_wt,
+                            slot: entry.slot,
+                            vars,
+                            ports,
+                            previous_ports: entry.previous_ports.clone(),
+                            rendered_files,
+                        });
+                    }
                 }
             }
         }
@@ -1180,29 +1250,33 @@ pub fn allocate_or_get_slot(
             repo_id: req.repo_id.clone(),
             worktree_path: wt_str,
             slot: chosen.slot,
-            vars: chosen.vars,
-            ports: chosen.ports,
+            vars: chosen.vars.clone(),
+            ports: chosen.ports.clone(),
             previous_ports: previous_ports.clone(),
         },
     );
     write_json_atomic(&home.slots_path(), &slots, 0o600)?;
 
-    build_assignment_for_slot(
-        &req.repo_id,
-        &canon_gitdir,
-        &canon_wt,
-        chosen.slot,
-        &req.ports_config,
+    Ok(SlotAssignment {
+        repo_id: req.repo_id.clone(),
+        gitdir: canon_gitdir,
+        worktree_path: canon_wt,
+        slot: chosen.slot,
+        vars: chosen.vars,
+        ports: chosen.ports,
         previous_ports,
-    )
+        rendered_files: chosen.rendered_files,
+    })
 }
 
 /// Safely reallocates a linked worktree to a fresh port slot (§6.5):
 /// 1. Acquires locks in canonical ascending [`LockRank`] order (`worktree.lock` → `slots.lock`).
 /// 2. Moves any currently bound old ports into `previous_ports` so live listeners are never
 ///    double-assigned to sibling worktrees.
-/// 3. Claims a fresh slot (never reusing the prior slot) and atomically writes `slots.json`.
-/// 4. Re-patches managed `.env*` files and updates `<gitdir>/grove-local-sums.json`.
+/// 3. Preflights all managed `.env*` targets, then claims a fresh slot (never reusing the prior
+///    slot) and atomically writes `slots.json`.
+/// 4. Re-patches managed `.env*` files and updates `<gitdir>/grove-local-sums.json`, rolling
+///    back `slots.json` if patching still fails.
 pub fn reallocate_slot(
     home: &GroveHome,
     locks: &LockManager,
@@ -1227,7 +1301,7 @@ pub fn reallocate_slot(
     // Re-verify `<gitdir>` and worktree identity inside `worktree.lock` (§5.3).
     crate::hydrate::verify_worktree_identity_locked(&canon_gitdir, &canon_wt)?;
 
-    let assignment = {
+    let (assignment, prev_slots) = {
         let _slots_lock = locks.acquire_slots(req.lock_deadline)?;
         let mut slots = read_json_optional::<SlotsState>(&home.slots_path())?.unwrap_or_default();
         let _ = prune_stale_slots(home, &mut slots, Some(&gitdir_key));
@@ -1261,32 +1335,61 @@ pub fn reallocate_slot(
             old_slot,
         )?;
 
+        let assignment = SlotAssignment {
+            repo_id: req.repo_id.clone(),
+            gitdir: canon_gitdir.clone(),
+            worktree_path: canon_wt.clone(),
+            slot: chosen.slot,
+            vars: chosen.vars.clone(),
+            ports: chosen.ports.clone(),
+            previous_ports: previous_ports.clone(),
+            rendered_files: chosen.rendered_files,
+        };
+
+        // Preflight all managed dotenv targets before mutating `slots.json`.
+        preflight_patch_worktree_env_files(git, &canon_wt, &canon_gitdir, &assignment, env_config)?;
+
+        let prev_slots = slots.clone();
         let wt_str = path_to_utf8_key(&canon_wt)?;
         slots.entries.insert(
-            gitdir_key,
+            gitdir_key.clone(),
             SlotEntry {
                 repo_id: req.repo_id.clone(),
                 worktree_path: wt_str,
                 slot: chosen.slot,
                 vars: chosen.vars,
                 ports: chosen.ports,
-                previous_ports: previous_ports.clone(),
+                previous_ports,
             },
         );
         write_json_atomic(&home.slots_path(), &slots, 0o600)?;
 
-        build_assignment_for_slot(
-            &req.repo_id,
-            &canon_gitdir,
-            &canon_wt,
-            chosen.slot,
-            &req.ports_config,
-            previous_ports,
-        )?
+        (assignment, prev_slots)
     };
 
     // Still holding `worktree.lock` (after releasing `slots.lock`): re-patch `.env*` & sums.
-    patch_worktree_env_files(git, &canon_wt, &canon_gitdir, &assignment, env_config)?;
+    if let Err(err) =
+        patch_worktree_env_files(git, &canon_wt, &canon_gitdir, &assignment, env_config)
+    {
+        if let Ok(_slots_lock) = locks.acquire_slots(req.lock_deadline) {
+            let mut restored = read_json_optional::<SlotsState>(&home.slots_path())
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| prev_slots.clone());
+            match prev_slots.entries.get(&gitdir_key) {
+                Some(old_entry) => {
+                    restored
+                        .entries
+                        .insert(gitdir_key.clone(), old_entry.clone());
+                }
+                None => {
+                    restored.entries.remove(&gitdir_key);
+                }
+            }
+            let _ = write_json_atomic(&home.slots_path(), &restored, 0o600);
+        }
+        return Err(err);
+    }
 
     Ok(assignment)
 }
@@ -1295,6 +1398,7 @@ struct SelectedSlot {
     slot: u16,
     vars: BTreeMap<String, u16>,
     ports: Vec<u16>,
+    rendered_files: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 fn find_available_slot(
@@ -1327,12 +1431,20 @@ fn find_available_slot(
         if ports.iter().any(|p| reserved.contains(p)) {
             continue;
         }
+        let Ok(rendered_files) = render_ports_files(ports_config, slot, &vars) else {
+            continue;
+        };
         let all_free = ports
             .iter()
             .filter(|p| !owned_ports.contains(p))
             .all(|&p| probe_loopback_port(p) != PortProbeStatus::InUse);
         if all_free {
-            return Ok(SelectedSlot { slot, vars, ports });
+            return Ok(SelectedSlot {
+                slot,
+                vars,
+                ports,
+                rendered_files,
+            });
         }
     }
 
@@ -1392,20 +1504,11 @@ fn build_primary_assignment(
     build_assignment_for_slot(repo_id, canon_gitdir, canon_wt, 0, ports_config, Vec::new())
 }
 
-fn build_assignment_for_slot(
-    repo_id: &str,
-    canon_gitdir: &Path,
-    canon_wt: &Path,
-    slot: u16,
+fn render_ports_files(
     ports_config: &PortsConfig,
-    previous_ports: Vec<u16>,
-) -> Result<SlotAssignment, GroveError> {
-    let (vars, ports) = compute_slot_vars(ports_config, slot).ok_or_else(|| {
-        GroveError::Operational(format!(
-            "slot {slot} produces out-of-range derived ports for repository '{repo_id}'"
-        ))
-    })?;
-
+    slot: u16,
+    vars: &BTreeMap<String, u16>,
+) -> Result<BTreeMap<String, BTreeMap<String, String>>, GroveError> {
     let mut template_values: BTreeMap<String, String> = vars
         .iter()
         .map(|(k, v)| (k.clone(), v.to_string()))
@@ -1423,6 +1526,24 @@ fn build_assignment_for_slot(
         }
         rendered_files.insert(rel_key, rendered_entries);
     }
+    Ok(rendered_files)
+}
+
+fn build_assignment_for_slot(
+    repo_id: &str,
+    canon_gitdir: &Path,
+    canon_wt: &Path,
+    slot: u16,
+    ports_config: &PortsConfig,
+    previous_ports: Vec<u16>,
+) -> Result<SlotAssignment, GroveError> {
+    let (vars, ports) = compute_slot_vars(ports_config, slot).ok_or_else(|| {
+        GroveError::Operational(format!(
+            "slot {slot} produces out-of-range derived ports for repository '{repo_id}'"
+        ))
+    })?;
+
+    let rendered_files = render_ports_files(ports_config, slot, &vars)?;
 
     Ok(SlotAssignment {
         repo_id: repo_id.to_string(),
@@ -1514,10 +1635,269 @@ fn refresh_previous_ports(slots: &mut SlotsState) -> bool {
 // `.env*` Managed Port Block Patching (§6.5)
 // ---------------------------------------------------------------------------
 
+const PORT_TARGETS_FILE: &str = "grove-port-targets.json";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PortManagedTargets {
+    pub version: u32,
+    #[serde(default)]
+    pub files: BTreeSet<String>,
+}
+
+impl Default for PortManagedTargets {
+    fn default() -> Self {
+        Self {
+            version: STATE_SCHEMA_VERSION,
+            files: BTreeSet::new(),
+        }
+    }
+}
+
+impl VersionedState for PortManagedTargets {
+    const SCHEMA_NAME: &'static str = PORT_TARGETS_FILE;
+    fn schema_version(&self) -> u32 {
+        self.version
+    }
+}
+
+fn load_port_managed_targets(gitdir: &Path) -> Result<BTreeSet<String>, GroveError> {
+    let path = gitdir.join(PORT_TARGETS_FILE);
+    Ok(read_json_optional::<PortManagedTargets>(&path)?
+        .map(|state| state.files)
+        .unwrap_or_default())
+}
+
+fn save_port_managed_targets(gitdir: &Path, files: BTreeSet<String>) -> Result<(), GroveError> {
+    let path = gitdir.join(PORT_TARGETS_FILE);
+    let state = PortManagedTargets {
+        version: STATE_SCHEMA_VERSION,
+        files,
+    };
+    write_json_atomic(&path, &state, 0o600)
+}
+
+struct PatchedEnvResult {
+    new_bytes: Vec<u8>,
+    shadowed_keys: Vec<String>,
+    unshadowed_keys: Vec<String>,
+}
+
+fn compute_patched_env_bytes(
+    existing_bytes: &[u8],
+    rel: &Path,
+    vars: &BTreeMap<String, String>,
+) -> Result<PatchedEnvResult, GroveError> {
+    let (body_lines, _) = strip_managed_port_blocks(existing_bytes);
+    let mut processed_body = Vec::with_capacity(existing_bytes.len());
+    let mut shadowed_keys = Vec::new();
+    let mut unshadowed_keys = Vec::new();
+    let mut in_quote: Option<u8> = None;
+    let mut shadowed_multiline: Option<(u8, bool)> = None;
+    let mut shadowing_new_multiline: Option<u8> = None;
+
+    for line in body_lines {
+        if in_quote.is_some() {
+            processed_body.extend_from_slice(line);
+            advance_dotenv_quote_state(trim_line_endings(line), &mut in_quote);
+            continue;
+        }
+
+        if let Some((q, keep_shadowed)) = shadowed_multiline {
+            if let Some(orig) = line.strip_prefix(SHADOWED_LINE_PREFIX) {
+                let mut q_opt = Some(q);
+                advance_dotenv_quote_state(trim_line_endings(orig), &mut q_opt);
+                shadowed_multiline = q_opt.map(|next_q| (next_q, keep_shadowed));
+                if keep_shadowed {
+                    processed_body.extend_from_slice(line);
+                } else {
+                    processed_body.extend_from_slice(orig);
+                }
+                continue;
+            } else {
+                return Err(GroveError::SafetyRefusal(format!(
+                    "refusing to patch {} with unclosed multiline quote",
+                    rel.display()
+                )));
+            }
+        }
+
+        if shadowing_new_multiline.is_some() {
+            processed_body.extend_from_slice(SHADOWED_LINE_PREFIX);
+            processed_body.extend_from_slice(line);
+            advance_dotenv_quote_state(trim_line_endings(line), &mut shadowing_new_multiline);
+            continue;
+        }
+
+        if let Some(orig) = line.strip_prefix(SHADOWED_LINE_PREFIX) {
+            if let Some((key, val)) = parse_env_assignment(orig) {
+                let mut q_opt = None;
+                advance_dotenv_quote_state(val, &mut q_opt);
+                if vars.contains_key(key) {
+                    processed_body.extend_from_slice(line);
+                    shadowed_keys.push(key.to_string());
+                    shadowed_multiline = q_opt.map(|q| (q, true));
+                } else {
+                    processed_body.extend_from_slice(orig);
+                    unshadowed_keys.push(key.to_string());
+                    shadowed_multiline = q_opt.map(|q| (q, false));
+                }
+            } else {
+                processed_body.extend_from_slice(line);
+            }
+        } else if let Some((key, val)) = parse_env_assignment(line) {
+            let mut q_opt = None;
+            advance_dotenv_quote_state(val, &mut q_opt);
+            if vars.contains_key(key) {
+                processed_body.extend_from_slice(SHADOWED_LINE_PREFIX);
+                processed_body.extend_from_slice(line);
+                shadowed_keys.push(key.to_string());
+                shadowing_new_multiline = q_opt;
+            } else {
+                processed_body.extend_from_slice(line);
+                in_quote = q_opt;
+            }
+        } else {
+            processed_body.extend_from_slice(line);
+        }
+    }
+
+    if in_quote.is_some() || shadowed_multiline.is_some() || shadowing_new_multiline.is_some() {
+        return Err(GroveError::SafetyRefusal(format!(
+            "refusing to patch {} with unclosed multiline quote",
+            rel.display()
+        )));
+    }
+
+    let mut new_bytes = Vec::with_capacity(processed_body.len() + 128);
+    if !vars.is_empty() {
+        new_bytes.extend_from_slice(PORT_BLOCK_START);
+        new_bytes.push(b'\n');
+        for (k, v) in vars {
+            new_bytes.extend_from_slice(k.as_bytes());
+            new_bytes.push(b'=');
+            new_bytes.extend_from_slice(v.as_bytes());
+            new_bytes.push(b'\n');
+        }
+        new_bytes.extend_from_slice(PORT_BLOCK_END);
+        new_bytes.push(b'\n');
+        if !processed_body.is_empty() {
+            new_bytes.push(b'\n');
+            new_bytes.extend_from_slice(&processed_body);
+        }
+    } else {
+        new_bytes.extend_from_slice(&processed_body);
+    }
+
+    Ok(PatchedEnvResult {
+        new_bytes,
+        shadowed_keys,
+        unshadowed_keys,
+    })
+}
+
+fn worktree_patch_targets(assignment: &SlotAssignment) -> Vec<(PathBuf, BTreeMap<String, String>)> {
+    if assignment.rendered_files.is_empty() {
+        vec![(PathBuf::from(".env.local"), assignment.vars_as_strings())]
+    } else {
+        assignment
+            .rendered_files
+            .iter()
+            .map(|(rel, vars)| (PathBuf::from(rel), vars.clone()))
+            .collect()
+    }
+}
+
+fn preflight_managed_env_file(
+    root: &SafeRoot,
+    rel: &Path,
+    vars: &BTreeMap<String, String>,
+) -> Result<(), GroveError> {
+    for (k, v) in vars {
+        validate_port_env_key(k)?;
+        if v.bytes().any(|b| b == b'\n' || b == b'\r' || b == 0) {
+            return Err(GroveError::SafetyRefusal(format!(
+                "managed env value for '{k}' contains newline or NUL byte"
+            )));
+        }
+    }
+
+    match root.lstat(rel)? {
+        None => Ok(()),
+        Some(entry) => {
+            if entry.is_symlink {
+                return Err(GroveError::SafetyRefusal(format!(
+                    "refusing symlink at managed env file {}",
+                    rel.display()
+                )));
+            }
+            if entry.is_dir {
+                return Err(GroveError::SafetyRefusal(format!(
+                    "refusing directory at managed env file {}",
+                    rel.display()
+                )));
+            }
+            let existing_bytes = root.read_capped(rel, MAX_ENV_FILE_BYTES)?;
+            let _ = compute_patched_env_bytes(&existing_bytes, rel, vars)?;
+            Ok(())
+        }
+    }
+}
+
+fn preflight_patch_worktree_env_files(
+    git: &GitRunner,
+    worktree_path: &Path,
+    gitdir: &Path,
+    assignment: &SlotAssignment,
+    env_config: &EnvConfig,
+) -> Result<(), GroveError> {
+    let _ = env_config.parsed_secret_mode()?;
+    let wt_root = SafeRoot::open(worktree_path)?;
+    let targets = worktree_patch_targets(assignment);
+    let mut active_managed = BTreeSet::new();
+
+    for (rel, vars) in &targets {
+        validate_ports_file_path(rel, Some(env_config))?;
+
+        if is_tracked_in_worktree(git, worktree_path, rel)? {
+            continue;
+        }
+        if !is_gitignored_in_worktree(git, worktree_path, rel)? {
+            continue;
+        }
+
+        active_managed.insert(normalize_rel_key(rel)?);
+        preflight_managed_env_file(&wt_root, rel, vars)?;
+    }
+
+    let prev_managed = load_port_managed_targets(gitdir)?;
+    for old_key in &prev_managed {
+        if active_managed.contains(old_key) {
+            continue;
+        }
+        let old_rel = PathBuf::from(old_key);
+        if validate_ports_file_path(&old_rel, Some(env_config)).is_err() {
+            continue;
+        }
+        if is_tracked_in_worktree(git, worktree_path, &old_rel)? {
+            continue;
+        }
+        if !is_gitignored_in_worktree(git, worktree_path, &old_rel)? {
+            continue;
+        }
+        if let Some(entry) = wt_root.lstat(&old_rel)? {
+            if !entry.is_symlink && !entry.is_dir {
+                preflight_managed_env_file(&wt_root, &old_rel, &BTreeMap::new())?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
 /// Patches a `.env*` file beneath `root` via [`SafeRoot`] (`is_secret: true` with `secret_mode`):
 /// - Top-inserts `# >>> grove managed ports >>> ... # <<< grove managed ports <<<`
 /// - Shadows conflicting `KEY=...` and `export KEY=...` lines below as
-///   `# [grove-shadowed] <original line>`
+///   `# [grove-shadowed] <original line>` (respecting multiline quoted dotenv values)
 /// - Uncomments previously shadowed lines when a key leaves `vars`
 /// - Preserves normalized SHA-256 (patching a missing file yields `sha256("")`).
 pub fn patch_managed_env_file(
@@ -1554,56 +1934,11 @@ pub fn patch_managed_env_file(
         }
     };
 
-    let (body_lines, _) = strip_managed_port_blocks(&existing_bytes);
-    let mut processed_body = Vec::with_capacity(existing_bytes.len());
-    let mut shadowed_keys = Vec::new();
-    let mut unshadowed_keys = Vec::new();
-
-    for line in body_lines {
-        if let Some(orig) = line.strip_prefix(SHADOWED_LINE_PREFIX) {
-            if let Some(key) = parse_env_assignment_key(orig) {
-                if vars.contains_key(key) {
-                    processed_body.extend_from_slice(line);
-                    shadowed_keys.push(key.to_string());
-                } else {
-                    processed_body.extend_from_slice(orig);
-                    unshadowed_keys.push(key.to_string());
-                }
-            } else {
-                processed_body.extend_from_slice(line);
-            }
-        } else if let Some(key) = parse_env_assignment_key(line) {
-            if vars.contains_key(key) {
-                processed_body.extend_from_slice(SHADOWED_LINE_PREFIX);
-                processed_body.extend_from_slice(line);
-                shadowed_keys.push(key.to_string());
-            } else {
-                processed_body.extend_from_slice(line);
-            }
-        } else {
-            processed_body.extend_from_slice(line);
-        }
-    }
-
-    let mut new_bytes = Vec::with_capacity(processed_body.len() + 128);
-    if !vars.is_empty() {
-        new_bytes.extend_from_slice(PORT_BLOCK_START);
-        new_bytes.push(b'\n');
-        for (k, v) in vars {
-            new_bytes.extend_from_slice(k.as_bytes());
-            new_bytes.push(b'=');
-            new_bytes.extend_from_slice(v.as_bytes());
-            new_bytes.push(b'\n');
-        }
-        new_bytes.extend_from_slice(PORT_BLOCK_END);
-        new_bytes.push(b'\n');
-        if !processed_body.is_empty() {
-            new_bytes.push(b'\n');
-            new_bytes.extend_from_slice(&processed_body);
-        }
-    } else {
-        new_bytes.extend_from_slice(&processed_body);
-    }
+    let PatchedEnvResult {
+        new_bytes,
+        shadowed_keys,
+        unshadowed_keys,
+    } = compute_patched_env_bytes(&existing_bytes, rel, vars)?;
 
     let changed = created_new || new_bytes != existing_bytes;
     if changed {
@@ -1630,6 +1965,8 @@ pub fn patch_managed_env_file(
 ///   and non-`.git` path checks on every target.
 /// - Only patches files that are untracked AND gitignored so Grove never dirties tracked files
 ///   or creates untracked non-gitignored files that pollute `git status`.
+/// - Strips Grove's managed port block and restores shadowed assignments from any previously
+///   managed target removed from `[ports.files]`.
 /// - Never overwrites `normalized_sha256` or `synthesized` on existing `grove-local-sums.json`
 ///   entries so user edits to copied or synthesized files remain detectable.
 pub fn patch_worktree_env_files(
@@ -1646,16 +1983,10 @@ pub fn patch_worktree_env_files(
     let mut sums_dirty = false;
     let mut outcomes = Vec::new();
 
-    let targets: Vec<(PathBuf, BTreeMap<String, String>)> = if assignment.rendered_files.is_empty()
-    {
-        vec![(PathBuf::from(".env.local"), assignment.vars_as_strings())]
-    } else {
-        assignment
-            .rendered_files
-            .iter()
-            .map(|(rel, vars)| (PathBuf::from(rel), vars.clone()))
-            .collect()
-    };
+    let prev_managed = load_port_managed_targets(gitdir)?;
+    let mut active_managed = BTreeSet::new();
+
+    let targets = worktree_patch_targets(assignment);
 
     for (rel, vars) in targets {
         validate_ports_file_path(&rel, Some(env_config))?;
@@ -1667,9 +1998,10 @@ pub fn patch_worktree_env_files(
             continue;
         }
 
+        let rel_key = normalize_rel_key(&rel)?;
         let outcome = patch_managed_env_file(&wt_root, &rel, &vars, secret_mode)?;
+        active_managed.insert(rel_key.clone());
         if outcome.created_new {
-            let rel_key = normalize_rel_key(&rel)?;
             sums.files.insert(
                 rel_key,
                 LocalSumEntry {
@@ -1682,39 +2014,41 @@ pub fn patch_worktree_env_files(
         outcomes.push(outcome);
     }
 
+    for old_key in &prev_managed {
+        if active_managed.contains(old_key) {
+            continue;
+        }
+        let old_rel = PathBuf::from(old_key);
+        if validate_ports_file_path(&old_rel, Some(env_config)).is_err() {
+            continue;
+        }
+        if is_tracked_in_worktree(git, worktree_path, &old_rel)? {
+            continue;
+        }
+        if !is_gitignored_in_worktree(git, worktree_path, &old_rel)? {
+            continue;
+        }
+        let Some(entry) = wt_root.lstat(&old_rel)? else {
+            continue;
+        };
+        if entry.is_symlink || entry.is_dir {
+            continue;
+        }
+        let outcome = patch_managed_env_file(&wt_root, &old_rel, &BTreeMap::new(), secret_mode)?;
+        if outcome.changed {
+            outcomes.push(outcome);
+        }
+    }
+
     if sums_dirty {
         write_json_atomic(&sums_path, &sums, 0o600)?;
     }
 
+    if active_managed != prev_managed {
+        save_port_managed_targets(gitdir, active_managed)?;
+    }
+
     Ok(outcomes)
-}
-
-fn parse_env_assignment_key(line: &[u8]) -> Option<&str> {
-    let text = std::str::from_utf8(trim_line_endings(line)).ok()?;
-    let trimmed = text.trim_start_matches([' ', '\t']);
-    if trimmed.is_empty() || trimmed.starts_with('#') {
-        return None;
-    }
-
-    let after_export = if let Some(rest) = trimmed.strip_prefix("export") {
-        if rest.starts_with([' ', '\t']) {
-            rest.trim_start_matches([' ', '\t'])
-        } else {
-            trimmed
-        }
-    } else {
-        trimmed
-    };
-
-    let (raw_key, _) = after_export.split_once('=')?;
-    let key = raw_key.trim_end_matches([' ', '\t']);
-    if key.is_empty()
-        || key.as_bytes()[0].is_ascii_digit()
-        || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-    {
-        return None;
-    }
-    Some(key)
 }
 
 fn is_tracked_in_worktree(git: &GitRunner, wt: &Path, rel: &Path) -> Result<bool, GroveError> {

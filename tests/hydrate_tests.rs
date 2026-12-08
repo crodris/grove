@@ -8,6 +8,10 @@ use grove::config::{
 };
 use grove::exit::GroveError;
 use grove::git::GitRunner;
+use grove::hooks::{
+    install_claude_session_start, install_launcher, install_post_checkout_hook, HookInstallOutcome,
+    GROVE_LAUNCHER_SENTINEL,
+};
 use grove::hydrate::{
     check_clean_tree_guard, check_clean_tree_guard_with_env, check_runtime_pin_abi,
     check_runtime_pin_abi_in_dir, query_process_start_id, recover_crashed_install, run_hydrate,
@@ -114,6 +118,7 @@ fn base_path_with(fake_bin: &Path) -> OsString {
 #[test]
 fn clean_tree_guard_blocks_dirty_pm_configs_and_flagged_edits_but_allows_node_modules_and_worktreeinclude_npmrc(
 ) {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let repo = TestRepo::new_local("main");
     repo.commit_file(
         ".gitignore",
@@ -731,6 +736,7 @@ fn incremental_markers_preserve_completed_js_when_python_fails() {
 
 #[test]
 fn sanitized_tool_env_strips_relative_and_repo_local_path_entries() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let temp = TempDir::new().expect("tempdir");
     let root = canonical(temp.path());
     let repo_dir = root.join("repo");
@@ -1489,27 +1495,22 @@ fn sanitized_tool_env_blocks_symlink_into_repo_parent_dir_and_bare_repo_keeps_ho
 
     let path_without_home_bin =
         std::env::join_paths([Path::new("/usr/bin"), Path::new("/bin")]).expect("PATH");
-    let _env_guard = EnvGuard::set(&[
-        ("GROVE_HOME", Some(grove_home.root.as_os_str())),
-        ("HOME", Some(fake_home.as_os_str())),
-        ("PATH", Some(&path_without_home_bin)),
-    ]);
 
-    let outcome = run_hydrate(&HydrateOptions {
-        target_path: Some(wt.clone()),
-        global_repo: None,
-        quiet: true,
-        git_post_checkout: None,
-        session_start: false,
-        trust: false,
-        allow_dirty: false,
-    })
-    .expect("hydrate with bare repo under $HOME");
+    let out = AssertCommand::cargo_bin("grove")
+        .expect("grove binary")
+        .current_dir(&wt)
+        .env("GROVE_HOME", &grove_home.root)
+        .env("HOME", &fake_home)
+        .env("PATH", &path_without_home_bin)
+        .args(["hydrate", "--quiet"])
+        .output()
+        .expect("hydrate with bare repo under $HOME");
 
     assert!(
-        outcome.hydrated_ecosystems.contains(&".:js".to_string()),
-        "enrolled bare repo under $HOME must NOT strip $HOME/.local/bin, warnings={:?}",
-        outcome.warnings
+        out.status.success(),
+        "enrolled bare repo under $HOME must NOT strip $HOME shims; status={:?}, stderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
     );
     assert!(wt.join("node_modules/.home-ok").exists());
 }
@@ -1613,6 +1614,7 @@ fn npm_backup_recovery_rejects_symlink_and_non_node_modules_and_restores_on_spaw
 
 #[test]
 fn clean_tree_guard_blocks_uppercase_pm_configs_and_respects_repo_env_config_deny_extra() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let repo = TestRepo::new_local("main");
     repo.commit_file(
         ".gitignore",
@@ -1782,6 +1784,7 @@ fn sigterm_during_npm_ci_kills_pgid_and_restores_node_modules_before_lock_releas
 
 #[test]
 fn abi_check_handles_tool_versions_comments_nonzero_probe_and_subdir_pins() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let temp = TempDir::new().expect("tempdir");
     let root = canonical(temp.path());
     let wt = root.join("wt");
@@ -1840,6 +1843,7 @@ fn abi_check_handles_tool_versions_comments_nonzero_probe_and_subdir_pins() {
 
 #[test]
 fn clean_filter_aware_flagged_edits_allows_clean_filtered_file_and_checks_owner_exec_bit() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let repo = TestRepo::new_local("main");
     repo.commit_file(".gitattributes", "*.filtered filter=strip\n", "attributes");
     repo.commit_file("data.filtered", "clean-body\n", "add filtered file");
@@ -2137,5 +2141,296 @@ fn active_install_journal_write_failure_terminates_child_and_restores_npm_backup
                 "spawned npm pid {pid} must be terminated on journal write failure"
             );
         }
+    }
+}
+
+#[test]
+fn npm_ci_backup_excludes_independent_nested_app_while_preserving_workspace_child_backup() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(
+        ".gitignore",
+        "node_modules/\npackages/ui/node_modules/\napps/web/node_modules/\n.env.local\n",
+        "gitignore",
+    );
+    repo.commit_file(
+        "package.json",
+        "{\"name\":\"root-app\",\"workspaces\":[\"packages/*\"]}\n",
+        "root package.json",
+    );
+    repo.commit_file(
+        "package-lock.json",
+        "{\"name\":\"root-app\",\"lockfileVersion\":3}\n",
+        "root package-lock.json",
+    );
+    // Workspace child: no own lockfile -> MUST be included in parent npm ci backup/restore.
+    repo.commit_file(
+        "packages/ui/package.json",
+        "{\"name\":\"@root/ui\"}\n",
+        "workspace child package.json",
+    );
+    // Independent nested app: owns its own package-lock.json -> MUST NOT be swept by parent backup.
+    repo.commit_file(
+        "apps/web/package.json",
+        "{\"name\":\"nested-web\"}\n",
+        "nested app package.json",
+    );
+    repo.commit_file(
+        "apps/web/package-lock.json",
+        "{\"name\":\"nested-web\",\"lockfileVersion\":3}\n",
+        "nested app package-lock.json",
+    );
+
+    let wt = repo.add_worktree("wt-nested-npm", "feat/nested-npm");
+
+    // Populate pre-existing node_modules across root, workspace child, and independent nested app.
+    fs::create_dir_all(wt.join("node_modules")).expect("create root node_modules");
+    fs::write(wt.join("node_modules/root-keep.txt"), "root-orig\n").expect("write root keep");
+    fs::create_dir_all(wt.join("packages/ui/node_modules")).expect("create ws node_modules");
+    fs::write(wt.join("packages/ui/node_modules/ws-keep.txt"), "ws-orig\n").expect("write ws keep");
+    fs::create_dir_all(wt.join("apps/web/node_modules")).expect("create nested node_modules");
+    fs::write(
+        wt.join("apps/web/node_modules/nested-keep.txt"),
+        "nested-orig\n",
+    )
+    .expect("write nested keep");
+
+    // Fake `npm` verifies during `npm ci`:
+    // - apps/web/node_modules/nested-keep.txt is STILL in place (never swept into parent backup),
+    // - root node_modules and packages/ui/node_modules WERE moved out to backup,
+    // then creates a partial root node_modules and exits 1 to verify rollback.
+    let fake_bin = home_tmp.path().join("bin-nested-npm");
+    let check_marker = home_tmp.path().join("npm-backup-check.ok");
+    write_executable(
+        &fake_bin,
+        "npm",
+        &format!(
+            "#!/bin/sh\nif [ -f apps/web/node_modules/nested-keep.txt ] && [ ! -e node_modules ] && [ ! -e packages/ui/node_modules ]; then\n  echo ok > '{}'\nfi\nmkdir -p node_modules\necho partial > node_modules/partial.txt\nexit 1\n",
+            check_marker.display()
+        ),
+    );
+
+    enroll_repo(
+        &home,
+        &repo,
+        "nested-npm-repo-0001",
+        vec![fake_bin.clone()],
+        HydrateConfigPatch::default(),
+    );
+
+    let new_path = base_path_with(&fake_bin);
+    let _env = EnvGuard::set(&[
+        ("GROVE_HOME", Some(home.root.as_os_str())),
+        ("PATH", Some(&new_path)),
+    ]);
+
+    let outcome = run_hydrate(&HydrateOptions {
+        target_path: Some(wt.clone()),
+        global_repo: None,
+        quiet: true,
+        git_post_checkout: None,
+        session_start: false,
+        trust: false,
+        allow_dirty: false,
+    })
+    .expect("run_hydrate with nested independent app");
+
+    assert!(
+        outcome.failed_ecosystems.iter().any(|(k, _)| k == ".:js"),
+        "expected root .:js install to fail and roll back, got: {:?}",
+        outcome.failed_ecosystems
+    );
+    assert!(
+        check_marker.exists(),
+        "during parent npm ci, apps/web/node_modules must stay untouched while root + workspace node_modules are backed up"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("apps/web/node_modules/nested-keep.txt"))
+            .expect("read nested app node_modules"),
+        "nested-orig\n"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("node_modules/root-keep.txt")).expect("read root node_modules"),
+        "root-orig\n"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("packages/ui/node_modules/ws-keep.txt"))
+            .expect("read workspace node_modules"),
+        "ws-orig\n"
+    );
+    assert!(
+        !wt.join("node_modules/partial.txt").exists(),
+        "partial root node_modules must be removed on rollback"
+    );
+}
+
+#[test]
+fn install_launcher_refuses_to_overwrite_non_grove_file_at_grove_home_bin() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (_home_tmp, home) = setup_grove_home();
+    let launcher_path = home.bin_dir().join("grove");
+    let custom_content = b"#!/bin/sh\necho user-custom-binary\n";
+    fs::write(&launcher_path, custom_content).expect("write non-grove file");
+    fs::set_permissions(&launcher_path, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+    let err = install_launcher(&home)
+        .expect_err("install_launcher must refuse to overwrite non-Grove file");
+    assert!(
+        matches!(err, GroveError::SafetyRefusal(_)),
+        "expected SafetyRefusal, got: {err:?}"
+    );
+    assert_eq!(
+        fs::read(&launcher_path).expect("read preserved custom file"),
+        custom_content,
+        "non-Grove file at $GROVE_HOME/bin/grove must remain untouched"
+    );
+
+    // A genuine Grove v2 launcher script containing GROVE_LAUNCHER_SENTINEL CAN be updated.
+    let old_launcher = format!("#!/bin/sh\n{GROVE_LAUNCHER_SENTINEL}\nexec /old/grove \"$@\"\n");
+    fs::write(&launcher_path, old_launcher).expect("write old grove launcher");
+    let updated_path =
+        install_launcher(&home).expect("existing grove launcher script should update cleanly");
+    assert_eq!(updated_path, launcher_path);
+    let updated_body = fs::read_to_string(&launcher_path).expect("read updated launcher");
+    assert!(updated_body.contains(GROVE_LAUNCHER_SENTINEL));
+}
+
+#[test]
+fn hook_wrappers_skip_non_v2_executable_and_fall_through_to_v2_or_orig() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let temp = TempDir::new().expect("tempdir");
+    let root = canonical(temp.path());
+
+    let explicit_home_dir = root.join("explicit-grove-home");
+    let explicit_home =
+        GroveHome::ensure_initialized_at(explicit_home_dir.clone()).expect("init explicit home");
+    let runtime_grove_home = root.join("runtime-grove-home");
+    let empty_home = root.join("empty-home");
+    fs::create_dir_all(&empty_home).expect("create empty home");
+
+    let repo = TestRepo::new_local("main");
+    let hooks_dir = repo.common_dir().join("hooks");
+    fs::create_dir_all(&hooks_dir).expect("create hooks dir");
+    let orig_marker = root.join("orig-hook.log");
+    write_executable(
+        &hooks_dir,
+        "post-checkout",
+        &format!(
+            "#!/bin/sh\necho \"orig:$1:$2:$3\" >> '{}'\nexit 0\n",
+            orig_marker.display()
+        ),
+    );
+
+    let outcome = install_post_checkout_hook(&repo.common_dir(), &explicit_home)
+        .expect("install post-checkout wrapper");
+    assert!(
+        matches!(outcome, HookInstallOutcome::InstalledWithBackup { .. }),
+        "expected InstalledWithBackup, got: {outcome:?}"
+    );
+
+    let settings_path = root.join("settings.json");
+    install_claude_session_start(&settings_path, &explicit_home)
+        .expect("install claude session start");
+    let settings_val: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&settings_path).expect("read settings"))
+            .expect("parse settings");
+    let session_cmd = settings_val["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+        .as_str()
+        .expect("session start command")
+        .to_string();
+
+    let v1_log = root.join("v1.log");
+    let v2_log = root.join("v2.log");
+    let v1_stub_script = format!(
+        "#!/bin/sh\nif [ \"$1\" = \"--grove-v2\" ] && [ \"$2\" = \"--version\" ]; then\n  echo 'v1-probed' >> '{}'\n  exit 1\nfi\necho \"v1-wrongly-execed:$*\" >> '{}'\nexit 99\n",
+        v1_log.display(),
+        v1_log.display()
+    );
+    let v2_stub_script = format!(
+        "#!/bin/sh\nif [ \"$1\" = \"--grove-v2\" ] && [ \"$2\" = \"--version\" ]; then\n  echo 'grove 2.0.0-stub'\n  exit 0\nfi\necho \"v2-ran:$*\" >> '{}'\nexit 0\n",
+        v2_log.display()
+    );
+
+    // 1. Place a v1 stub at runtime $GROVE_HOME/bin/grove and a v2 stub at explicit_home/bin/grove.
+    write_executable(&runtime_grove_home.join("bin"), "grove", &v1_stub_script);
+    write_executable(&explicit_home.bin_dir(), "grove", &v2_stub_script);
+
+    let post_out = Command::new(hooks_dir.join("post-checkout"))
+        .args(["prev-oid", "new-oid", "1"])
+        .env("GROVE_HOME", &runtime_grove_home)
+        .env("HOME", &empty_home)
+        .output()
+        .expect("run post-checkout wrapper");
+    assert!(
+        post_out.status.success(),
+        "post-checkout wrapper must skip v1 stub and succeed via v2 candidate; stderr={}",
+        String::from_utf8_lossy(&post_out.stderr)
+    );
+
+    let sess_out = Command::new("/bin/sh")
+        .args(["-c", &session_cmd])
+        .env("GROVE_HOME", &runtime_grove_home)
+        .env("HOME", &empty_home)
+        .output()
+        .expect("run session start command");
+    assert!(
+        sess_out.status.success(),
+        "SessionStart command must skip v1 stub and succeed via v2 candidate; stderr={}",
+        String::from_utf8_lossy(&sess_out.stderr)
+    );
+
+    let v1_text = fs::read_to_string(&v1_log).expect("read v1 probe log");
+    assert!(
+        v1_text.contains("v1-probed"),
+        "v1 candidate should be probed"
+    );
+    assert!(
+        !v1_text.contains("v1-wrongly-execed"),
+        "v1 candidate must NEVER be exec'd when --grove-v2 --version fails; log:\n{v1_text}"
+    );
+    let v2_text = fs::read_to_string(&v2_log).expect("read v2 log");
+    assert!(
+        v2_text
+            .contains("v2-ran:--grove-v2 hydrate --quiet --git-post-checkout prev-oid new-oid 1"),
+        "post-checkout wrapper must fall through to v2 candidate; log:\n{v2_text}"
+    );
+    assert!(
+        v2_text.contains("v2-ran:--grove-v2 hydrate --quiet --session-start"),
+        "SessionStart command must fall through to v2 candidate; log:\n{v2_text}"
+    );
+    assert!(
+        !orig_marker.exists(),
+        "post-checkout.grove-orig must not run directly when a v2 candidate handled the hook"
+    );
+
+    // 2. Replace explicit_home/bin/grove with the v1 stub too -> wrapper falls through to post-checkout.grove-orig
+    //    (unless the host itself has a real v2 binary installed at /opt/homebrew/bin/grove or /usr/local/bin/grove).
+    write_executable(&explicit_home.bin_dir(), "grove", &v1_stub_script);
+    let host_has_v2 = ["/opt/homebrew/bin/grove", "/usr/local/bin/grove"]
+        .iter()
+        .any(|p| {
+            Command::new(p)
+                .args(["--grove-v2", "--version"])
+                .output()
+                .is_ok_and(|o| o.status.success())
+        });
+    if !host_has_v2 {
+        let fallback_out = Command::new(hooks_dir.join("post-checkout"))
+            .args(["aaa", "bbb", "1"])
+            .env("GROVE_HOME", &runtime_grove_home)
+            .env("HOME", &empty_home)
+            .output()
+            .expect("run post-checkout fallback to orig");
+        assert!(
+            fallback_out.status.success(),
+            "post-checkout fallback to orig must exit 0; stderr={}",
+            String::from_utf8_lossy(&fallback_out.stderr)
+        );
+        assert_eq!(
+            fs::read_to_string(&orig_marker).expect("read orig marker"),
+            "orig:aaa:bbb:1\n",
+            "post-checkout wrapper must fall through to post-checkout.grove-orig when no v2 candidate matches"
+        );
     }
 }

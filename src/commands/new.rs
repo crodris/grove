@@ -26,9 +26,9 @@ use std::path::{Path, PathBuf};
 /// 2. Creates worktree via `git -c core.hooksPath=/dev/null worktree add --no-checkout ...`
 ///    (with all filters disabled and Git stdout captured so stdout stays pristine).
 /// 3. Evaluates trust on the target commit OID BEFORE materializing files.
-/// 4. Populates files via `git -C <wt> -c core.hooksPath=/dev/null reset --hard HEAD`
-///    (with all smudge/process/clean filters disabled unless `FullTrust`), writes
-///    `<gitdir>/grove-origin` and `<gitdir>/grove-start.json` under `worktree.lock`.
+/// 4. Populates files via `git -C <wt> -c core.hooksPath=/dev/null read-tree --reset -u <head_oid>`
+///    (with all smudge/process/clean filters disabled unless `FullTrust`, verifying HEAD did not
+///    move concurrently), writes `<gitdir>/grove-origin` and `<gitdir>/grove-start.json` under `worktree.lock`.
 /// 5. Runs `run_hydrate` once, chains `post-checkout.grove-orig` ONLY after `FullTrust`,
 ///    prints **ONLY** the canonical checkout path on stdout, and exits `0` cleanly on
 ///    untrusted PR checkouts (with a secret-free notice on stderr).
@@ -152,7 +152,7 @@ pub fn exec(
         EffectiveConfig::merge(&user_config, Some(&repo_id), None, &CliOverrides::default());
 
     // Under `worktree.lock`: evaluate trust BEFORE populating files, write `grove-origin`
-    // and `grove-start.json`, and materialize working tree via `reset --hard HEAD`.
+    // and `grove-start.json`, and materialize working tree via `read-tree --reset -u <head_oid>`.
     let target_head_oid = {
         let _wt_lock = locks.acquire_worktree_path(&wt_gitdir, None)?;
 
@@ -192,32 +192,46 @@ pub fn exec(
         };
         write_json_atomic(&wt_gitdir.join("grove-start.json"), &start_marker, 0o600)?;
 
+        // Verify HEAD has not moved concurrently before materializing the exact evaluated OID.
+        if resolve_head_oid_pretrust(&git, &wt_gitdir)?.as_deref() != Some(head_oid.as_str()) {
+            return Err(GroveError::TrustRefusal(
+                "branch HEAD changed concurrently during worktree creation".into(),
+            ));
+        }
+
         // Populate working tree safely (§4.1, §6.2):
+        // - Materialize exact `head_oid` via `read-tree --reset -u <head_oid>` without moving the branch ref.
         // - Always pass `-c core.hooksPath=/dev/null` while holding `worktree.lock`.
         // - Disable `core.fsmonitor`, `submodule.recurse`, and ALL smudge/process/clean filters unless `FullTrust`.
-        let mut reset_args: Vec<OsString> = vec![
+        let mut read_tree_args: Vec<OsString> = vec![
+            OsString::from("--no-replace-objects"),
             OsString::from("-c"),
             OsString::from("core.hooksPath=/dev/null"),
         ];
         if !is_full_trust {
-            reset_args.push(OsString::from("-c"));
-            reset_args.push(OsString::from("core.fsmonitor=false"));
-            reset_args.push(OsString::from("-c"));
-            reset_args.push(OsString::from("submodule.recurse=false"));
+            read_tree_args.push(OsString::from("-c"));
+            read_tree_args.push(OsString::from("core.fsmonitor=false"));
+            read_tree_args.push(OsString::from("-c"));
+            read_tree_args.push(OsString::from("submodule.recurse=false"));
             let wt_filters = git.disable_all_filter_args(&canon_wt)?;
             for fa in wt_filters {
-                reset_args.push(OsString::from(fa));
+                read_tree_args.push(OsString::from(fa));
             }
         }
-        reset_args.push(OsString::from("reset"));
-        reset_args.push(OsString::from("--hard"));
-        if !is_full_trust {
-            reset_args.push(OsString::from("--no-recurse-submodules"));
-        }
-        reset_args.push(OsString::from("HEAD"));
+        read_tree_args.push(OsString::from("read-tree"));
+        read_tree_args.push(OsString::from("--reset"));
+        read_tree_args.push(OsString::from("-u"));
+        read_tree_args.push(OsString::from(&head_oid));
 
-        let reset_refs: Vec<&OsStr> = reset_args.iter().map(OsString::as_os_str).collect();
-        git.run_checked(GitMode::Mutating, &canon_wt, &reset_refs)?;
+        let read_tree_refs: Vec<&OsStr> = read_tree_args.iter().map(OsString::as_os_str).collect();
+        git.run_checked(GitMode::Mutating, &canon_wt, &read_tree_refs)?;
+
+        // Re-verify HEAD did not move concurrently before running `git lfs checkout` or `run_hydrate`.
+        if resolve_head_oid_pretrust(&git, &wt_gitdir)?.as_deref() != Some(head_oid.as_str()) {
+            return Err(GroveError::TrustRefusal(
+                "branch HEAD changed concurrently during worktree creation".into(),
+            ));
+        }
 
         // If FullTrust and repo uses Git LFS, run `git lfs checkout` best-effort without hooks.
         if is_full_trust && uses_git_lfs(&canon_wt) {
@@ -247,7 +261,7 @@ pub fn exec(
     }
 
     match &outcome.trust_state {
-        TrustState::FullTrust { .. } => {
+        TrustState::FullTrust { .. } if !outcome.is_pass_through_skip => {
             // Chain preserved `post-checkout.grove-orig` ONLY after FullTrust (§6.2).
             let hook_args = [
                 "0000000000000000000000000000000000000000".to_string(),
@@ -315,7 +329,7 @@ pub fn exec(
                 canon_wt.display()
             );
         }
-        TrustState::Unenrolled => {}
+        TrustState::FullTrust { .. } | TrustState::Unenrolled => {}
     }
 
     // Print ONLY the canonical checkout path on stdout (§6.2).

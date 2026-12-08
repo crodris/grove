@@ -256,7 +256,34 @@ fn query_normalized_remote_url(
         ],
     )?;
     if !out.status.success() {
-        return Ok(None);
+        let list_out = git.run(
+            GitMode::PreTrust,
+            common_dir,
+            &[
+                OsStr::new("--no-replace-objects"),
+                OsStr::new("--git-dir"),
+                common_dir.as_os_str(),
+                OsStr::new("remote"),
+            ],
+        )?;
+        if list_out.status.success()
+            && !list_out
+                .stdout_lossy()
+                .lines()
+                .any(|line| line.trim() == remote_name)
+        {
+            return Ok(None);
+        }
+        let detail = out.stderr_lossy();
+        let detail = detail.trim();
+        return Err(GroveError::Operational(format!(
+            "failed to query remote URL for '{remote_name}': {}",
+            if detail.is_empty() {
+                "git remote get-url failed"
+            } else {
+                detail
+            }
+        )));
     }
     Ok(normalize_remote_url(out.stdout_lossy().trim()))
 }

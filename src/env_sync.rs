@@ -117,6 +117,7 @@ pub fn check_denylist(rel_path: &Path, env_cfg: &EnvConfig) -> DenylistVerdict {
         return DenylistVerdict::BlockedImmutable("empty relative path".into());
     }
 
+    let canonical_normalized = components.join("/");
     let (dir_components, basename) = (
         &components[..components.len() - 1],
         components[components.len() - 1],
@@ -162,7 +163,7 @@ pub fn check_denylist(rel_path: &Path, env_cfg: &EnvConfig) -> DenylistVerdict {
     }
 
     // 3. User-local `deny_extra` (takes precedence over `allow`).
-    if let Some(matched_pat) = find_matching_pattern(&normalized, &env_cfg.deny_extra) {
+    if let Some(matched_pat) = find_matching_pattern(&canonical_normalized, &env_cfg.deny_extra) {
         return DenylistVerdict::BlockedImmutable(format!(
             "matched user deny_extra pattern '{matched_pat}'"
         ));
@@ -192,7 +193,7 @@ pub fn check_denylist(rel_path: &Path, env_cfg: &EnvConfig) -> DenylistVerdict {
     }
 
     if let Some(reason) = overridable_reason {
-        if find_matching_pattern(&normalized, &env_cfg.allow).is_some() {
+        if find_matching_pattern(&canonical_normalized, &env_cfg.allow).is_some() {
             return DenylistVerdict::Allowed;
         }
         return DenylistVerdict::BlockedOverridable(reason);
@@ -249,19 +250,137 @@ pub(crate) fn strip_managed_port_blocks(bytes: &[u8]) -> (Vec<&[u8]>, bool) {
     (out, stripped_any)
 }
 
+/// Parses a dotenv assignment line (`KEY=value` or `export KEY=value`), returning the
+/// identifier key and the raw value slice (with trailing `\r`/`\n` stripped).
+pub(crate) fn parse_env_assignment(line: &[u8]) -> Option<(&str, &[u8])> {
+    let body = trim_line_endings(line);
+    let trimmed = trim_ascii_hspace_start(body);
+    if trimmed.is_empty() || trimmed[0] == b'#' {
+        return None;
+    }
+
+    let after_export = if let Some(rest) = trimmed.strip_prefix(b"export") {
+        if rest.first().is_some_and(|&b| b == b' ' || b == b'\t') {
+            trim_ascii_hspace_start(rest)
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+
+    let eq_pos = after_export.iter().position(|&b| b == b'=')?;
+    let key_bytes = trim_ascii_hspace_end(&after_export[..eq_pos]);
+    if key_bytes.is_empty()
+        || key_bytes[0].is_ascii_digit()
+        || !key_bytes
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return None;
+    }
+    let key = std::str::from_utf8(key_bytes).ok()?;
+    let value = &after_export[eq_pos + 1..];
+    Some((key, value))
+}
+
+/// Advances multiline dotenv quote state (`"`, `'`, `` ` ``) across `bytes`:
+/// - Inside `"` and `` ` ``, `\` escapes the next byte.
+/// - Inside `'`, all characters are literal until the next `'`.
+/// - Outside quotes, unquoted `#` stops scanning for the remainder of the line,
+///   and `\` escapes the next byte.
+pub(crate) fn advance_dotenv_quote_state(bytes: &[u8], in_quote: &mut Option<u8>) {
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match *in_quote {
+            None => match b {
+                b'#' => break,
+                b'\\' => {
+                    i += 2;
+                    continue;
+                }
+                b'"' | b'\'' | b'`' => {
+                    *in_quote = Some(b);
+                }
+                _ => {}
+            },
+            Some(q) => {
+                if q != b'\'' && b == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b == q {
+                    *in_quote = None;
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+fn trim_ascii_hspace_start(mut bytes: &[u8]) -> &[u8] {
+    while let Some(&first) = bytes.first() {
+        if first == b' ' || first == b'\t' {
+            bytes = &bytes[1..];
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+fn trim_ascii_hspace_end(mut bytes: &[u8]) -> &[u8] {
+    while let Some(&last) = bytes.last() {
+        if last == b' ' || last == b'\t' {
+            bytes = &bytes[..bytes.len() - 1];
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
 /// Normalizes `.env*` bytes for checksum comparison (§6.4, §6.5):
 /// - Strips `# >>> grove managed ports >>>` ... `# <<< grove managed ports <<<` blocks
 ///   (and a single separator newline immediately following the end marker).
-/// - Restores lines shadowed with `# [grove-shadowed] `.
+/// - Restores top-level lines shadowed with `# [grove-shadowed] ` while respecting
+///   multiline quoted dotenv values.
 /// - Trims empty-block newlines so synthesized port-only files normalize to `b""` (`sha256("")`).
 pub fn normalize_env_bytes(bytes: &[u8]) -> Vec<u8> {
     let (lines, stripped_any) = strip_managed_port_blocks(bytes);
     let mut out = Vec::with_capacity(bytes.len());
+    let mut in_quote: Option<u8> = None;
+    let mut in_shadowed_quote: Option<u8> = None;
+
     for line in lines {
+        if in_quote.is_some() {
+            out.extend_from_slice(line);
+            advance_dotenv_quote_state(trim_line_endings(line), &mut in_quote);
+            continue;
+        }
+
+        if in_shadowed_quote.is_some() {
+            if let Some(rest) = line.strip_prefix(SHADOWED_LINE_PREFIX) {
+                out.extend_from_slice(rest);
+                advance_dotenv_quote_state(trim_line_endings(rest), &mut in_shadowed_quote);
+                continue;
+            }
+            in_shadowed_quote = None;
+        }
+
         if let Some(rest) = line.strip_prefix(SHADOWED_LINE_PREFIX) {
-            out.extend_from_slice(rest);
+            if let Some((_, val)) = parse_env_assignment(rest) {
+                out.extend_from_slice(rest);
+                advance_dotenv_quote_state(val, &mut in_shadowed_quote);
+            } else {
+                out.extend_from_slice(line);
+            }
         } else {
             out.extend_from_slice(line);
+            if let Some((_, val)) = parse_env_assignment(line) {
+                advance_dotenv_quote_state(val, &mut in_quote);
+            }
         }
     }
     if stripped_any && out.iter().all(|&b| b == b'\n' || b == b'\r') {
@@ -331,7 +450,6 @@ pub fn sync_local_files(params: &EnvSyncParams) -> Result<EnvSyncReport, GroveEr
 
     let sums_path = params.gitdir.join("grove-local-sums.json");
     let mut sums = read_json_optional::<LocalSums>(&sums_path)?.unwrap_or_default();
-    let mut sums_dirty = false;
     let mut report = EnvSyncReport::default();
 
     for entry in candidates {
@@ -388,8 +506,10 @@ pub fn sync_local_files(params: &EnvSyncParams) -> Result<EnvSyncReport, GroveEr
 
         match target_root.lstat(rel)? {
             None => {
-                match target_root.write_atomic_noreplace(rel, &src_bytes, write_mode, is_secret)? {
-                    WriteOutcome::Created => {
+                match target_root
+                    .write_atomic_noreplace_reporting_sync(rel, &src_bytes, write_mode, is_secret)?
+                {
+                    (WriteOutcome::Created, sync_err) => {
                         sums.files.insert(
                             rel_key,
                             LocalSumEntry {
@@ -397,10 +517,14 @@ pub fn sync_local_files(params: &EnvSyncParams) -> Result<EnvSyncReport, GroveEr
                                 synthesized: false,
                             },
                         );
-                        sums_dirty = true;
+                        if let Some(err) = sync_err {
+                            let _ = write_json_atomic(&sums_path, &sums, 0o600);
+                            return Err(err.into());
+                        }
+                        write_json_atomic(&sums_path, &sums, 0o600)?;
                         report.copied.push(rel.clone());
                     }
-                    WriteOutcome::AlreadyExists => {
+                    (WriteOutcome::AlreadyExists, _) => {
                         handle_existing_target(
                             &target_root,
                             rel,
@@ -409,8 +533,8 @@ pub fn sync_local_files(params: &EnvSyncParams) -> Result<EnvSyncReport, GroveEr
                             &src_norm_sha,
                             write_mode,
                             is_secret,
+                            &sums_path,
                             &mut sums,
-                            &mut sums_dirty,
                             &mut report,
                         )?;
                     }
@@ -437,16 +561,12 @@ pub fn sync_local_files(params: &EnvSyncParams) -> Result<EnvSyncReport, GroveEr
                     &src_norm_sha,
                     write_mode,
                     is_secret,
+                    &sums_path,
                     &mut sums,
-                    &mut sums_dirty,
                     &mut report,
                 )?;
             }
         }
-    }
-
-    if sums_dirty {
-        write_json_atomic(&sums_path, &sums, 0o600)?;
     }
 
     Ok(report)
@@ -461,8 +581,8 @@ fn handle_existing_target(
     src_norm_sha: &str,
     write_mode: u32,
     is_secret: bool,
+    sums_path: &Path,
     sums: &mut LocalSums,
-    sums_dirty: &mut bool,
     report: &mut EnvSyncReport,
 ) -> Result<(), GroveError> {
     let target_bytes = target_root.read_capped(rel, MAX_ENV_FILE_BYTES)?;
@@ -486,7 +606,8 @@ fn handle_existing_target(
                 return Ok(());
             }
 
-            target_root.write_atomic_replace(rel, src_bytes, write_mode, is_secret)?;
+            let sync_err = target_root
+                .write_atomic_replace_reporting_sync(rel, src_bytes, write_mode, is_secret)?;
             sums.files.insert(
                 rel_key.to_string(),
                 LocalSumEntry {
@@ -494,7 +615,11 @@ fn handle_existing_target(
                     synthesized: false,
                 },
             );
-            *sums_dirty = true;
+            if let Some(err) = sync_err {
+                let _ = write_json_atomic(sums_path, sums, 0o600);
+                return Err(err.into());
+            }
+            write_json_atomic(sums_path, sums, 0o600)?;
             report.refreshed.push(rel.to_path_buf());
         }
         None => {
@@ -507,7 +632,7 @@ fn handle_existing_target(
                         synthesized: false,
                     },
                 );
-                *sums_dirty = true;
+                write_json_atomic(sums_path, sums, 0o600)?;
                 report.adopted.push(rel.to_path_buf());
             } else {
                 report.kept_edited.push(rel.to_path_buf());

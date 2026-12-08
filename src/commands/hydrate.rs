@@ -41,6 +41,11 @@ pub fn exec(
         Err(err) if hook_mode => {
             if !quiet {
                 eprintln!("grove: warning: {err}");
+            } else if parsed_post_checkout.is_some() && has_orig_post_checkout(path.or(global_repo))
+            {
+                eprintln!(
+                    "grove: warning: skipped post-checkout.grove-orig after hydration error: {err}"
+                );
             }
             return Ok(());
         }
@@ -176,4 +181,14 @@ pub fn exec(
     }
 
     Ok(())
+}
+
+fn has_orig_post_checkout(target: Option<&Path>) -> bool {
+    let Ok(target_dir) = resolve_target_dir(target) else {
+        return false;
+    };
+    let Some(common_dir) = hooks::discover_common_dir_best_effort(&target_dir) else {
+        return false;
+    };
+    std::fs::symlink_metadata(common_dir.join("hooks").join("post-checkout.grove-orig")).is_ok()
 }

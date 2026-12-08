@@ -44,7 +44,7 @@ pub const SCRUBBED_GIT_ENV_VARS: &[&str] = &[
     "GIT_QUARANTINE_PATH",
 ];
 
-fn scrub_git_env() {
+pub fn scrub_git_env() {
     for var in SCRUBBED_GIT_ENV_VARS {
         std::env::remove_var(var);
     }
@@ -233,8 +233,6 @@ where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
 {
-    scrub_git_env();
-
     let cli = match Cli::try_parse_from(args) {
         Ok(cli) => cli,
         Err(err) => {

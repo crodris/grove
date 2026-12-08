@@ -651,6 +651,36 @@ fn session_start_writes_claude_env_file_and_valid_json_without_trust_hints() {
         .unwrap();
     assert!(cap_ctx.len() <= MAX_ADDITIONAL_CONTEXT_BYTES);
     assert!(!cap_ctx.contains("--trust"));
+
+    // Short warning containing `--trust` near the start: `--trust` is redacted while surrounding text remains.
+    let short_outcome = HydrateOutcome {
+        trust_state: TrustState::Unverified {
+            reason: "short reason".into(),
+        },
+        slot: None,
+        warnings: vec!["prefix warning: avoid --trust flag; suffix remains".into()],
+        is_pass_through_skip: false,
+        common_dir: None,
+        gitdir: None,
+        worktree_root: None,
+        effective_config: None,
+        repo_id: None,
+        hydrated_ecosystems: Vec::new(),
+        skipped_ecosystems: Vec::new(),
+        failed_ecosystems: Vec::new(),
+        timed_out: false,
+    };
+    let short_rendered = hooks::format_session_start_json(&short_outcome)
+        .expect("format short json")
+        .expect("some short json");
+    let short_val: serde_json::Value = serde_json::from_str(&short_rendered).expect("valid json");
+    let short_ctx = short_val["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(!short_ctx.contains("--trust"));
+    assert!(short_ctx.contains("prefix warning: avoid "));
+    assert!(short_ctx.contains("[redacted]"));
+    assert!(short_ctx.contains(" flag; suffix remains"));
 }
 
 #[test]
@@ -1669,4 +1699,185 @@ fn init_and_global_uninstall_preserve_real_binary_installed_at_launcher_path() {
         dst_bin.is_file(),
         "uninstall --global must preserve a non-wrapper real binary at $GROVE_HOME/bin/grove"
     );
+}
+
+#[test]
+fn uninstall_purge_saved_failure_preserves_enrollment_and_succeeds_on_retry() {
+    let repo = TestRepo::new_with_origin("main");
+    let home_tmp = TempDir::new().unwrap();
+    let home_dir = canonical(home_tmp.path());
+    let grove_home = home_dir.join(".grove");
+
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+
+    let cfg = UserConfig::load(&grove_home.join("config.toml")).expect("load config");
+    let repo_id = cfg.repos.keys().next().expect("enrolled repo id").clone();
+
+    let saved_keep = grove_home
+        .join("saved")
+        .join(&repo_id)
+        .join("feat-a")
+        .join("snap-1")
+        .join("keep.txt");
+    let saved_drop = grove_home
+        .join("saved")
+        .join(&repo_id)
+        .join("feat-a")
+        .join("snap-2")
+        .join("drop.txt");
+    fs::create_dir_all(saved_keep.parent().unwrap()).unwrap();
+    fs::create_dir_all(saved_drop.parent().unwrap()).unwrap();
+    fs::write(&saved_keep, "protected-recovery-data\n").unwrap();
+    fs::write(&saved_drop, "stale-snapshot\n").unwrap();
+
+    let q_file = grove_home
+        .join("quarantine")
+        .join(&repo_id)
+        .join("corrupt.json");
+    fs::create_dir_all(q_file.parent().unwrap()).unwrap();
+    fs::write(&q_file, "{not valid json").unwrap();
+
+    // First attempt fails closed WITHOUT removing enrollment, grove/id, or hook.
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["uninstall", "--purge-saved"])
+        .assert()
+        .failure();
+
+    assert!(
+        repo.common_dir().join("grove/id").is_file(),
+        "grove/id must remain intact after failed --purge-saved so uninstall is retryable"
+    );
+    let cfg_mid = UserConfig::load(&grove_home.join("config.toml")).expect("load config mid");
+    assert!(
+        cfg_mid.repos.contains_key(&repo_id),
+        "enrollment must remain intact after failed --purge-saved so uninstall is retryable"
+    );
+    assert!(
+        repo.common_dir().join("hooks/post-checkout").is_file(),
+        "post-checkout hook must remain intact after failed --purge-saved"
+    );
+    assert!(saved_keep.is_file());
+    assert!(saved_drop.is_file());
+
+    // Repair malformed quarantine JSON to reference snap-1 and retry uninstall --purge-saved.
+    fs::write(&q_file, r#"{"snapshot_id":"snap-1"}"#).unwrap();
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["uninstall", "--purge-saved"])
+        .assert()
+        .success();
+
+    assert!(!repo.common_dir().join("grove/id").exists());
+    let cfg_after = UserConfig::load(&grove_home.join("config.toml")).expect("load config after");
+    assert!(
+        !cfg_after.repos.contains_key(&repo_id),
+        "enrollment must be removed after retry succeeds"
+    );
+    assert!(
+        saved_keep.is_file(),
+        "quarantine-referenced snap-1 must be preserved on successful purge"
+    );
+    assert!(
+        !saved_drop.exists(),
+        "unreferenced snap-2 must be purged on successful retry"
+    );
+}
+
+#[test]
+fn init_with_broken_remote_lookup_preserves_baseline_remote_pin() {
+    let repo = TestRepo::new_with_origin("main");
+    repo.git(&[
+        "remote",
+        "set-url",
+        "origin",
+        "https://github.com/acme/demo.git",
+    ]);
+    let home_tmp = TempDir::new().unwrap();
+    let home_dir = canonical(home_tmp.path());
+    let grove_home = home_dir.join(".grove");
+
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+
+    let cfg_before = UserConfig::load(&grove_home.join("config.toml")).expect("load config");
+    let (repo_id, orig_entry) = cfg_before.repos.iter().next().expect("enrolled repo");
+    let repo_id = repo_id.clone();
+    let orig_pin = orig_entry.baseline_remote_url_normalized.clone();
+    assert!(
+        orig_pin.is_some(),
+        "expected initial grove init to pin baseline_remote_url_normalized"
+    );
+
+    // Corrupt `[remote "origin"]` with a valueless `url` entry so `git remote get-url` and
+    // `git remote` fail while `git rev-parse --git-common-dir` still succeeds.
+    let git_config_path = repo.common_dir().join("config");
+    let mut git_config = fs::read_to_string(&git_config_path).expect("read .git/config");
+    git_config.push_str("\n[remote \"origin\"]\n\turl\n");
+    fs::write(&git_config_path, git_config).expect("write broken .git/config");
+
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .failure();
+
+    let cfg_after = UserConfig::load(&grove_home.join("config.toml")).expect("load config after");
+    let entry_after = cfg_after
+        .repos
+        .get(&repo_id)
+        .expect("enrollment must remain present");
+    assert_eq!(
+        entry_after.baseline_remote_url_normalized, orig_pin,
+        "failed remote lookup during grove init must NEVER erase stored baseline_remote_url_normalized"
+    );
+}
+
+#[test]
+fn uninstall_in_cp_r_copy_fails_closed_when_original_grove_id_is_unreadable() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+
+    let repo = TestRepo::new_with_origin("main");
+    let home_tmp = TempDir::new().unwrap();
+    let home_dir = canonical(home_tmp.path());
+    let grove_home = home_dir.join(".grove");
+
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+
+    let cfg_before = UserConfig::load(&grove_home.join("config.toml")).expect("load config");
+    let orig_repo_id = cfg_before.repos.keys().next().expect("repo id").clone();
+
+    let repo_copy = repo.root.join("repo-copy-unreadable-orig");
+    copy_dir_recursive(&repo.path, &repo_copy);
+
+    let orig_id_path = repo.common_dir().join("grove/id");
+    fs::set_permissions(&orig_id_path, fs::Permissions::from_mode(0o000))
+        .expect("chmod 000 original grove/id");
+
+    let out = grove_cmd(&home_dir, &grove_home, &repo_copy)
+        .arg("uninstall")
+        .output()
+        .expect("run uninstall in cp -R copy");
+
+    // Always restore permissions before asserting so TempDir cleanup succeeds.
+    fs::set_permissions(&orig_id_path, fs::Permissions::from_mode(0o600))
+        .expect("restore permissions on original grove/id");
+
+    assert!(
+        !out.status.success(),
+        "uninstall in cp -R copy must fail closed when original grove/id is unreadable"
+    );
+    let cfg_after = UserConfig::load(&grove_home.join("config.toml")).expect("load config after");
+    assert!(
+        cfg_after.repos.contains_key(&orig_repo_id),
+        "unreadable original grove/id must NEVER be misclassified as a moved repo and unenrolled"
+    );
+    assert!(orig_id_path.is_file());
 }

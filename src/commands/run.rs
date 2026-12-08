@@ -4,9 +4,9 @@ use crate::exit::GroveError;
 use crate::git::GitRunner;
 use crate::locks::LockManager;
 use crate::ports::{
-    allocate_or_get_slot, check_external_conflicts, lookup_existing_slot_readonly, reallocate_slot,
-    substitute_argv_placeholders, validate_port_env_key, ConflictsReport, SlotAssignment,
-    SlotRequest,
+    allocate_or_get_slot, check_external_conflicts, lookup_existing_slot_status, reallocate_slot,
+    substitute_argv_placeholders, validate_port_env_key, validate_run_env_file_selection,
+    ConflictsReport, ExistingSlotLookup, SlotAssignment, SlotRequest,
 };
 use crate::{canonicalize_best_effort, is_access_or_rofs};
 use std::collections::BTreeMap;
@@ -41,6 +41,7 @@ pub fn prepare_run_command(
     }
 
     let ctx = resolve_worktree_context(path, global_repo, reallocate)?;
+    validate_run_env_file_selection(&ctx.effective_config.ports, env_file, &ctx.caller_rel_dir)?;
     let req = ctx.slot_request(None);
 
     let assignment = if reallocate {
@@ -48,14 +49,20 @@ pub fn prepare_run_command(
         let git = GitRunner::new();
         reallocate_slot(&ctx.home, &locks, &git, &req, &ctx.effective_config.env)?
     } else {
-        match lookup_existing_slot_readonly(&ctx.home, &req)? {
-            Some(found) if found.stored_vars_match => found.assignment,
-            Some(found) => match allocate_slot_writable(&req) {
+        match lookup_existing_slot_status(&ctx.home, &req)? {
+            ExistingSlotLookup::Valid(found) if found.stored_vars_match => found.assignment,
+            ExistingSlotLookup::Valid(found) => match allocate_slot_writable(&req) {
                 Ok(updated) => updated,
                 Err(err) if is_readonly_grove_home_error(&err) => found.assignment,
                 Err(err) => return Err(err),
             },
-            None => allocate_slot_writable(&req)?,
+            ExistingSlotLookup::InvalidSavedSlot(invalid_err) => match allocate_slot_writable(&req)
+            {
+                Ok(updated) => updated,
+                Err(err) if is_readonly_grove_home_error(&err) => return Err(invalid_err),
+                Err(err) => return Err(err),
+            },
+            ExistingSlotLookup::Missing => allocate_slot_writable(&req)?,
         }
     };
 

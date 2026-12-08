@@ -10,15 +10,16 @@ use crate::{canonicalize_best_effort, home_dir, sha256_hex, trim_line_endings};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
-use std::ffi::OsStr;
-use std::fs::{self, DirBuilder, OpenOptions};
+use std::ffi::{CString, OsStr};
+use std::fs::{self, DirBuilder};
 use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 /// Sentinel line embedded in every Grove v2-managed Git `post-checkout` hook (§6.1).
 pub const GROVE_HOOK_SENTINEL: &str = "# grove-managed-hook-v2";
@@ -39,6 +40,18 @@ pub const SESSION_START_TIMEOUT: u64 = 300;
 pub const MAX_ADDITIONAL_CONTEXT_BYTES: usize = 2048;
 
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+static SETTINGS_WRITE_LOCK: Mutex<()> = Mutex::new(());
+const SETTINGS_CAS_MAX_ATTEMPTS: usize = 4;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileSnapshot {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+    content_sha256: String,
+}
 
 /// Result of attempting to install or update `<common-dir>/hooks/post-checkout` (§6.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,6 +105,18 @@ pub fn install_launcher(home: &GroveHome) -> Result<PathBuf, GroveError> {
     if is_same_file_or_path(&canon_exe, &launcher_path) {
         return Ok(launcher_path);
     }
+    match fs::symlink_metadata(&launcher_path) {
+        Ok(_) => {
+            if !is_grove_launcher_script(&launcher_path) {
+                return Err(GroveError::SafetyRefusal(format!(
+                    "refusing to overwrite non-Grove file at {}",
+                    launcher_path.display()
+                )));
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
 
     let script = format!(
         "#!/bin/sh\n{GROVE_LAUNCHER_SENTINEL}\nif [ -z \"${{GROVE_HOME:-}}\" ]; then\n  export GROVE_HOME={}\nfi\nexec {} \"$@\"\n",
@@ -142,66 +167,79 @@ pub fn install_claude_session_start(
     settings_path: &Path,
     home: &GroveHome,
 ) -> Result<(), GroveError> {
-    let target_path = resolve_symlink_target(settings_path)?;
-    let existing_mode = existing_file_mode(&target_path).unwrap_or(0o644);
-
-    let mut root_val = read_json_object_or_empty(&target_path)?;
-    let root_obj = root_val.as_object_mut().ok_or_else(|| {
-        GroveError::Operational(format!("expected JSON object in {}", target_path.display()))
-    })?;
-
-    let hooks_val = root_obj
-        .entry("hooks".to_string())
-        .or_insert_with(|| Value::Object(Map::new()));
-    let hooks_obj = hooks_val.as_object_mut().ok_or_else(|| {
-        GroveError::Operational(format!(
-            "expected `hooks` to be a JSON object in {}",
-            target_path.display()
-        ))
-    })?;
-
-    let session_start_val = hooks_obj
-        .entry("SessionStart".to_string())
-        .or_insert_with(|| Value::Array(Vec::new()));
-    let session_start_arr = session_start_val.as_array_mut().ok_or_else(|| {
-        GroveError::Operational(format!(
-            "expected `hooks.SessionStart` to be a JSON array in {}",
-            target_path.display()
-        ))
-    })?;
-
+    let _write_guard = SETTINGS_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let new_entry = build_session_start_entry(home)?;
 
-    let mut inserted_grove = false;
-    let mut updated = Vec::with_capacity(session_start_arr.len() + 1);
-    for mut entry in session_start_arr.drain(..) {
-        if is_grove_session_start_entry(&entry) {
-            if let Some(inner) = entry.get_mut("hooks").and_then(Value::as_array_mut) {
-                inner.retain(|h| !is_grove_session_start_hook(h));
-                if !inner.is_empty() {
-                    // Preserve non-Grove user hooks that shared the same matcher entry.
-                    updated.push(entry);
-                } else if !inserted_grove {
-                    updated.push(new_entry.clone());
-                    inserted_grove = true;
+    for _attempt in 0..SETTINGS_CAS_MAX_ATTEMPTS {
+        let target_path = resolve_symlink_target(settings_path)?;
+        let existing_mode = existing_file_mode(&target_path).unwrap_or(0o644);
+        let before = read_file_snapshot(&target_path)?;
+        let before_snap = before.as_ref().map(|(s, _)| s.clone());
+
+        let mut root_val =
+            parse_json_object_or_empty(&target_path, before.as_ref().map(|(_, b)| b.as_slice()))?;
+        let root_obj = root_val.as_object_mut().ok_or_else(|| {
+            GroveError::Operational(format!("expected JSON object in {}", target_path.display()))
+        })?;
+
+        let hooks_val = root_obj
+            .entry("hooks".to_string())
+            .or_insert_with(|| Value::Object(Map::new()));
+        let hooks_obj = hooks_val.as_object_mut().ok_or_else(|| {
+            GroveError::Operational(format!(
+                "expected `hooks` to be a JSON object in {}",
+                target_path.display()
+            ))
+        })?;
+
+        let session_start_val = hooks_obj
+            .entry("SessionStart".to_string())
+            .or_insert_with(|| Value::Array(Vec::new()));
+        let session_start_arr = session_start_val.as_array_mut().ok_or_else(|| {
+            GroveError::Operational(format!(
+                "expected `hooks.SessionStart` to be a JSON array in {}",
+                target_path.display()
+            ))
+        })?;
+
+        let mut inserted_grove = false;
+        let mut updated = Vec::with_capacity(session_start_arr.len() + 1);
+        for mut entry in session_start_arr.drain(..) {
+            if is_grove_session_start_entry(&entry) {
+                if let Some(inner) = entry.get_mut("hooks").and_then(Value::as_array_mut) {
+                    inner.retain(|h| !is_grove_session_start_hook(h));
+                    if !inner.is_empty() {
+                        // Preserve non-Grove user hooks that shared the same matcher entry.
+                        updated.push(entry);
+                    } else if !inserted_grove {
+                        updated.push(new_entry.clone());
+                        inserted_grove = true;
+                    }
                 }
+            } else {
+                updated.push(entry);
             }
-        } else {
-            updated.push(entry);
+        }
+        if !inserted_grove {
+            updated.push(new_entry.clone());
+        }
+        *session_start_arr = updated;
+
+        if write_json_value_atomic_if_unchanged(
+            &target_path,
+            &root_val,
+            existing_mode,
+            before_snap.as_ref(),
+        )? {
+            return Ok(());
         }
     }
-    if !inserted_grove {
-        updated.push(new_entry);
-    }
-    *session_start_arr = updated;
 
-    if let Some(parent) = target_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
-
-    write_json_value_atomic(&target_path, &root_val, existing_mode)
+    Err(GroveError::Operational(
+        "settings.json changed concurrently during hook update; please retry".into(),
+    ))
 }
 
 /// Removes Grove's `SessionStart` hook entry from `settings_path`, preserving symlinks
@@ -209,60 +247,76 @@ pub fn install_claude_session_start(
 ///
 /// Returns `Ok(true)` if an entry was removed, `Ok(false)` if none existed.
 pub fn remove_claude_session_start(settings_path: &Path) -> Result<bool, GroveError> {
-    if fs::symlink_metadata(settings_path).is_err() {
-        return Ok(false);
-    }
-    let target_path = resolve_symlink_target(settings_path)?;
-    if fs::symlink_metadata(&target_path).is_err() {
-        return Ok(false);
-    }
-    let existing_mode = existing_file_mode(&target_path).unwrap_or(0o644);
+    let _write_guard = SETTINGS_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
 
-    let mut root_val = read_json_object_or_empty(&target_path)?;
-    let Some(root_obj) = root_val.as_object_mut() else {
-        return Ok(false);
-    };
-    let Some(hooks_obj) = root_obj.get_mut("hooks").and_then(Value::as_object_mut) else {
-        return Ok(false);
-    };
-    let Some(session_arr) = hooks_obj
-        .get_mut("SessionStart")
-        .and_then(Value::as_array_mut)
-    else {
-        return Ok(false);
-    };
+    for _attempt in 0..SETTINGS_CAS_MAX_ATTEMPTS {
+        if fs::symlink_metadata(settings_path).is_err() {
+            return Ok(false);
+        }
+        let target_path = resolve_symlink_target(settings_path)?;
+        let Some((before_snap, raw)) = read_file_snapshot(&target_path)? else {
+            return Ok(false);
+        };
+        let existing_mode = existing_file_mode(&target_path).unwrap_or(0o644);
 
-    let mut changed = false;
-    let mut kept = Vec::with_capacity(session_arr.len());
-    for mut entry in session_arr.drain(..) {
-        if is_grove_session_start_entry(&entry) {
-            // If the matcher entry only contains Grove hooks, drop the whole entry;
-            // otherwise strip only the Grove command(s) inside `entry.hooks`.
-            if let Some(inner) = entry.get_mut("hooks").and_then(Value::as_array_mut) {
-                let before = inner.len();
-                inner.retain(|h| !is_grove_session_start_hook(h));
-                if inner.len() != before {
+        let mut root_val = parse_json_object_or_empty(&target_path, Some(&raw))?;
+        let Some(root_obj) = root_val.as_object_mut() else {
+            return Ok(false);
+        };
+        let Some(hooks_obj) = root_obj.get_mut("hooks").and_then(Value::as_object_mut) else {
+            return Ok(false);
+        };
+        let Some(session_arr) = hooks_obj
+            .get_mut("SessionStart")
+            .and_then(Value::as_array_mut)
+        else {
+            return Ok(false);
+        };
+
+        let mut changed = false;
+        let mut kept = Vec::with_capacity(session_arr.len());
+        for mut entry in session_arr.drain(..) {
+            if is_grove_session_start_entry(&entry) {
+                // If the matcher entry only contains Grove hooks, drop the whole entry;
+                // otherwise strip only the Grove command(s) inside `entry.hooks`.
+                if let Some(inner) = entry.get_mut("hooks").and_then(Value::as_array_mut) {
+                    let before = inner.len();
+                    inner.retain(|h| !is_grove_session_start_hook(h));
+                    if inner.len() != before {
+                        changed = true;
+                    }
+                    if !inner.is_empty() {
+                        kept.push(entry);
+                    }
+                } else {
                     changed = true;
                 }
-                if !inner.is_empty() {
-                    kept.push(entry);
-                }
             } else {
-                changed = true;
+                kept.push(entry);
             }
-        } else {
-            kept.push(entry);
+        }
+
+        if !changed {
+            return Ok(false);
+        }
+
+        *session_arr = kept;
+
+        if write_json_value_atomic_if_unchanged(
+            &target_path,
+            &root_val,
+            existing_mode,
+            Some(&before_snap),
+        )? {
+            return Ok(true);
         }
     }
 
-    if !changed {
-        return Ok(false);
-    }
-
-    *session_arr = kept;
-
-    write_json_value_atomic(&target_path, &root_val, existing_mode)?;
-    Ok(true)
+    Err(GroveError::Operational(
+        "settings.json changed concurrently during hook update; please retry".into(),
+    ))
 }
 
 /// Returns `true` (strictly read-only) if `settings_path` currently has a Grove v2
@@ -352,8 +406,70 @@ pub fn install_post_checkout_hook(
                 });
             }
 
-            fs::rename(&hook_path, &orig_path)?;
-            write_file_atomic_direct(&hook_path, wrapper.as_bytes(), 0o755, false)?;
+            // Stage the wrapper first via a single directory fd, then move `post-checkout`
+            // -> `post-checkout.grove-orig`, then publish the staged wrapper. If publish
+            // fails, restore `post-checkout.grove-orig` -> `post-checkout` without clobbering
+            // any concurrent hook (`linkat` fails safely with `EEXIST`).
+            let dir_fd = open_dir_fd(&hooks_dir)?;
+            let hook_cstr = os_str_to_cstring(OsStr::new("post-checkout"))?;
+            let orig_cstr = os_str_to_cstring(OsStr::new("post-checkout.grove-orig"))?;
+            let tmp_cstr = stage_temp_file_in_dir(
+                &dir_fd,
+                OsStr::new("post-checkout"),
+                wrapper.as_bytes(),
+                0o755,
+            )?;
+
+            let move_orig_rc = unsafe {
+                libc::renameat(
+                    dir_fd.as_raw_fd(),
+                    hook_cstr.as_ptr(),
+                    dir_fd.as_raw_fd(),
+                    orig_cstr.as_ptr(),
+                )
+            };
+            if move_orig_rc < 0 {
+                let err = io::Error::last_os_error();
+                unsafe {
+                    libc::unlinkat(dir_fd.as_raw_fd(), tmp_cstr.as_ptr(), 0);
+                }
+                return Err(err.into());
+            }
+
+            let publish_rc = unsafe {
+                libc::renameat(
+                    dir_fd.as_raw_fd(),
+                    tmp_cstr.as_ptr(),
+                    dir_fd.as_raw_fd(),
+                    hook_cstr.as_ptr(),
+                )
+            };
+            if publish_rc < 0 {
+                let err = io::Error::last_os_error();
+                let restore_rc = unsafe {
+                    libc::linkat(
+                        dir_fd.as_raw_fd(),
+                        orig_cstr.as_ptr(),
+                        dir_fd.as_raw_fd(),
+                        hook_cstr.as_ptr(),
+                        0,
+                    )
+                };
+                if restore_rc == 0 {
+                    unsafe {
+                        libc::unlinkat(dir_fd.as_raw_fd(), orig_cstr.as_ptr(), 0);
+                    }
+                }
+                unsafe {
+                    libc::unlinkat(dir_fd.as_raw_fd(), tmp_cstr.as_ptr(), 0);
+                    libc::fsync(dir_fd.as_raw_fd());
+                }
+                return Err(err.into());
+            }
+
+            unsafe {
+                libc::fsync(dir_fd.as_raw_fd());
+            }
             Ok(HookInstallOutcome::InstalledWithBackup { orig_path })
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
@@ -912,7 +1028,7 @@ fn build_launcher_probe_list(home: &GroveHome) -> Result<Vec<String>, GroveError
 fn build_session_start_entry(home: &GroveHome) -> Result<Value, GroveError> {
     let candidates = build_launcher_probe_list(home)?;
     let cmd = format!(
-        "for g in {}; do [ -f \"$g\" ] && [ -x \"$g\" ] && exec \"$g\" --grove-v2 hydrate --quiet --session-start; done; exit 0",
+        "for g in {}; do if [ -f \"$g\" ] && [ -x \"$g\" ] && \"$g\" --grove-v2 --version >/dev/null 2>&1; then exec \"$g\" --grove-v2 hydrate --quiet --session-start; fi; done; exit 0",
         candidates.join(" ")
     );
     Ok(json!({
@@ -941,7 +1057,9 @@ fn build_post_checkout_wrapper(home: &GroveHome) -> Result<String, GroveError> {
     }
     out.push_str("; do\n");
     out.push_str("  if [ -f \"$_grove_bin\" ] && [ -x \"$_grove_bin\" ]; then\n");
-    out.push_str("    exec \"$_grove_bin\" --grove-v2 hydrate --quiet --git-post-checkout \"$1\" \"$2\" \"$3\"\n");
+    out.push_str("    if \"$_grove_bin\" --grove-v2 --version >/dev/null 2>&1; then\n");
+    out.push_str("      exec \"$_grove_bin\" --grove-v2 hydrate --quiet --git-post-checkout \"$1\" \"$2\" \"$3\"\n");
+    out.push_str("    fi\n");
     out.push_str("  fi\n");
     out.push_str("done\n");
     out.push_str("_grove_orig=\"$(dirname \"$0\")/post-checkout.grove-orig\"\n");
@@ -1000,23 +1118,153 @@ fn existing_file_mode(path: &Path) -> Option<u32> {
         .map(|m| m.permissions().mode() & 0o777)
 }
 
+fn read_file_snapshot(path: &Path) -> Result<Option<(FileSnapshot, Vec<u8>)>, GroveError> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+    let raw = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+    let snap = FileSnapshot {
+        dev: meta.dev(),
+        ino: meta.ino(),
+        len: meta.len(),
+        mtime_sec: meta.mtime(),
+        mtime_nsec: meta.mtime_nsec(),
+        content_sha256: sha256_hex(&raw),
+    };
+    Ok(Some((snap, raw)))
+}
+
+fn parse_json_object_or_empty(path: &Path, raw: Option<&[u8]>) -> Result<Value, GroveError> {
+    let Some(bytes) = raw else {
+        return Ok(Value::Object(Map::new()));
+    };
+    let text = std::str::from_utf8(bytes).map_err(|err| {
+        GroveError::Operational(format!("invalid UTF-8 in {}: {err}", path.display()))
+    })?;
+    if text.trim().is_empty() {
+        return Ok(Value::Object(Map::new()));
+    }
+    serde_json::from_str(text).map_err(|err| {
+        GroveError::Operational(format!("invalid JSON in {}: {err}", path.display()))
+    })
+}
+
 fn read_json_object_or_empty(path: &Path) -> Result<Value, GroveError> {
-    match fs::read_to_string(path) {
-        Ok(text) => {
-            if text.trim().is_empty() {
-                return Ok(Value::Object(Map::new()));
-            }
-            serde_json::from_str(&text).map_err(|err| {
-                GroveError::Operational(format!("invalid JSON in {}: {err}", path.display()))
-            })
-        }
+    match fs::read(path) {
+        Ok(bytes) => parse_json_object_or_empty(path, Some(&bytes)),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Value::Object(Map::new())),
         Err(err) => Err(err.into()),
     }
 }
 
-/// Atomically writes `bytes` to `target_path` via a sibling temp file + `fchmod` + `fsync` + `rename`
-/// and fsyncs the parent directory.
+fn os_str_to_cstring(s: &OsStr) -> Result<CString, GroveError> {
+    CString::new(s.as_bytes())
+        .map_err(|_| GroveError::SafetyRefusal("path contains embedded NUL byte".to_string()))
+}
+
+fn open_dir_fd(dir: &Path) -> Result<OwnedFd, GroveError> {
+    let effective_dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    let dir_cstr = os_str_to_cstring(effective_dir.as_os_str())?;
+    loop {
+        let fd = unsafe {
+            libc::open(
+                dir_cstr.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if fd >= 0 {
+            return Ok(unsafe { OwnedFd::from_raw_fd(fd) });
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err.into());
+    }
+}
+
+fn stage_temp_file_in_dir(
+    dir_fd: &OwnedFd,
+    leaf_name: &OsStr,
+    bytes: &[u8],
+    mode: u32,
+) -> Result<CString, GroveError> {
+    let pid = std::process::id();
+    let mut last_err: Option<io::Error> = None;
+    for _ in 0..32 {
+        let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!(".{}.grove-tmp-{pid}-{seq}", leaf_name.to_string_lossy());
+        let tmp_cstr = CString::new(tmp_name)
+            .map_err(|_| GroveError::Operational("invalid temp filename".to_string()))?;
+        let raw_fd = loop {
+            let fd = unsafe {
+                libc::openat(
+                    dir_fd.as_raw_fd(),
+                    tmp_cstr.as_ptr(),
+                    libc::O_WRONLY
+                        | libc::O_CREAT
+                        | libc::O_EXCL
+                        | libc::O_NOFOLLOW
+                        | libc::O_CLOEXEC,
+                    mode as libc::c_uint,
+                )
+            };
+            if fd >= 0 {
+                break fd;
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            if err.kind() == io::ErrorKind::AlreadyExists {
+                last_err = Some(err);
+                break -1;
+            }
+            return Err(err.into());
+        };
+        if raw_fd < 0 {
+            continue;
+        }
+
+        let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        let mut file = fs::File::from(owned);
+        let write_res = (|| -> io::Result<()> {
+            file.write_all(bytes)?;
+            let rc = unsafe { libc::fchmod(file.as_raw_fd(), mode as libc::mode_t) };
+            if rc < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            file.sync_all()?;
+            Ok(())
+        })();
+        drop(file);
+        if let Err(err) = write_res {
+            unsafe {
+                libc::unlinkat(dir_fd.as_raw_fd(), tmp_cstr.as_ptr(), 0);
+            }
+            return Err(err.into());
+        }
+        return Ok(tmp_cstr);
+    }
+
+    Err(GroveError::Io(last_err.unwrap_or_else(|| {
+        io::Error::new(io::ErrorKind::AlreadyExists, "failed to create temp file")
+    })))
+}
+
+/// Atomically writes `bytes` to `target_path` anchored to a single parent directory fd
+/// via `openat(O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC)` + `fchmod` + `fsync` + `renameat`
+/// + `fsync(dir_fd)`.
 fn write_file_atomic_direct(
     target_path: &Path,
     bytes: &[u8],
@@ -1036,7 +1284,7 @@ fn write_file_atomic_direct(
         ))
     })?;
 
-    if !parent.exists() {
+    if !parent.as_os_str().is_empty() && !parent.exists() {
         if enforce_private {
             DirBuilder::new()
                 .recursive(true)
@@ -1047,53 +1295,29 @@ fn write_file_atomic_direct(
         }
     }
 
-    let pid = std::process::id();
-    let mut last_err: Option<io::Error> = None;
-    for _ in 0..32 {
-        let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_name = format!(".{}.grove-tmp-{pid}-{seq}", file_name.to_string_lossy());
-        let tmp_path = parent.join(tmp_name);
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(mode)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&tmp_path)
-        {
-            Ok(mut file) => {
-                let write_res = (|| -> io::Result<()> {
-                    file.write_all(bytes)?;
-                    let rc = unsafe { libc::fchmod(file.as_raw_fd(), mode as libc::mode_t) };
-                    if rc < 0 {
-                        return Err(io::Error::last_os_error());
-                    }
-                    file.sync_all()?;
-                    Ok(())
-                })();
-                drop(file);
-                if let Err(err) = write_res {
-                    let _ = fs::remove_file(&tmp_path);
-                    return Err(err.into());
-                }
-                if let Err(err) = fs::rename(&tmp_path, target_path) {
-                    let _ = fs::remove_file(&tmp_path);
-                    return Err(err.into());
-                }
-                if let Ok(dir) = fs::File::open(parent) {
-                    let _ = dir.sync_all();
-                }
-                return Ok(());
-            }
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                last_err = Some(err);
-            }
-            Err(err) => return Err(err.into()),
-        }
-    }
+    let dir_fd = open_dir_fd(parent)?;
+    let leaf_cstr = os_str_to_cstring(file_name)?;
+    let tmp_cstr = stage_temp_file_in_dir(&dir_fd, file_name, bytes, mode)?;
 
-    Err(GroveError::Io(last_err.unwrap_or_else(|| {
-        io::Error::new(io::ErrorKind::AlreadyExists, "failed to create temp file")
-    })))
+    let rename_rc = unsafe {
+        libc::renameat(
+            dir_fd.as_raw_fd(),
+            tmp_cstr.as_ptr(),
+            dir_fd.as_raw_fd(),
+            leaf_cstr.as_ptr(),
+        )
+    };
+    if rename_rc < 0 {
+        let err = io::Error::last_os_error();
+        unsafe {
+            libc::unlinkat(dir_fd.as_raw_fd(), tmp_cstr.as_ptr(), 0);
+        }
+        return Err(err.into());
+    }
+    unsafe {
+        libc::fsync(dir_fd.as_raw_fd());
+    }
+    Ok(())
 }
 
 fn is_grove_managed_hook(hook_path: &Path, meta: &fs::Metadata) -> bool {
@@ -1104,7 +1328,12 @@ fn is_grove_managed_hook(hook_path: &Path, meta: &fs::Metadata) -> bool {
             .unwrap_or(false)
 }
 
-fn write_json_value_atomic(target_path: &Path, value: &Value, mode: u32) -> Result<(), GroveError> {
+fn write_json_value_atomic_if_unchanged(
+    target_path: &Path,
+    value: &Value,
+    mode: u32,
+    expected_snapshot: Option<&FileSnapshot>,
+) -> Result<bool, GroveError> {
     let mut bytes = serde_json::to_vec_pretty(value).map_err(|err| {
         GroveError::Operational(format!(
             "failed to serialize {}: {err}",
@@ -1112,7 +1341,63 @@ fn write_json_value_atomic(target_path: &Path, value: &Value, mode: u32) -> Resu
         ))
     })?;
     bytes.push(b'\n');
-    write_file_atomic_direct(target_path, &bytes, mode, false)
+
+    let parent = target_path.parent().ok_or_else(|| {
+        GroveError::Operational(format!(
+            "target path has no parent directory: {}",
+            target_path.display()
+        ))
+    })?;
+    let file_name = target_path.file_name().ok_or_else(|| {
+        GroveError::Operational(format!(
+            "target path has no file name: {}",
+            target_path.display()
+        ))
+    })?;
+
+    if !parent.as_os_str().is_empty() && !parent.exists() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let dir_fd = open_dir_fd(parent)?;
+    let leaf_cstr = os_str_to_cstring(file_name)?;
+    let tmp_cstr = stage_temp_file_in_dir(&dir_fd, file_name, &bytes, mode)?;
+
+    let current_snap = match read_file_snapshot(target_path) {
+        Ok(opt) => opt.map(|(s, _)| s),
+        Err(err) => {
+            unsafe {
+                libc::unlinkat(dir_fd.as_raw_fd(), tmp_cstr.as_ptr(), 0);
+            }
+            return Err(err);
+        }
+    };
+    if current_snap.as_ref() != expected_snapshot {
+        unsafe {
+            libc::unlinkat(dir_fd.as_raw_fd(), tmp_cstr.as_ptr(), 0);
+        }
+        return Ok(false);
+    }
+
+    let rename_rc = unsafe {
+        libc::renameat(
+            dir_fd.as_raw_fd(),
+            tmp_cstr.as_ptr(),
+            dir_fd.as_raw_fd(),
+            leaf_cstr.as_ptr(),
+        )
+    };
+    if rename_rc < 0 {
+        let err = io::Error::last_os_error();
+        unsafe {
+            libc::unlinkat(dir_fd.as_raw_fd(), tmp_cstr.as_ptr(), 0);
+        }
+        return Err(err.into());
+    }
+    unsafe {
+        libc::fsync(dir_fd.as_raw_fd());
+    }
+    Ok(true)
 }
 
 fn path_to_utf8(path: &Path) -> Result<&str, GroveError> {

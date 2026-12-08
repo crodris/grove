@@ -123,10 +123,21 @@ fn scrub_list_has_all_18_vars_and_run_scrubs_them() {
     }
     assert_eq!(code, ExitCode::Success);
 
+    // Library entrypoint `grove::run` must preserve the host environment; binary startup
+    // calls `grove::scrub_git_env()` explicitly.
+    for var in expected {
+        assert_eq!(
+            std::env::var_os(var).as_deref(),
+            Some(std::ffi::OsStr::new("contaminated")),
+            "library entrypoint grove::run must not mutate host env var {var}"
+        );
+    }
+
+    grove::scrub_git_env();
     for var in expected {
         assert!(
             std::env::var_os(var).is_none(),
-            "env var {var} was not scrubbed by grove::run"
+            "env var {var} was not scrubbed by grove::scrub_git_env"
         );
     }
 }

@@ -22,33 +22,46 @@ cleanup() {
 trap cleanup EXIT
 
 wait_http_200() {
-  local port=$1 label=$2
-  python3 - "$port" "$label" <<'EOF'
-import sys, time, urllib.request
+  local port=$1 label=$2 expected=$3 pid=$4
+  python3 - "$port" "$label" "$expected" "$pid" <<'EOF'
+import os, sys, time, urllib.request
 port = int(sys.argv[1])
 label = sys.argv[2]
+expected = sys.argv[3]
+pid = int(sys.argv[4])
 deadline = time.time() + 45.0
 last_err = None
 while time.time() < deadline:
     try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        sys.stderr.write(f"FAIL {label} process (pid {pid}) exited before becoming ready on 127.0.0.1:{port}\n")
+        sys.exit(1)
+    except PermissionError:
+        pass
+    try:
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=2.0) as resp:
-            if resp.status == 200:
-                print(f"OK   {label} HTTP 200 on 127.0.0.1:{port}")
+            body = resp.read().decode("utf-8", errors="replace")
+            if resp.status == 200 and expected in body:
+                print(f"OK   {label} HTTP 200 ({expected}) on 127.0.0.1:{port}")
                 sys.exit(0)
+            last_err = f"status={resp.status} missing expected marker {expected!r}"
     except Exception as exc:
         last_err = exc
-        time.sleep(0.25)
+    time.sleep(0.25)
 sys.stderr.write(f"FAIL {label} timed out on 127.0.0.1:{port}: {last_err}\n")
 sys.exit(1)
 EOF
 }
 
-(cd "$ROOT" && cargo build --bins --quiet)
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_NAMESPACE GIT_SUPER_PREFIX GIT_PREFIX
+TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
+(cd "$ROOT" && cargo build --bins --quiet --target-dir "$TARGET_DIR")
 TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/grove-framework-smoke.XXXXXX")
 mkdir -p "$TMP_DIR/home" "$TMP_DIR/grove-home" "$TMP_DIR/bin"
 chmod 700 "$TMP_DIR/home" "$TMP_DIR/grove-home"
-cp "$ROOT/target/debug/grove" "$TMP_DIR/bin/grove"
-cp "$ROOT/target/debug/git-grove" "$TMP_DIR/bin/git-grove"
+cp "$TARGET_DIR/debug/grove" "$TMP_DIR/bin/grove"
+cp "$TARGET_DIR/debug/git-grove" "$TMP_DIR/bin/git-grove"
 
 export HOME="$TMP_DIR/home"
 export GROVE_HOME="$TMP_DIR/grove-home"
@@ -187,12 +200,14 @@ port_a=$(python3 -c 'import json,subprocess,sys; print(json.loads(subprocess.che
 vite_b=$(python3 -c 'import json,subprocess,sys; print(json.loads(subprocess.check_output([sys.argv[1],"ports","--json"],cwd=sys.argv[2]))["vars"]["VITE_PORT"])' "$TMP_DIR/bin/git-grove" "$wt_b")
 
 (cd "$wt_a" && exec "$TMP_DIR/bin/grove" run -- pnpm --filter @smoke/next-app dev) >"$TMP_DIR/next.log" 2>&1 &
-PIDS+=("$!")
+next_pid=$!
+PIDS+=("$next_pid")
 (cd "$wt_b" && exec "$TMP_DIR/bin/grove" run -- pnpm --filter @smoke/vite-app exec vite --host 127.0.0.1 --port '{{VITE_PORT}}' --strictPort) >"$TMP_DIR/vite.log" 2>&1 &
-PIDS+=("$!")
+vite_pid=$!
+PIDS+=("$vite_pid")
 
-wait_http_200 "$port_a" "real Next.js (wt-a)" || { cat "$TMP_DIR/next.log" >&2; exit 1; }
-wait_http_200 "$vite_b" "real Vite (wt-b)" || { cat "$TMP_DIR/vite.log" >&2; exit 1; }
+wait_http_200 "$port_a" "real Next.js (wt-a)" "grove-next-ok" "$next_pid" || { cat "$TMP_DIR/next.log" >&2; exit 1; }
+wait_http_200 "$vite_b" "real Vite (wt-b)" "grove-vite-ok" "$vite_pid" || { cat "$TMP_DIR/vite.log" >&2; exit 1; }
 
 "$TMP_DIR/bin/grove" uninstall
 test -f .husky/post-checkout

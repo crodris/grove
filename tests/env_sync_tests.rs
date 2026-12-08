@@ -942,3 +942,114 @@ fn sync_local_files_hashes_non_dotenv_files_verbatim_even_with_port_block_marker
     assert_eq!(report2.kept_edited, vec![PathBuf::from("local-notes.txt")]);
     assert_eq!(fs::read(wt.join("local-notes.txt")).unwrap(), edited_target);
 }
+
+#[test]
+fn partial_env_sync_refresh_persists_completed_candidate_checksum_before_later_failure() {
+    use sha2::{Digest, Sha256};
+
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(".gitignore", ".env*\n", "ignore env");
+    fs::write(repo.path.join(".env.a"), "A=v1\n").expect("write .env.a v1");
+    fs::write(repo.path.join(".env.z"), "Z=v1\n").expect("write .env.z v1");
+
+    let wt = repo.add_worktree("wt-partial-sync", "feat/partial-sync");
+    let gd = worktree_gitdir(&repo, &wt);
+
+    let params = EnvSyncParams {
+        git: GitRunner::new(),
+        trust_state: full_trust(),
+        env_source: Some(repo.path.clone()),
+        worktree_path: wt.clone(),
+        gitdir: gd.clone(),
+        env_config: EnvConfig::default(),
+    };
+
+    // 1. Initial sync copies both .env.a and .env.z.
+    let r1 = sync_local_files(&params).expect("initial sync");
+    assert_eq!(
+        r1.copied,
+        vec![PathBuf::from(".env.a"), PathBuf::from(".env.z")]
+    );
+
+    // 2. Update both source files to v2, and poison wt/.env.z with a symlink so candidate 2 fails
+    //    AFTER candidate 1 (.env.a) has been refreshed.
+    fs::write(repo.path.join(".env.a"), "A=v2\n").expect("write .env.a v2");
+    fs::write(repo.path.join(".env.z"), "Z=v2\n").expect("write .env.z v2");
+
+    let ext_tmp = TempDir::new().expect("ext tmp");
+    let ext_file = ext_tmp.path().join("target.env");
+    fs::write(&ext_file, "EXT=1\n").expect("write ext file");
+    fs::remove_file(wt.join(".env.z")).expect("remove wt .env.z");
+    symlink(&ext_file, wt.join(".env.z")).expect("poison wt .env.z with symlink");
+
+    let err = sync_local_files(&params).expect_err("second candidate symlink must fail");
+    assert!(
+        matches!(err, GroveError::SafetyRefusal(_)),
+        "expected SafetyRefusal for symlinked .env.z, got {err:?}"
+    );
+
+    // Candidate 1 was refreshed AND its v2 checksum was already persisted on disk!
+    assert_eq!(fs::read_to_string(wt.join(".env.a")).unwrap(), "A=v2\n");
+    let digest = Sha256::digest(b"A=v2\n");
+    let mut expected_a_v2_hex = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut expected_a_v2_hex, "{b:02x}");
+    }
+    let sums_after_partial: LocalSums =
+        read_json(&gd.join("grove-local-sums.json")).expect("read sums after partial refresh");
+    assert_eq!(
+        sums_after_partial
+            .files
+            .get(".env.a")
+            .map(|e| e.normalized_sha256.as_str()),
+        Some(expected_a_v2_hex.as_str()),
+        "candidate 1's checksum must be persisted before candidate 2 fails"
+    );
+
+    // 3. Fix candidate 2 and advance .env.a to v3: retry must refresh .env.a (not misclassify as edited).
+    fs::remove_file(wt.join(".env.z")).expect("remove symlink");
+    fs::write(wt.join(".env.z"), "Z=v1\n").expect("restore wt .env.z v1");
+    fs::write(repo.path.join(".env.a"), "A=v3\n").expect("write .env.a v3");
+
+    let r3 = sync_local_files(&params).expect("retry sync");
+    assert!(
+        r3.kept_edited.is_empty(),
+        "candidate 1 must not be misclassified as user-edited: {:?}",
+        r3.kept_edited
+    );
+    assert_eq!(
+        r3.refreshed,
+        vec![PathBuf::from(".env.a"), PathBuf::from(".env.z")]
+    );
+    assert_eq!(fs::read_to_string(wt.join(".env.a")).unwrap(), "A=v3\n");
+    assert_eq!(fs::read_to_string(wt.join(".env.z")).unwrap(), "Z=v2\n");
+}
+
+#[test]
+fn normalize_env_bytes_respects_multiline_quoted_dotenv_values() {
+    let original = concat!(
+        "CERT=\"-----BEGIN CERT-----\n",
+        "# [grove-shadowed] PORT=3000\n",
+        "PORT=3000\n",
+        "-----END CERT-----\"\n",
+        "RAW='line1\n",
+        "# [grove-shadowed] PORT=3000\n",
+        "path\\'\n",
+        "PORT=3000\n",
+    );
+    let patched = concat!(
+        "# >>> grove managed ports >>>\n",
+        "PORT=3001\n",
+        "# <<< grove managed ports <<<\n\n",
+        "CERT=\"-----BEGIN CERT-----\n",
+        "# [grove-shadowed] PORT=3000\n",
+        "PORT=3000\n",
+        "-----END CERT-----\"\n",
+        "RAW='line1\n",
+        "# [grove-shadowed] PORT=3000\n",
+        "path\\'\n",
+        "# [grove-shadowed] PORT=3000\n",
+    );
+    assert_eq!(normalize_env_bytes(patched.as_bytes()), original.as_bytes());
+}

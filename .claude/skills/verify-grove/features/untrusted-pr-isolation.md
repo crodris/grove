@@ -21,7 +21,7 @@ Preconditions:
 - Fresh sandbox launched and enrolled (`(cd "$R" && "$G" init --yes)`).
 - Sandbox contains fetched fork ref `origin/pr/99` whose commit adds a `postinstall` script and overrides `.grove.toml` ports to `49000`/`50000`.
 
-- **Create untrusted PR worktree (`pr-checkout-isolated`).** Run `wt_pr=$(cd "$R" && "$G" new pr-99 origin/pr/99 2>/dev/null)`. Exit code `0`, exactly 1 line on stdout. Verify `test ! -e "$wt_pr/.env.prod.local"`, verify `sandbox-dev-secret` does not appear in `$wt_pr/.env.local` (if synthesized), and verify `test ! -e "$wt_pr/node_modules/.pnpm-stub"` (`pnpm` never ran).
+- **Create untrusted PR worktree (`pr-checkout-isolated`).** Run `wt_pr=$(cd "$R" && "$G" new pr-99 origin/pr/99 2>/dev/null)`. Exit code `0`, exactly 1 line on stdout. Verify `test ! -e "$wt_pr/.env.prod.local"`, verify `sandbox-dev-secret` does not appear in `$wt_pr/.env.local` (if synthesized), verify `sandbox-web-secret` does not appear in `$wt_pr/apps/web/.env.local` (if synthesized), and verify `test ! -e "$wt_pr/node_modules/.pnpm-stub"` (`pnpm` never ran).
 - **Verify baseline port isolation (`pr-baseline-ports`).** Run `(cd "$wt_pr" && "$GG" ports --json)`. Exit code `0`. Verify `vars.PORT` is in `43000..48999` and `vars.VITE_PORT` is in `44000..49999` (baseline config, not the fork's `49000`/`50000`).
 - **Verify manual hydrate refusal (`pr-manual-hydrate-refused`).** Run `(cd "$wt_pr" && "$G" hydrate)`. Verify exit code is `10`.
 

@@ -1395,3 +1395,307 @@ fn branch_rebase_finish_overflow_fallback_trusts_commits_beyond_prefetch_cap() {
         "commit outside overflowed rebase range must remain Unverified, got {state_unrelated:?}"
     );
 }
+
+#[test]
+fn negative_fetch_refspec_excludes_remote_branch_from_trust_anchors() {
+    let git = GitRunner::new();
+    let repo = TestRepo::new_with_origin("main");
+
+    push_to_origin_and_fetch(
+        &repo,
+        "untrusted-branch",
+        "untrusted.txt",
+        "u\n",
+        "untrusted branch commit",
+    );
+    push_to_origin_and_fetch(
+        &repo,
+        "blocked/secret",
+        "blocked.txt",
+        "b\n",
+        "blocked branch commit",
+    );
+    push_to_origin_and_fetch(
+        &repo,
+        "trusted-branch",
+        "trusted.txt",
+        "t\n",
+        "trusted branch commit",
+    );
+
+    let wt_neg = repo.root.join("wt-neg-refspec");
+    repo.git(&[
+        "worktree",
+        "add",
+        "--track",
+        "-b",
+        "untrusted-branch",
+        wt_neg.to_str().unwrap(),
+        "origin/untrusted-branch",
+    ]);
+    let wt_neg = canonical(&wt_neg);
+
+    let wt_blocked = repo.root.join("wt-blocked-refspec");
+    repo.git(&[
+        "worktree",
+        "add",
+        "--track",
+        "-b",
+        "blocked/secret",
+        wt_blocked.to_str().unwrap(),
+        "origin/blocked/secret",
+    ]);
+    let wt_blocked = canonical(&wt_blocked);
+
+    let wt_ok = repo.root.join("wt-ok-refspec");
+    repo.git(&[
+        "worktree",
+        "add",
+        "--track",
+        "-b",
+        "trusted-branch",
+        wt_ok.to_str().unwrap(),
+        "origin/trusted-branch",
+    ]);
+    let wt_ok = canonical(&wt_ok);
+
+    // Exclude exact branch and wildcard subtree via negative fetch refspecs after the
+    // remote-tracking refs already exist locally.
+    repo.git(&[
+        "config",
+        "--add",
+        "remote.origin.fetch",
+        "^refs/heads/untrusted-branch",
+    ]);
+    repo.git(&[
+        "config",
+        "--add",
+        "remote.origin.fetch",
+        "^refs/heads/blocked/*",
+    ]);
+
+    let state_neg =
+        evaluate_trust(&make_ctx(&git, &repo, &wt_neg, TrustConfig::default())).unwrap();
+    assert!(
+        matches!(state_neg, TrustState::Unverified { .. }),
+        "negative fetch refspec ^refs/heads/untrusted-branch must prevent origin/untrusted-branch from anchoring trust, got {state_neg:?}"
+    );
+
+    let state_blocked =
+        evaluate_trust(&make_ctx(&git, &repo, &wt_blocked, TrustConfig::default())).unwrap();
+    assert!(
+        matches!(state_blocked, TrustState::Unverified { .. }),
+        "wildcard negative fetch refspec ^refs/heads/blocked/* must prevent origin/blocked/secret from anchoring trust, got {state_blocked:?}"
+    );
+
+    let state_ok = evaluate_trust(&make_ctx(&git, &repo, &wt_ok, TrustConfig::default())).unwrap();
+    assert_eq!(
+        state_ok,
+        TrustState::FullTrust {
+            source: FullTrustSource::TrustedRemoteBranch {
+                upstream: "refs/remotes/origin/trusted-branch".to_string(),
+            }
+        }
+    );
+}
+
+#[test]
+fn merge_diamond_depth_limit_cannot_be_bypassed_via_memoization() {
+    let git = GitRunner::new();
+    let repo = TestRepo::new_with_origin("main");
+
+    let wt_diamond = repo.add_worktree("wt-diamond", "diamond-p1");
+    let tree_oid = git_ok(&wt_diamond, &["rev-parse", "HEAD^{tree}"]);
+    let main_oid = git_ok(&wt_diamond, &["rev-parse", "HEAD"]);
+
+    // Shared trusted ancestor S at 100 local `commit:` hops above origin/main.
+    git_ok(
+        &wt_diamond,
+        &[
+            "update-ref",
+            "--create-reflog",
+            "-m",
+            "branch: shared-base",
+            "refs/heads/shared-base",
+            &main_oid,
+        ],
+    );
+    let mut prev = main_oid;
+    for i in 1..=100 {
+        let next = git_ok(
+            &wt_diamond,
+            &[
+                "commit-tree",
+                &tree_oid,
+                "-p",
+                &prev,
+                "-m",
+                &format!("shared step {i}"),
+            ],
+        );
+        git_ok(
+            &wt_diamond,
+            &[
+                "update-ref",
+                "-m",
+                &format!("commit: shared step {i}"),
+                "refs/heads/shared-base",
+                &next,
+                &prev,
+            ],
+        );
+        prev = next;
+    }
+    let s_oid = prev;
+
+    // Parent 1 (p1_oid) reaches S at shallow depth (1 hop above S -> total depth 102 from merge).
+    git_ok(
+        &wt_diamond,
+        &[
+            "update-ref",
+            "-m",
+            "branch: from shared-base",
+            "refs/heads/diamond-p1",
+            &s_oid,
+        ],
+    );
+    let p1_oid = git_ok(
+        &wt_diamond,
+        &["commit-tree", &tree_oid, "-p", &s_oid, "-m", "p1 step"],
+    );
+    git_ok(
+        &wt_diamond,
+        &[
+            "update-ref",
+            "-m",
+            "commit: p1 step",
+            "refs/heads/diamond-p1",
+            &p1_oid,
+            &s_oid,
+        ],
+    );
+
+    // Parent 2 reaches S after 400 hops (total path via parent 2 = 1 + 400 + 100 = 501 > MAX_TRUST_DEPTH).
+    // Also record hop 399 (total path = 1 + 399 + 100 = 500 == MAX_TRUST_DEPTH) as an exact-boundary control.
+    git_ok(
+        &wt_diamond,
+        &[
+            "update-ref",
+            "--create-reflog",
+            "-m",
+            "branch: diamond-p2",
+            "refs/heads/diamond-p2",
+            &s_oid,
+        ],
+    );
+    let mut p2_prev = s_oid;
+    let mut p2_399 = String::new();
+    for i in 1..=400 {
+        let next = git_ok(
+            &wt_diamond,
+            &[
+                "commit-tree",
+                &tree_oid,
+                "-p",
+                &p2_prev,
+                "-m",
+                &format!("p2 step {i}"),
+            ],
+        );
+        git_ok(
+            &wt_diamond,
+            &[
+                "update-ref",
+                "-m",
+                &format!("commit: p2 step {i}"),
+                "refs/heads/diamond-p2",
+                &next,
+                &p2_prev,
+            ],
+        );
+        if i == 399 {
+            p2_399 = next.clone();
+        }
+        p2_prev = next;
+    }
+    let p2_400 = p2_prev;
+
+    let m_over = git_ok(
+        &wt_diamond,
+        &[
+            "commit-tree",
+            &tree_oid,
+            "-p",
+            &p1_oid,
+            "-p",
+            &p2_400,
+            "-m",
+            "Merge diamond-p2 into diamond-p1",
+        ],
+    );
+    git_ok(
+        &wt_diamond,
+        &[
+            "update-ref",
+            "-m",
+            "merge diamond-p2: Merge made by the 'ort' strategy.",
+            "refs/heads/diamond-p1",
+            &m_over,
+            &p1_oid,
+        ],
+    );
+
+    // Parent 1 caches S with proof_height=100, then parent 2 reaches S at depth 401 (401 + 100 > 500):
+    // memoization MUST NOT bypass MAX_TRUST_DEPTH!
+    let state_over =
+        evaluate_trust(&make_ctx(&git, &repo, &wt_diamond, TrustConfig::default())).unwrap();
+    assert!(
+        matches!(state_over, TrustState::Unverified { .. }),
+        "merge diamond whose second parent exceeds MAX_TRUST_DEPTH=500 via shared ancestor must be Unverified, got {state_over:?}"
+    );
+
+    // Control: merge with p2_399 has total depth 1 + 399 + 100 == 500 -> FullTrust.
+    let m_at_cap = git_ok(
+        &wt_diamond,
+        &[
+            "commit-tree",
+            &tree_oid,
+            "-p",
+            &p1_oid,
+            "-p",
+            &p2_399,
+            "-m",
+            "Merge diamond-p2-399 into diamond-p1",
+        ],
+    );
+    git_ok(
+        &wt_diamond,
+        &[
+            "update-ref",
+            "--create-reflog",
+            "-m",
+            "branch: diamond-ok",
+            "refs/heads/diamond-ok",
+            &p1_oid,
+        ],
+    );
+    git_ok(
+        &wt_diamond,
+        &[
+            "update-ref",
+            "-m",
+            "merge diamond-p2-399: Merge made by the 'ort' strategy.",
+            "refs/heads/diamond-ok",
+            &m_at_cap,
+            &p1_oid,
+        ],
+    );
+    let mut ctx_at_cap = make_ctx(&git, &repo, &wt_diamond, TrustConfig::default());
+    ctx_at_cap.target_head_oid = Some(m_at_cap);
+    assert_eq!(
+        evaluate_trust(&ctx_at_cap).unwrap(),
+        TrustState::FullTrust {
+            source: FullTrustSource::VerifiedLocalLineage
+        }
+    );
+}

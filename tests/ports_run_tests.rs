@@ -1823,3 +1823,440 @@ fn patch_managed_env_file_rejects_disallowed_port_env_keys() {
         );
     }
 }
+
+#[test]
+fn double_slash_ports_file_path_cannot_bypass_exact_deny_extra() {
+    let env_cfg = EnvConfig {
+        deny_extra: vec!["apps/web/.env.local".to_string()],
+        ..EnvConfig::default()
+    };
+
+    for path in ["apps//web/.env.local", "./apps//web/.env.local"] {
+        let ports_cfg = PortsConfig {
+            base_stride: 1,
+            vars: BTreeMap::from([("PORT".to_string(), 3000)]),
+            files: BTreeMap::from([(
+                path.to_string(),
+                BTreeMap::from([("PORT".to_string(), "{{PORT}}".to_string())]),
+            )]),
+        };
+        let err = validate_ports_files_against_env_config(&ports_cfg, &env_cfg)
+            .expect_err(&format!("expected `{path}` to be blocked by deny_extra"));
+        assert!(
+            matches!(err, GroveError::SafetyRefusal(_)),
+            "expected SafetyRefusal for `{path}`, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn writable_grove_run_recovers_from_out_of_range_saved_slot_while_readonly_ports_errors() {
+    let (_home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(
+        ".grove.toml",
+        "version = 1\n[ports]\nbase_stride = 1\n[ports.vars]\nPORT = 43400\n",
+        "initial .grove.toml",
+    );
+    enroll_repo(&home, &repo, "recover-slot-repo");
+
+    let wt1 = repo.add_worktree("wt-rec-1", "feat/rec-1");
+    let wt2 = repo.add_worktree("wt-rec-2", "feat/rec-2");
+    let gd1 = worktree_gitdir(&wt1);
+    let gd2 = worktree_gitdir(&wt2);
+    let locks = LockManager::from_home(&home);
+
+    let initial_cfg = PortsConfig {
+        base_stride: 1,
+        vars: BTreeMap::from([("PORT".to_string(), 43400)]),
+        files: BTreeMap::new(),
+    };
+    let a1 = allocate_or_get_slot(
+        &home,
+        &locks,
+        &SlotRequest {
+            repo_id: "recover-slot-repo".to_string(),
+            gitdir: gd1,
+            worktree_path: wt1.clone(),
+            ports_config: initial_cfg.clone(),
+            is_primary: false,
+            lock_deadline: None,
+        },
+    )
+    .expect("alloc wt1");
+    assert_eq!(a1.slot, 1);
+
+    let a2 = allocate_or_get_slot(
+        &home,
+        &locks,
+        &SlotRequest {
+            repo_id: "recover-slot-repo".to_string(),
+            gitdir: gd2.clone(),
+            worktree_path: wt2.clone(),
+            ports_config: initial_cfg,
+            is_primary: false,
+            lock_deadline: None,
+        },
+    )
+    .expect("alloc wt2");
+    assert_eq!(a2.slot, 2);
+
+    // Free slot 1 by removing wt1's directory so slot 1 is pruned on next writable allocation.
+    fs::remove_dir_all(&wt1).expect("remove wt1");
+
+    // Change config on wt2 so only slot 1 fits (`65534 + 1 = 65535`, slot 2 overflows > 65535).
+    fs::write(
+        wt2.join(".grove.toml"),
+        "version = 1\n[ports]\nbase_stride = 1\n[ports.vars]\nPORT = 65534\n",
+    )
+    .expect("update wt2 .grove.toml");
+    git_ok(&wt2, &["add", ".grove.toml"]);
+    git_ok(&wt2, &["commit", "-m", "tighten PORT base to 65534"]);
+
+    // Read-only `grove ports` must report an error for invalid saved slot 2 without mutating slots.json.
+    let ports_err_out = Command::cargo_bin("grove")
+        .unwrap()
+        .current_dir(&wt2)
+        .env("GROVE_HOME", &home.root)
+        .args(["ports", "--json"])
+        .output()
+        .expect("run read-only grove ports");
+    assert!(
+        !ports_err_out.status.success(),
+        "read-only grove ports must fail on out-of-range saved slot 2"
+    );
+
+    // Writable `grove run` must recover by allocating slot 1 (`PORT=65535`).
+    let run_out = Command::cargo_bin("grove")
+        .unwrap()
+        .current_dir(&wt2)
+        .env("GROVE_HOME", &home.root)
+        .args(["run", "--", "env"])
+        .output()
+        .expect("run writable grove run");
+    assert!(
+        run_out.status.success(),
+        "writable grove run must recover from out-of-range saved slot: stderr={}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    let run_stdout = String::from_utf8_lossy(&run_out.stdout);
+    assert!(
+        run_stdout.contains("GROVE_SLOT=1\n"),
+        "expected GROVE_SLOT=1, got:\n{run_stdout}"
+    );
+    assert!(
+        run_stdout.contains("PORT=65535\n"),
+        "expected PORT=65535, got:\n{run_stdout}"
+    );
+
+    let persisted: SlotsState = read_json(&home.slots_path()).expect("read slots.json");
+    let wt2_entry = persisted
+        .entries
+        .get(gd2.to_str().unwrap())
+        .expect("wt2 entry");
+    assert_eq!(wt2_entry.slot, 1);
+    assert_eq!(wt2_entry.vars.get("PORT").copied(), Some(65535));
+}
+
+#[test]
+fn candidate_slot_failing_rendered_url_port_validation_is_not_saved_to_slots_json() {
+    let (_home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_local("main");
+    enroll_repo(&home, &repo, "url-overflow-repo");
+
+    let locks = LockManager::from_home(&home);
+    let cfg = PortsConfig {
+        base_stride: 1,
+        vars: BTreeMap::from([("PORT".to_string(), 43500)]),
+        files: BTreeMap::from([(
+            ".env.local".to_string(),
+            BTreeMap::from([(
+                "APP_URL".to_string(),
+                "http://localhost:1{{GROVE_SLOT}}000".to_string(),
+            )]),
+        )]),
+    };
+
+    // Slots 1..=9 render valid ports 11000..=19000.
+    for i in 1..=9 {
+        let wt = repo.add_worktree(&format!("wt-u-{i}"), &format!("feat/u-{i}"));
+        let gd = worktree_gitdir(&wt);
+        let a = allocate_or_get_slot(
+            &home,
+            &locks,
+            &SlotRequest {
+                repo_id: "url-overflow-repo".to_string(),
+                gitdir: gd,
+                worktree_path: wt,
+                ports_config: cfg.clone(),
+                is_primary: false,
+                lock_deadline: None,
+            },
+        )
+        .expect("slots 1..=9 should allocate cleanly");
+        assert_eq!(a.slot, i);
+    }
+
+    // Slot 10+ renders `http://localhost:110000` (port > 65535) and must fail WITHOUT saving slot 10.
+    let wt10 = repo.add_worktree("wt-u-10", "feat/u-10");
+    let gd10 = worktree_gitdir(&wt10);
+    let err = allocate_or_get_slot(
+        &home,
+        &locks,
+        &SlotRequest {
+            repo_id: "url-overflow-repo".to_string(),
+            gitdir: gd10.clone(),
+            worktree_path: wt10,
+            ports_config: cfg,
+            is_primary: false,
+            lock_deadline: None,
+        },
+    )
+    .expect_err("slot 10+ with invalid rendered URL port must fail");
+    assert!(
+        matches!(err, GroveError::Operational(_)),
+        "expected Operational no-slot error, got {err:?}"
+    );
+
+    let persisted: SlotsState = read_json(&home.slots_path()).expect("read slots.json");
+    assert!(
+        !persisted.entries.contains_key(gd10.to_str().unwrap()),
+        "failed slot 10 must never be persisted to slots.json"
+    );
+    assert!(
+        persisted.entries.values().all(|e| e.slot != 10),
+        "slot 10 must not appear in slots.json"
+    );
+}
+
+#[test]
+fn grove_run_reallocate_rejects_unconfigured_env_file_before_mutating_slot_or_files() {
+    let (_home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(".gitignore", ".env*\n", "ignore env files");
+    repo.commit_file(
+        ".grove.toml",
+        r#"
+version = 1
+
+[ports.vars]
+PORT = 43600
+
+[ports.files.".env.local"]
+PORT = "{{PORT}}"
+"#,
+        "configure .grove.toml",
+    );
+    enroll_repo(&home, &repo, "run-bad-envfile-repo");
+
+    let wt = repo.add_worktree("wt-bad-ef", "feat/bad-ef");
+    let gd = worktree_gitdir(&wt);
+    let locks = LockManager::from_home(&home);
+    let git = GitRunner::new();
+
+    let cfg = PortsConfig {
+        base_stride: 1,
+        vars: BTreeMap::from([("PORT".to_string(), 43600)]),
+        files: BTreeMap::from([(
+            ".env.local".to_string(),
+            BTreeMap::from([("PORT".to_string(), "{{PORT}}".to_string())]),
+        )]),
+    };
+    let initial = allocate_or_get_slot(
+        &home,
+        &locks,
+        &SlotRequest {
+            repo_id: "run-bad-envfile-repo".to_string(),
+            gitdir: gd.clone(),
+            worktree_path: wt.clone(),
+            ports_config: cfg,
+            is_primary: false,
+            lock_deadline: None,
+        },
+    )
+    .expect("initial slot alloc");
+    patch_worktree_env_files(&git, &wt, &gd, &initial, &EnvConfig::default())
+        .expect("initial patch");
+
+    let slots_before: SlotsState = read_json(&home.slots_path()).expect("read slots before");
+    let env_before = fs::read_to_string(wt.join(".env.local")).expect("read .env.local before");
+
+    let out = Command::cargo_bin("grove")
+        .unwrap()
+        .current_dir(&wt)
+        .env("GROVE_HOME", &home.root)
+        .args([
+            "run",
+            "--reallocate",
+            "--env-file",
+            "nonexistent.env",
+            "--",
+            "env",
+        ])
+        .output()
+        .expect("run grove run --reallocate --env-file nonexistent.env");
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "expected Usage exit code 2, stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let slots_after: SlotsState = read_json(&home.slots_path()).expect("read slots after");
+    let env_after = fs::read_to_string(wt.join(".env.local")).expect("read .env.local after");
+    assert_eq!(
+        slots_after, slots_before,
+        "slots.json must not be mutated when --env-file is invalid"
+    );
+    assert_eq!(
+        env_after, env_before,
+        ".env.local must not be modified when --env-file is invalid"
+    );
+}
+
+#[test]
+fn patch_managed_env_file_preserves_multiline_quoted_values_and_refuses_unclosed_quotes() {
+    let temp = TempDir::new().expect("tempdir");
+    let root_path = canonical(temp.path());
+    let root = SafeRoot::open(&root_path).expect("open SafeRoot");
+
+    let initial = concat!(
+        "CERT=\"-----BEGIN CERT-----\n",
+        "PORT=3000\n",
+        "escaped \\\"quote\\\"\n",
+        "-----END CERT-----\"\n",
+        "RAW='line1\n",
+        "PORT=3000\n",
+        "trailing-slash\\'\n",
+        "TMPL=`hello \\`world\\`\n",
+        "PORT=3000\n",
+        "done`\n",
+        "NOTE=\"ok\" # don't open a quote here\n",
+        "PORT=3000\n",
+    );
+    let initial_sha = sha256_hex(initial.as_bytes());
+    fs::write(root_path.join(".env.local"), initial).expect("write multiline .env.local");
+
+    let vars = BTreeMap::from([("PORT".to_string(), "3001".to_string())]);
+    let outcome = patch_managed_env_file(&root, Path::new(".env.local"), &vars, 0o600)
+        .expect("patch multiline .env.local");
+    assert!(outcome.changed);
+    assert_eq!(outcome.normalized_sha256, initial_sha);
+    assert_eq!(outcome.shadowed_keys, vec!["PORT".to_string()]);
+
+    let patched = fs::read_to_string(root_path.join(".env.local")).expect("read patched");
+    assert!(
+        patched.contains(
+            "CERT=\"-----BEGIN CERT-----\nPORT=3000\nescaped \\\"quote\\\"\n-----END CERT-----\"\n"
+        ),
+        "double-quoted multiline PORT=3000 must not be shadowed:\n{patched}"
+    );
+    assert!(
+        patched.contains("RAW='line1\nPORT=3000\ntrailing-slash\\'\n"),
+        "single-quoted multiline PORT=3000 must not be shadowed:\n{patched}"
+    );
+    assert!(
+        patched.contains("TMPL=`hello \\`world\\`\nPORT=3000\ndone`\n"),
+        "backtick multiline PORT=3000 must not be shadowed:\n{patched}"
+    );
+    assert!(
+        patched.contains("\n# [grove-shadowed] PORT=3000\n"),
+        "top-level PORT=3000 must still be shadowed:\n{patched}"
+    );
+    assert_eq!(normalize_env_bytes(patched.as_bytes()), initial.as_bytes());
+
+    // Unclosed multiline quote must be refused without modifying the file.
+    let broken = "BROKEN=\"unclosed\nPORT=3000\n";
+    fs::write(root_path.join(".env.unclosed"), broken).expect("write unclosed .env");
+    let err = patch_managed_env_file(&root, Path::new(".env.unclosed"), &vars, 0o600)
+        .expect_err("unclosed multiline quote must be refused");
+    assert!(
+        matches!(err, GroveError::SafetyRefusal(_)),
+        "expected SafetyRefusal for unclosed multiline quote, got {err:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(root_path.join(".env.unclosed")).unwrap(),
+        broken
+    );
+}
+
+#[test]
+fn removing_target_from_ports_files_strips_managed_block_and_restores_shadowed_lines() {
+    let (_home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(".gitignore", "**/.env.local\n", "ignore .env.local");
+    enroll_repo(&home, &repo, "removed-target-repo");
+
+    let wt = repo.add_worktree("wt-removed-target", "feat/removed-target");
+    let gd = worktree_gitdir(&wt);
+    let locks = LockManager::from_home(&home);
+    let git = GitRunner::new();
+
+    fs::create_dir_all(wt.join("apps/web")).expect("mkdir apps/web");
+    fs::create_dir_all(wt.join("apps/api")).expect("mkdir apps/api");
+    let original_web_env = "SECRET_KEY=keep-me\nPORT=3000\n";
+    fs::write(wt.join("apps/web/.env.local"), original_web_env).expect("write web .env.local");
+
+    // 1. First config manages `apps/web/.env.local`.
+    let cfg_v1 = PortsConfig {
+        base_stride: 1,
+        vars: BTreeMap::from([("PORT".to_string(), 43700)]),
+        files: BTreeMap::from([(
+            "apps/web/.env.local".to_string(),
+            BTreeMap::from([("PORT".to_string(), "{{PORT}}".to_string())]),
+        )]),
+    };
+    let a1 = allocate_or_get_slot(
+        &home,
+        &locks,
+        &SlotRequest {
+            repo_id: "removed-target-repo".to_string(),
+            gitdir: gd.clone(),
+            worktree_path: wt.clone(),
+            ports_config: cfg_v1,
+            is_primary: false,
+            lock_deadline: None,
+        },
+    )
+    .expect("alloc v1");
+    patch_worktree_env_files(&git, &wt, &gd, &a1, &EnvConfig::default()).expect("patch v1");
+
+    let web_patched = fs::read_to_string(wt.join("apps/web/.env.local")).expect("read patched web");
+    assert!(web_patched.contains("# >>> grove managed ports >>>"));
+    assert!(web_patched.contains("# [grove-shadowed] PORT=3000\n"));
+
+    // 2. Second config removes `apps/web/.env.local` and manages `apps/api/.env.local` instead.
+    let cfg_v2 = PortsConfig {
+        base_stride: 1,
+        vars: BTreeMap::from([("PORT".to_string(), 43700)]),
+        files: BTreeMap::from([(
+            "apps/api/.env.local".to_string(),
+            BTreeMap::from([("PORT".to_string(), "{{PORT}}".to_string())]),
+        )]),
+    };
+    let a2 = reallocate_slot(
+        &home,
+        &locks,
+        &git,
+        &SlotRequest {
+            repo_id: "removed-target-repo".to_string(),
+            gitdir: gd.clone(),
+            worktree_path: wt.clone(),
+            ports_config: cfg_v2,
+            is_primary: false,
+            lock_deadline: None,
+        },
+        &EnvConfig::default(),
+    )
+    .expect("reallocate v2");
+
+    let web_restored =
+        fs::read_to_string(wt.join("apps/web/.env.local")).expect("read restored web");
+    assert_eq!(
+        web_restored, original_web_env,
+        "removing target from [ports.files] must strip Grove block and restore shadowed lines"
+    );
+
+    let api_patched = fs::read_to_string(wt.join("apps/api/.env.local")).expect("read patched api");
+    assert!(api_patched.contains(&format!("PORT={}\n", a2.vars["PORT"])));
+}

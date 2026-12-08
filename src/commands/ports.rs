@@ -40,6 +40,13 @@ pub fn exec(
         }
     };
 
+    if shell_out {
+        let shell_vars = assignment.shell_export_vars(&ctx.caller_rel_dir);
+        let exports = format_shell_exports(&ctx.worktree_path, &shell_vars)?;
+        print!("{exports}");
+        return Ok(());
+    }
+
     let conflicts = check_external_conflicts(&assignment);
 
     if json_out {
@@ -59,13 +66,6 @@ pub fn exec(
             GroveError::Operational(format!("failed to serialize ports JSON: {err}"))
         })?;
         println!("{rendered}");
-        return Ok(());
-    }
-
-    if shell_out {
-        let shell_vars = assignment.shell_export_vars(&ctx.caller_rel_dir);
-        let exports = format_shell_exports(&ctx.worktree_path, &shell_vars)?;
-        print!("{exports}");
         return Ok(());
     }
 

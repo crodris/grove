@@ -27,18 +27,21 @@ ensure_cargo_on_path() {
   fi
 }
 
+TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
+
 build_bins() {
   ensure_cargo_on_path
   command -v cargo >/dev/null 2>&1 || die "cargo is not on PATH"
-  (cd "$ROOT" && cargo build --bins --quiet)
-  [[ -x "$ROOT/target/debug/grove" ]] || die "missing built binary: $ROOT/target/debug/grove"
-  [[ -x "$ROOT/target/debug/git-grove" ]] || die "missing built binary: $ROOT/target/debug/git-grove"
+  (cd "$ROOT" && cargo build --bins --quiet --target-dir "$TARGET_DIR")
+  [[ -x "$TARGET_DIR/debug/grove" ]] || die "missing built binary: $TARGET_DIR/debug/grove"
+  [[ -x "$TARGET_DIR/debug/git-grove" ]] || die "missing built binary: $TARGET_DIR/debug/git-grove"
 }
 
 sandbox_dir() {
   [[ -n ${1:-} && -d $1 ]] || die "no sandbox folder given"
   local d
   d=$(cd "$1" && pwd -P)
+  [[ -f $d/.grove-sandbox-marker ]] && grep -qx 'grove-verify-sandbox-v2' "$d/.grove-sandbox-marker" || die "not a grove v2 sandbox (missing ownership marker): $d"
   [[ -d $d/origin.git && -d $d/grove-home && -d $d/home ]] || die "not a grove v2 sandbox: $d"
   echo "$d"
 }
@@ -53,31 +56,37 @@ file_mode_octal() {
 }
 
 git_clean() {
-  GIT_CONFIG_GLOBAL=/dev/null \
-  GIT_CONFIG_NOSYSTEM=1 \
-  GIT_AUTHOR_NAME="Grove Verify" \
-  GIT_AUTHOR_EMAIL="verify@example.invalid" \
-  GIT_COMMITTER_NAME="Grove Verify" \
-  GIT_COMMITTER_EMAIL="verify@example.invalid" \
-  GIT_TERMINAL_PROMPT=0 \
+  env \
+    -u GIT_DIR \
+    -u GIT_WORK_TREE \
+    -u GIT_INDEX_FILE \
+    -u GIT_OBJECT_DIRECTORY \
+    -u GIT_ALTERNATE_OBJECT_DIRECTORIES \
+    -u GIT_COMMON_DIR \
+    -u GIT_NAMESPACE \
+    -u GIT_SUPER_PREFIX \
+    -u GIT_PREFIX \
+    GIT_CONFIG_GLOBAL=/dev/null \
+    GIT_CONFIG_NOSYSTEM=1 \
+    GIT_AUTHOR_NAME="Grove Verify" \
+    GIT_AUTHOR_EMAIL="verify@example.invalid" \
+    GIT_COMMITTER_NAME="Grove Verify" \
+    GIT_COMMITTER_EMAIL="verify@example.invalid" \
+    GIT_TERMINAL_PROMPT=0 \
     git "$@"
 }
 
-cmd_setup() {
-  local d=${1:-}
+setup_sandbox_into() {
+  local d=$1
   build_bins
-  if [[ -z $d ]]; then
-    d=$(mktemp -d "${TMPDIR:-/tmp}/verify-grove.XXXXXX")
-  else
-    mkdir -p "$d"
-  fi
   d=$(cd "$d" && pwd -P)
   [[ -z $(ls -A "$d") ]] || die "$d is not empty"
 
+  printf 'grove-verify-sandbox-v2\n' > "$d/.grove-sandbox-marker"
   mkdir -p "$d/home" "$d/code" "$d/bin" "$d/grove-home"
   chmod 700 "$d/home" "$d/grove-home"
-  cp "$ROOT/target/debug/grove" "$d/bin/grove"
-  cp "$ROOT/target/debug/git-grove" "$d/bin/git-grove"
+  cp "$TARGET_DIR/debug/grove" "$d/bin/grove"
+  cp "$TARGET_DIR/debug/git-grove" "$d/bin/git-grove"
   chmod +x "$d/bin/grove" "$d/bin/git-grove"
 
   # Offline pnpm stub that logs invocations and creates node_modules/.pnpm-stub
@@ -268,19 +277,32 @@ EOF
   )
   rm -rf "$d/fork-pr-99"
   git_clean -C "$d/code/acme-app" fetch -q origin "+refs/pull/99/head:refs/remotes/origin/pr/99"
+}
 
+cmd_setup() {
+  local d=${1:-}
+  if [[ -z $d ]]; then
+    d=$(mktemp -d "${TMPDIR:-/tmp}/verify-grove.XXXXXX")
+  else
+    mkdir -p "$d"
+  fi
+  d=$(cd "$d" && pwd -P)
+  setup_sandbox_into "$d"
   echo "$d"
 }
 
 cmd_env() {
   local d
   d=$(sandbox_dir "${1:-}")
+  printf 'unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_NAMESPACE GIT_SUPER_PREFIX GIT_PREFIX\n'
   printf 'export S=%q\n' "$d"
   printf 'export G=%q\n' "$d/bin/grove"
   printf 'export GG=%q\n' "$d/bin/git-grove"
   printf 'export R=%q\n' "$d/code/acme-app"
   printf 'export HOME=%q\n' "$d/home"
   printf 'export GROVE_HOME=%q\n' "$d/grove-home"
+  printf 'export GIT_CONFIG_GLOBAL=/dev/null\n'
+  printf 'export GIT_CONFIG_NOSYSTEM=1\n'
   printf 'export PATH=%q:"$PATH"\n' "$d/bin"
 }
 
@@ -321,10 +343,12 @@ cmd_doctor() {
   if [[ -n ${1:-} ]]; then
     d=$(sandbox_dir "$1")
   else
-    DOCTOR_TEMP_DIR=$(cmd_setup)
-    d="$DOCTOR_TEMP_DIR"
+    DOCTOR_TEMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/verify-grove.XXXXXX")
+    DOCTOR_TEMP_DIR=$(cd "$DOCTOR_TEMP_DIR" && pwd -P)
     temp_created=1
     trap '[[ -n "${DOCTOR_TEMP_DIR:-}" && -d "$DOCTOR_TEMP_DIR" ]] && rm -rf "${DOCTOR_TEMP_DIR:?}"' EXIT
+    setup_sandbox_into "$DOCTOR_TEMP_DIR"
+    d="$DOCTOR_TEMP_DIR"
   fi
 
   if "$d/bin/grove" --grove-v2 --version >/dev/null 2>&1; then
@@ -344,8 +368,9 @@ cmd_doctor() {
   if (( temp_created == 1 && bad == 0 )); then
     # Self-contained Slice 1 smoke check inside the disposable sandbox
     if (
-      cd "$d/code/acme-app"
-      HOME="$d/home" GROVE_HOME="$d/grove-home" PATH="$d/bin:$PATH" \
+      cd "$d/code/acme-app" || exit 1
+      env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_COMMON_DIR -u GIT_NAMESPACE -u GIT_SUPER_PREFIX -u GIT_PREFIX \
+        HOME="$d/home" GROVE_HOME="$d/grove-home" PATH="$d/bin:$PATH" \
         GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
         "$d/bin/grove" init --yes >/dev/null
     ); then
@@ -356,8 +381,9 @@ cmd_doctor() {
     fi
 
     if scan_out=$(
-      cd "$d/code/acme-app"
-      HOME="$d/home" GROVE_HOME="$d/grove-home" PATH="$d/bin:$PATH" \
+      cd "$d/code/acme-app" || exit 1
+      env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_COMMON_DIR -u GIT_NAMESPACE -u GIT_SUPER_PREFIX -u GIT_PREFIX \
+        HOME="$d/home" GROVE_HOME="$d/grove-home" PATH="$d/bin:$PATH" \
         GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
         "$d/bin/grove" doctor --scan 2>&1
     ); then
@@ -373,8 +399,9 @@ cmd_doctor() {
     fi
 
     if (
-      cd "$d/code/acme-app"
-      HOME="$d/home" GROVE_HOME="$d/grove-home" PATH="$d/bin:$PATH" \
+      cd "$d/code/acme-app" || exit 1
+      env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_COMMON_DIR -u GIT_NAMESPACE -u GIT_SUPER_PREFIX -u GIT_PREFIX \
+        HOME="$d/home" GROVE_HOME="$d/grove-home" PATH="$d/bin:$PATH" \
         GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
         "$d/bin/grove" uninstall >/dev/null
     ); then
@@ -450,6 +477,9 @@ cmd_drive() {
   fi
   mkdir -p "$ev_dir"
   ev_dir=$(cd "$ev_dir" && pwd -P)
+  if [[ -e "$ev_dir/report.md" || -e "$ev_dir/transcript.log" ]]; then
+    die "evidence directory already contains a prior run: $ev_dir"
+  fi
 
   local report="$ev_dir/report.md"
   local transcript="$ev_dir/transcript.log"
@@ -458,7 +488,9 @@ cmd_drive() {
 
   trap drive_cleanup_trap EXIT
 
-  DRIVE_SANDBOX_DIR=$(cmd_setup)
+  DRIVE_SANDBOX_DIR=$(mktemp -d "${TMPDIR:-/tmp}/verify-grove.XXXXXX")
+  DRIVE_SANDBOX_DIR=$(cd "$DRIVE_SANDBOX_DIR" && pwd -P)
+  setup_sandbox_into "$DRIVE_SANDBOX_DIR"
   local S="$DRIVE_SANDBOX_DIR"
   local G="$S/bin/grove"
   local GG="$S/bin/git-grove"
@@ -475,8 +507,18 @@ cmd_drive() {
     local rc=0
     printf '=== [%s] (%s) %s ===\n' "$label" "$cwd" "$*" >> "$transcript"
     (
-      cd "$cwd"
-      HOME="$SANDBOX_HOME" GROVE_HOME="$SANDBOX_GROVE_HOME" PATH="$SANDBOX_PATH" \
+      cd "$cwd" || exit 1
+      env \
+        -u GIT_DIR \
+        -u GIT_WORK_TREE \
+        -u GIT_INDEX_FILE \
+        -u GIT_OBJECT_DIRECTORY \
+        -u GIT_ALTERNATE_OBJECT_DIRECTORIES \
+        -u GIT_COMMON_DIR \
+        -u GIT_NAMESPACE \
+        -u GIT_SUPER_PREFIX \
+        -u GIT_PREFIX \
+        HOME="$SANDBOX_HOME" GROVE_HOME="$SANDBOX_GROVE_HOME" PATH="$SANDBOX_PATH" \
         GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
         "$@"
     ) >"$out_file" 2>"$err_file" || rc=$?
@@ -556,18 +598,20 @@ EOF
 
   # Launch real Next.js-sim (wt-a, PORT env) and Vite-sim (wt-b, --port {{VITE_PORT}} --strictPort) concurrently
   (
-    cd "$wt_a"
-    HOME="$SANDBOX_HOME" GROVE_HOME="$SANDBOX_GROVE_HOME" PATH="$SANDBOX_PATH" \
+    cd "$wt_a" || exit 1
+    exec env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_COMMON_DIR -u GIT_NAMESPACE -u GIT_SUPER_PREFIX -u GIT_PREFIX \
+      HOME="$SANDBOX_HOME" GROVE_HOME="$SANDBOX_GROVE_HOME" PATH="$SANDBOX_PATH" \
       GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
-      exec "$G" run -- python3 scripts/dev-server.py next
+      "$G" run -- python3 scripts/dev-server.py next
   ) >"$ev_dir/09-server-next.stdout" 2>"$ev_dir/09-server-next.stderr" &
   DRIVE_PIDS+=("$!")
 
   (
-    cd "$wt_b"
-    HOME="$SANDBOX_HOME" GROVE_HOME="$SANDBOX_GROVE_HOME" PATH="$SANDBOX_PATH" \
+    cd "$wt_b" || exit 1
+    exec env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_COMMON_DIR -u GIT_NAMESPACE -u GIT_SUPER_PREFIX -u GIT_PREFIX \
+      HOME="$SANDBOX_HOME" GROVE_HOME="$SANDBOX_GROVE_HOME" PATH="$SANDBOX_PATH" \
       GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
-      exec "$G" run -- python3 scripts/dev-server.py vite --port '{{VITE_PORT}}' --strictPort
+      "$G" run -- python3 scripts/dev-server.py vite --port '{{VITE_PORT}}' --strictPort
   ) >"$ev_dir/10-server-vite.stdout" 2>"$ev_dir/10-server-vite.stderr" &
   DRIVE_PIDS+=("$!")
 
@@ -599,6 +643,9 @@ EOF
   [[ ! -e "$wt_pr/.env.prod.local" ]] || die ".env.prod.local leaked into untrusted PR"
   if [[ -f "$wt_pr/.env.local" ]]; then
     ! grep -q 'sandbox-dev-secret' "$wt_pr/.env.local" || die "secret leaked into untrusted PR .env.local"
+  fi
+  if [[ -f "$wt_pr/apps/web/.env.local" ]]; then
+    ! grep -q 'sandbox-web-secret' "$wt_pr/apps/web/.env.local" || die "nested secret leaked into untrusted PR apps/web/.env.local"
   fi
   [[ ! -e "$wt_pr/node_modules/.pnpm-stub" ]] || die "pnpm executed inside untrusted PR"
 

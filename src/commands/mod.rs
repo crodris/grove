@@ -152,11 +152,19 @@ pub fn resolve_worktree_context(
     let prelim_effective =
         EffectiveConfig::merge(&user_config, Some(&repo_id), None, &CliOverrides::default());
 
-    let baseline_res = resolve_baseline(&git, &common_dir, enrollment.default_branch.as_deref());
+    let baseline = if writable_home {
+        Some(resolve_baseline(
+            &git,
+            &common_dir,
+            enrollment.default_branch.as_deref(),
+        )?)
+    } else {
+        resolve_baseline(&git, &common_dir, enrollment.default_branch.as_deref()).ok()
+    };
 
     let env_source = resolved_env_source(&worktrees, enrollment.env_source.as_deref());
     let mut is_primary = is_main || env_source.as_deref() == Some(worktree_path.as_path());
-    if let Ok(ref baseline) = baseline_res {
+    if let Some(ref baseline) = baseline {
         let bare_primaries =
             bare_primary_worktrees(&worktrees, baseline, enrollment.env_source.as_deref());
         if bare_primaries.contains(&worktree_path) {
@@ -172,7 +180,7 @@ pub fn resolve_worktree_context(
         &user_config,
         &repo_id,
         &prelim_effective.trust,
-        baseline_res.as_ref().ok(),
+        baseline.as_ref(),
     )?;
 
     let effective_config = EffectiveConfig::merge(

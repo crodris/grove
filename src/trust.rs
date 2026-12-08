@@ -573,6 +573,16 @@ fn is_excluded_pr_ref(refname: &str) -> bool {
 }
 
 fn ref_mapped_from_heads_only(refname: &str, refspecs: &[String]) -> bool {
+    let negative_patterns: Vec<&str> = refspecs
+        .iter()
+        .filter_map(|raw| {
+            let spec = raw.trim();
+            let neg = spec.strip_prefix('^')?;
+            let neg = neg.split_once(':').map_or(neg, |(lhs, _)| lhs);
+            (!neg.is_empty()).then_some(neg)
+        })
+        .collect();
+
     let mut matched_heads = false;
 
     for raw in refspecs {
@@ -584,10 +594,19 @@ fn ref_mapped_from_heads_only(refname: &str, refspecs: &[String]) -> bool {
         let Some((src, dst)) = spec.split_once(':') else {
             continue;
         };
-        if dst.is_empty() || !refspec_matches(dst, refname) {
+        if dst.is_empty() {
             continue;
         }
-        if src.starts_with("refs/heads/") {
+        let Some(mapped_src) = map_refspec_source(src, dst, refname) else {
+            continue;
+        };
+        if negative_patterns
+            .iter()
+            .any(|neg| refspec_matches(neg, &mapped_src))
+        {
+            continue;
+        }
+        if mapped_src.starts_with("refs/heads/") {
             matched_heads = true;
         } else {
             // Mapped from a non-branch namespace (e.g. refs/pull/* or refs/merge-requests/*).
@@ -598,9 +617,32 @@ fn ref_mapped_from_heads_only(refname: &str, refspecs: &[String]) -> bool {
     matched_heads
 }
 
+fn map_refspec_source(src: &str, dst: &str, refname: &str) -> Option<String> {
+    if let Some((dst_prefix, dst_suffix)) = dst.split_once('*') {
+        if dst_suffix.contains('*')
+            || refname.len() < dst_prefix.len() + dst_suffix.len()
+            || !refname.starts_with(dst_prefix)
+            || !refname.ends_with(dst_suffix)
+        {
+            return None;
+        }
+        let (src_prefix, src_suffix) = src.split_once('*')?;
+        if src_suffix.contains('*') {
+            return None;
+        }
+        let captured = &refname[dst_prefix.len()..refname.len() - dst_suffix.len()];
+        Some(format!("{src_prefix}{captured}{src_suffix}"))
+    } else if refname == dst && !src.contains('*') {
+        Some(src.to_string())
+    } else {
+        None
+    }
+}
+
 fn refspec_matches(pattern: &str, refname: &str) -> bool {
     if let Some((prefix, suffix)) = pattern.split_once('*') {
-        refname.len() >= prefix.len() + suffix.len()
+        !suffix.contains('*')
+            && refname.len() >= prefix.len() + suffix.len()
             && refname.starts_with(prefix)
             && refname.ends_with(suffix)
     } else {
@@ -783,7 +825,11 @@ struct LineageIndex {
 
 #[derive(Default)]
 struct EvalCaches {
-    memo: HashMap<String, bool>,
+    /// Minimum known inductive proof height for a trusted `oid` (0 for direct base anchors),
+    /// ensuring cached results never bypass `MAX_TRUST_DEPTH` when reused at deeper recursion depths.
+    trusted_height: HashMap<String, u16>,
+    /// `oid`s proven untrusted without hitting `MAX_TRUST_DEPTH` or a reflog cycle.
+    untrusted_memo: HashSet<String>,
     /// Minimum recursion depth at which `oid` failed solely due to `MAX_TRUST_DEPTH` (no cycle),
     /// preventing exponential re-exploration on deep merge diamonds.
     failed_depth: HashMap<String, usize>,
@@ -804,22 +850,27 @@ struct LazyLineageEvaluator<'a> {
 #[derive(Debug, Clone, Copy)]
 struct EvalOutcome {
     trusted: bool,
+    proof_height: u16,
     hit_depth_limit: bool,
     hit_cycle: bool,
 }
 
 impl EvalOutcome {
-    const TRUSTED: Self = Self {
-        trusted: true,
+    const UNTRUSTED: Self = Self {
+        trusted: false,
+        proof_height: 0,
         hit_depth_limit: false,
         hit_cycle: false,
     };
 
-    const UNTRUSTED: Self = Self {
-        trusted: false,
-        hit_depth_limit: false,
-        hit_cycle: false,
-    };
+    const fn trusted(proof_height: u16) -> Self {
+        Self {
+            trusted: true,
+            proof_height,
+            hit_depth_limit: false,
+            hit_cycle: false,
+        }
+    }
 
     fn merge_flags(&mut self, other: Self) {
         self.hit_depth_limit |= other.hit_depth_limit;
@@ -879,11 +930,13 @@ impl EvalCaches {
         depth: usize,
         visiting: &mut HashSet<String>,
     ) -> Result<EvalOutcome, GroveError> {
-        if let Some(&cached) = self.memo.get(oid) {
-            return Ok(EvalOutcome {
-                trusted: cached,
-                ..EvalOutcome::UNTRUSTED
-            });
+        if self.untrusted_memo.contains(oid) {
+            return Ok(EvalOutcome::UNTRUSTED);
+        }
+        if let Some(&h) = self.trusted_height.get(oid) {
+            if depth.saturating_add(usize::from(h)) <= MAX_TRUST_DEPTH {
+                return Ok(EvalOutcome::trusted(h));
+            }
         }
         if visiting.contains(oid) {
             return Ok(EvalOutcome {
@@ -903,15 +956,64 @@ impl EvalCaches {
             });
         }
 
+        // Rule 1: Base anchor
+        if self.is_base_anchor(ctx, idx, oid)? {
+            self.trusted_height.insert(oid.to_string(), 0);
+            return Ok(EvalOutcome::trusted(0));
+        }
+
+        // At the depth ceiling itself, only Rule 1 (base anchor) may match; any further
+        // inductive step would exceed MAX_TRUST_DEPTH.
+        if depth == MAX_TRUST_DEPTH {
+            self.failed_depth
+                .entry(oid.to_string())
+                .and_modify(|d| *d = (*d).min(depth))
+                .or_insert(depth);
+            return Ok(EvalOutcome {
+                hit_depth_limit: true,
+                ..EvalOutcome::UNTRUSTED
+            });
+        }
+
         visiting.insert(oid.to_string());
-        let outcome = self.eval_inner(ctx, idx, oid, depth, visiting);
+        let outcome = (|| -> Result<EvalOutcome, GroveError> {
+            let mut acc = EvalOutcome::UNTRUSTED;
+            let res = self.eval_direct_transitions(ctx, idx, oid, depth, visiting)?;
+            if res.trusted {
+                return Ok(res);
+            }
+            acc.merge_flags(res);
+
+            if idx.head_rebase_segments_by_oid.contains_key(oid) {
+                let res = self.eval_head_rebase_segments(ctx, idx, oid, depth, visiting)?;
+                if res.trusted {
+                    return Ok(res);
+                }
+                acc.merge_flags(res);
+            }
+
+            if idx.branch_rebase_by_oid.contains_key(oid)
+                || !idx.overflowed_branch_rebase_finishes.is_empty()
+            {
+                let res = self.eval_branch_rebase_finishes(ctx, idx, oid, depth, visiting)?;
+                if res.trusted {
+                    return Ok(res);
+                }
+                acc.merge_flags(res);
+            }
+
+            Ok(acc)
+        })();
         visiting.remove(oid);
 
         let res = outcome?;
         if res.trusted {
-            self.memo.insert(oid.to_string(), true);
+            self.trusted_height
+                .entry(oid.to_string())
+                .and_modify(|h| *h = (*h).min(res.proof_height))
+                .or_insert(res.proof_height);
         } else if !res.hit_depth_limit && !res.hit_cycle {
-            self.memo.insert(oid.to_string(), false);
+            self.untrusted_memo.insert(oid.to_string());
         } else if res.hit_depth_limit && !res.hit_cycle {
             self.failed_depth
                 .entry(oid.to_string())
@@ -941,48 +1043,6 @@ impl EvalCaches {
         Ok(reachable)
     }
 
-    /// Evaluates rules 1–5 for `oid`, tracking depth-cap and cycle hits.
-    /// Rule groups are split into `#[inline(never)]` helpers so debug-build stack frames stay
-    /// compact across deep (`MAX_TRUST_DEPTH = 500`) lineage chains.
-    fn eval_inner(
-        &mut self,
-        ctx: &TrustContext,
-        idx: &LineageIndex,
-        oid: &str,
-        depth: usize,
-        visiting: &mut HashSet<String>,
-    ) -> Result<EvalOutcome, GroveError> {
-        // Rule 1: Base anchor
-        if self.is_base_anchor(ctx, idx, oid)? {
-            return Ok(EvalOutcome::TRUSTED);
-        }
-
-        // At the depth ceiling itself, only Rule 1 (base anchor) may match; any further
-        // inductive step would exceed MAX_TRUST_DEPTH.
-        if depth == MAX_TRUST_DEPTH {
-            return Ok(EvalOutcome {
-                hit_depth_limit: true,
-                ..EvalOutcome::UNTRUSTED
-            });
-        }
-
-        let mut acc = EvalOutcome::UNTRUSTED;
-
-        for step in [
-            Self::eval_direct_transitions,
-            Self::eval_head_rebase_segments,
-            Self::eval_branch_rebase_finishes,
-        ] {
-            let res = step(self, ctx, idx, oid, depth, visiting)?;
-            if res.trusted {
-                return Ok(EvalOutcome::TRUSTED);
-            }
-            acc.merge_flags(res);
-        }
-
-        Ok(acc)
-    }
-
     #[inline(never)]
     fn eval_direct_transitions(
         &mut self,
@@ -1010,9 +1070,13 @@ impl EvalCaches {
                 && !parents.is_empty()
                 && tr.old_oid.as_deref() == Some(parents[0].as_str())
             {
-                let res = self.all_trusted(ctx, idx, &parents, depth + 1, visiting)?;
+                let res = if parents.len() == 1 {
+                    self.eval_recursive(ctx, idx, &parents[0], depth + 1, visiting)?
+                } else {
+                    self.all_trusted(ctx, idx, &parents, depth + 1, visiting)?
+                };
                 if res.trusted {
-                    return Ok(EvalOutcome::TRUSTED);
+                    return Ok(EvalOutcome::trusted(res.proof_height.saturating_add(1)));
                 }
                 acc.merge_flags(res);
             }
@@ -1027,7 +1091,12 @@ impl EvalCaches {
                     if old_res.trusted {
                         let par_res = self.all_trusted(ctx, idx, &parents, depth + 1, visiting)?;
                         if par_res.trusted {
-                            return Ok(EvalOutcome::TRUSTED);
+                            return Ok(EvalOutcome::trusted(
+                                old_res
+                                    .proof_height
+                                    .max(par_res.proof_height)
+                                    .saturating_add(1),
+                            ));
                         }
                         acc.merge_flags(par_res);
                     }
@@ -1045,7 +1114,7 @@ impl EvalCaches {
             {
                 let res = self.all_trusted(ctx, idx, &parents, depth + 1, visiting)?;
                 if res.trusted {
-                    return Ok(EvalOutcome::TRUSTED);
+                    return Ok(EvalOutcome::trusted(res.proof_height.saturating_add(1)));
                 }
                 acc.merge_flags(res);
             }
@@ -1062,7 +1131,12 @@ impl EvalCaches {
                         let rev_res =
                             self.eval_recursive(ctx, idx, &reverted_oid, depth + 1, visiting)?;
                         if rev_res.trusted {
-                            return Ok(EvalOutcome::TRUSTED);
+                            return Ok(EvalOutcome::trusted(
+                                par_res
+                                    .proof_height
+                                    .max(rev_res.proof_height)
+                                    .saturating_add(1),
+                            ));
                         }
                         acc.merge_flags(rev_res);
                     }
@@ -1097,7 +1171,7 @@ impl EvalCaches {
                 visiting,
             )?;
             if res.trusted {
-                return Ok(EvalOutcome::TRUSTED);
+                return Ok(EvalOutcome::trusted(res.proof_height.saturating_add(1)));
             }
             acc.merge_flags(res);
         }
@@ -1132,7 +1206,7 @@ impl EvalCaches {
                 visiting,
             )?;
             if res.trusted {
-                return Ok(EvalOutcome::TRUSTED);
+                return Ok(EvalOutcome::trusted(res.proof_height.saturating_add(1)));
             }
             acc.merge_flags(res);
         }
@@ -1168,7 +1242,7 @@ impl EvalCaches {
                 visiting,
             )?;
             if res.trusted {
-                return Ok(EvalOutcome::TRUSTED);
+                return Ok(EvalOutcome::trusted(res.proof_height.saturating_add(1)));
             }
             acc.merge_flags(res);
         }
@@ -1191,7 +1265,9 @@ impl EvalCaches {
         if first_res.trusted {
             let second_res = self.eval_recursive(ctx, idx, second, depth, visiting)?;
             if second_res.trusted {
-                return Ok(EvalOutcome::TRUSTED);
+                return Ok(EvalOutcome::trusted(
+                    first_res.proof_height.max(second_res.proof_height),
+                ));
             }
             acc.merge_flags(second_res);
         }
@@ -1207,14 +1283,16 @@ impl EvalCaches {
         visiting: &mut HashSet<String>,
     ) -> Result<EvalOutcome, GroveError> {
         let mut acc = EvalOutcome::UNTRUSTED;
+        let mut max_height = 0u16;
         for o in oids {
             let res = self.eval_recursive(ctx, idx, o, depth, visiting)?;
             acc.merge_flags(res);
             if !res.trusted {
                 return Ok(acc);
             }
+            max_height = max_height.max(res.proof_height);
         }
-        Ok(EvalOutcome::TRUSTED)
+        Ok(EvalOutcome::trusted(max_height))
     }
 
     fn commit_parents(&mut self, ctx: &TrustContext, oid: &str) -> Result<Vec<String>, GroveError> {

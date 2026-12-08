@@ -523,3 +523,38 @@ fn remove_dir_all_beneath_handles_many_files_in_readonly_dir_across_readdir_chun
     assert_eq!(fs::read(&store_file).unwrap(), b"store-payload");
     assert_eq!(mode_bits(&store_file), 0o444);
 }
+
+#[test]
+fn write_atomic_replace_reporting_sync_publishes_and_refuses_symlinks() {
+    let temp = TempDir::new().unwrap();
+    let root_dir = temp.path().join("root");
+    let outside = temp.path().join("outside");
+    fs::create_dir_all(&root_dir).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("secret"), b"ORIG\n").unwrap();
+    symlink(outside.join("secret"), root_dir.join("leaf_link")).unwrap();
+
+    let safe = SafeRoot::open(&root_dir).unwrap();
+
+    let sync_err = safe
+        .write_atomic_replace_reporting_sync(Path::new(".env.local"), b"FIRST=1\n", 0o600, true)
+        .unwrap();
+    assert!(sync_err.is_none());
+    assert_eq!(fs::read(root_dir.join(".env.local")).unwrap(), b"FIRST=1\n");
+    assert_eq!(mode_bits(&root_dir.join(".env.local")), 0o600);
+
+    let sync_err2 = safe
+        .write_atomic_replace_reporting_sync(Path::new(".env.local"), b"SECOND=2\n", 0o600, true)
+        .unwrap();
+    assert!(sync_err2.is_none());
+    assert_eq!(
+        fs::read(root_dir.join(".env.local")).unwrap(),
+        b"SECOND=2\n"
+    );
+
+    assert!(matches!(
+        safe.write_atomic_replace_reporting_sync(Path::new("leaf_link"), b"PWNED\n", 0o600, true),
+        Err(GroveError::SafetyRefusal(_))
+    ));
+    assert_eq!(fs::read(outside.join("secret")).unwrap(), b"ORIG\n");
+}

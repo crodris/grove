@@ -61,11 +61,24 @@ pub fn exec(
 
     let existing_nonce = read_grove_id(&common_dir)?;
     let removed_repo_id =
-        find_repo_id_to_remove(&user_config, &common_dir, existing_nonce.as_deref());
+        find_repo_id_to_remove(&user_config, &common_dir, existing_nonce.as_deref())?;
+
+    // Run fallible snapshot purge and slot pruning BEFORE mutating enrollment or local
+    // repo metadata so a failed `--purge-saved` or slot prune remains retryable.
+    if let Some(ref rid) = removed_repo_id {
+        if purge_saved {
+            let _saved_lock = locks.acquire_saved(rid, None)?;
+            purge_saved_snapshots(&home, rid)?;
+        }
+
+        let _slots_lock = locks.acquire_slots(None)?;
+        prune_repo_slots(&home, rid)?;
+    }
 
     if let Some(ref rid) = removed_repo_id {
         user_config.repos.remove(rid);
         user_config.save_atomic(&home.config_path())?;
+        prune_orphaned_worktree_locks(&home, &user_config);
     }
 
     // Delete `<common-dir>/grove/id` (and empty `grove/` dir if empty).
@@ -93,15 +106,6 @@ pub fn exec(
     }
 
     if let Some(ref rid) = removed_repo_id {
-        if purge_saved {
-            let _saved_lock = locks.acquire_saved(rid, None)?;
-            purge_saved_snapshots(&home, rid)?;
-        }
-
-        let _slots_lock = locks.acquire_slots(None)?;
-        prune_repo_slots(&home, rid)?;
-        prune_orphaned_worktree_locks(&home, &user_config);
-
         eprintln!("grove: unenrolled repository `{rid}`");
     } else {
         eprintln!(
@@ -168,31 +172,37 @@ fn find_repo_id_to_remove(
     user_config: &UserConfig,
     common_dir: &Path,
     existing_nonce: Option<&str>,
-) -> Option<String> {
+) -> Result<Option<String>, GroveError> {
     if let Some(nonce) = existing_nonce {
         if let Some((repo_id, entry)) = find_enrollment_by_id(user_config, nonce) {
             let expected_canon = canonicalize_best_effort(&entry.canonical_common_dir);
             if expected_canon == common_dir {
-                return Some(repo_id.to_string());
+                return Ok(Some(repo_id.to_string()));
             }
             // Guard against `cp -R` copies: if the original enrolled `canonical_common_dir`
             // still exists on disk and still carries the same `grove/id`, do NOT unenroll
-            // the original repo or touch its slots/saved snapshots.
-            let orig_still_owns_nonce = expected_canon.is_dir()
-                && read_grove_id(&expected_canon).ok().flatten().as_deref() == Some(nonce);
-            if orig_still_owns_nonce {
-                return None;
+            // the original repo or touch its slots/saved snapshots. Propagate read/stat errors
+            // so an unreadable original `grove/id` is never misclassified as a moved repo.
+            match fs::metadata(&expected_canon) {
+                Ok(meta) if meta.is_dir() => {
+                    if read_grove_id(&expected_canon)?.as_deref() == Some(nonce) {
+                        return Ok(None);
+                    }
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
             }
             // Original directory is gone (moved repo): safe to unenroll.
-            return Some(repo_id.to_string());
+            return Ok(Some(repo_id.to_string()));
         }
     }
 
-    user_config
+    Ok(user_config
         .repos
         .iter()
         .find(|(_, v)| canonicalize_best_effort(&v.canonical_common_dir) == common_dir)
-        .map(|(k, _)| k.clone())
+        .map(|(k, _)| k.clone()))
 }
 
 fn prune_repo_slots(home: &GroveHome, repo_id: &str) -> Result<(), GroveError> {

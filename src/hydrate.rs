@@ -45,6 +45,24 @@ const MAX_HASH_FILES: usize = 512;
 /// Pre-trust manifest hashing total byte cap (32 MiB, §6.3).
 const MAX_HASH_BYTES: u64 = 32 * 1024 * 1024;
 
+/// Maximum size of a committed config blob (`.grove.toml`, `.worktreeinclude`) read pre-trust (1 MiB).
+const MAX_CONFIG_BLOB_BYTES: u64 = 1024 * 1024;
+
+/// Prefix marking an ecosystem hash that omitted at least one existing manifest/lockfile
+/// due to the hashing budget (32 MiB / 512 files). Such hashes are never cached as clean
+/// up-to-date fingerprints in `grove-hydrated.json`.
+const INCOMPLETE_HASH_PREFIX: &str = "incomplete:";
+
+/// Lockfile basenames indicating an independent nested JS application root.
+const JS_LOCKFILE_NAMES: &[&str] = &[
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "bun.lock",
+    "bun.lockb",
+    "npm-shrinkwrap.json",
+];
+
 /// Maximum size of a single config/pin/PM-config file read during clean-tree or ABI checks (2 MiB).
 const MAX_SMALL_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
@@ -1465,6 +1483,10 @@ fn probe_runtime_version(
         ))),
         SubprocessOutcome::Interrupted(sig) => Ok(ProbeOutput::Interrupted(sig)),
         SubprocessOutcome::TimedOut => Ok(ProbeOutput::TimedOut),
+        SubprocessOutcome::HelpersSurvived => Ok(ProbeOutput::Failed(format!(
+            "`{}` helper processes remained alive after exit",
+            bin.display()
+        ))),
     }
 }
 
@@ -1907,9 +1929,15 @@ fn compute_head_commit_hashes(
     )?;
 
     let ecosystem_hashes = hash_detected_ecosystems(&detected, &extra_paths, |rel, remaining| {
-        let oid = head_blobs.get(rel)?;
-        let bytes = fetched.get(oid)?;
-        ((bytes.len() as u64) <= remaining).then_some(Cow::Borrowed(bytes.as_slice()))
+        let Some(oid) = head_blobs.get(rel) else {
+            return ManifestReadOutcome::Missing;
+        };
+        match fetched.get(oid) {
+            Some(bytes) if (bytes.len() as u64) <= remaining => {
+                ManifestReadOutcome::Bytes(Cow::Borrowed(bytes.as_slice()))
+            }
+            _ => ManifestReadOutcome::Omitted,
+        }
     });
     let manifest_hash = compute_manifest_hash_from_ecosystems(&ecosystem_hashes);
 
@@ -2107,10 +2135,20 @@ fn batch_read_head_blobs_capped(
     Ok(blobs)
 }
 
+enum ManifestReadOutcome<'a> {
+    Missing,
+    Bytes(Cow<'a, [u8]>),
+    Omitted,
+}
+
+fn is_incomplete_ecosystem_hash(hash: &str) -> bool {
+    hash.starts_with(INCOMPLETE_HASH_PREFIX)
+}
+
 fn hash_detected_ecosystems<'a>(
     detected: &[DetectedEcosystem],
     extra_paths: &[PathBuf],
-    mut read_capped_file: impl FnMut(&Path, u64) -> Option<Cow<'a, [u8]>>,
+    mut read_capped_file: impl FnMut(&Path, u64) -> ManifestReadOutcome<'a>,
 ) -> BTreeMap<String, String> {
     let mut ecosystem_hashes = BTreeMap::new();
     let mut total_files = 0usize;
@@ -2126,13 +2164,26 @@ fn hash_detected_ecosystems<'a>(
         hasher.update(std::env::consts::ARCH.as_bytes());
         hasher.update(b"\0");
 
+        let mut incomplete = false;
+
         for rel in collect_ecosystem_manifest_paths(target, extra_paths) {
             if total_files >= MAX_HASH_FILES || total_bytes >= MAX_HASH_BYTES {
-                break;
+                match read_capped_file(&rel, 0) {
+                    ManifestReadOutcome::Missing => continue,
+                    ManifestReadOutcome::Bytes(_) | ManifestReadOutcome::Omitted => {
+                        incomplete = true;
+                        break;
+                    }
+                }
             }
             let remaining = MAX_HASH_BYTES.saturating_sub(total_bytes);
-            let Some(raw_bytes) = read_capped_file(&rel, remaining) else {
-                continue;
+            let raw_bytes = match read_capped_file(&rel, remaining) {
+                ManifestReadOutcome::Missing => continue,
+                ManifestReadOutcome::Omitted => {
+                    incomplete = true;
+                    continue;
+                }
+                ManifestReadOutcome::Bytes(bytes) => bytes,
             };
             total_files += 1;
             total_bytes = total_bytes.saturating_add(raw_bytes.len() as u64);
@@ -2150,7 +2201,13 @@ fn hash_detected_ecosystems<'a>(
             hasher.update(b"\0");
         }
 
-        ecosystem_hashes.insert(target.key(), digest_to_hex(hasher.finalize()));
+        let digest = digest_to_hex(hasher.finalize());
+        let final_hash = if incomplete {
+            format!("{INCOMPLETE_HASH_PREFIX}{digest}")
+        } else {
+            digest
+        };
+        ecosystem_hashes.insert(target.key(), final_hash);
     }
 
     ecosystem_hashes
@@ -2253,11 +2310,21 @@ pub fn compute_worktree_hashes(
 
     let ecosystem_hashes =
         hash_detected_ecosystems(&detected, &tracked_extras, |rel, remaining| {
-            let meta = wt_root.lstat(rel).ok()??;
+            let meta = match wt_root.lstat(rel) {
+                Ok(Some(m)) => m,
+                Ok(None) => return ManifestReadOutcome::Missing,
+                Err(_) => return ManifestReadOutcome::Omitted,
+            };
             if meta.is_dir || meta.is_symlink {
-                return None;
+                return ManifestReadOutcome::Missing;
             }
-            wt_root.read_capped(rel, remaining).ok().map(Cow::Owned)
+            if meta.size > remaining {
+                return ManifestReadOutcome::Omitted;
+            }
+            match wt_root.read_capped(rel, remaining) {
+                Ok(bytes) => ManifestReadOutcome::Bytes(Cow::Owned(bytes)),
+                Err(_) => ManifestReadOutcome::Omitted,
+            }
         });
     let manifest_hash = compute_manifest_hash_from_ecosystems(&ecosystem_hashes);
 
@@ -2337,6 +2404,33 @@ fn git_show_optional(
     wt: &Path,
     spec: &str,
 ) -> Result<Option<Vec<u8>>, GroveError> {
+    let size_out = git.run(
+        GitMode::PreTrust,
+        wt,
+        &[
+            OsStr::new("--no-replace-objects"),
+            OsStr::new("--git-dir"),
+            gitdir.as_os_str(),
+            OsStr::new("cat-file"),
+            OsStr::new("-s"),
+            OsStr::new(spec),
+        ],
+    )?;
+    if !size_out.status.success() {
+        return Ok(None);
+    }
+    let size_str = size_out.stdout_lossy();
+    let size = size_str.trim().parse::<u64>().map_err(|err| {
+        GroveError::Operational(format!(
+            "failed to parse size of committed config blob '{spec}': {err}"
+        ))
+    })?;
+    if size > MAX_CONFIG_BLOB_BYTES {
+        return Err(GroveError::SafetyRefusal(format!(
+            "committed config blob '{spec}' exceeds maximum size ({size} bytes)"
+        )));
+    }
+
     let out = git.run(
         GitMode::PreTrust,
         wt,
@@ -2349,6 +2443,12 @@ fn git_show_optional(
         ],
     )?;
     if out.status.success() {
+        if out.stdout.len() as u64 > MAX_CONFIG_BLOB_BYTES {
+            return Err(GroveError::SafetyRefusal(format!(
+                "committed config blob '{spec}' exceeds maximum size ({} bytes)",
+                out.stdout.len()
+            )));
+        }
         Ok(Some(out.stdout))
     } else {
         Ok(None)
@@ -2432,10 +2532,15 @@ impl ActiveNpmBackup {
         worktree_path: &Path,
         dir_rel: &Path,
         recorded_installed_paths: Option<&[String]>,
+        all_detected: &[DetectedEcosystem],
     ) -> Result<Option<Self>, GroveError> {
         let wt_root = SafeRoot::open(worktree_path)?;
-        let existing_dirs =
-            discover_existing_node_modules(&wt_root, dir_rel, recorded_installed_paths)?;
+        let existing_dirs = discover_existing_node_modules(
+            &wt_root,
+            dir_rel,
+            recorded_installed_paths,
+            all_detected,
+        )?;
         if existing_dirs.is_empty() {
             return Ok(None);
         }
@@ -2640,16 +2745,74 @@ fn restore_npm_backup_entries(
     Ok(())
 }
 
+fn is_strict_descendant_dir(parent_dir: &Path, candidate_dir: &Path) -> bool {
+    if parent_dir.as_os_str().is_empty() {
+        !candidate_dir.as_os_str().is_empty()
+    } else {
+        candidate_dir != parent_dir && candidate_dir.starts_with(parent_dir)
+    }
+}
+
+fn dir_has_js_lockfile(wt_root: &SafeRoot, dir: &Path) -> bool {
+    JS_LOCKFILE_NAMES
+        .iter()
+        .any(|name| file_exists_regular(wt_root, &join_rel(dir, name)))
+}
+
+fn is_independent_nested_root(
+    wt_root: &SafeRoot,
+    dir_rel: &Path,
+    candidate_dir: &Path,
+    all_detected: &[DetectedEcosystem],
+) -> bool {
+    if !is_strict_descendant_dir(dir_rel, candidate_dir) {
+        return false;
+    }
+    if all_detected.iter().any(|eco| eco.dir_rel == candidate_dir) {
+        return true;
+    }
+    dir_has_js_lockfile(wt_root, candidate_dir)
+}
+
+fn is_inside_independent_nested_root(
+    wt_root: &SafeRoot,
+    dir_rel: &Path,
+    nm_path: &Path,
+    all_detected: &[DetectedEcosystem],
+) -> bool {
+    let mut cur = nm_path.parent();
+    while let Some(dir) = cur {
+        if dir == dir_rel || (dir_rel.as_os_str().is_empty() && dir.as_os_str().is_empty()) {
+            break;
+        }
+        if is_independent_nested_root(wt_root, dir_rel, dir, all_detected) {
+            return true;
+        }
+        cur = dir.parent();
+    }
+    false
+}
+
 fn discover_existing_node_modules(
     wt_root: &SafeRoot,
     dir_rel: &Path,
     recorded_installed_paths: Option<&[String]>,
+    all_detected: &[DetectedEcosystem],
 ) -> Result<Vec<String>, GroveError> {
     let mut found = BTreeSet::new();
 
     if let Some(recorded) = recorded_installed_paths {
         for raw in recorded {
             let p = Path::new(raw);
+            if p.file_name() != Some(OsStr::new("node_modules")) {
+                continue;
+            }
+            if !dir_rel.as_os_str().is_empty() && !p.starts_with(dir_rel) {
+                continue;
+            }
+            if is_inside_independent_nested_root(wt_root, dir_rel, p, all_detected) {
+                continue;
+            }
             if let Ok(Some(meta)) = wt_root.lstat(p) {
                 if meta.is_dir && !meta.is_symlink {
                     found.insert(raw.clone());
@@ -2667,7 +2830,8 @@ fn discover_existing_node_modules(
         }
     }
 
-    // Also scan for nested workspace `node_modules` directories (without descending into `node_modules`).
+    // Also scan for nested workspace `node_modules` directories (without descending into `node_modules`
+    // or independent nested application roots that own their own lockfile / detected ecosystem root).
     let walked = wt_root.walk_files_with_kind(&|rel, is_dir| {
         if !is_dir {
             return true;
@@ -2685,6 +2849,9 @@ fn discover_existing_node_modules(
                 return true;
             }
         }
+        if is_independent_nested_root(wt_root, dir_rel, rel, all_detected) {
+            return true;
+        }
         // Do not descend *inside* a `node_modules` directory, but allow visiting `node_modules` itself.
         rel.parent().is_some_and(|p| {
             p.components()
@@ -2697,6 +2864,7 @@ fn discover_existing_node_modules(
             && !entry.is_symlink
             && entry.rel_path.file_name() == Some(OsStr::new("node_modules"))
             && (dir_rel.as_os_str().is_empty() || entry.rel_path.starts_with(dir_rel))
+            && !is_inside_independent_nested_root(wt_root, dir_rel, &entry.rel_path, all_detected)
         {
             if let Ok(key) = rel_path_key(&entry.rel_path) {
                 found.insert(key);
@@ -2716,11 +2884,13 @@ enum InstallOutcome {
     Failed(String),
     TimedOut,
     Interrupted(i32),
+    HelpersSurvived,
 }
 
 #[allow(clippy::too_many_arguments)]
 fn run_ecosystem_install(
     target: &DetectedEcosystem,
+    all_detected: &[DetectedEcosystem],
     pm_bin: &Path,
     wt: &Path,
     gitdir: &Path,
@@ -2750,12 +2920,24 @@ fn run_ecosystem_install(
             InstallOutcome::Success => return Ok(InstallOutcome::Success),
             InstallOutcome::TimedOut => return Ok(InstallOutcome::TimedOut),
             InstallOutcome::Interrupted(sig) => return Ok(InstallOutcome::Interrupted(sig)),
+            InstallOutcome::HelpersSurvived => {
+                return Err(GroveError::Operational(
+                    "installer helper processes remained alive after leader exit; preserving active-install journal and backup for recovery"
+                        .to_string(),
+                ));
+            }
             InstallOutcome::Failed(_) => {}
         }
     }
 
     let npm_backup = if target.pm == PackageManager::Npm {
-        ActiveNpmBackup::create(gitdir, wt, &target.dir_rel, recorded_installed_paths)?
+        ActiveNpmBackup::create(
+            gitdir,
+            wt,
+            &target.dir_rel,
+            recorded_installed_paths,
+            all_detected,
+        )?
     } else {
         None
     };
@@ -2844,6 +3026,12 @@ fn run_ecosystem_install(
         ) => {
             backup.restore(wt)?;
         }
+        (InstallOutcome::HelpersSurvived, _) => {
+            return Err(GroveError::Operational(
+                "installer helper processes remained alive after leader exit; preserving active-install journal and backup for recovery"
+                    .to_string(),
+            ));
+        }
         (_, None) => {}
     }
 
@@ -2858,6 +3046,7 @@ enum SubprocessOutcome {
     SpawnFailed(io::Error),
     TimedOut,
     Interrupted(i32),
+    HelpersSurvived,
 }
 
 fn run_pgid_subprocess(
@@ -2929,6 +3118,21 @@ fn run_pgid_subprocess(
     let result = loop {
         match child.try_wait()? {
             Some(status) => {
+                if !status.success() && pgid > 1 {
+                    let neg_pgid = -(pgid as libc::pid_t);
+                    let rc = unsafe { libc::kill(neg_pgid, 0) };
+                    let group_gone =
+                        rc < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+                    if !group_gone {
+                        terminate_process_group(pgid, None);
+                        let rc_after = unsafe { libc::kill(neg_pgid, 0) };
+                        let gone_after = rc_after < 0
+                            && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+                        if !gone_after {
+                            break SubprocessOutcome::HelpersSurvived;
+                        }
+                    }
+                }
                 let log_tail = log_guard.read_tail(MAX_INSTALL_LOG_TAIL_BYTES);
                 break SubprocessOutcome::Exited { status, log_tail };
             }
@@ -2948,8 +3152,10 @@ fn run_pgid_subprocess(
         }
     };
 
-    if let Some(path) = active_path {
-        let _ = fs::remove_file(path);
+    if !matches!(result, SubprocessOutcome::HelpersSurvived) {
+        if let Some(path) = active_path {
+            let _ = fs::remove_file(path);
+        }
     }
     Ok(result)
 }
@@ -2987,6 +3193,7 @@ fn spawn_pgid_command(
         ))),
         SubprocessOutcome::TimedOut => Ok(InstallOutcome::TimedOut),
         SubprocessOutcome::Interrupted(sig) => Ok(InstallOutcome::Interrupted(sig)),
+        SubprocessOutcome::HelpersSurvived => Ok(InstallOutcome::HelpersSurvived),
     }
 }
 
@@ -3042,10 +3249,12 @@ impl Drop for TempLogFile {
 fn scan_installed_paths(
     wt_root: &SafeRoot,
     target: &DetectedEcosystem,
+    all_detected: &[DetectedEcosystem],
 ) -> Result<Vec<String>, GroveError> {
     match target.ecosystem {
         Ecosystem::Js => {
-            let mut paths = discover_existing_node_modules(wt_root, &target.dir_rel, None)?;
+            let mut paths =
+                discover_existing_node_modules(wt_root, &target.dir_rel, None, all_detected)?;
             for pnp in [".pnp.cjs", ".pnp.loader.mjs"] {
                 let rel = join_rel(&target.dir_rel, pnp);
                 if file_exists_regular(wt_root, &rel) {
@@ -3085,6 +3294,9 @@ fn is_ecosystem_up_to_date(
     target: &DetectedEcosystem,
     current_hash: &str,
 ) -> bool {
+    if is_incomplete_ecosystem_hash(current_hash) {
+        return false;
+    }
     let key = target.key();
     if marker.ecosystem_hashes.get(&key).map(String::as_str) != Some(current_hash) {
         return false;
@@ -3280,6 +3492,17 @@ pub fn run_hydrate_with_io(
         timed_out: false,
     };
 
+    let make_timed_out = |trust_state: TrustState,
+                          slot: Option<SlotAssignment>,
+                          mut warnings: Vec<String>,
+                          effective_config: EffectiveConfig,
+                          stage: &str| {
+        warnings.push(format!("hydration timed out {stage}"));
+        let mut out = make_outcome(trust_state, slot, warnings, false, effective_config);
+        out.timed_out = true;
+        out
+    };
+
     // Check unborn HEAD (skip cleanly, exit 0 per §6.3).
     let head_oid = match resolve_head_oid_pretrust(&git, &gitdir)? {
         Some(oid) => oid,
@@ -3382,6 +3605,18 @@ pub fn run_hydrate_with_io(
         Err(err) => return Err(err),
     };
 
+    if Instant::now() >= deadline {
+        return Ok(make_timed_out(
+            TrustState::Unverified {
+                reason: "hydration timed out".to_string(),
+            },
+            None,
+            warnings,
+            prelim_effective,
+            "after acquiring worktree.lock",
+        ));
+    }
+
     // Re-verify `<gitdir>` and worktree identity inside `worktree.lock` (§5.3).
     verify_worktree_identity_locked(&gitdir, &worktree_path)?;
 
@@ -3389,6 +3624,36 @@ pub fn run_hydrate_with_io(
     // and commit/restore any interrupted `npm ci` backup (§6.3).
     let recovery_notes = recover_crashed_install(&gitdir, &worktree_path)?;
     warnings.extend(recovery_notes);
+
+    if Instant::now() >= deadline {
+        return Ok(make_timed_out(
+            TrustState::Unverified {
+                reason: "hydration timed out".to_string(),
+            },
+            None,
+            warnings,
+            prelim_effective,
+            "after crash recovery",
+        ));
+    }
+
+    // Re-resolve HEAD inside `worktree.lock` so `target_head_oid` always matches the locked
+    // HEAD revision whose files and hashes are evaluated and hydrated.
+    let head_oid = match resolve_head_oid_pretrust(&git, &gitdir)? {
+        Some(oid) => oid,
+        None => {
+            warnings.push("skipping hydration on unborn HEAD".to_string());
+            return Ok(make_outcome(
+                TrustState::Unverified {
+                    reason: "unborn HEAD".to_string(),
+                },
+                None,
+                warnings,
+                true,
+                prelim_effective,
+            ));
+        }
+    };
 
     // Compute committed HEAD manifest & config hashes and evaluate the 5-state trust machine (§6.4).
     // Tolerate invalid untrusted `HEAD:.grove.toml` pre-trust so untrusted PRs classify cleanly
@@ -3410,6 +3675,16 @@ pub fn run_hydrate_with_io(
         current_grove_toml_hash: hashes_opt.and_then(|h| h.grove_toml_hash.clone()),
         current_worktreeinclude_hash: hashes_opt.and_then(|h| h.worktreeinclude_hash.clone()),
     })?;
+
+    if Instant::now() >= deadline {
+        return Ok(make_timed_out(
+            trust_state,
+            None,
+            warnings,
+            prelim_effective,
+            "after trust evaluation",
+        ));
+    }
 
     // Interactive TTY `--trust` confirmation & `grove-trusted.json` receipt writing (§6.4).
     let mut reanchored_start_on_trust = false;
@@ -3527,6 +3802,16 @@ pub fn run_hydrate_with_io(
     // FULL TRUST: Engine 2 -> Engine 3 -> Clean-Tree Guard -> Engine 1
     // -----------------------------------------------------------------------
 
+    if Instant::now() >= deadline {
+        return Ok(make_timed_out(
+            trust_state,
+            None,
+            warnings,
+            effective_config,
+            "before local file sync",
+        ));
+    }
+
     // Engine 2: sync untracked+gitignored `.env*`, certs, `.worktreeinclude` FIRST.
     let _sync_report = sync_local_files(&EnvSyncParams {
         git: git.clone(),
@@ -3555,6 +3840,13 @@ pub fn run_hydrate_with_io(
         &worktree_path,
         &effective_config.hydrate.dirs,
     )?;
+    for (eco_key, eco_hash) in &current_hashes.ecosystem_hashes {
+        if is_incomplete_ecosystem_hash(eco_hash) {
+            warnings.push(format!(
+                "manifest/lockfile fingerprint for {eco_key} exceeded the hashing cap (32 MiB / 512 files); not caching install fingerprint"
+            ));
+        }
+    }
     let current_ports_hash = compute_ports_config_hash(&effective_config.ports);
 
     let marker_path = gitdir.join("grove-hydrated.json");
@@ -3573,7 +3865,10 @@ pub fn run_hydrate_with_io(
             if let Some(mut marker) = existing_marker {
                 let lockfile_changed = detected.iter().any(|t| {
                     let key = t.key();
-                    current_hashes.ecosystem_hashes.get(&key) != marker.ecosystem_hashes.get(&key)
+                    match current_hashes.ecosystem_hashes.get(&key) {
+                        Some(cur) if is_incomplete_ecosystem_hash(cur) => true,
+                        other => other != marker.ecosystem_hashes.get(&key),
+                    }
                 });
                 if lockfile_changed {
                     warnings.push(
@@ -3625,6 +3920,18 @@ pub fn run_hydrate_with_io(
             false,
             effective_config,
         ));
+    }
+
+    if Instant::now() >= deadline {
+        let mut out = make_timed_out(
+            trust_state,
+            Some(assignment),
+            warnings,
+            effective_config,
+            "before clean-tree check",
+        );
+        out.skipped_ecosystems = stale_targets.iter().map(|t| t.key()).collect();
+        return Ok(out);
     }
 
     // Clean-Tree Execution Guard (overridden only by manual `--allow-dirty` on FullTrust, §6.3).
@@ -3685,6 +3992,18 @@ pub fn run_hydrate_with_io(
     // Trap SIGTERM/SIGINT while running probes & installers so `-pgid` and `npm_backup`
     // are torn down & restored cleanly before releasing `worktree.lock` (§6.1).
     let _signal_guard = SignalTrapGuard::install();
+
+    if Instant::now() >= deadline {
+        let mut out = make_timed_out(
+            trust_state,
+            Some(assignment),
+            warnings,
+            effective_config,
+            "before dependency install",
+        );
+        out.skipped_ecosystems = stale_targets.iter().map(|t| t.key()).collect();
+        return Ok(out);
+    }
 
     // Run post-trust runtime-pin ABI checks (scoped only to stale ecosystems) and install incrementally.
     let mut marker = existing_marker.unwrap_or_default();
@@ -3759,6 +4078,7 @@ pub fn run_hydrate_with_io(
         let recorded_paths = marker.installed_paths.get(&key).map(Vec::as_slice);
         let install_res = run_ecosystem_install(
             target,
+            &detected,
             &pm_bin,
             &worktree_path,
             &gitdir,
@@ -3770,9 +4090,13 @@ pub fn run_hydrate_with_io(
 
         match install_res {
             InstallOutcome::Success => {
-                let installed_paths = scan_installed_paths(&wt_root, target)?;
+                let installed_paths = scan_installed_paths(&wt_root, target, &detected)?;
                 if let Some(hash) = current_hashes.ecosystem_hashes.get(&key) {
-                    marker.ecosystem_hashes.insert(key.clone(), hash.clone());
+                    if is_incomplete_ecosystem_hash(hash) {
+                        marker.ecosystem_hashes.remove(&key);
+                    } else {
+                        marker.ecosystem_hashes.insert(key.clone(), hash.clone());
+                    }
                 }
                 marker.installed_paths.insert(key.clone(), installed_paths);
                 marker.ports_config_hash = current_ports_hash.clone();
@@ -3798,6 +4122,12 @@ pub fn run_hydrate_with_io(
             InstallOutcome::Failed(msg) => {
                 warnings.push(format!("dependency install failed for {key}: {msg}"));
                 failed_ecosystems.push((key, msg));
+            }
+            InstallOutcome::HelpersSurvived => {
+                return Err(GroveError::Operational(
+                    "installer helper processes remained alive after leader exit; preserving active-install journal and backup for recovery"
+                        .to_string(),
+                ));
             }
         }
     }

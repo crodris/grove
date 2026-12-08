@@ -139,6 +139,26 @@ impl SafeRoot {
         mode: u32,
         is_secret: bool,
     ) -> Result<WriteOutcome, GroveError> {
+        let (outcome, sync_err) =
+            self.write_atomic_noreplace_reporting_sync(rel, bytes, mode, is_secret)?;
+        if let Some(err) = sync_err {
+            return Err(err.into());
+        }
+        Ok(outcome)
+    }
+
+    /// Atomically creates `rel` without overwriting an existing regular file,
+    /// distinguishing post-publication directory `fsync` failure from pre-publication errors.
+    ///
+    /// When `WriteOutcome::Created` is returned with `Some(err)`, the file has already been
+    /// published on disk and only the parent-directory `fsync` failed.
+    pub fn write_atomic_noreplace_reporting_sync(
+        &self,
+        rel: &Path,
+        bytes: &[u8],
+        mode: u32,
+        is_secret: bool,
+    ) -> Result<(WriteOutcome, Option<io::Error>), GroveError> {
         let effective_mode = validate_write_mode(mode, is_secret)?;
         let components = validate_non_empty_rel_path(rel)?;
         let (parents, leaf) = split_parent_leaf(&components);
@@ -151,8 +171,8 @@ impl SafeRoot {
         let created = rename_noreplace_at(parent_fd.as_raw_fd(), &tmp_cstr, &leaf_cstr)?;
         if created {
             guard.disarm();
-            fsync_dir_fd(parent_fd.as_raw_fd())?;
-            return Ok(WriteOutcome::Created);
+            let sync_err = fsync_dir_fd(parent_fd.as_raw_fd()).err();
+            return Ok((WriteOutcome::Created, sync_err));
         }
 
         drop(guard);
@@ -170,10 +190,12 @@ impl SafeRoot {
                         rel.display()
                     )))
                 } else {
-                    Ok(WriteOutcome::AlreadyExists)
+                    Ok((WriteOutcome::AlreadyExists, None))
                 }
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(WriteOutcome::AlreadyExists),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                Ok((WriteOutcome::AlreadyExists, None))
+            }
             Err(err) => Err(err.into()),
         }
     }
@@ -186,6 +208,25 @@ impl SafeRoot {
         mode: u32,
         is_secret: bool,
     ) -> Result<(), GroveError> {
+        match self.write_atomic_replace_reporting_sync(rel, bytes, mode, is_secret)? {
+            None => Ok(()),
+            Some(err) => Err(err.into()),
+        }
+    }
+
+    /// Atomically writes and replaces `rel` via a sibling staged temp file + `fsync` + `renameat`,
+    /// distinguishing post-publication directory `fsync` failure from pre-publication errors.
+    ///
+    /// Returns `Ok(None)` when the replacement and parent-directory `fsync` both succeed,
+    /// `Ok(Some(err))` when `renameat` already published the file on disk and only the
+    /// parent-directory `fsync` failed, and `Err(...)` if the write failed before publication.
+    pub fn write_atomic_replace_reporting_sync(
+        &self,
+        rel: &Path,
+        bytes: &[u8],
+        mode: u32,
+        is_secret: bool,
+    ) -> Result<Option<io::Error>, GroveError> {
         let effective_mode = validate_write_mode(mode, is_secret)?;
         let components = validate_non_empty_rel_path(rel)?;
         let (parents, leaf) = split_parent_leaf(&components);
@@ -226,8 +267,10 @@ impl SafeRoot {
             return Err(io::Error::last_os_error().into());
         }
         guard.disarm();
-        fsync_dir_fd(parent_fd.as_raw_fd())?;
-        Ok(())
+        match fsync_dir_fd(parent_fd.as_raw_fd()) {
+            Ok(()) => Ok(None),
+            Err(err) => Ok(Some(err)),
+        }
     }
 
     /// Recursively removes a directory tree beneath `rel` without following symlinks
