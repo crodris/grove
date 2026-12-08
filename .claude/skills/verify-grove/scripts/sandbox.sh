@@ -220,6 +220,8 @@ check_git_version() {
   fi
 }
 
+DOCTOR_TEMP_DIR=""
+
 cmd_doctor() {
   local bad=0 d="" temp_created=0 scan_out=""
   ensure_cargo_on_path
@@ -238,9 +240,10 @@ cmd_doctor() {
   if [[ -n ${1:-} ]]; then
     d=$(sandbox_dir "$1")
   else
-    d=$(cmd_setup)
+    DOCTOR_TEMP_DIR=$(cmd_setup)
+    d="$DOCTOR_TEMP_DIR"
     temp_created=1
-    trap '[[ -n "${d:-}" && -d "$d" ]] && rm -rf "${d:?}"' EXIT
+    trap '[[ -n "${DOCTOR_TEMP_DIR:-}" && -d "$DOCTOR_TEMP_DIR" ]] && rm -rf "${DOCTOR_TEMP_DIR:?}"' EXIT
   fi
 
   if "$d/bin/grove" --grove-v2 --version >/dev/null 2>&1; then
@@ -303,7 +306,8 @@ cmd_doctor() {
   echo "INFO checkout $ROOT ($(git -C "$ROOT" log -1 --format=%h 2>/dev/null || echo 'no commit'))"
 
   if (( temp_created == 1 )); then
-    rm -rf "${d:?}"
+    rm -rf "${DOCTOR_TEMP_DIR:?}"
+    DOCTOR_TEMP_DIR=""
     trap - EXIT
     echo "OK   disposable sandbox cleaned up"
   fi
