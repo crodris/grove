@@ -1,0 +1,980 @@
+use crate::exit::GroveError;
+use crate::SCRUBBED_GIT_ENV_VARS;
+use std::collections::{BTreeSet, HashMap};
+use std::ffi::{OsStr, OsString};
+use std::fs;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus};
+
+/// Minimum supported Git version required by Grove v2 (§4.1).
+pub const MIN_GIT_VERSION: (u32, u32, u32) = (2, 38, 0);
+
+/// Execution safety profile for [`GitRunner::run`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitMode {
+    /// Read-only invocation: passes `--no-optional-locks -c core.fsmonitor=false`
+    /// and `GIT_OPTIONAL_LOCKS=0` so `.git/index` and read-only sandboxes are untouched.
+    ReadOnly,
+    /// Pre-trust invocation: extends [`GitMode::ReadOnly`] with disabled hooks,
+    /// external diff drivers, custom pager, attributes file, LFS filters, and every
+    /// configured custom smudge/process/clean filter driver.
+    PreTrust,
+    /// Mutating invocation: scrubs local-git env vars and executes explicit argv
+    /// without forcing read-only flags.
+    Mutating,
+}
+
+/// Captured stdout, stderr, and exit status from a Git subprocess.
+#[derive(Debug, Clone)]
+pub struct GitOutput {
+    pub status: ExitStatus,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+impl GitOutput {
+    pub fn success(&self) -> bool {
+        self.status.success()
+    }
+
+    pub fn stdout_lossy(&self) -> String {
+        String::from_utf8_lossy(&self.stdout).into_owned()
+    }
+
+    pub fn stderr_lossy(&self) -> String {
+        String::from_utf8_lossy(&self.stderr).into_owned()
+    }
+}
+
+/// Subprocess runner enforcing Grove v2 Git hygiene (§4.1): explicit `OsStr` argv
+/// arrays (zero shell invocation), defense-in-depth scrubbing of
+/// [`SCRUBBED_GIT_ENV_VARS`], read-only lock suppression, and pre-trust filter
+/// and hook isolation.
+#[derive(Debug, Clone)]
+pub struct GitRunner {
+    git_bin: PathBuf,
+}
+
+impl Default for GitRunner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GitRunner {
+    pub fn new() -> Self {
+        Self {
+            git_bin: PathBuf::from("git"),
+        }
+    }
+
+    pub fn with_binary(git_bin: impl Into<PathBuf>) -> Self {
+        Self {
+            git_bin: git_bin.into(),
+        }
+    }
+
+    pub fn git_bin(&self) -> &Path {
+        &self.git_bin
+    }
+
+    /// Verifies that the default `git` binary meets the minimum version floor (`>= 2.38.0`).
+    pub fn check_min_version() -> Result<(u32, u32, u32), GroveError> {
+        Self::new().check_version()
+    }
+
+    /// Verifies that this runner's `git` binary meets [`MIN_GIT_VERSION`].
+    pub fn check_version(&self) -> Result<(u32, u32, u32), GroveError> {
+        let output = self.run_strs(GitMode::Mutating, Path::new("/"), &["--version"])?;
+        if !output.status.success() {
+            return Err(GroveError::Operational(format!(
+                "failed to query git version: {}",
+                output.stderr_lossy().trim()
+            )));
+        }
+        let version = Self::parse_git_version(&output.stdout_lossy())?;
+        if version < MIN_GIT_VERSION {
+            return Err(GroveError::Operational(format!(
+                "Git {}.{}.{} is too old; Grove v2 requires Git >= {}.{}.{}. Please upgrade Git (for example `brew upgrade git` or via your OS package manager).",
+                version.0,
+                version.1,
+                version.2,
+                MIN_GIT_VERSION.0,
+                MIN_GIT_VERSION.1,
+                MIN_GIT_VERSION.2
+            )));
+        }
+        Ok(version)
+    }
+
+    /// Parses a `git --version` output line (e.g. `git version 2.39.5 (Apple Git-154)`)
+    /// into `(major, minor, patch)`.
+    pub fn parse_git_version(raw: &str) -> Result<(u32, u32, u32), GroveError> {
+        let trimmed = raw.trim();
+        let token = trimmed
+            .split_whitespace()
+            .skip_while(|part| !part.eq_ignore_ascii_case("version"))
+            .nth(1)
+            .ok_or_else(|| {
+                GroveError::Operational(format!("unable to parse git version from '{trimmed}'"))
+            })?;
+
+        let mut parts = token.split('.');
+        let major = parse_leading_u32(parts.next()).ok_or_else(|| {
+            GroveError::Operational(format!(
+                "unable to parse git major version from '{trimmed}'"
+            ))
+        })?;
+        let minor = parse_leading_u32(parts.next()).ok_or_else(|| {
+            GroveError::Operational(format!(
+                "unable to parse git minor version from '{trimmed}'"
+            ))
+        })?;
+        let patch = parts
+            .next()
+            .and_then(|s| parse_leading_u32(Some(s)))
+            .unwrap_or(0);
+
+        Ok((major, minor, patch))
+    }
+
+    /// Executes `git` in `cwd` under the requested [`GitMode`].
+    ///
+    /// Returns `Ok(GitOutput)` whenever `git` spawned and exited, even on non-zero
+    /// exit codes; callers that require exit status 0 can use [`Self::run_checked`].
+    pub fn run(&self, mode: GitMode, cwd: &Path, args: &[&OsStr]) -> Result<GitOutput, GroveError> {
+        let mut cmd = Command::new(&self.git_bin);
+        for var in SCRUBBED_GIT_ENV_VARS {
+            cmd.env_remove(var);
+        }
+        cmd.current_dir(cwd);
+
+        match mode {
+            GitMode::ReadOnly => {
+                cmd.env("GIT_OPTIONAL_LOCKS", "0");
+                cmd.args(["--no-optional-locks", "-c", "core.fsmonitor=false"]);
+            }
+            GitMode::PreTrust => {
+                let filter_args = self.disable_all_filter_args(cwd)?;
+                cmd.env_remove("GIT_EXTERNAL_DIFF");
+                cmd.env("GIT_OPTIONAL_LOCKS", "0");
+                cmd.args([
+                    "--no-optional-locks",
+                    "-c",
+                    "core.fsmonitor=false",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "-c",
+                    "diff.external=",
+                    "-c",
+                    "core.pager=cat",
+                ]);
+                cmd.args(&filter_args);
+            }
+            GitMode::Mutating => {}
+        }
+
+        cmd.args(args);
+
+        let output = cmd.output()?;
+        Ok(GitOutput {
+            status: output.status,
+            stdout: output.stdout,
+            stderr: output.stderr,
+        })
+    }
+
+    /// Convenience wrapper around [`Self::run`] accepting UTF-8 `&str` arguments.
+    pub fn run_strs(
+        &self,
+        mode: GitMode,
+        cwd: &Path,
+        args: &[&str],
+    ) -> Result<GitOutput, GroveError> {
+        let os_args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
+        self.run(mode, cwd, &os_args)
+    }
+
+    /// Like [`Self::run`], returning [`GroveError::Operational`] if `git` exits non-zero.
+    pub fn run_checked(
+        &self,
+        mode: GitMode,
+        cwd: &Path,
+        args: &[&OsStr],
+    ) -> Result<GitOutput, GroveError> {
+        let output = self.run(mode, cwd, args)?;
+        if !output.status.success() {
+            let rendered_args: Vec<String> = args
+                .iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            return Err(GroveError::Operational(format!(
+                "git {} failed (status={}): {}",
+                rendered_args.join(" "),
+                output.status,
+                output.stderr_lossy().trim()
+            )));
+        }
+        Ok(output)
+    }
+
+    /// Queries configured filter drivers (`filter.<name>.{smudge,process,clean}`) and
+    /// returns `-c` key/value pairs disabling `core.attributesfile`, LFS, and every
+    /// discovered custom driver (§4.1).
+    pub fn disable_all_filter_args(
+        &self,
+        repo_or_git_dir: &Path,
+    ) -> Result<Vec<String>, GroveError> {
+        let output = self.run_strs(
+            GitMode::ReadOnly,
+            repo_or_git_dir,
+            &[
+                "config",
+                "--name-only",
+                "-z",
+                "--get-regexp",
+                r"^filter\..*\.(smudge|process|clean)$",
+            ],
+        )?;
+
+        let mut drivers = BTreeSet::new();
+        match output.status.code() {
+            Some(0) => {
+                for raw_key in output.stdout.split(|&b| b == 0) {
+                    if raw_key.is_empty() {
+                        continue;
+                    }
+                    let key = String::from_utf8_lossy(raw_key);
+                    if let Some(driver) = extract_filter_driver_name(&key) {
+                        drivers.insert(driver.to_string());
+                    }
+                }
+            }
+            Some(1) => {
+                // Exit code 1 from `git config --get-regexp` means no matching keys.
+            }
+            _ => {
+                return Err(GroveError::Operational(format!(
+                    "failed to enumerate git filter drivers in {}: {}",
+                    repo_or_git_dir.display(),
+                    output.stderr_lossy().trim()
+                )));
+            }
+        }
+
+        let mut args = vec![
+            "-c".to_string(),
+            "core.attributesfile=/dev/null".to_string(),
+            "-c".to_string(),
+            "filter.lfs.smudge=cat".to_string(),
+            "-c".to_string(),
+            "filter.lfs.process=".to_string(),
+            "-c".to_string(),
+            "filter.lfs.clean=cat".to_string(),
+            "-c".to_string(),
+            "filter.lfs.required=false".to_string(),
+        ];
+
+        for name in drivers {
+            if name == "lfs" {
+                continue;
+            }
+            args.push("-c".to_string());
+            args.push(format!("filter.{name}.smudge=cat"));
+            args.push("-c".to_string());
+            args.push(format!("filter.{name}.process="));
+            args.push("-c".to_string());
+            args.push(format!("filter.{name}.clean=cat"));
+            args.push("-c".to_string());
+            args.push(format!("filter.{name}.required=false"));
+        }
+
+        Ok(args)
+    }
+}
+
+/// Metadata for a registered Git worktree parsed from `git worktree list --porcelain -z`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeInfo {
+    pub path: PathBuf,
+    pub gitdir: PathBuf,
+    pub head_oid: Option<String>,
+    pub branch: Option<String>,
+    pub is_bare: bool,
+    pub is_detached: bool,
+    pub is_prunable: bool,
+    pub is_locked: bool,
+    pub lock_reason: Option<String>,
+}
+
+impl WorktreeInfo {
+    /// Returns the short local branch name (stripping a leading `refs/heads/` if present).
+    pub fn short_branch(&self) -> Option<&str> {
+        self.branch
+            .as_deref()
+            .map(|b| b.strip_prefix("refs/heads/").unwrap_or(b))
+    }
+
+    /// Returns the fully qualified branch ref (`refs/heads/<branch>`).
+    pub fn branch_ref(&self) -> Option<String> {
+        self.branch.as_deref().map(|b| {
+            if b.starts_with("refs/") {
+                b.to_string()
+            } else {
+                format!("refs/heads/{b}")
+            }
+        })
+    }
+}
+
+/// Resolved baseline branch and verified commit OID returned by [`resolve_baseline`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedBaseline {
+    pub ref_name: String,
+    pub branch_name: String,
+    pub remote_name: Option<String>,
+    pub oid: String,
+}
+
+/// Lists all registered worktrees for `repo_path` via
+/// `git --no-optional-locks -c core.fsmonitor=false worktree list --porcelain -z`,
+/// resolving `<gitdir>` cleanly even for `prunable` worktrees whose directories no longer exist.
+pub fn list_worktrees(git: &GitRunner, repo_path: &Path) -> Result<Vec<WorktreeInfo>, GroveError> {
+    let common_out = git.run_checked(
+        GitMode::ReadOnly,
+        repo_path,
+        &[
+            OsStr::new("rev-parse"),
+            OsStr::new("--path-format=absolute"),
+            OsStr::new("--git-common-dir"),
+        ],
+    )?;
+    let common_dir_raw = bytes_to_trimmed_path(&common_out.stdout);
+    let common_dir = canonicalize_best_effort(&common_dir_raw);
+    let admin_map = scan_worktree_admin_dirs(&common_dir);
+
+    let wt_out = git.run_checked(
+        GitMode::ReadOnly,
+        repo_path,
+        &[
+            OsStr::new("worktree"),
+            OsStr::new("list"),
+            OsStr::new("--porcelain"),
+            OsStr::new("-z"),
+        ],
+    )?;
+
+    let mut worktrees = Vec::new();
+    let mut current: Option<RawWorktreeRecord> = None;
+
+    for token in wt_out.stdout.split(|&b| b == 0) {
+        if token.is_empty() {
+            if let Some(rec) = current.take() {
+                worktrees.push(finalize_worktree_record(rec, &admin_map));
+            }
+            continue;
+        }
+
+        if let Some(rest) = token.strip_prefix(b"worktree ") {
+            if let Some(rec) = current.take() {
+                worktrees.push(finalize_worktree_record(rec, &admin_map));
+            }
+            current = Some(RawWorktreeRecord {
+                raw_path: PathBuf::from(OsStr::from_bytes(rest)),
+                head_oid: None,
+                branch: None,
+                is_bare: false,
+                is_detached: false,
+                is_prunable: false,
+                is_locked: false,
+                lock_reason: None,
+            });
+            continue;
+        }
+
+        let Some(rec) = current.as_mut() else {
+            continue;
+        };
+
+        if token == b"bare" {
+            rec.is_bare = true;
+        } else if token == b"detached" {
+            rec.is_detached = true;
+        } else if token == b"locked" {
+            rec.is_locked = true;
+        } else if let Some(reason) = token.strip_prefix(b"locked ") {
+            rec.is_locked = true;
+            if !reason.is_empty() {
+                rec.lock_reason = Some(String::from_utf8_lossy(reason).into_owned());
+            }
+        } else if token == b"prunable" || token.starts_with(b"prunable ") {
+            rec.is_prunable = true;
+        } else if let Some(oid_bytes) = token.strip_prefix(b"HEAD ") {
+            let oid = String::from_utf8_lossy(oid_bytes).into_owned();
+            if !oid.is_empty() && !oid.bytes().all(|b| b == b'0') {
+                rec.head_oid = Some(oid);
+            }
+        } else if let Some(ref_bytes) = token.strip_prefix(b"branch ") {
+            let full = String::from_utf8_lossy(ref_bytes);
+            let short = full.strip_prefix("refs/heads/").unwrap_or(&full);
+            rec.branch = Some(short.to_string());
+        }
+    }
+
+    if let Some(rec) = current.take() {
+        worktrees.push(finalize_worktree_record(rec, &admin_map));
+    }
+
+    Ok(worktrees)
+}
+
+/// Resolves the repository baseline branch following §4.2's strict 4-step precedence,
+/// verifying every candidate via `git rev-parse --verify <ref>^{commit}`:
+///
+/// 1. User-local `override_branch` (`[repos.<id>] default_branch`).
+/// 2. If `refs/remotes/origin/*` exists: `refs/remotes/origin/HEAD` → `refs/remotes/origin/main` → `refs/remotes/origin/master` (else fail closed).
+/// 3. Bare repo with no `refs/remotes/origin/*`: bare repo's `HEAD` symref.
+/// 4. Non-bare repo with no `refs/remotes/origin/*`: `refs/heads/main` → `refs/heads/master` (else fail closed; never arbitrary `HEAD`).
+pub fn resolve_baseline(
+    git: &GitRunner,
+    common_dir: &Path,
+    override_branch: Option<&str>,
+) -> Result<ResolvedBaseline, GroveError> {
+    let git_dir = resolve_git_dir_arg(git, common_dir)?;
+
+    // Step 1: explicit user-local override_branch
+    if let Some(override_raw) = override_branch {
+        return resolve_override_baseline(git, &git_dir, override_raw);
+    }
+
+    // Step 2: refs/remotes/origin/*
+    if has_origin_remote_refs(git, &git_dir)? {
+        if let Some(oid) = verify_commit(git, &git_dir, "refs/remotes/origin/HEAD")? {
+            if let Some(target) = symbolic_ref(git, &git_dir, "refs/remotes/origin/HEAD")? {
+                if let Some((remote, branch)) = split_remote_ref(&target) {
+                    let remote_name = Some(remote.to_string());
+                    let branch_name = branch.to_string();
+                    return Ok(ResolvedBaseline {
+                        ref_name: target,
+                        branch_name,
+                        remote_name,
+                        oid,
+                    });
+                }
+            }
+            return Ok(ResolvedBaseline {
+                ref_name: "refs/remotes/origin/HEAD".to_string(),
+                branch_name: "HEAD".to_string(),
+                remote_name: Some("origin".to_string()),
+                oid,
+            });
+        }
+
+        for branch in ["main", "master"] {
+            let ref_name = format!("refs/remotes/origin/{branch}");
+            if let Some(oid) = verify_commit(git, &git_dir, &ref_name)? {
+                return Ok(ResolvedBaseline {
+                    ref_name,
+                    branch_name: branch.to_string(),
+                    remote_name: Some("origin".to_string()),
+                    oid,
+                });
+            }
+        }
+
+        return Err(GroveError::Operational(
+            "could not resolve baseline branch under refs/remotes/origin/* (origin/HEAD, origin/main, and origin/master do not resolve to a commit); set [repos.<id>] default_branch in $GROVE_HOME/config.toml or run `git remote set-head origin <branch>`".to_string(),
+        ));
+    }
+
+    // Step 3: bare repo without refs/remotes/origin/* -> bare HEAD symref
+    if is_bare_repo(git, &git_dir)? {
+        if let Some(target) = symbolic_ref(git, &git_dir, "HEAD")? {
+            if let Some(oid) = verify_commit(git, &git_dir, &target)? {
+                let branch_name = target
+                    .strip_prefix("refs/heads/")
+                    .unwrap_or(&target)
+                    .to_string();
+                return Ok(ResolvedBaseline {
+                    ref_name: target,
+                    branch_name,
+                    remote_name: None,
+                    oid,
+                });
+            }
+        }
+        return Err(GroveError::Operational(
+            "bare repository HEAD symref does not resolve to a commit; set [repos.<id>] default_branch in $GROVE_HOME/config.toml".to_string(),
+        ));
+    }
+
+    // Step 4: non-bare repo without refs/remotes/origin/* -> refs/heads/main -> refs/heads/master
+    for branch in ["main", "master"] {
+        let ref_name = format!("refs/heads/{branch}");
+        if let Some(oid) = verify_commit(git, &git_dir, &ref_name)? {
+            return Ok(ResolvedBaseline {
+                ref_name,
+                branch_name: branch.to_string(),
+                remote_name: None,
+                oid,
+            });
+        }
+    }
+
+    Err(GroveError::Operational(
+        "could not resolve local baseline branch (neither refs/heads/main nor refs/heads/master resolves to a commit); set [repos.<id>] default_branch in $GROVE_HOME/config.toml".to_string(),
+    ))
+}
+
+/// Returns the validated `<env_source>` checkout path (§4.2):
+/// - Non-bare repo: main checkout path (or validated registered `configured_env_source` worktree).
+/// - Bare repo: validated registered `configured_env_source` worktree path, or `None`.
+pub fn resolved_env_source(
+    worktrees: &[WorktreeInfo],
+    configured_env_source: Option<&Path>,
+) -> Option<PathBuf> {
+    let first = worktrees.first()?;
+
+    if let Some(cfg_path) = configured_env_source {
+        if let Some(matched) = find_registered_worktree(worktrees, cfg_path) {
+            return Some(matched.path.clone());
+        }
+        if first.is_bare {
+            return None;
+        }
+    }
+
+    if !first.is_bare && !first.is_prunable {
+        Some(first.path.clone())
+    } else {
+        None
+    }
+}
+
+/// Returns the primary worktree paths for a bare repository (§4.2):
+/// the registered linked worktree checked out on `baseline.branch_name`, plus any
+/// validated user-configured `env_source` worktree (deduplicated).
+///
+/// Returns an empty vector for non-bare repositories.
+pub fn bare_primary_worktrees(
+    worktrees: &[WorktreeInfo],
+    baseline: &ResolvedBaseline,
+    configured_env_source: Option<&Path>,
+) -> Vec<PathBuf> {
+    if !worktrees.first().is_some_and(|wt| wt.is_bare) {
+        return Vec::new();
+    }
+
+    let mut primary = Vec::new();
+    for wt in worktrees {
+        if !wt.is_bare
+            && !wt.is_prunable
+            && !wt.is_detached
+            && wt.short_branch() == Some(baseline.branch_name.as_str())
+            && !primary.contains(&wt.path)
+        {
+            primary.push(wt.path.clone());
+        }
+    }
+
+    if let Some(env_wt) = resolved_env_source(worktrees, configured_env_source) {
+        if !primary.contains(&env_wt) {
+            primary.push(env_wt);
+        }
+    }
+
+    primary
+}
+
+/// Validates a Git branch name by rejecting empty names, leading `-`, embedded NULs,
+/// and running `git check-ref-format --branch <name>` (§4.1).
+pub fn validate_branch_name(git: &GitRunner, name: &str) -> Result<(), GroveError> {
+    if name.is_empty() || name.starts_with('-') || name.contains('\0') {
+        return Err(GroveError::Usage(format!(
+            "invalid branch name '{name}': must be non-empty and must not start with '-'"
+        )));
+    }
+
+    let output = git.run_strs(
+        GitMode::ReadOnly,
+        Path::new("/"),
+        &["check-ref-format", "--branch", name],
+    )?;
+
+    let normalized = output.stdout_lossy();
+    if !output.status.success() || normalized.trim_end_matches(&['\r', '\n'][..]) != name {
+        return Err(GroveError::Usage(format!("invalid branch name '{name}'")));
+    }
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+struct RawWorktreeRecord {
+    raw_path: PathBuf,
+    head_oid: Option<String>,
+    branch: Option<String>,
+    is_bare: bool,
+    is_detached: bool,
+    is_prunable: bool,
+    is_locked: bool,
+    lock_reason: Option<String>,
+}
+
+fn finalize_worktree_record(
+    rec: RawWorktreeRecord,
+    admin_map: &HashMap<PathBuf, PathBuf>,
+) -> WorktreeInfo {
+    let path = canonicalize_best_effort(&rec.raw_path);
+    let gitdir = if rec.is_bare {
+        path.clone()
+    } else if let Some(admin_dir) = admin_map
+        .get(&path)
+        .or_else(|| admin_map.get(&rec.raw_path))
+    {
+        admin_dir.clone()
+    } else if !rec.is_prunable {
+        resolve_live_worktree_gitdir(&path)
+    } else {
+        canonicalize_best_effort(&path.join(".git"))
+    };
+
+    WorktreeInfo {
+        path,
+        gitdir,
+        head_oid: rec.head_oid,
+        branch: rec.branch,
+        is_bare: rec.is_bare,
+        is_detached: rec.is_detached,
+        is_prunable: rec.is_prunable,
+        is_locked: rec.is_locked,
+        lock_reason: rec.lock_reason,
+    }
+}
+
+fn scan_worktree_admin_dirs(common_dir: &Path) -> HashMap<PathBuf, PathBuf> {
+    let mut map = HashMap::new();
+    let worktrees_dir = common_dir.join("worktrees");
+    let Ok(entries) = fs::read_dir(&worktrees_dir) else {
+        return map;
+    };
+
+    for entry in entries.flatten() {
+        let admin_dir = canonicalize_best_effort(&entry.path());
+        let gitdir_file = admin_dir.join("gitdir");
+        let Ok(raw_bytes) = fs::read(&gitdir_file) else {
+            continue;
+        };
+        let target = bytes_to_trimmed_path(&raw_bytes);
+        if target.as_os_str().is_empty() {
+            continue;
+        }
+        let abs_dot_git = if target.is_absolute() {
+            target
+        } else {
+            normalize_lexical(&admin_dir.join(target))
+        };
+        let wt_root = if abs_dot_git.file_name() == Some(OsStr::new(".git")) {
+            abs_dot_git
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or(abs_dot_git)
+        } else {
+            abs_dot_git
+        };
+        let wt_root_canon = canonicalize_best_effort(&wt_root);
+        map.insert(wt_root, admin_dir.clone());
+        map.insert(wt_root_canon, admin_dir);
+    }
+
+    map
+}
+
+fn resolve_live_worktree_gitdir(wt_path: &Path) -> PathBuf {
+    let dot_git = wt_path.join(".git");
+    if dot_git.is_dir() {
+        return canonicalize_best_effort(&dot_git);
+    }
+    if let Ok(raw_bytes) = fs::read(&dot_git) {
+        let line = trim_line_endings(&raw_bytes);
+        if let Some(target_bytes) = line.strip_prefix(b"gitdir: ") {
+            let target = Path::new(OsStr::from_bytes(target_bytes));
+            let resolved = if target.is_absolute() {
+                target.to_path_buf()
+            } else {
+                wt_path.join(target)
+            };
+            return canonicalize_best_effort(&resolved);
+        }
+    }
+    canonicalize_best_effort(&dot_git)
+}
+
+/// Canonicalizes `path` when it exists; otherwise canonicalizes the deepest existing
+/// ancestor prefix and reattaches remaining components so deleted (`prunable`) paths
+/// never fail with `ENOENT`.
+fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+
+    let mut suffix: Vec<OsString> = Vec::new();
+    let mut cur = path;
+    while let Some(name) = cur.file_name() {
+        suffix.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        if let Ok(mut base) = fs::canonicalize(parent) {
+            for comp in suffix.into_iter().rev() {
+                base.push(comp);
+            }
+            return base;
+        }
+        cur = parent;
+    }
+
+    path.to_path_buf()
+}
+
+fn find_registered_worktree<'a>(
+    worktrees: &'a [WorktreeInfo],
+    target: &Path,
+) -> Option<&'a WorktreeInfo> {
+    let target_canon = canonicalize_best_effort(target);
+    worktrees.iter().find(|wt| {
+        !wt.is_bare
+            && !wt.is_prunable
+            && (wt.path == target
+                || wt.path == target_canon
+                || canonicalize_best_effort(&wt.path) == target_canon)
+    })
+}
+
+fn resolve_git_dir_arg(git: &GitRunner, common_dir: &Path) -> Result<PathBuf, GroveError> {
+    if common_dir.join("HEAD").is_file() {
+        return Ok(canonicalize_best_effort(common_dir));
+    }
+    let out = git.run_checked(
+        GitMode::ReadOnly,
+        common_dir,
+        &[
+            OsStr::new("rev-parse"),
+            OsStr::new("--path-format=absolute"),
+            OsStr::new("--git-common-dir"),
+        ],
+    )?;
+    Ok(canonicalize_best_effort(&bytes_to_trimmed_path(
+        &out.stdout,
+    )))
+}
+
+fn run_with_git_dir(
+    git: &GitRunner,
+    git_dir: &Path,
+    extra_args: &[&str],
+) -> Result<GitOutput, GroveError> {
+    let mut args: Vec<&OsStr> = Vec::with_capacity(extra_args.len() + 2);
+    args.push(OsStr::new("--git-dir"));
+    args.push(git_dir.as_os_str());
+    for a in extra_args {
+        args.push(OsStr::new(a));
+    }
+    git.run(GitMode::ReadOnly, git_dir, &args)
+}
+
+fn verify_commit(
+    git: &GitRunner,
+    git_dir: &Path,
+    ref_name: &str,
+) -> Result<Option<String>, GroveError> {
+    let spec = format!("{ref_name}^{{commit}}");
+    let out = run_with_git_dir(git, git_dir, &["rev-parse", "--verify", "--quiet", &spec])?;
+    if !out.status.success() {
+        return Ok(None);
+    }
+    let oid = out.stdout_lossy().trim().to_string();
+    if oid.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(oid))
+    }
+}
+
+fn symbolic_ref(
+    git: &GitRunner,
+    git_dir: &Path,
+    ref_name: &str,
+) -> Result<Option<String>, GroveError> {
+    let out = run_with_git_dir(git, git_dir, &["symbolic-ref", "--quiet", ref_name])?;
+    if !out.status.success() {
+        return Ok(None);
+    }
+    let target = out.stdout_lossy().trim().to_string();
+    if target.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(target))
+    }
+}
+
+fn has_origin_remote_refs(git: &GitRunner, git_dir: &Path) -> Result<bool, GroveError> {
+    let out = run_with_git_dir(
+        git,
+        git_dir,
+        &["for-each-ref", "--count=1", "refs/remotes/origin"],
+    )?;
+    if !out.status.success() {
+        return Err(GroveError::Operational(format!(
+            "failed to inspect origin refs in {}: {}",
+            git_dir.display(),
+            out.stderr_lossy().trim()
+        )));
+    }
+    Ok(!out.stdout.iter().all(|b| b.is_ascii_whitespace()))
+}
+
+fn is_bare_repo(git: &GitRunner, git_dir: &Path) -> Result<bool, GroveError> {
+    let out = run_with_git_dir(git, git_dir, &["rev-parse", "--is-bare-repository"])?;
+    if !out.status.success() {
+        return Err(GroveError::Operational(format!(
+            "failed to check bare repository state in {}: {}",
+            git_dir.display(),
+            out.stderr_lossy().trim()
+        )));
+    }
+    Ok(out.stdout_lossy().trim() == "true")
+}
+
+fn resolve_override_baseline(
+    git: &GitRunner,
+    git_dir: &Path,
+    override_raw: &str,
+) -> Result<ResolvedBaseline, GroveError> {
+    if override_raw.is_empty() || override_raw.starts_with('-') || override_raw.contains('\0') {
+        return Err(GroveError::Operational(format!(
+            "invalid configured default_branch '{override_raw}'"
+        )));
+    }
+
+    if let Some((remote, branch)) = split_remote_ref(override_raw) {
+        if let Some(oid) = verify_commit(git, git_dir, override_raw)? {
+            return Ok(ResolvedBaseline {
+                ref_name: override_raw.to_string(),
+                branch_name: branch.to_string(),
+                remote_name: Some(remote.to_string()),
+                oid,
+            });
+        }
+    } else if let Some(branch) = override_raw.strip_prefix("refs/heads/") {
+        if let Some(oid) = verify_commit(git, git_dir, override_raw)? {
+            return Ok(ResolvedBaseline {
+                ref_name: override_raw.to_string(),
+                branch_name: branch.to_string(),
+                remote_name: None,
+                oid,
+            });
+        }
+    } else {
+        let origin_ref = format!("refs/remotes/origin/{override_raw}");
+        if let Some(oid) = verify_commit(git, git_dir, &origin_ref)? {
+            return Ok(ResolvedBaseline {
+                ref_name: origin_ref,
+                branch_name: override_raw.to_string(),
+                remote_name: Some("origin".to_string()),
+                oid,
+            });
+        }
+
+        let local_ref = format!("refs/heads/{override_raw}");
+        if let Some(oid) = verify_commit(git, git_dir, &local_ref)? {
+            return Ok(ResolvedBaseline {
+                ref_name: local_ref,
+                branch_name: override_raw.to_string(),
+                remote_name: None,
+                oid,
+            });
+        }
+
+        if let Some((remote, branch)) = override_raw.split_once('/') {
+            let remote_ref = format!("refs/remotes/{override_raw}");
+            if let Some(oid) = verify_commit(git, git_dir, &remote_ref)? {
+                return Ok(ResolvedBaseline {
+                    ref_name: remote_ref,
+                    branch_name: branch.to_string(),
+                    remote_name: Some(remote.to_string()),
+                    oid,
+                });
+            }
+        }
+    }
+
+    Err(GroveError::Operational(format!(
+        "configured default_branch '{override_raw}' does not resolve to a commit in {}",
+        git_dir.display()
+    )))
+}
+
+fn split_remote_ref(full_ref: &str) -> Option<(&str, &str)> {
+    let rest = full_ref.strip_prefix("refs/remotes/")?;
+    let (remote, branch) = rest.split_once('/')?;
+    if remote.is_empty() || branch.is_empty() {
+        return None;
+    }
+    Some((remote, branch))
+}
+
+fn extract_filter_driver_name(config_key: &str) -> Option<&str> {
+    let rest = config_key.strip_prefix("filter.")?;
+    let (name, op) = rest.rsplit_once('.')?;
+    if name.is_empty() || !matches!(op, "smudge" | "process" | "clean") {
+        return None;
+    }
+    Some(name)
+}
+
+fn parse_leading_u32(segment: Option<&str>) -> Option<u32> {
+    let seg = segment?;
+    let digits: String = seg.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+fn trim_line_endings(mut bytes: &[u8]) -> &[u8] {
+    while let Some(&last) = bytes.last() {
+        if last == b'\n' || last == b'\r' {
+            bytes = &bytes[..bytes.len() - 1];
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn bytes_to_trimmed_path(bytes: &[u8]) -> PathBuf {
+    PathBuf::from(OsStr::from_bytes(trim_line_endings(bytes)))
+}
