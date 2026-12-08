@@ -439,3 +439,93 @@ fn hydrate_retry_reconciles_leftover_recovery_journal_target_removed_from_config
         .unwrap()
         .contains("DB_SCHEMA=schema_1"));
 }
+
+#[test]
+fn hydrate_retry_accepts_completed_cleanup_and_reconciles_managed_targets_from_journal() {
+    let (_home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(".gitignore", ".env*\n**/.env*\n", "ignore dotenv");
+
+    let wt = repo.add_worktree("wt1", "feat/journal-cleanup-and-managed-targets");
+    let gd = worktree_gitdir(&wt);
+    let locks = LockManager::from_home(&home);
+    let git = GitRunner::new();
+    let env_cfg = EnvConfig::default();
+
+    let dir_a = wt.join("a");
+    let dir_b = wt.join("b");
+    let dir_c = wt.join("c");
+    fs::create_dir_all(&dir_a).unwrap();
+    fs::create_dir_all(&dir_b).unwrap();
+    fs::create_dir_all(&dir_c).unwrap();
+    fs::write(dir_b.join(".env.local"), "DB_SCHEMA=schema_0\n").unwrap();
+
+    let cfg_b_only = PortsConfig {
+        base_stride: 1,
+        vars: BTreeMap::new(),
+        files: BTreeMap::from([(
+            "b/.env.local".to_string(),
+            BTreeMap::from([("DB_SCHEMA".to_string(), "schema_{{GROVE_SLOT}}".to_string())]),
+        )]),
+    };
+    let req = SlotRequest {
+        repo_id: "repo-hydrate-cleanup-managed".to_string(),
+        gitdir: gd.clone(),
+        worktree_path: wt.clone(),
+        ports_config: cfg_b_only,
+        is_primary: false,
+        lock_deadline: None,
+    };
+    let assigned = allocate_or_get_slot(&home, &locks, &req).unwrap();
+    assert_eq!(assigned.slot, 1);
+
+    // `a/.env.local` represents a completed cleanup write (`cleanup: true`) whose journal
+    // was not yet removed before interruption. `c/.env.local` represents an unchanged active
+    // target recorded ONLY in `managed_targets` (not in `entries` or `grove-port-targets.json`).
+    let a_file = dir_a.join(".env.local");
+    let c_file = dir_c.join(".env.local");
+    let a_orig_with_block = "# >>> grove managed ports >>>\nDB_SCHEMA=schema_2\n# <<< grove managed ports <<<\n\nUSER_A=keep\n";
+    let a_cleaned = "USER_A=keep\n";
+    fs::write(&a_file, a_cleaned).unwrap();
+    fs::write(
+        &c_file,
+        "# >>> grove managed ports >>>\nDB_SCHEMA=schema_2\n# <<< grove managed ports <<<\n",
+    )
+    .unwrap();
+
+    let hex = |bytes: &[u8]| -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() };
+    let recovery_path = gd.join("grove-port-patch-recovery.json");
+    let recovery_json = json!({
+        "version": 1,
+        "target_slot": 2,
+        "entries": [
+            {
+                "rel_key": "a/.env.local",
+                "existed": true,
+                "secret_mode": 384,
+                "original_bytes_hex": hex(a_orig_with_block.as_bytes()),
+                "new_bytes_hex": hex(a_cleaned.as_bytes()),
+                "cleanup": true
+            }
+        ],
+        "managed_targets": ["a/.env.local", "b/.env.local", "c/.env.local"]
+    });
+    fs::write(
+        &recovery_path,
+        serde_json::to_vec_pretty(&recovery_json).unwrap(),
+    )
+    .unwrap();
+
+    // Retry recognizes `a/.env.local` as already cleaned up, reconciles and removes
+    // `c/.env.local` via `managed_targets`, patches `b/.env.local`, and clears the journal.
+    patch_worktree_env_files(&git, &wt, &gd, &assigned, &env_cfg).unwrap();
+    assert_eq!(fs::read_to_string(&a_file).unwrap(), a_cleaned);
+    assert!(
+        !c_file.exists(),
+        "stale target listed only in journal managed_targets must be removed on retry"
+    );
+    assert!(fs::read_to_string(dir_b.join(".env.local"))
+        .unwrap()
+        .contains("DB_SCHEMA=schema_1"));
+    assert!(!recovery_path.exists());
+}

@@ -3144,9 +3144,8 @@ fn npm_ci_backup_matches_real_npm_leading_bang_workspace_resolution() {
   "private": true,
   "workspaces": [
     "packages/*",
-    "!packages/excluded",
-    "!packages/ui",
     "!!packages/ui",
+    "!packages/excluded",
     "!!!packages/triple"
   ]
 }
@@ -3559,9 +3558,70 @@ fn recover_crashed_install_checks_group_lock_even_without_active_record() {
     assert!(!lock_path.exists());
 }
 
+fn find_real_npm_with_map_workspaces() -> Option<(PathBuf, PathBuf, PathBuf)> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let path_var = std::env::var_os("PATH")?;
+    let is_exec = |p: &Path| {
+        fs::metadata(p)
+            .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+            .unwrap_or(false)
+    };
+    let mut real_npm: Option<PathBuf> = None;
+    let mut real_node: Option<PathBuf> = None;
+    for dir in std::env::split_paths(&path_var) {
+        if real_npm.is_none() {
+            let cand = dir.join("npm");
+            if is_exec(&cand) {
+                real_npm = Some(cand);
+            }
+        }
+        if real_node.is_none() {
+            let cand = dir.join("node");
+            if is_exec(&cand) {
+                real_node = Some(cand);
+            }
+        }
+    }
+    let npm_bin = real_npm?;
+    let node_bin = npm_bin
+        .parent()
+        .map(|p| p.join("node"))
+        .filter(|p| is_exec(p))
+        .or(real_node)?;
+
+    let mut npm_pkg_candidates = Vec::new();
+    if let Ok(canon) = fs::canonicalize(&npm_bin) {
+        if let Some(real_dir) = canon.parent() {
+            if let Some(npm_pkg_dir) = real_dir.parent() {
+                npm_pkg_candidates.push(npm_pkg_dir.to_path_buf());
+            }
+        }
+    }
+    if let Some(bin_parent) = npm_bin.parent() {
+        npm_pkg_candidates.push(bin_parent.join("../lib/node_modules/npm"));
+        npm_pkg_candidates.push(bin_parent.join("node_modules/npm"));
+    }
+    for pkg_dir in npm_pkg_candidates {
+        if pkg_dir
+            .join("node_modules/@npmcli/map-workspaces/package.json")
+            .is_file()
+        {
+            let resolved_pkg = fs::canonicalize(&pkg_dir).unwrap_or(pkg_dir);
+            return Some((npm_bin, node_bin, resolved_pkg));
+        }
+    }
+    None
+}
+
 #[test]
 fn npm_ci_backup_matches_real_npm_double_bang_exclusion_override() {
     let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((real_npm_bin, real_node_bin, real_npm_pkg_dir)) = find_real_npm_with_map_workspaces()
+    else {
+        return;
+    };
+
     let (home_tmp, home) = setup_grove_home();
     let repo = TestRepo::new_local("main");
     repo.commit_file(".gitignore", "node_modules/\n.env.local\n", "gitignore");
@@ -3584,11 +3644,12 @@ fn npm_ci_backup_matches_real_npm_double_bang_exclusion_override() {
         "{\"name\":\"excl-override-root\",\"lockfileVersion\":3}\n",
         "root lockfile",
     );
-    for (dir, pkg_name) in [
+    let pkgs = [
         ("packages/a", "@excl/a"),
         ("packages/b/a", "@excl/ba"),
         ("packages/b/c", "@excl/bc"),
-    ] {
+    ];
+    for (dir, pkg_name) in pkgs {
         repo.commit_file(
             &format!("{dir}/package.json"),
             &format!("{{\"name\":\"{pkg_name}\",\"version\":\"1.0.0\"}}\n"),
@@ -3598,27 +3659,30 @@ fn npm_ci_backup_matches_real_npm_double_bang_exclusion_override() {
 
     let wt = repo.add_worktree("wt-excl-override", "feat/excl-override");
 
-    // When real `npm` is on PATH, verify its actual `@npmcli/map-workspaces` resolution
-    // includes BOTH `packages/b/a` AND sibling `packages/b/c` (because `!!packages/b/a`
-    // removes the earlier `!packages/b/**` exclusion).
-    if let Ok(real_npm_out) = Command::new("npm")
+    // Query the installed `npm` dynamically so this test works identically on npm 9.x
+    // (where `@excl/bc` is excluded) AND npm 10.x/11.x (where `@excl/bc` is included).
+    let real_npm_out = Command::new(&real_npm_bin)
         .args(["pkg", "get", "name", "--workspaces", "--json"])
         .current_dir(&wt)
         .output()
-    {
-        if real_npm_out.status.success() {
-            let parsed: serde_json::Value = serde_json::from_slice(&real_npm_out.stdout)
-                .expect("parse real npm workspaces json");
-            let obj = parsed.as_object().expect("workspaces object");
-            let mut resolved: Vec<&str> = obj.keys().map(String::as_str).collect();
-            resolved.sort();
-            assert_eq!(
-                resolved,
-                vec!["@excl/a", "@excl/ba", "@excl/bc"],
-                "real npm must keep sibling packages/b/c matched once !!packages/b/a removes !packages/b/**"
-            );
-        }
-    }
+        .expect("run real npm pkg get workspaces");
+    assert!(
+        real_npm_out.status.success(),
+        "real npm pkg get failed: {}",
+        String::from_utf8_lossy(&real_npm_out.stderr)
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&real_npm_out.stdout).expect("parse real npm workspaces json");
+    let resolved_names: std::collections::BTreeSet<String> = parsed
+        .as_object()
+        .expect("workspaces object")
+        .keys()
+        .cloned()
+        .collect();
+    assert!(
+        resolved_names.contains("@excl/a") && resolved_names.contains("@excl/ba"),
+        "real npm must include @excl/a and @excl/ba, got: {resolved_names:?}"
+    );
 
     for (rel, sentinel) in [
         ("node_modules/keep.txt", "root-orig\n"),
@@ -3631,14 +3695,40 @@ fn npm_ci_backup_matches_real_npm_double_bang_exclusion_override() {
         fs::write(&p, sentinel).unwrap();
     }
 
-    let fake_bin = home_tmp.path().join("bin-excl-override");
+    // Build a fake npm wrapper placed in `<prefix>/bin/npm` alongside the real npm's
+    // `lib/node_modules/npm` (with `@npmcli/map-workspaces`) and `bin/node` so Grove resolves
+    // workspaces via the real installed `@npmcli/map-workspaces`, while our wrapper asserts the
+    // exact backup set moved before `npm ci` runs.
+    let fake_prefix = home_tmp.path().join("prefix-excl-override");
+    let fake_bin = fake_prefix.join("bin");
+    let fake_lib_nm = fake_prefix.join("lib/node_modules");
+    fs::create_dir_all(&fake_bin).unwrap();
+    fs::create_dir_all(&fake_lib_nm).unwrap();
+    std::os::unix::fs::symlink(&real_npm_pkg_dir, fake_lib_nm.join("npm")).unwrap();
+    std::os::unix::fs::symlink(&real_node_bin, fake_bin.join("node")).unwrap();
+
+    let mut checks = vec!["[ ! -e node_modules ]".to_string()];
+    let mut partial_cmds = Vec::new();
+    for (dir, pkg_name) in pkgs {
+        if resolved_names.contains(pkg_name) {
+            checks.push(format!("[ ! -e {dir}/node_modules ]"));
+            partial_cmds.push(format!(
+                "mkdir -p {dir}/node_modules && echo partial > {dir}/node_modules/partial.txt"
+            ));
+        } else {
+            checks.push(format!("[ -f {dir}/node_modules/keep.txt ]"));
+        }
+    }
+
     let verified_marker = home_tmp.path().join("excl-override-verified.txt");
     write_executable(
         &fake_bin,
         "npm",
         &format!(
-            "#!/bin/sh\nif [ ! -e node_modules ] && [ ! -e packages/a/node_modules ] && [ ! -e packages/b/a/node_modules ] && [ ! -e packages/b/c/node_modules ]; then\n  echo ok > '{}'\nfi\nmkdir -p node_modules packages/b/c/node_modules\necho partial > packages/b/c/node_modules/partial.txt\nexit 1\n",
-            verified_marker.display()
+            "#!/bin/sh\nif {}; then\n  echo ok > '{}'\nfi\nmkdir -p node_modules\necho partial > node_modules/partial.txt\n{}\nexit 1\n",
+            checks.join(" && "),
+            verified_marker.display(),
+            partial_cmds.join("\n")
         ),
     );
 
@@ -3674,12 +3764,13 @@ fn npm_ci_backup_matches_real_npm_double_bang_exclusion_override() {
     );
     assert!(
         verified_marker.exists(),
-        "Grove must back up root, packages/a, packages/b/a, AND sibling packages/b/c before running npm ci"
+        "Grove's backup set must match the installed npm's resolved workspaces ({resolved_names:?})"
     );
     assert_eq!(
         fs::read_to_string(wt.join("node_modules/keep.txt")).unwrap(),
         "root-orig\n"
     );
+    assert!(!wt.join("node_modules/partial.txt").exists());
     assert_eq!(
         fs::read_to_string(wt.join("packages/a/node_modules/keep.txt")).unwrap(),
         "a-orig\n"
@@ -3692,7 +3783,276 @@ fn npm_ci_backup_matches_real_npm_double_bang_exclusion_override() {
         fs::read_to_string(wt.join("packages/b/c/node_modules/keep.txt")).unwrap(),
         "bc-orig\n"
     );
-    assert!(!wt.join("packages/b/c/node_modules/partial.txt").exists());
+    for (dir, _) in pkgs {
+        assert!(!wt.join(dir).join("node_modules/partial.txt").exists());
+    }
+}
+
+#[test]
+fn npm_ci_backup_supports_real_npm_extglob_workspaces() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((real_npm_bin, real_node_bin, _real_npm_pkg_dir)) =
+        find_real_npm_with_map_workspaces()
+    else {
+        return;
+    };
+
+    let (home_tmp, home) = setup_grove_home();
+    let npm_cache = home_tmp.path().join("npm-cache");
+    fs::create_dir_all(&npm_cache).unwrap();
+    let postinstall_marker = home_tmp.path().join("extglob-postinstall-checked.txt");
+
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(".gitignore", "node_modules/\n.env.local\n", "gitignore");
+    let postinstall_cmd = format!(
+        "if [ -f packages/other/node_modules/keep.txt ]; then echo untouched > '{}'; fi; exit 1",
+        postinstall_marker.display()
+    );
+    let root_pkg = serde_json::json!({
+        "name": "extglob-root",
+        "private": true,
+        "workspaces": ["packages/@(ui|api)"],
+        "scripts": {
+            "postinstall": postinstall_cmd
+        }
+    });
+    repo.commit_file(
+        "package.json",
+        &format!("{}\n", serde_json::to_string_pretty(&root_pkg).unwrap()),
+        "root package.json with @(ui|api) extglob workspace",
+    );
+    let lockfile = serde_json::json!({
+        "name": "extglob-root",
+        "lockfileVersion": 3,
+        "requires": true,
+        "packages": {
+            "": {
+                "name": "extglob-root",
+                "workspaces": ["packages/@(ui|api)"]
+            },
+            "node_modules/@ext/api": {
+                "resolved": "packages/api",
+                "link": true
+            },
+            "node_modules/@ext/ui": {
+                "resolved": "packages/ui",
+                "link": true
+            },
+            "packages/api": {
+                "name": "@ext/api",
+                "version": "1.0.0"
+            },
+            "packages/ui": {
+                "name": "@ext/ui",
+                "version": "1.0.0"
+            }
+        }
+    });
+    repo.commit_file(
+        "package-lock.json",
+        &format!("{}\n", serde_json::to_string_pretty(&lockfile).unwrap()),
+        "workspace-only package-lock.json",
+    );
+    for (dir, name) in [
+        ("packages/ui", "@ext/ui"),
+        ("packages/api", "@ext/api"),
+        ("packages/other", "@ext/other"),
+    ] {
+        repo.commit_file(
+            &format!("{dir}/package.json"),
+            &format!("{{\"name\":\"{name}\",\"version\":\"1.0.0\"}}\n"),
+            &format!("add {dir}"),
+        );
+    }
+
+    let wt = repo.add_worktree("wt-extglob", "feat/extglob");
+    for (rel, sentinel) in [
+        ("node_modules/keep.txt", "root-orig\n"),
+        ("packages/ui/node_modules/keep.txt", "ui-orig\n"),
+        ("packages/api/node_modules/keep.txt", "api-orig\n"),
+        ("packages/other/node_modules/keep.txt", "other-orig\n"),
+    ] {
+        let p = wt.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, sentinel).unwrap();
+    }
+
+    let npm_dir = real_npm_bin.parent().unwrap().to_path_buf();
+    let node_dir = real_node_bin.parent().unwrap().to_path_buf();
+    enroll_repo(
+        &home,
+        &repo,
+        "extglob-0001",
+        vec![npm_dir.clone(), node_dir.clone()],
+        HydrateConfigPatch::default(),
+    );
+
+    let new_path = std::env::join_paths([
+        npm_dir.as_path(),
+        node_dir.as_path(),
+        Path::new("/usr/bin"),
+        Path::new("/bin"),
+    ])
+    .expect("join PATH");
+    let _env = EnvGuard::set(&[
+        ("GROVE_HOME", Some(home.root.as_os_str())),
+        ("PATH", Some(&new_path)),
+        ("npm_config_cache", Some(npm_cache.as_os_str())),
+        ("npm_config_logs_max", Some(OsStr::new("0"))),
+    ]);
+
+    let outcome = run_hydrate(&HydrateOptions {
+        target_path: Some(wt.clone()),
+        global_repo: None,
+        quiet: true,
+        git_post_checkout: None,
+        session_start: false,
+        trust: false,
+        allow_dirty: false,
+    })
+    .expect("run_hydrate with real npm and @(ui|api) workspaces");
+
+    assert!(
+        outcome.failed_ecosystems.iter().any(|(k, _)| k == ".:js"),
+        "expected root .:js failure from postinstall exit 1, got: {:?}",
+        outcome.failed_ecosystems
+    );
+    assert!(
+        postinstall_marker.exists(),
+        "real npm ci must run and observe packages/other/node_modules untouched"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("node_modules/keep.txt")).unwrap(),
+        "root-orig\n"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("packages/ui/node_modules/keep.txt")).unwrap(),
+        "ui-orig\n",
+        "packages/ui/node_modules must be backed up and restored after real npm ci fails"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("packages/api/node_modules/keep.txt")).unwrap(),
+        "api-orig\n",
+        "packages/api/node_modules must be backed up and restored after real npm ci fails"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("packages/other/node_modules/keep.txt")).unwrap(),
+        "other-orig\n"
+    );
+}
+
+#[test]
+fn npm_ci_fails_closed_before_moving_dirs_when_ambiguous_or_extglob_workspaces_unresolvable() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+
+    for (case_name, workspaces_json) in [
+        ("extglob", r#"["packages/@(ui|api)"]"#),
+        (
+            "exclusion_override",
+            r#"["packages/**", "!packages/b/**", "!!packages/b/a"]"#,
+        ),
+    ] {
+        let (home_tmp, home) = setup_grove_home();
+        let repo = TestRepo::new_local("main");
+        repo.commit_file(".gitignore", "node_modules/\n.env.local\n", "gitignore");
+        repo.commit_file(
+            "package.json",
+            &format!(
+                "{{\"name\":\"failclosed-{case_name}\",\"private\":true,\"workspaces\":{workspaces_json}}}\n"
+            ),
+            "root package.json",
+        );
+        repo.commit_file(
+            "package-lock.json",
+            &format!("{{\"name\":\"failclosed-{case_name}\",\"lockfileVersion\":3}}\n"),
+            "root lockfile",
+        );
+        for (dir, pkg_name) in [
+            ("packages/ui", "@fc/ui"),
+            ("packages/b/a", "@fc/ba"),
+            ("packages/b/c", "@fc/bc"),
+        ] {
+            repo.commit_file(
+                &format!("{dir}/package.json"),
+                &format!("{{\"name\":\"{pkg_name}\",\"version\":\"1.0.0\"}}\n"),
+                &format!("add {dir}"),
+            );
+        }
+
+        let wt = repo.add_worktree(&format!("wt-{case_name}"), &format!("feat/{case_name}"));
+        for (rel, sentinel) in [
+            ("node_modules/keep.txt", "root-orig\n"),
+            ("packages/ui/node_modules/keep.txt", "ui-orig\n"),
+            ("packages/b/a/node_modules/keep.txt", "ba-orig\n"),
+            ("packages/b/c/node_modules/keep.txt", "bc-orig\n"),
+        ] {
+            let p = wt.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, sentinel).unwrap();
+        }
+
+        // Bare fake npm without `@npmcli/map-workspaces` next to it.
+        let fake_bin = home_tmp.path().join(format!("bin-{case_name}"));
+        let invoked_marker = home_tmp.path().join(format!("invoked-{case_name}.txt"));
+        write_executable(
+            &fake_bin,
+            "npm",
+            &format!(
+                "#!/bin/sh\necho invoked > '{}'\nexit 0\n",
+                invoked_marker.display()
+            ),
+        );
+
+        enroll_repo(
+            &home,
+            &repo,
+            &format!("fc-{case_name}-0001"),
+            vec![fake_bin.clone()],
+            HydrateConfigPatch::default(),
+        );
+
+        let new_path = base_path_with(&fake_bin);
+        let _env = EnvGuard::set(&[
+            ("GROVE_HOME", Some(home.root.as_os_str())),
+            ("PATH", Some(&new_path)),
+        ]);
+
+        let err = run_hydrate(&HydrateOptions {
+            target_path: Some(wt.clone()),
+            global_repo: None,
+            quiet: true,
+            git_post_checkout: None,
+            session_start: false,
+            trust: false,
+            allow_dirty: false,
+        })
+        .expect_err("ambiguous/extglob workspaces without @npmcli/map-workspaces must fail closed");
+
+        assert!(
+            matches!(err, GroveError::Operational(_)),
+            "[{case_name}] expected Operational fail-closed error, got: {err:?}"
+        );
+        assert!(
+            !invoked_marker.exists(),
+            "[{case_name}] npm ci must NEVER be invoked when workspaces cannot be safely resolved"
+        );
+        assert_eq!(
+            fs::read_to_string(wt.join("node_modules/keep.txt")).unwrap(),
+            "root-orig\n"
+        );
+        assert_eq!(
+            fs::read_to_string(wt.join("packages/ui/node_modules/keep.txt")).unwrap(),
+            "ui-orig\n"
+        );
+        assert_eq!(
+            fs::read_to_string(wt.join("packages/b/a/node_modules/keep.txt")).unwrap(),
+            "ba-orig\n"
+        );
+        assert_eq!(
+            fs::read_to_string(wt.join("packages/b/c/node_modules/keep.txt")).unwrap(),
+            "bc-orig\n"
+        );
+    }
 }
 
 #[test]

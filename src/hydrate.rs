@@ -557,12 +557,15 @@ const INSTALL_GROUP_LOCK_NAME: &str = "grove-install-group.lock";
 /// Internal read/write representation of `<gitdir>/grove-active-install.json`.
 ///
 /// Backward-compatible with [`crate::config::ActiveInstall`]: normal active installs
-/// omit `helpers_survived` and `surviving_members`, while `HelpersSurvived` persists
-/// verified live member identities so recovery can detect whether the original process
-/// group stopped without signaling a potentially reused PGID. `lock_file` names the
-/// advisory `flock` file (`grove-install-group.lock`) inherited by the spawned installer
-/// so recovery can detect surviving descendants that retain the lock descriptor even if
-/// Grove crashes before `surviving_members` or `grove-active-install.json` is written.
+/// omit `pre_spawn`, `helpers_survived`, and `surviving_members`, while `HelpersSurvived`
+/// persists verified live member identities so recovery can detect whether the original
+/// process group stopped without signaling a potentially reused PGID. `pre_spawn` is
+/// persisted BEFORE spawning the installer and cleared immediately after recording the
+/// child PGID/identity so a crash or failed post-spawn write never leaves an untracked
+/// installer without a durable recovery sentinel on disk. `lock_file` names the advisory
+/// `flock` file (`grove-install-group.lock`) inherited by the spawned installer so
+/// recovery can detect surviving descendants that retain the lock descriptor even if
+/// Grove crashes before `surviving_members` or `grove-active-install.json` is updated.
 ///
 /// POSIX limitation: PGID checks and an inherited `flock` only detect processes that
 /// remain in the original process group or retain the inherited lock descriptor; a
@@ -574,6 +577,8 @@ struct ActiveInstallRecord {
     version: u32,
     pgid: u32,
     started_at_os: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pre_spawn: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     helpers_survived: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -3212,6 +3217,32 @@ fn recover_active_install_record_with(
         None => None,
     };
 
+    // If `pre_spawn` is still set, an installer was spawned (or Grove crashed / failed to
+    // update the journal right after spawn) without durably recording its PGID/member
+    // identities. A surviving helper may have closed its inherited lock FD, so a free
+    // lock does NOT prove group termination: probe the lock first and fail closed either
+    // way, retaining both `grove-active-install.json` and `grove-npm-backup.json`.
+    if active.pre_spawn {
+        let lock_to_probe = lock_path
+            .as_deref()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| gitdir.join(INSTALL_GROUP_LOCK_NAME));
+        return match probe_install_group_lock(&lock_to_probe)? {
+            InstallGroupLockState::Held => Err(GroveError::Operational(format!(
+                "previous installer crashed or failed to record its PGID after spawning and installer lock {} is still held; retaining active-install and backup journals; manual verification and cleanup is required before restoring node_modules",
+                lock_to_probe.display()
+            ))),
+            InstallGroupLockState::Uninspectable => Err(GroveError::Operational(format!(
+                "previous installer crashed or failed to record its PGID after spawning and cannot inspect installer lock {}; retaining active-install and backup journals; manual verification and cleanup is required before restoring node_modules",
+                lock_to_probe.display()
+            ))),
+            InstallGroupLockState::NotHeld => Err(GroveError::Operational(format!(
+                "previous installer crashed or failed to record its PGID after spawning ({}); group termination cannot be proven from the lock alone; retaining active-install and backup journals; manual verification and cleanup is required before restoring node_modules",
+                active_path.display()
+            ))),
+        };
+    }
+
     // 1. Scan 1 (before termination): check whether the recorded leader PID is still present
     //    with matching identity and PGID, distinguishing `Uninspectable` from confirmed exit.
     let leader_lookup = if pgid > 1 {
@@ -3499,14 +3530,19 @@ impl ActiveNpmBackup {
         gitdir: &Path,
         worktree_path: &Path,
         dir_rel: &Path,
+        npm_bin: &Path,
+        tool_env: &SanitizedToolEnv,
         recorded_installed_paths: Option<&[String]>,
         all_detected: &[DetectedEcosystem],
     ) -> Result<Option<Self>, GroveError> {
         let wt_root = SafeRoot::open(worktree_path)?;
         let existing_dirs = discover_existing_node_modules(
             &wt_root,
+            worktree_path,
             dir_rel,
             PackageManager::Npm,
+            Some(npm_bin),
+            Some(tool_env),
             recorded_installed_paths,
             all_detected,
         )?;
@@ -3728,6 +3764,29 @@ fn dir_has_js_lockfile(wt_root: &SafeRoot, dir: &Path) -> bool {
         .any(|name| file_exists_regular(wt_root, &join_rel(dir, name)))
 }
 
+const NPM_MAP_WORKSPACES_TIMEOUT: Duration = Duration::from_secs(10);
+
+const NPM_MAP_WORKSPACES_SCRIPT: &str = r#"
+const fs = require('fs');
+const path = require('path');
+const mapWorkspaces = require(process.argv[1]);
+const cwd = process.argv[2];
+const pkg = JSON.parse(fs.readFileSync(path.join(cwd, 'package.json'), 'utf8'));
+Promise.resolve(mapWorkspaces({ cwd, pkg }))
+  .then((ws) => {
+    const out = [];
+    for (const p of ws.values()) {
+      const rel = path.relative(cwd, p).split(path.sep).join('/');
+      out.push(rel);
+    }
+    process.stdout.write(JSON.stringify(out));
+  })
+  .catch((err) => {
+    process.stderr.write(String(err && err.stack ? err.stack : err));
+    process.exit(1);
+  });
+"#;
+
 struct WorkspacePattern {
     raw: String,
     matcher: GlobMatcher,
@@ -3738,41 +3797,344 @@ struct NpmWorkspaceMatcher {
     negated_patterns: Vec<WorkspacePattern>,
 }
 
-impl NpmWorkspaceMatcher {
-    fn empty() -> Self {
-        Self {
-            patterns: Vec::new(),
-            negated_patterns: Vec::new(),
+enum ResolvedNpmWorkspaces {
+    ExactSet(BTreeSet<PathBuf>),
+    Matcher(NpmWorkspaceMatcher),
+}
+
+impl ResolvedNpmWorkspaces {
+    fn is_member(&self, sub_rel: &Path) -> bool {
+        if sub_rel.as_os_str().is_empty() {
+            return false;
+        }
+        match self {
+            Self::ExactSet(set) => set.contains(sub_rel),
+            Self::Matcher(matcher) => matcher.is_member(sub_rel),
+        }
+    }
+}
+
+fn parse_npm_workspace_patterns_from_str(text: &str) -> Result<Vec<String>, String> {
+    let val = serde_json::from_str::<serde_json::Value>(text)
+        .map_err(|err| format!("invalid JSON: {err}"))?;
+    let obj = val
+        .as_object()
+        .ok_or_else(|| "top-level package.json value must be a JSON object".to_string())?;
+    let Some(ws) = obj.get("workspaces") else {
+        return Ok(Vec::new());
+    };
+    let raw_patterns: Option<&Vec<serde_json::Value>> = if let Some(arr) = ws.as_array() {
+        Some(arr)
+    } else {
+        ws.as_object()
+            .and_then(|obj| obj.get("packages"))
+            .and_then(|pkgs| pkgs.as_array())
+    };
+    let items = raw_patterns.ok_or_else(|| {
+        "invalid `workspaces` field: expected an array or `{ \"packages\": [...] }`".to_string()
+    })?;
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let raw = item
+            .as_str()
+            .ok_or_else(|| "invalid `workspaces` entry: expected a string".to_string())?;
+        out.push(raw.to_string());
+    }
+    Ok(out)
+}
+
+fn read_npm_workspace_patterns(
+    wt_root: &SafeRoot,
+    dir_rel: &Path,
+) -> Result<Vec<String>, GroveError> {
+    let pkg_rel = join_rel(dir_rel, "package.json");
+    let bytes = match wt_root.read_capped(&pkg_rel, MAX_SMALL_FILE_BYTES) {
+        Ok(bytes) => bytes,
+        Err(GroveError::Io(err)) if err.kind() == io::ErrorKind::NotFound => {
+            return Ok(Vec::new());
+        }
+        Err(GroveError::SafetyRefusal(msg)) => {
+            return Err(GroveError::SafetyRefusal(format!(
+                "cannot inspect npm workspace manifest {}: {msg}",
+                pkg_rel.display()
+            )));
+        }
+        Err(err) => {
+            return Err(GroveError::Operational(format!(
+                "cannot inspect npm workspace manifest {}: {err}",
+                pkg_rel.display()
+            )));
+        }
+    };
+    let text = String::from_utf8(bytes).map_err(|err| {
+        GroveError::Operational(format!(
+            "cannot decode npm workspace manifest {} as UTF-8: {err}",
+            pkg_rel.display()
+        ))
+    })?;
+    parse_npm_workspace_patterns_from_str(&text).map_err(|err| {
+        GroveError::Operational(format!(
+            "cannot parse npm workspace manifest {}: {err}",
+            pkg_rel.display()
+        ))
+    })
+}
+
+fn has_ambiguous_or_extglob_workspace_patterns(raw_patterns: &[String]) -> bool {
+    let mut seen_negated = false;
+    for raw in raw_patterns {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.contains("@(")
+            || trimmed.contains("+(")
+            || trimmed.contains("*(")
+            || trimmed.contains("?(")
+            || trimmed.contains("!(")
+        {
+            return true;
+        }
+        let bang_count = trimmed.bytes().take_while(|&b| b == b'!').count();
+        let negated = bang_count % 2 == 1;
+        let pat_body = trimmed[bang_count..].trim();
+        let normalized = normalize_workspace_glob(pat_body);
+        if normalized.is_empty() {
+            continue;
+        }
+        if negated {
+            seen_negated = true;
+        } else if seen_negated {
+            return true;
+        }
+    }
+    false
+}
+
+fn locate_npm_map_workspaces(
+    npm_bin: &Path,
+    tool_env: Option<&SanitizedToolEnv>,
+) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(canon) = fs::canonicalize(npm_bin) {
+        if let Some(real_dir) = canon.parent() {
+            candidates.push(real_dir.join("../node_modules/@npmcli/map-workspaces"));
+        }
+    }
+    if let Some(bin_parent) = npm_bin.parent() {
+        candidates
+            .push(bin_parent.join("../lib/node_modules/npm/node_modules/@npmcli/map-workspaces"));
+        candidates.push(bin_parent.join("node_modules/npm/node_modules/@npmcli/map-workspaces"));
+    }
+
+    for candidate in candidates {
+        if !candidate.join("package.json").is_file() {
+            continue;
+        }
+        let resolved_dir = fs::canonicalize(&candidate).unwrap_or(candidate);
+        if let Some(env) = tool_env {
+            if is_inside_any_root(&resolved_dir, &env.normalized_roots) {
+                continue;
+            }
+        }
+        return Some(resolved_dir);
+    }
+    None
+}
+
+fn locate_node_for_npm(npm_bin: &Path, tool_env: Option<&SanitizedToolEnv>) -> Option<PathBuf> {
+    if let Some(bin_parent) = npm_bin.parent() {
+        let sibling = bin_parent.join("node");
+        if is_executable_file(&sibling)
+            && tool_env.is_none_or(|env| !is_inside_any_root(&sibling, &env.normalized_roots))
+        {
+            return Some(sibling);
+        }
+    }
+    tool_env.and_then(|env| env.resolve("node"))
+}
+
+fn invoke_npm_map_workspaces(
+    node_bin: &Path,
+    map_workspaces_dir: &Path,
+    npm_root: &Path,
+    tool_env: Option<&SanitizedToolEnv>,
+    timeout: Duration,
+) -> Result<BTreeSet<PathBuf>, GroveError> {
+    if let Some(sig) = SignalTrapGuard::take_signal() {
+        return Err(GroveError::Operational(format!(
+            "npm workspace resolution interrupted by signal {sig}"
+        )));
+    }
+    let cwd = canonicalize_best_effort(npm_root);
+    let stdout_log = TempLogFile::create()?;
+    let stderr_log = TempLogFile::create()?;
+    let stdout_stdio = stdout_log.dup_stdio()?;
+    let stderr_stdio = stderr_log.dup_stdio()?;
+
+    let mut cmd = Command::new(node_bin);
+    cmd.arg("-e")
+        .arg(NPM_MAP_WORKSPACES_SCRIPT)
+        .arg("--")
+        .arg(map_workspaces_dir)
+        .arg(&cwd)
+        .current_dir(&cwd)
+        .env_remove("NODE_OPTIONS")
+        .stdin(Stdio::null())
+        .stdout(stdout_stdio)
+        .stderr(stderr_stdio);
+    if let Some(env) = tool_env {
+        cmd.env("PATH", &env.path);
+    }
+
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setpgid(0, 0) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+
+    let mut child = cmd.spawn().map_err(|err| {
+        GroveError::Operational(format!(
+            "failed to invoke `{}` for npm workspace resolution via {}: {err}",
+            node_bin.display(),
+            map_workspaces_dir.display()
+        ))
+    })?;
+    let pgid = child.id();
+    let leader_start = query_process_start_id(pgid).unwrap_or_default();
+    let deadline = Instant::now() + timeout;
+
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if let Some(sig) = SignalTrapGuard::take_signal() {
+            let verified = verified_identities_for_unreaped_child(pgid, &leader_start);
+            terminate_process_group(pgid, Some(&mut child), &verified);
+            return Err(GroveError::Operational(format!(
+                "npm workspace resolution interrupted by signal {sig}"
+            )));
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            let verified = verified_identities_for_unreaped_child(pgid, &leader_start);
+            terminate_process_group(pgid, Some(&mut child), &verified);
+            return Err(GroveError::Operational(format!(
+                "npm workspace resolution via {} timed out after {}s",
+                map_workspaces_dir.display(),
+                timeout.as_secs()
+            )));
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        std::thread::sleep(INSTALL_POLL_INTERVAL.min(remaining));
+    };
+
+    if !status.success() {
+        let stderr_tail = stderr_log.read_tail(MAX_INSTALL_LOG_TAIL_BYTES);
+        let detail = if stderr_tail.is_empty() {
+            format!("exited with {status}")
+        } else {
+            format!("exited with {status}: {stderr_tail}")
+        };
+        return Err(GroveError::Operational(format!(
+            "npm workspace resolution via {} failed ({detail})",
+            map_workspaces_dir.display()
+        )));
+    }
+
+    let raw_stdout = stdout_log.read_capped(MAX_SMALL_FILE_BYTES)?;
+    let rel_paths: Vec<String> = serde_json::from_slice(&raw_stdout).map_err(|err| {
+        GroveError::Operational(format!(
+            "failed to parse npm workspace resolution JSON from {}: {err}",
+            map_workspaces_dir.display()
+        ))
+    })?;
+
+    let mut out = BTreeSet::new();
+    for raw in rel_paths {
+        if raw.is_empty() || raw == "." {
+            continue;
+        }
+        let comps = validate_rel_path(Path::new(&raw)).map_err(|err| {
+            GroveError::Operational(format!(
+                "npm workspace resolver returned unsafe relative path `{raw}`: {err}"
+            ))
+        })?;
+        if comps.is_empty() {
+            continue;
+        }
+        let mut normalized = PathBuf::new();
+        for comp in comps {
+            normalized.push(comp);
+        }
+        out.insert(normalized);
+    }
+    Ok(out)
+}
+
+fn resolve_npm_workspaces(
+    wt_root: &SafeRoot,
+    worktree_path: &Path,
+    dir_rel: &Path,
+    npm_bin: Option<&Path>,
+    tool_env: Option<&SanitizedToolEnv>,
+) -> Result<ResolvedNpmWorkspaces, GroveError> {
+    let raw_patterns = read_npm_workspace_patterns(wt_root, dir_rel)?;
+    if raw_patterns.iter().all(|p| p.trim().is_empty()) {
+        return Ok(ResolvedNpmWorkspaces::ExactSet(BTreeSet::new()));
+    }
+
+    if let Some(bin) = npm_bin {
+        if let Some(map_workspaces_dir) = locate_npm_map_workspaces(bin, tool_env) {
+            let Some(node_bin) = locate_node_for_npm(bin, tool_env) else {
+                return Err(GroveError::Operational(format!(
+                    "located npm workspace resolver at {} for `{}`, but could not locate `node` to execute it",
+                    map_workspaces_dir.display(),
+                    bin.display()
+                )));
+            };
+            let npm_root = if dir_rel.as_os_str().is_empty() {
+                worktree_path.to_path_buf()
+            } else {
+                worktree_path.join(dir_rel)
+            };
+            let exact = invoke_npm_map_workspaces(
+                &node_bin,
+                &map_workspaces_dir,
+                &npm_root,
+                tool_env,
+                NPM_MAP_WORKSPACES_TIMEOUT,
+            )?;
+            return Ok(ResolvedNpmWorkspaces::ExactSet(exact));
         }
     }
 
+    let pkg_rel = join_rel(dir_rel, "package.json");
+    if has_ambiguous_or_extglob_workspace_patterns(&raw_patterns) {
+        return Err(GroveError::Operational(format!(
+            "cannot safely resolve npm workspace patterns in {}: patterns use extended glob syntax or version-dependent exclusion overrides, and `@npmcli/map-workspaces` could not be located next to the selected `npm` executable",
+            pkg_rel.display()
+        )));
+    }
+
+    let matcher = NpmWorkspaceMatcher::from_raw_patterns(&raw_patterns).map_err(|err| {
+        GroveError::Operational(format!(
+            "cannot parse npm workspace manifest {}: {err}",
+            pkg_rel.display()
+        ))
+    })?;
+    Ok(ResolvedNpmWorkspaces::Matcher(matcher))
+}
+
+impl NpmWorkspaceMatcher {
+    #[cfg(test)]
     fn from_package_json(wt_root: &SafeRoot, dir_rel: &Path) -> Result<Self, GroveError> {
+        let raw_patterns = read_npm_workspace_patterns(wt_root, dir_rel)?;
         let pkg_rel = join_rel(dir_rel, "package.json");
-        let bytes = match wt_root.read_capped(&pkg_rel, MAX_SMALL_FILE_BYTES) {
-            Ok(bytes) => bytes,
-            Err(GroveError::Io(err)) if err.kind() == io::ErrorKind::NotFound => {
-                return Ok(Self::empty());
-            }
-            Err(GroveError::SafetyRefusal(msg)) => {
-                return Err(GroveError::SafetyRefusal(format!(
-                    "cannot inspect npm workspace manifest {}: {msg}",
-                    pkg_rel.display()
-                )));
-            }
-            Err(err) => {
-                return Err(GroveError::Operational(format!(
-                    "cannot inspect npm workspace manifest {}: {err}",
-                    pkg_rel.display()
-                )));
-            }
-        };
-        let text = String::from_utf8(bytes).map_err(|err| {
-            GroveError::Operational(format!(
-                "cannot decode npm workspace manifest {} as UTF-8: {err}",
-                pkg_rel.display()
-            ))
-        })?;
-        Self::from_json_str(&text).map_err(|err| {
+        Self::from_raw_patterns(&raw_patterns).map_err(|err| {
             GroveError::Operational(format!(
                 "cannot parse npm workspace manifest {}: {err}",
                 pkg_rel.display()
@@ -3780,26 +4142,13 @@ impl NpmWorkspaceMatcher {
         })
     }
 
+    #[cfg(test)]
     fn from_json_str(text: &str) -> Result<Self, String> {
-        let val = serde_json::from_str::<serde_json::Value>(text)
-            .map_err(|err| format!("invalid JSON: {err}"))?;
-        let obj = val
-            .as_object()
-            .ok_or_else(|| "top-level package.json value must be a JSON object".to_string())?;
-        let Some(ws) = obj.get("workspaces") else {
-            return Ok(Self::empty());
-        };
-        let raw_patterns: Option<&Vec<serde_json::Value>> = if let Some(arr) = ws.as_array() {
-            Some(arr)
-        } else {
-            ws.as_object()
-                .and_then(|obj| obj.get("packages"))
-                .and_then(|pkgs| pkgs.as_array())
-        };
-        let items = raw_patterns.ok_or_else(|| {
-            "invalid `workspaces` field: expected an array or `{ \"packages\": [...] }`".to_string()
-        })?;
+        let raw_patterns = parse_npm_workspace_patterns_from_str(text)?;
+        Self::from_raw_patterns(&raw_patterns)
+    }
 
+    fn from_raw_patterns(items: &[String]) -> Result<Self, String> {
         // Match npm's `@npmcli/map-workspaces` (`appendNegatedPatterns`) semantics:
         // 1. An odd number of leading `!` marks a negated pattern (`!packages/ui`, `!!!packages/ui`),
         //    whereas an even number (`!!packages/ui`) is a positive workspace pattern.
@@ -3809,10 +4158,7 @@ impl NpmWorkspaceMatcher {
         // 3. Remaining negated patterns then eagerly drop matching positive patterns.
         let mut patterns: Vec<WorkspacePattern> = Vec::new();
         let mut negated_patterns: Vec<WorkspacePattern> = Vec::new();
-        for item in items {
-            let raw = item
-                .as_str()
-                .ok_or_else(|| "invalid `workspaces` entry: expected a string".to_string())?;
+        for raw in items {
             let trimmed = raw.trim();
             if trimmed.is_empty() {
                 continue;
@@ -3933,7 +4279,7 @@ fn is_owned_js_node_modules(
     wt_root: &SafeRoot,
     dir_rel: &Path,
     nm_path: &Path,
-    npm_workspaces: Option<&NpmWorkspaceMatcher>,
+    npm_workspaces: Option<&ResolvedNpmWorkspaces>,
     all_detected: &[DetectedEcosystem],
 ) -> bool {
     if nm_path.file_name() != Some(OsStr::new("node_modules")) {
@@ -3968,15 +4314,25 @@ fn is_owned_js_node_modules(
     true
 }
 
+#[allow(clippy::too_many_arguments)]
 fn discover_existing_node_modules(
     wt_root: &SafeRoot,
+    worktree_path: &Path,
     dir_rel: &Path,
     pm: PackageManager,
+    npm_bin: Option<&Path>,
+    tool_env: Option<&SanitizedToolEnv>,
     recorded_installed_paths: Option<&[String]>,
     all_detected: &[DetectedEcosystem],
 ) -> Result<Vec<String>, GroveError> {
     let npm_workspaces = if pm == PackageManager::Npm {
-        Some(NpmWorkspaceMatcher::from_package_json(wt_root, dir_rel)?)
+        Some(resolve_npm_workspaces(
+            wt_root,
+            worktree_path,
+            dir_rel,
+            npm_bin,
+            tool_env,
+        )?)
     } else {
         None
     };
@@ -4147,6 +4503,8 @@ fn run_ecosystem_install_with_active_writer(
             gitdir,
             wt,
             &target.dir_rel,
+            pm_bin,
+            tool_env,
             recorded_installed_paths,
             all_detected,
         )?
@@ -4363,12 +4721,39 @@ fn run_pgid_subprocess_with_active_writer(
     // exited; a detached worker that both moves to a new session/process group AND closes extra
     // file descriptors (e.g. Python `subprocess.Popen(..., start_new_session=True, close_fds=True)`)
     // is neither in `pgid` nor holding this lock.
+    let active_path = active_install_gitdir.map(|gd| gd.join("grove-active-install.json"));
     let lock_path = active_install_gitdir.map(|gd| gd.join(INSTALL_GROUP_LOCK_NAME));
     let parent_lock_file = match lock_path.as_deref() {
         Some(lp) => Some(acquire_install_group_lock(lp)?),
         None => None,
     };
     let child_lock_fd = parent_lock_file.as_ref().map(AsRawFd::as_raw_fd);
+
+    // Persist a durable `pre_spawn: true` sentinel in `grove-active-install.json` BEFORE
+    // spawning the installer subprocess. If this pre-spawn write fails, the installer has
+    // not spawned yet so returning the error lets callers restore any npm backup safely.
+    // If Grove crashes or the post-spawn update fails after `spawn()`, this sentinel
+    // remains on disk so crash recovery fails closed even if a surviving helper closed
+    // its inherited `grove-install-group.lock` descriptor.
+    if let Some(ref path) = active_path {
+        let pre_spawn_record = ActiveInstallRecord {
+            version: STATE_SCHEMA_VERSION,
+            pgid: 0,
+            started_at_os: String::new(),
+            pre_spawn: true,
+            helpers_survived: false,
+            surviving_members: Vec::new(),
+            lock_file: Some(INSTALL_GROUP_LOCK_NAME.to_string()),
+        };
+        if let Err(err) = write_active_record(path, &pre_spawn_record) {
+            drop(parent_lock_file);
+            let _ = fs::remove_file(path);
+            if let Some(ref lp) = lock_path {
+                let _ = fs::remove_file(lp);
+            }
+            return Err(err);
+        }
+    }
 
     let mut cmd = Command::new(bin);
     cmd.args(args)
@@ -4409,6 +4794,9 @@ fn run_pgid_subprocess_with_active_writer(
         }
         Err(err) => {
             drop(parent_lock_file);
+            if let Some(ref path) = active_path {
+                let _ = fs::remove_file(path);
+            }
             if let Some(ref lp) = lock_path {
                 let _ = fs::remove_file(lp);
             }
@@ -4418,13 +4806,13 @@ fn run_pgid_subprocess_with_active_writer(
     let pgid = child.id();
     let leader_start = query_process_start_id(pgid).unwrap_or_default();
 
-    let active_path = active_install_gitdir.map(|gd| gd.join("grove-active-install.json"));
     let mut active_record: Option<ActiveInstallRecord> = None;
     if let Some(ref path) = active_path {
         let record = ActiveInstallRecord {
             version: STATE_SCHEMA_VERSION,
             pgid,
             started_at_os: leader_start.clone(),
+            pre_spawn: false,
             helpers_survived: false,
             surviving_members: Vec::new(),
             lock_file: Some(INSTALL_GROUP_LOCK_NAME.to_string()),
@@ -4435,8 +4823,11 @@ fn run_pgid_subprocess_with_active_writer(
             let group_still_active = pgid > 1 && pgid_has_active_processes(pgid);
             let lock_still_held = install_group_lock_still_held(lock_path.as_deref());
             if group_still_active || lock_still_held {
+                // Leave the pre-spawn `grove-active-install.json` sentinel on disk so
+                // recovery fails closed even if a surviving helper closed its lock FD.
                 return Ok(SubprocessOutcome::HelpersSurvived);
             }
+            let _ = fs::remove_file(path);
             if let Some(ref lp) = lock_path {
                 let _ = fs::remove_file(lp);
             }
@@ -4638,6 +5029,20 @@ impl TempLogFile {
         Ok(Stdio::from(self.file.try_clone()?))
     }
 
+    fn read_capped(&self, max_bytes: u64) -> Result<Vec<u8>, GroveError> {
+        let mut f = self.file.try_clone()?;
+        let len = f.seek(SeekFrom::End(0))?;
+        if len > max_bytes {
+            return Err(GroveError::Operational(format!(
+                "subprocess stdout exceeded cap of {max_bytes} bytes ({len} bytes)"
+            )));
+        }
+        f.seek(SeekFrom::Start(0))?;
+        let mut buf = Vec::with_capacity(len as usize);
+        f.read_to_end(&mut buf)?;
+        Ok(buf)
+    }
+
     fn read_tail(&self, max_bytes: usize) -> String {
         let Ok(mut f) = self.file.try_clone() else {
             return String::new();
@@ -4665,15 +5070,21 @@ impl Drop for TempLogFile {
 
 fn scan_installed_paths(
     wt_root: &SafeRoot,
+    worktree_path: &Path,
     target: &DetectedEcosystem,
+    pm_bin: &Path,
+    tool_env: &SanitizedToolEnv,
     all_detected: &[DetectedEcosystem],
 ) -> Result<Vec<String>, GroveError> {
     match target.ecosystem {
         Ecosystem::Js => {
             let mut paths = discover_existing_node_modules(
                 wt_root,
+                worktree_path,
                 &target.dir_rel,
                 target.pm,
+                Some(pm_bin),
+                Some(tool_env),
                 None,
                 all_detected,
             )?;
@@ -5524,7 +5935,14 @@ pub fn run_hydrate_with_io(
 
         match install_res {
             InstallOutcome::Success => {
-                let installed_paths = scan_installed_paths(&wt_root, target, &detected)?;
+                let installed_paths = scan_installed_paths(
+                    &wt_root,
+                    &worktree_path,
+                    target,
+                    &pm_bin,
+                    &tool_env,
+                    &detected,
+                )?;
                 marker.installed_ecosystems.insert(key.clone());
                 if let Some(hash) = current_hashes.ecosystem_hashes.get(&key) {
                     if is_incomplete_ecosystem_hash(hash) {
@@ -5975,6 +6393,125 @@ mod tests {
     }
 
     #[test]
+    fn has_ambiguous_or_extglob_workspace_patterns_classifies_extglobs_and_exclusion_overrides() {
+        // Simple patterns and negations strictly after positive patterns are allowed.
+        assert!(!has_ambiguous_or_extglob_workspace_patterns(&[
+            "packages/*".to_string(),
+        ]));
+        assert!(!has_ambiguous_or_extglob_workspace_patterns(&[
+            "packages/*".to_string(),
+            "!packages/excluded".to_string(),
+        ]));
+        assert!(!has_ambiguous_or_extglob_workspace_patterns(&[
+            "./packages/*/".to_string(),
+            "tools/cli".to_string(),
+            "!packages/ignored".to_string(),
+        ]));
+        assert!(!has_ambiguous_or_extglob_workspace_patterns(&[
+            "!!packages/ui".to_string(),
+            "!packages/excluded".to_string(),
+            "!!!packages/triple".to_string(),
+        ]));
+
+        // Extended globs (`@(`, `+(`, `*(`, `?(`, `!(`) must be flagged.
+        for extglob in [
+            "packages/@(ui|api)",
+            "packages/+(a|b)",
+            "packages/*(a|b)",
+            "packages/?(a|b)",
+            "packages/!(excluded)",
+            "!(excluded)",
+        ] {
+            assert!(
+                has_ambiguous_or_extglob_workspace_patterns(&[extglob.to_string()]),
+                "extglob `{extglob}` must be flagged"
+            );
+        }
+
+        // Any positive/re-inclusion pattern appearing after a negated pattern must be flagged.
+        assert!(has_ambiguous_or_extglob_workspace_patterns(&[
+            "packages/**".to_string(),
+            "!packages/b/**".to_string(),
+            "!!packages/b/a".to_string(),
+        ]));
+        assert!(has_ambiguous_or_extglob_workspace_patterns(&[
+            "packages/**".to_string(),
+            "!packages/b/**".to_string(),
+            "packages/b/a".to_string(),
+        ]));
+        assert!(has_ambiguous_or_extglob_workspace_patterns(&[
+            "!packages/excluded".to_string(),
+            "packages/*".to_string(),
+        ]));
+    }
+
+    #[test]
+    fn resolve_npm_workspaces_fails_closed_when_located_map_workspaces_errors() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tool_env = SanitizedToolEnv {
+            path: std::env::var_os("PATH").unwrap_or_else(|| OsString::from("/usr/bin:/bin")),
+            normalized_roots: Vec::new(),
+        };
+        if tool_env.resolve("node").is_none() {
+            return;
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let wt = tmp.path().join("wt");
+        fs::create_dir_all(wt.join("packages/a")).unwrap();
+        // Simple pattern that WOULD normally allow fallback, to prove we do NOT silently fall back
+        // when `@npmcli/map-workspaces` was located next to the selected `npm` and failed!
+        fs::write(
+            wt.join("package.json"),
+            r#"{"name":"root","workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        fs::write(
+            wt.join("packages/a/package.json"),
+            r#"{"name":"@t/a","version":"1.0.0"}"#,
+        )
+        .unwrap();
+
+        let prefix = tmp.path().join("npm-prefix");
+        let npm_bin = prefix.join("bin/npm");
+        let mw_dir = prefix.join("lib/node_modules/npm/node_modules/@npmcli/map-workspaces");
+        fs::create_dir_all(npm_bin.parent().unwrap()).unwrap();
+        fs::create_dir_all(&mw_dir).unwrap();
+        fs::write(&npm_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&npm_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(
+            mw_dir.join("package.json"),
+            r#"{"name":"@npmcli/map-workspaces","main":"index.js"}"#,
+        )
+        .unwrap();
+        fs::write(
+            mw_dir.join("index.js"),
+            "module.exports = async () => { throw new Error('simulated map-workspaces failure'); };\n",
+        )
+        .unwrap();
+
+        let wt_root = SafeRoot::open(&wt).unwrap();
+        let err = resolve_npm_workspaces(
+            &wt_root,
+            &wt,
+            Path::new(""),
+            Some(&npm_bin),
+            Some(&tool_env),
+        )
+        .err()
+        .expect("located @npmcli/map-workspaces failure must fail closed without silent fallback");
+        assert!(
+            matches!(err, GroveError::Operational(_)),
+            "expected Operational error, got: {err:?}"
+        );
+        assert!(
+            err.to_string().contains("simulated map-workspaces failure"),
+            "expected error detail from @npmcli/map-workspaces, got: {err}"
+        );
+    }
+
+    #[test]
     fn npm_workspace_matcher_from_package_json_rejects_oversized_and_unreadable_manifests() {
         let tmp = TempDir::new().unwrap();
         let root = SafeRoot::open(tmp.path()).unwrap();
@@ -6141,6 +6678,7 @@ mod tests {
             version: STATE_SCHEMA_VERSION,
             pgid: 5000,
             started_at_os: "leader-start".to_string(),
+            pre_spawn: false,
             helpers_survived: true,
             surviving_members: vec![
                 SurvivingProcess {
@@ -6225,6 +6763,7 @@ mod tests {
             version: STATE_SCHEMA_VERSION,
             pgid: 6000,
             started_at_os: "orig-leader".to_string(),
+            pre_spawn: false,
             helpers_survived: true,
             surviving_members: vec![SurvivingProcess {
                 pid: 6001,
@@ -6371,6 +6910,15 @@ mod tests {
     fn run_ecosystem_install_preserves_npm_backup_when_active_write_fails_with_held_lock() {
         use std::os::unix::fs::PermissionsExt;
 
+        struct PidKillGuard(Option<u32>);
+        impl Drop for PidKillGuard {
+            fn drop(&mut self) {
+                if let Some(pid) = self.0.take() {
+                    let _ = unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+                }
+            }
+        }
+
         let tmp = TempDir::new().unwrap();
         let wt = tmp.path().join("wt");
         let gitdir = tmp.path().join("gitdir");
@@ -6381,11 +6929,15 @@ mod tests {
 
         let helper_pid_file = tmp.path().join("detached-helper.pid");
         let ready_file = tmp.path().join("detached-helper.ready");
+        let close_fds_trigger = tmp.path().join("detached-helper.close-fds");
+        let closed_fds_ready = tmp.path().join("detached-helper.closed-fds");
         let fake_npm_detached = tmp.path().join("fake-npm-detached");
         let detached_script = format!(
-            "#!/bin/sh\npython3 -c '\nimport os, sys, time\npid = os.fork()\nif pid == 0:\n    os.setsid()\n    with open(sys.argv[1], \"w\") as f:\n        f.write(str(os.getpid()))\n    with open(sys.argv[2], \"w\") as f:\n        f.write(\"ready\")\n    time.sleep(30)\nelse:\n    time.sleep(30)\n' '{}' '{}'\n",
+            "#!/bin/sh\npython3 -c '\nimport os, sys, time\npid = os.fork()\nif pid == 0:\n    os.setsid()\n    with open(sys.argv[1], \"w\") as f:\n        f.write(str(os.getpid()))\n    with open(sys.argv[2], \"w\") as f:\n        f.write(\"ready\")\n    deadline = time.time() + 30\n    while time.time() < deadline and not os.path.exists(sys.argv[3]):\n        time.sleep(0.02)\n    if os.path.exists(sys.argv[3]):\n        os.closerange(3, 1024)\n        with open(sys.argv[4], \"w\") as f:\n            f.write(\"closed\")\n    time.sleep(30)\nelse:\n    time.sleep(30)\n' '{}' '{}' '{}' '{}'\n",
             helper_pid_file.display(),
-            ready_file.display()
+            ready_file.display(),
+            close_fds_trigger.display(),
+            closed_fds_ready.display()
         );
         fs::write(&fake_npm_detached, detached_script).unwrap();
         fs::set_permissions(&fake_npm_detached, fs::Permissions::from_mode(0o755)).unwrap();
@@ -6402,22 +6954,30 @@ mod tests {
             normalized_roots: Vec::new(),
         };
 
-        // 1. Active-record write fails while a detached helper in a new session still holds
-        //    the inherited `grove-install-group.lock`: backup MUST be preserved, NOT restored!
+        // 1. Pre-spawn sentinel write succeeds; post-spawn active-record write fails while a
+        //    helper survives holding the inherited `grove-install-group.lock`:
+        //    - `grove-active-install.json` (`pre_spawn: true`) MUST remain on disk!
+        //    - npm backup MUST be preserved (NOT restored)!
+        //    - EVEN AFTER the surviving helper closes its inherited lock FD (freeing
+        //      `grove-install-group.lock`), `recover_crashed_install` MUST STILL refuse to
+        //      restore `node_modules`!
         let ready_clone = ready_file.clone();
-        let mut failing_writer_after_ready =
-            |_path: &Path, _record: &ActiveInstallRecord| -> Result<(), GroveError> {
+        let mut failing_post_spawn_writer =
+            |path: &Path, record: &ActiveInstallRecord| -> Result<(), GroveError> {
+                if record.pre_spawn {
+                    return write_json_atomic(path, record, 0o600);
+                }
                 let wait_until = Instant::now() + Duration::from_secs(5);
                 while !ready_clone.exists() && Instant::now() < wait_until {
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 assert!(
-                    ready_clone.exists(),
-                    "detached helper should signal ready before active-record write fails"
-                );
+                ready_clone.exists(),
+                "detached helper should signal ready before post-spawn active-record write fails"
+            );
                 Err(GroveError::Io(io::Error::new(
                     io::ErrorKind::PermissionDenied,
-                    "simulated active-install write failure",
+                    "simulated post-spawn active-install write failure",
                 )))
             };
 
@@ -6431,29 +6991,11 @@ mod tests {
             true,
             Instant::now() + Duration::from_secs(15),
             None,
-            &mut failing_writer_after_ready,
+            &mut failing_post_spawn_writer,
         )
         .err()
-        .expect("must return error when active-record write fails with held lock");
-        assert!(
-            matches!(err, GroveError::Operational(_)),
-            "expected Operational error preserving backup, got: {err:?}"
-        );
-        assert!(
-            gitdir.join("grove-npm-backup.json").exists(),
-            "npm backup journal must be preserved while detached helper holds installer lock"
-        );
-        assert!(
-            gitdir.join(INSTALL_GROUP_LOCK_NAME).exists(),
-            "installer lock file must be preserved while held"
-        );
-        assert!(
-            !gitdir.join("grove-active-install.json").exists(),
-            "active-install record was never written"
-        );
-        assert!(
-            !wt.join("node_modules").exists(),
-            "node_modules must NOT be immediately restored while detached helper holds installer lock"
+        .expect(
+            "must return error when post-spawn active-record write fails with surviving helper",
         );
 
         let helper_pid: u32 = fs::read_to_string(&helper_pid_file)
@@ -6461,28 +7003,108 @@ mod tests {
             .trim()
             .parse()
             .unwrap();
+        let mut helper_guard = PidKillGuard(Some(helper_pid));
         let helper_start = query_process_start_id(helper_pid).expect("detached helper must live");
 
-        // Subsequent crash recovery without `grove-active-install.json` must also defer until helper exits.
-        let rec_err = recover_crashed_install(&gitdir, &wt)
-            .expect_err("recovery must defer while installer lock is held without active record");
         assert!(
-            rec_err.to_string().contains(INSTALL_GROUP_LOCK_NAME),
-            "expected error naming {INSTALL_GROUP_LOCK_NAME}, got: {rec_err}"
+            matches!(err, GroveError::Operational(_)),
+            "expected Operational error preserving backup, got: {err:?}"
         );
-        assert!(gitdir.join("grove-npm-backup.json").exists());
+        let active_path = gitdir.join("grove-active-install.json");
+        assert!(
+            active_path.exists(),
+            "pre_spawn grove-active-install.json sentinel MUST remain on disk"
+        );
+        let on_disk_active: ActiveInstallRecord = read_json(&active_path).unwrap();
+        assert!(
+            on_disk_active.pre_spawn,
+            "retained active-install record must have pre_spawn=true, got: {on_disk_active:?}"
+        );
+        assert!(
+            gitdir.join("grove-npm-backup.json").exists(),
+            "npm backup journal must be preserved while helper survives"
+        );
+        assert!(
+            gitdir.join(INSTALL_GROUP_LOCK_NAME).exists(),
+            "installer lock file must be preserved while held"
+        );
+        assert!(
+            !wt.join("node_modules").exists(),
+            "node_modules must NOT be immediately restored while helper survives"
+        );
 
-        // Kill detached helper and verify recovery restores the preserved backup cleanly.
-        let _ = unsafe { libc::kill(helper_pid as libc::pid_t, libc::SIGKILL) };
+        // 1a. Recovery while helper still holds the lock reports the held lock and retains both journals.
+        let rec_err_held = recover_crashed_install(&gitdir, &wt)
+            .expect_err("recovery must defer while pre_spawn sentinel and held lock exist");
+        assert!(
+            rec_err_held.to_string().contains(INSTALL_GROUP_LOCK_NAME),
+            "expected error naming {INSTALL_GROUP_LOCK_NAME}, got: {rec_err_held}"
+        );
+        assert!(active_path.exists());
+        assert!(gitdir.join("grove-npm-backup.json").exists());
+        assert!(!wt.join("node_modules").exists());
+
+        // 1b. Now the surviving helper closes all extra FDs (including `grove-install-group.lock`)
+        //     while STAYING ALIVE: lock becomes free, yet recovery MUST STILL fail closed!
+        fs::write(&close_fds_trigger, "close\n").unwrap();
+        let close_deadline = Instant::now() + Duration::from_secs(5);
+        while !closed_fds_ready.exists() && Instant::now() < close_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            closed_fds_ready.exists(),
+            "helper must confirm closing extra FDs"
+        );
+        assert!(
+            is_process_instance_active(helper_pid, &helper_start),
+            "helper must still be alive after closing lock FD"
+        );
+        assert_eq!(
+            probe_install_group_lock(&gitdir.join(INSTALL_GROUP_LOCK_NAME)).unwrap(),
+            InstallGroupLockState::NotHeld,
+            "lock must now be free after helper closed inherited FD"
+        );
+
+        let rec_err_free = recover_crashed_install(&gitdir, &wt).expect_err(
+            "recovery MUST still fail closed for pre_spawn sentinel even when lock is free",
+        );
+        assert!(
+            matches!(rec_err_free, GroveError::Operational(_)),
+            "expected Operational error, got: {rec_err_free:?}"
+        );
+        assert!(
+            rec_err_free.to_string().contains("PGID")
+                && rec_err_free.to_string().contains("manual"),
+            "expected explicit PGID/manual-verification message, got: {rec_err_free}"
+        );
+        assert!(
+            active_path.exists(),
+            "pre_spawn grove-active-install.json must be retained when failing closed"
+        );
+        assert!(
+            gitdir.join("grove-npm-backup.json").exists(),
+            "grove-npm-backup.json must be retained when failing closed"
+        );
+        assert!(
+            !wt.join("node_modules").exists(),
+            "node_modules must NOT be restored when pre_spawn sentinel fails closed"
+        );
+
+        // Terminate helper and manually remove the `pre_spawn` sentinel so we can verify recovery
+        // restores the preserved backup once the user has manually verified/cleaned up.
+        if let Some(pid) = helper_guard.0.take() {
+            let _ = unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+        }
         let stop_deadline = Instant::now() + Duration::from_secs(2);
         while is_process_instance_active(helper_pid, &helper_start)
             && Instant::now() < stop_deadline
         {
             std::thread::sleep(Duration::from_millis(20));
         }
+        fs::remove_file(&active_path).unwrap();
 
         let notes = recover_crashed_install(&gitdir, &wt)
-            .expect("recovery must restore backup after detached helper exits");
+            .expect("recovery restores backup once user removes verified pre_spawn sentinel");
         assert!(notes
             .iter()
             .any(|n| n.contains("restored pre-existing node_modules")));
@@ -6493,17 +7115,78 @@ mod tests {
         assert!(!gitdir.join("grove-npm-backup.json").exists());
         assert!(!gitdir.join(INSTALL_GROUP_LOCK_NAME).exists());
 
-        // 2. When active-record write fails and group termination cleanly stops everything
-        //    (lock is free), the existing immediate backup-restore path still runs.
+        // 2. When the PRE-SPAWN write fails (before `npm ci` spawns), `npm ci` is NEVER invoked
+        //    and the npm backup IS restored cleanly.
+        let invoked_marker = tmp.path().join("pre-spawn-npm-invoked.txt");
+        let fake_npm_never = tmp.path().join("fake-npm-never");
+        fs::write(
+            &fake_npm_never,
+            format!(
+                "#!/bin/sh\necho invoked > '{}'\nexit 0\n",
+                invoked_marker.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_npm_never, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut failing_pre_spawn_writer =
+            |_path: &Path, record: &ActiveInstallRecord| -> Result<(), GroveError> {
+                assert!(
+                    record.pre_spawn,
+                    "first active-record write must be the pre_spawn sentinel"
+                );
+                Err(GroveError::Io(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "simulated pre-spawn active-install write failure",
+                )))
+            };
+
+        let err = run_ecosystem_install_with_active_writer(
+            &target,
+            &all_detected,
+            &fake_npm_never,
+            &wt,
+            &gitdir,
+            &tool_env,
+            true,
+            Instant::now() + Duration::from_secs(15),
+            None,
+            &mut failing_pre_spawn_writer,
+        )
+        .err()
+        .expect("must return write error when pre-spawn write fails");
+        assert!(
+            matches!(err, GroveError::Io(_)),
+            "expected original Io error on pre-spawn write failure, got: {err:?}"
+        );
+        assert!(
+            !invoked_marker.exists(),
+            "npm ci must NEVER spawn when pre-spawn active-record write fails"
+        );
+        assert_eq!(
+            fs::read_to_string(wt.join("node_modules/keep.txt")).unwrap(),
+            "original-nm\n",
+            "backup must be immediately restored when pre-spawn write fails"
+        );
+        assert!(!active_path.exists());
+        assert!(!gitdir.join("grove-npm-backup.json").exists());
+        assert!(!gitdir.join(INSTALL_GROUP_LOCK_NAME).exists());
+
+        // 3. When the post-spawn write fails and group termination cleanly stops everything
+        //    (PGID exited AND lock is free), the pre_spawn sentinel and lock are unlinked and
+        //    the npm backup IS restored cleanly.
         let fake_npm_clean = tmp.path().join("fake-npm-clean");
         fs::write(&fake_npm_clean, "#!/bin/sh\n/bin/sleep 30\n").unwrap();
         fs::set_permissions(&fake_npm_clean, fs::Permissions::from_mode(0o755)).unwrap();
 
-        let mut failing_writer_immediate =
-            |_path: &Path, _record: &ActiveInstallRecord| -> Result<(), GroveError> {
+        let mut failing_post_spawn_clean =
+            |path: &Path, record: &ActiveInstallRecord| -> Result<(), GroveError> {
+                if record.pre_spawn {
+                    return write_json_atomic(path, record, 0o600);
+                }
                 Err(GroveError::Io(io::Error::new(
                     io::ErrorKind::PermissionDenied,
-                    "simulated clean-termination write failure",
+                    "simulated clean-termination post-spawn write failure",
                 )))
             };
 
@@ -6517,10 +7200,10 @@ mod tests {
             true,
             Instant::now() + Duration::from_secs(15),
             None,
-            &mut failing_writer_immediate,
+            &mut failing_post_spawn_clean,
         )
         .err()
-        .expect("must return write error when active-record write fails");
+        .expect("must return write error when post-spawn active-record write fails");
         assert!(
             matches!(err, GroveError::Io(_)),
             "expected original write Io error when termination succeeded, got: {err:?}"
@@ -6529,6 +7212,10 @@ mod tests {
             fs::read_to_string(wt.join("node_modules/keep.txt")).unwrap(),
             "original-nm\n",
             "backup must be immediately restored when cleanup confirmed termination and lock is free"
+        );
+        assert!(
+            !active_path.exists(),
+            "pre_spawn sentinel must be unlinked once termination and lock release are confirmed"
         );
         assert!(!gitdir.join("grove-npm-backup.json").exists());
         assert!(!gitdir.join(INSTALL_GROUP_LOCK_NAME).exists());
