@@ -1,9 +1,10 @@
 use crate::config::{
-    read_json, write_json_atomic, GroveHome, LocalSumEntry, LocalSums, PortsConfig, SlotEntry,
-    SlotsState, STATE_SCHEMA_VERSION,
+    read_json, write_json_atomic, EnvConfig, GroveHome, LocalSumEntry, LocalSums, PortsConfig,
+    SlotEntry, SlotsState, STATE_SCHEMA_VERSION,
 };
 use crate::env_sync::{
-    normalize_env_bytes, PORT_BLOCK_END, PORT_BLOCK_START, SHADOWED_LINE_PREFIX,
+    check_denylist, normalize_env_bytes, DenylistVerdict, PORT_BLOCK_END, PORT_BLOCK_START,
+    SHADOWED_LINE_PREFIX,
 };
 use crate::exit::GroveError;
 use crate::git::{GitMode, GitRunner};
@@ -15,10 +16,10 @@ use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, TcpStream};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use url::Url;
@@ -325,12 +326,7 @@ pub fn validate_ports_config(cfg: &PortsConfig) -> Result<(), GroveError> {
     }
 
     for (rel_str, entries) in &cfg.files {
-        let comps = validate_rel_path(Path::new(rel_str))?;
-        if comps.is_empty() {
-            return Err(GroveError::SafetyRefusal(format!(
-                "invalid [ports.files] target path '{rel_str}': must name a file"
-            )));
-        }
+        validate_ports_file_path(Path::new(rel_str), None)?;
 
         for (key, template) in entries {
             validate_port_env_key(key)?;
@@ -340,6 +336,70 @@ pub fn validate_ports_config(cfg: &PortsConfig) -> Result<(), GroveError> {
     }
 
     Ok(())
+}
+
+/// Validates every `[ports.files]` target path against the repository's full [`EnvConfig`]
+/// denylist (including user-local `allow` and `deny_extra`) in addition to the immutable
+/// `.env*` / `.git` / path-traversal checks.
+pub fn validate_ports_files_against_env_config(
+    cfg: &PortsConfig,
+    env_cfg: &EnvConfig,
+) -> Result<(), GroveError> {
+    for rel_str in cfg.files.keys() {
+        validate_ports_file_path(Path::new(rel_str), Some(env_cfg))?;
+    }
+    Ok(())
+}
+
+fn validate_ports_file_path(rel: &Path, env_cfg: Option<&EnvConfig>) -> Result<(), GroveError> {
+    let comps = validate_rel_path(rel)?;
+    if comps.is_empty() {
+        return Err(GroveError::SafetyRefusal(format!(
+            "invalid [ports.files] target path '{}': must name a file",
+            rel.display()
+        )));
+    }
+
+    if comps
+        .iter()
+        .any(|c| c.to_string_lossy().eq_ignore_ascii_case(".git"))
+    {
+        return Err(GroveError::SafetyRefusal(format!(
+            "disallowed [ports.files] target path '{}': must not reference .git metadata",
+            rel.display()
+        )));
+    }
+
+    let is_dotenv = comps
+        .last()
+        .and_then(|c| c.to_str())
+        .is_some_and(|name| name.to_ascii_lowercase().starts_with(".env"));
+    if !is_dotenv {
+        return Err(GroveError::SafetyRefusal(format!(
+            "disallowed [ports.files] target path '{}': target basename must start with '.env'",
+            rel.display()
+        )));
+    }
+
+    match env_cfg {
+        Some(cfg) => match check_denylist(rel, cfg) {
+            DenylistVerdict::Allowed => Ok(()),
+            DenylistVerdict::BlockedImmutable(reason)
+            | DenylistVerdict::BlockedOverridable(reason) => {
+                Err(GroveError::SafetyRefusal(format!(
+                    "disallowed [ports.files] target path '{}': {reason}",
+                    rel.display()
+                )))
+            }
+        },
+        None => match check_denylist(rel, &EnvConfig::default()) {
+            DenylistVerdict::BlockedImmutable(reason) => Err(GroveError::SafetyRefusal(format!(
+                "disallowed [ports.files] target path '{}': {reason}",
+                rel.display()
+            ))),
+            DenylistVerdict::Allowed | DenylistVerdict::BlockedOverridable(_) => Ok(()),
+        },
+    }
 }
 
 fn render_file_template(
@@ -780,6 +840,9 @@ fn is_port_listener_in_worktree(port: u16, wt_canon: &Path) -> ListenerOwnership
         Err(_) => return ListenerOwnership::External,
     };
 
+    let self_fd_readable = fs::read_dir("/proc/self/fd").is_ok();
+    let mut saw_fd_eperm = false;
+    let mut any_fd_readable = false;
     let mut found_listener_pid = false;
     let mut all_in_worktree = true;
 
@@ -795,15 +858,20 @@ fn is_port_listener_in_worktree(port: u16, wt_canon: &Path) -> ListenerOwnership
         let Ok(meta) = fs::metadata(&pid_dir) else {
             continue;
         };
-        use std::os::unix::fs::MetadataExt;
         if meta.uid() != my_uid {
             continue;
         }
 
         let fd_dir = pid_dir.join("fd");
         let fds = match fs::read_dir(&fd_dir) {
-            Ok(rd) => rd,
-            Err(err) if is_sandbox_eperm(&err) => return ListenerOwnership::UnavailableSandbox,
+            Ok(rd) => {
+                any_fd_readable = true;
+                rd
+            }
+            Err(err) if is_sandbox_eperm(&err) => {
+                saw_fd_eperm = true;
+                continue;
+            }
             Err(_) => continue,
         };
 
@@ -834,14 +902,23 @@ fn is_port_listener_in_worktree(port: u16, wt_canon: &Path) -> ListenerOwnership
                         all_in_worktree = false;
                     }
                 }
-                Err(err) if is_sandbox_eperm(&err) => return ListenerOwnership::UnavailableSandbox,
+                Err(err) if is_sandbox_eperm(&err) => {
+                    saw_fd_eperm = true;
+                    all_in_worktree = false;
+                }
                 Err(_) => all_in_worktree = false,
             }
         }
     }
 
-    if found_listener_pid && all_in_worktree {
-        ListenerOwnership::OwnedByWorktree
+    if found_listener_pid {
+        if all_in_worktree {
+            ListenerOwnership::OwnedByWorktree
+        } else {
+            ListenerOwnership::External
+        }
+    } else if saw_fd_eperm && (!self_fd_readable || !any_fd_readable) {
+        ListenerOwnership::UnavailableSandbox
     } else {
         ListenerOwnership::External
     }
@@ -1120,9 +1197,10 @@ pub fn reallocate_slot(
     locks: &LockManager,
     git: &GitRunner,
     req: &SlotRequest,
-    secret_mode: u32,
+    env_config: &EnvConfig,
 ) -> Result<SlotAssignment, GroveError> {
     validate_ports_config(&req.ports_config)?;
+    validate_ports_files_against_env_config(&req.ports_config, env_config)?;
     if req.is_primary {
         return Err(GroveError::SafetyRefusal(
             "cannot reallocate port slot for primary checkout (pinned to slot 0)".into(),
@@ -1195,7 +1273,7 @@ pub fn reallocate_slot(
     };
 
     // Still holding `worktree.lock` (after releasing `slots.lock`): re-patch `.env*` & sums.
-    patch_worktree_env_files(git, &canon_wt, &canon_gitdir, &assignment, secret_mode)?;
+    patch_worktree_env_files(git, &canon_wt, &canon_gitdir, &assignment, env_config)?;
 
     Ok(assignment)
 }
@@ -1554,48 +1632,50 @@ pub fn patch_managed_env_file(
 /// Patches all managed `.env*` files for `assignment` in `worktree_path` and updates
 /// `<gitdir>/grove-local-sums.json` (§6.5).
 ///
-/// - When `[ports.files]` is empty (zero-config), patches root `.env.local` ONLY if it is
-///   untracked and gitignored.
-/// - When `[ports.files]` is non-empty, patches every configured untracked file.
+/// - Enforces Engine 2's full denylist (`check_denylist` with `env_config`), `.env*` basename,
+///   and non-`.git` path checks on every target.
+/// - Only patches files that are untracked AND gitignored so Grove never dirties tracked files
+///   or creates untracked non-gitignored files that pollute `git status`.
+/// - Never overwrites `normalized_sha256` or `synthesized` on existing `grove-local-sums.json`
+///   entries so user edits to copied or synthesized files remain detectable.
 pub fn patch_worktree_env_files(
     git: &GitRunner,
     worktree_path: &Path,
     gitdir: &Path,
     assignment: &SlotAssignment,
-    secret_mode: u32,
+    env_config: &EnvConfig,
 ) -> Result<Vec<PatchOutcome>, GroveError> {
+    let secret_mode = env_config.parsed_secret_mode()?;
     let wt_root = SafeRoot::open(worktree_path)?;
     let sums_path = gitdir.join("grove-local-sums.json");
     let mut sums = load_optional_local_sums(&sums_path)?;
     let mut sums_dirty = false;
     let mut outcomes = Vec::new();
 
-    let targets: Vec<(PathBuf, BTreeMap<String, String>, bool)> =
-        if assignment.rendered_files.is_empty() {
-            vec![(
-                PathBuf::from(".env.local"),
-                assignment.vars_as_strings(),
-                true,
-            )]
-        } else {
-            assignment
-                .rendered_files
-                .iter()
-                .map(|(rel, vars)| (PathBuf::from(rel), vars.clone(), false))
-                .collect()
-        };
+    let targets: Vec<(PathBuf, BTreeMap<String, String>)> = if assignment.rendered_files.is_empty()
+    {
+        vec![(PathBuf::from(".env.local"), assignment.vars_as_strings())]
+    } else {
+        assignment
+            .rendered_files
+            .iter()
+            .map(|(rel, vars)| (PathBuf::from(rel), vars.clone()))
+            .collect()
+    };
 
-    for (rel, vars, require_gitignored) in targets {
+    for (rel, vars) in targets {
+        validate_ports_file_path(&rel, Some(env_config))?;
+
         if is_tracked_in_worktree(git, worktree_path, &rel)? {
             continue;
         }
-        if require_gitignored && !is_gitignored_in_worktree(git, worktree_path, &rel)? {
+        if !is_gitignored_in_worktree(git, worktree_path, &rel)? {
             continue;
         }
 
         let outcome = patch_managed_env_file(&wt_root, &rel, &vars, secret_mode)?;
-        let rel_key = normalize_rel_key(&rel)?;
         if outcome.created_new {
+            let rel_key = normalize_rel_key(&rel)?;
             sums.files.insert(
                 rel_key,
                 LocalSumEntry {
@@ -1604,11 +1684,6 @@ pub fn patch_worktree_env_files(
                 },
             );
             sums_dirty = true;
-        } else if let Some(existing) = sums.files.get_mut(&rel_key) {
-            if existing.synthesized && existing.normalized_sha256 != outcome.normalized_sha256 {
-                existing.normalized_sha256 = outcome.normalized_sha256.clone();
-                sums_dirty = true;
-            }
         }
         outcomes.push(outcome);
     }
@@ -1799,6 +1874,10 @@ pub fn format_shell_exports(
 }
 
 /// Appends validated POSIX single-quoted exports to `$CLAUDE_ENV_FILE` (§6.1).
+///
+/// Opens strictly with `O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK`, refusing symlinks (`ELOOP`),
+/// FIFOs/devices (`ENXIO` / non-regular `fstat`), directories (`EISDIR`), and files owned by
+/// another UID. Prepends a newline if an existing non-empty file does not end with `\n`.
 pub fn append_claude_env_file(
     claude_env_file: &Path,
     wt: &Path,
@@ -1806,12 +1885,61 @@ pub fn append_claude_env_file(
 ) -> Result<(), GroveError> {
     let content = format_shell_exports(wt, vars)?;
     let mut file = OpenOptions::new()
+        .read(true)
         .create(true)
         .append(true)
         .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(claude_env_file)?;
-    file.write_all(content.as_bytes())?;
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(claude_env_file)
+        .map_err(|err| match err.raw_os_error() {
+            Some(libc::ELOOP) => GroveError::SafetyRefusal(format!(
+                "refusing symlinked CLAUDE_ENV_FILE {}",
+                claude_env_file.display()
+            )),
+            Some(libc::ENXIO | libc::EISDIR | libc::EOPNOTSUPP) => {
+                GroveError::SafetyRefusal(format!(
+                    "refusing non-regular CLAUDE_ENV_FILE {}",
+                    claude_env_file.display()
+                ))
+            }
+            _ => GroveError::Io(err),
+        })?;
+
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(GroveError::SafetyRefusal(format!(
+            "refusing non-regular CLAUDE_ENV_FILE {}",
+            claude_env_file.display()
+        )));
+    }
+    let my_uid = unsafe { libc::geteuid() };
+    if meta.uid() != my_uid {
+        return Err(GroveError::SafetyRefusal(format!(
+            "refusing CLAUDE_ENV_FILE owned by uid {} (expected {}): {}",
+            meta.uid(),
+            my_uid,
+            claude_env_file.display()
+        )));
+    }
+
+    let mut needs_leading_newline = false;
+    if meta.len() > 0 {
+        file.seek(SeekFrom::End(-1))?;
+        let mut last_byte = [0u8; 1];
+        file.read_exact(&mut last_byte)?;
+        if last_byte[0] != b'\n' {
+            needs_leading_newline = true;
+        }
+    }
+
+    if needs_leading_newline {
+        let mut prefixed = String::with_capacity(content.len() + 1);
+        prefixed.push('\n');
+        prefixed.push_str(&content);
+        file.write_all(prefixed.as_bytes())?;
+    } else {
+        file.write_all(content.as_bytes())?;
+    }
     file.sync_all()?;
     Ok(())
 }

@@ -2,14 +2,17 @@ mod support;
 
 use assert_cmd::Command;
 use grove::config::{
-    read_json, GroveHome, LocalSums, PortsConfig, RepoEnrollment, SlotsState, UserConfig,
+    read_json, write_json_atomic, EnvConfig, GroveHome, LocalSumEntry, LocalSums, PortsConfig,
+    RepoEnrollment, SlotsState, UserConfig,
 };
 use grove::env_sync::normalize_env_bytes;
+use grove::exit::GroveError;
+use grove::git::GitRunner;
 use grove::locks::LockManager;
 use grove::ports::{
-    allocate_or_get_slot, format_shell_exports, patch_managed_env_file, reallocate_slot,
-    substitute_argv_placeholders, validate_ports_config, ConflictsReport, SlotRequest,
-    RESTRICTED_PORTS,
+    allocate_or_get_slot, append_claude_env_file, format_shell_exports, patch_managed_env_file,
+    patch_worktree_env_files, reallocate_slot, substitute_argv_placeholders, validate_ports_config,
+    validate_ports_files_against_env_config, ConflictsReport, SlotRequest, RESTRICTED_PORTS,
 };
 use grove::safe_fs::SafeRoot;
 use sha2::{Digest, Sha256};
@@ -410,6 +413,7 @@ fn patch_env_file_top_inserts_shadows_exports_uncomments_and_normalizes_empty() 
 fn grove_run_clears_stale_claude_env_keys_preserves_path_and_substitutes_argv() {
     let (_home_tmp, home) = setup_grove_home();
     let repo = TestRepo::new_local("main");
+    repo.commit_file(".gitignore", "**/.env.local\n", "ignore .env.local");
     repo.commit_file(
         ".grove.toml",
         r#"
@@ -581,6 +585,7 @@ API_URL = "http://localhost:{{API_PORT}}"
 fn grove_ports_is_strictly_readonly_in_chmod_500_sandbox() {
     let (_home_tmp, home) = setup_grove_home();
     let repo = TestRepo::new_local("main");
+    repo.commit_file(".gitignore", "**/.env.local\n", "ignore .env.local");
     repo.commit_file(
         ".grove.toml",
         r#"
@@ -694,6 +699,7 @@ VITE_PORT = 35000
 fn reallocate_preserves_live_previous_ports_and_repatches_env_files() {
     let (_home_tmp, home) = setup_grove_home();
     let repo = TestRepo::new_local("main");
+    repo.commit_file(".gitignore", "**/.env.local\n", "ignore .env.local");
     repo.commit_file(".gitignore", ".env.local\n", "ignore .env.local");
     enroll_repo(&home, &repo, "realloc-repo");
 
@@ -744,7 +750,7 @@ fn reallocate_preserves_live_previous_ports_and_repatches_env_files() {
     assert_eq!(same.slot, a1.slot);
 
     // Reallocate wt1 while listener is still active
-    let git = grove::git::GitRunner::new();
+    let git = GitRunner::new();
     let reallocated = reallocate_slot(
         &home,
         &locks,
@@ -757,7 +763,7 @@ fn reallocate_preserves_live_previous_ports_and_repatches_env_files() {
             is_primary: false,
             lock_deadline: None,
         },
-        0o600,
+        &EnvConfig::default(),
     )
     .expect("reallocate wt1");
 
@@ -950,6 +956,7 @@ fn primary_checkout_slot0_base_collision_conflicts_untrusted_pr_and_exit_code() 
     // 2. Slot-0 base port collision avoidance (PORT=38000, API_PORT=38001, stride=1 -> slot 1 skipped)
     let (_home_tmp, home) = setup_grove_home();
     let repo = TestRepo::new_local("main");
+    repo.commit_file(".gitignore", "**/.env.local\n", "ignore .env.local");
     repo.commit_file(".gitignore", ".env.local\n", "ignore .env.local");
     repo.commit_file(
         ".grove.toml",
@@ -1124,4 +1131,386 @@ fn patch_managed_env_file_is_idempotent_and_never_double_shadows() {
     assert!(text.contains("# [grove-shadowed] export PORT=3000\n"));
     assert!(!text.contains("# [grove-shadowed] # [grove-shadowed]"));
     assert_eq!(normalize_env_bytes(text.as_bytes()), initial);
+}
+
+#[test]
+fn ports_files_denylist_and_gitignore_hardening() {
+    // 1. validate_ports_config rejects traversal, immutable denylist paths, .git paths, and non-.env* files
+    let disallowed_paths = [
+        "../../outside/.env",
+        ".env.production",
+        ".env.prod.local",
+        ".envrc",
+        ".envrc.local",
+        ".env.me",
+        ".env.sentry-build-plugin",
+        ".env.local.bak",
+        ".env.local.orig",
+        ".git/config",
+        ".git/.env.local",
+        "nested/.git/.env",
+        ".npmrc",
+        ".husky/_/post-checkout",
+        "config/settings.json",
+    ];
+    for path in disallowed_paths {
+        let cfg = PortsConfig {
+            base_stride: 1,
+            vars: BTreeMap::from([("PORT".to_string(), 3000)]),
+            files: BTreeMap::from([(
+                path.to_string(),
+                BTreeMap::from([("PORT".to_string(), "{{PORT}}".to_string())]),
+            )]),
+        };
+        let err = validate_ports_config(&cfg).expect_err(&format!(
+            "expected [ports.files] target `{path}` to be rejected by validate_ports_config"
+        ));
+        assert!(
+            matches!(err, GroveError::SafetyRefusal(_)),
+            "expected SafetyRefusal for `{path}`, got {err:?}"
+        );
+    }
+
+    // 2. Overridable directory denylist (`apps/live-chat/.env.local`) respects EnvConfig allow/deny_extra
+    let live_dir_cfg = PortsConfig {
+        base_stride: 1,
+        vars: BTreeMap::from([("PORT".to_string(), 3000)]),
+        files: BTreeMap::from([(
+            "apps/live-chat/.env.local".to_string(),
+            BTreeMap::from([("PORT".to_string(), "{{PORT}}".to_string())]),
+        )]),
+    };
+    validate_ports_config(&live_dir_cfg)
+        .expect("overridable dir denylist passes static validate_ports_config");
+    assert!(
+        matches!(
+            validate_ports_files_against_env_config(&live_dir_cfg, &EnvConfig::default()),
+            Err(GroveError::SafetyRefusal(_))
+        ),
+        "default EnvConfig must block apps/live-chat/.env.local"
+    );
+
+    let allow_cfg = EnvConfig {
+        allow: vec!["apps/live-chat/**".to_string()],
+        ..EnvConfig::default()
+    };
+    validate_ports_files_against_env_config(&live_dir_cfg, &allow_cfg)
+        .expect("explicit env.allow must permit apps/live-chat/.env.local");
+
+    let deny_extra_cfg = EnvConfig {
+        allow: vec!["apps/live-chat/**".to_string()],
+        deny_extra: vec!["apps/live-chat/.env.local".to_string()],
+        ..EnvConfig::default()
+    };
+    assert!(
+        matches!(
+            validate_ports_files_against_env_config(&live_dir_cfg, &deny_extra_cfg),
+            Err(GroveError::SafetyRefusal(_))
+        ),
+        "deny_extra must override allow"
+    );
+
+    // 3. patch_worktree_env_files only creates gitignored [ports.files] targets, never non-gitignored ones
+    let (_home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(".gitignore", "apps/web/.env.local\n", "ignore web env only");
+    enroll_repo(&home, &repo, "gitignore-ports-repo");
+
+    let wt = repo.add_worktree("wt-gi", "feat/gi");
+    fs::create_dir_all(wt.join("apps/web")).expect("mkdir web");
+    fs::create_dir_all(wt.join("apps/unignored")).expect("mkdir unignored");
+    let gd = worktree_gitdir(&wt);
+    let locks = LockManager::from_home(&home);
+
+    let ports_cfg = PortsConfig {
+        base_stride: 1,
+        vars: BTreeMap::from([("PORT".to_string(), 39000)]),
+        files: BTreeMap::from([
+            (
+                "apps/web/.env.local".to_string(),
+                BTreeMap::from([("PORT".to_string(), "{{PORT}}".to_string())]),
+            ),
+            (
+                "apps/unignored/.env.local".to_string(),
+                BTreeMap::from([("PORT".to_string(), "{{PORT}}".to_string())]),
+            ),
+        ]),
+    };
+
+    let assignment = allocate_or_get_slot(
+        &home,
+        &locks,
+        &SlotRequest {
+            repo_id: "gitignore-ports-repo".to_string(),
+            gitdir: gd.clone(),
+            worktree_path: wt.clone(),
+            ports_config: ports_cfg,
+            is_primary: false,
+            lock_deadline: None,
+        },
+    )
+    .expect("allocate slot");
+
+    let git = GitRunner::new();
+    let outcomes = patch_worktree_env_files(&git, &wt, &gd, &assignment, &EnvConfig::default())
+        .expect("patch worktree env files");
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(outcomes[0].path, Path::new("apps/web/.env.local"));
+    assert!(wt.join("apps/web/.env.local").exists());
+    assert!(
+        !wt.join("apps/unignored/.env.local").exists(),
+        "non-gitignored [ports.files] target must not be created"
+    );
+}
+
+#[test]
+fn patch_worktree_env_files_preserves_existing_local_sums_for_copied_and_edited_synthesized_files()
+{
+    let (_home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(".gitignore", ".env.local\n.env.synth\n", "ignore env files");
+    enroll_repo(&home, &repo, "sums-preserve-repo");
+
+    let wt = repo.add_worktree("wt-sums", "feat/sums");
+    let gd = worktree_gitdir(&wt);
+    let locks = LockManager::from_home(&home);
+    let git = GitRunner::new();
+
+    // (a) Pre-existing FULL_TRUST copied `.env.local` recorded in grove-local-sums.json (`synthesized: false`)
+    let copied_content = b"SECRET_API_KEY=original\nPORT=3000\n";
+    let copied_sha = sha256_hex(copied_content);
+    fs::write(wt.join(".env.local"), copied_content).expect("write copied .env.local");
+    let mut initial_sums = LocalSums::default();
+    initial_sums.files.insert(
+        ".env.local".to_string(),
+        LocalSumEntry {
+            normalized_sha256: copied_sha.clone(),
+            synthesized: false,
+        },
+    );
+    write_json_atomic(&gd.join("grove-local-sums.json"), &initial_sums, 0o600)
+        .expect("seed grove-local-sums.json");
+
+    let cfg = PortsConfig {
+        base_stride: 1,
+        vars: BTreeMap::from([("PORT".to_string(), 40000)]),
+        files: BTreeMap::from([
+            (
+                ".env.local".to_string(),
+                BTreeMap::from([("PORT".to_string(), "{{PORT}}".to_string())]),
+            ),
+            (
+                ".env.synth".to_string(),
+                BTreeMap::from([("PORT".to_string(), "{{PORT}}".to_string())]),
+            ),
+        ]),
+    };
+
+    let assignment = allocate_or_get_slot(
+        &home,
+        &locks,
+        &SlotRequest {
+            repo_id: "sums-preserve-repo".to_string(),
+            gitdir: gd.clone(),
+            worktree_path: wt.clone(),
+            ports_config: cfg.clone(),
+            is_primary: false,
+            lock_deadline: None,
+        },
+    )
+    .expect("allocate slot");
+
+    // Patch both `.env.local` (existing copied) and `.env.synth` (newly synthesized)
+    patch_worktree_env_files(&git, &wt, &gd, &assignment, &EnvConfig::default())
+        .expect("initial patch");
+
+    let sums_after_initial: LocalSums =
+        read_json(&gd.join("grove-local-sums.json")).expect("read sums after initial");
+    assert_eq!(
+        sums_after_initial.files.get(".env.local"),
+        Some(&LocalSumEntry {
+            normalized_sha256: copied_sha.clone(),
+            synthesized: false,
+        })
+    );
+    assert_eq!(
+        sums_after_initial.files.get(".env.synth"),
+        Some(&LocalSumEntry {
+            normalized_sha256: EMPTY_SHA256.to_string(),
+            synthesized: true,
+        })
+    );
+
+    // (b) User manually adds a secret to the synthesized `.env.synth`, then reallocates
+    let mut edited_synth = fs::read_to_string(wt.join(".env.synth")).expect("read .env.synth");
+    edited_synth.push_str("\nUSER_ADDED_SECRET=do-not-clobber\n");
+    fs::write(wt.join(".env.synth"), &edited_synth).expect("write user edit");
+
+    let reallocated = reallocate_slot(
+        &home,
+        &locks,
+        &git,
+        &SlotRequest {
+            repo_id: "sums-preserve-repo".to_string(),
+            gitdir: gd.clone(),
+            worktree_path: wt.clone(),
+            ports_config: cfg,
+            is_primary: false,
+            lock_deadline: None,
+        },
+        &EnvConfig::default(),
+    )
+    .expect("reallocate slot");
+
+    let final_synth =
+        fs::read_to_string(wt.join(".env.synth")).expect("read re-patched .env.synth");
+    assert!(final_synth.contains(&format!("PORT={}\n", reallocated.vars["PORT"])));
+    assert!(final_synth.contains("USER_ADDED_SECRET=do-not-clobber\n"));
+
+    let sums_after_realloc: LocalSums =
+        read_json(&gd.join("grove-local-sums.json")).expect("read sums after realloc");
+    assert_eq!(
+        sums_after_realloc.files.get(".env.local"),
+        Some(&LocalSumEntry {
+            normalized_sha256: copied_sha,
+            synthesized: false,
+        }),
+        "copied .env.local sum and synthesized=false must remain untouched"
+    );
+    assert_eq!(
+        sums_after_realloc.files.get(".env.synth"),
+        Some(&LocalSumEntry {
+            normalized_sha256: EMPTY_SHA256.to_string(),
+            synthesized: true,
+        }),
+        "synthesized .env.synth baseline hash must stay sha256(\"\") so user edits are detected"
+    );
+}
+
+#[test]
+fn primary_checkout_untrusted_pr_uses_baseline_grove_toml() {
+    let (_home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(
+        ".grove.toml",
+        "version = 1\n[ports.vars]\nPORT = 41000\n",
+        "baseline .grove.toml",
+    );
+    enroll_repo(&home, &repo, "primary-pr-repo");
+
+    // Check out an untrusted fork PR branch directly inside the primary/main checkout
+    repo.git(&["checkout", "-b", "pr-main-42"]);
+    repo.git(&[
+        "config",
+        "branch.pr-main-42.github-pr-owner-number",
+        "fork#42",
+    ]);
+    repo.commit_file(
+        ".grove.toml",
+        "version = 1\n[ports.vars]\nPORT = 48000\n",
+        "untrusted PR modifies .grove.toml",
+    );
+
+    // `grove ports --json` in primary checkout must ignore untrusted HEAD:.grove.toml
+    let ports_out = Command::cargo_bin("grove")
+        .unwrap()
+        .current_dir(&repo.path)
+        .env("GROVE_HOME", &home.root)
+        .args(["ports", "--json"])
+        .output()
+        .expect("run grove ports --json on primary untrusted PR");
+    assert!(
+        ports_out.status.success(),
+        "grove ports failed: {}",
+        String::from_utf8_lossy(&ports_out.stderr)
+    );
+    let ports_json: serde_json::Value =
+        serde_json::from_slice(&ports_out.stdout).expect("parse json");
+    assert_eq!(ports_json["slot"].as_u64(), Some(0));
+    assert_eq!(
+        ports_json["vars"]["PORT"].as_u64(),
+        Some(41000),
+        "primary checkout on untrusted PR must use baseline .grove.toml (41000), not HEAD (48000)"
+    );
+
+    // `grove run -- env` in primary checkout must also use baseline .grove.toml
+    let run_out = Command::cargo_bin("grove")
+        .unwrap()
+        .current_dir(&repo.path)
+        .env("GROVE_HOME", &home.root)
+        .args(["run", "--", "env"])
+        .output()
+        .expect("run grove run on primary untrusted PR");
+    assert!(run_out.status.success());
+    let run_stdout = String::from_utf8_lossy(&run_out.stdout);
+    assert!(
+        run_stdout.contains("PORT=41000\n"),
+        "expected PORT=41000 from baseline, got:\n{run_stdout}"
+    );
+}
+
+#[test]
+fn append_claude_env_file_handles_newlines_and_refuses_symlinks_and_fifos() {
+    let temp = TempDir::new().expect("tempdir");
+    let dir = canonical(temp.path());
+    let wt = Path::new("/tmp/wt-claude");
+    let vars = BTreeMap::from([
+        ("GROVE_SLOT".to_string(), "2".to_string()),
+        ("PORT".to_string(), "3002".to_string()),
+    ]);
+
+    // 1. Normal append to a new file creates mode 0600 file
+    let fresh = dir.join("claude-fresh.env");
+    append_claude_env_file(&fresh, wt, &vars).expect("append to fresh file");
+    let fresh_mode = fs::metadata(&fresh).unwrap().permissions().mode() & 0o777;
+    assert_eq!(fresh_mode, 0o600);
+    let fresh_text = fs::read_to_string(&fresh).unwrap();
+    assert_eq!(
+        fresh_text,
+        "export GROVE_WORKTREE='/tmp/wt-claude'\nexport GROVE_EXPORTED_KEYS='PORT'\nexport GROVE_SLOT='2'\nexport PORT='3002'\n"
+    );
+
+    // 2. Existing non-empty file without trailing newline gets a separating newline
+    let no_nl = dir.join("claude-nonl.env");
+    fs::write(&no_nl, "export EXISTING='1'").expect("write non-newline-terminated file");
+    append_claude_env_file(&no_nl, wt, &vars).expect("append after non-newline file");
+    let no_nl_text = fs::read_to_string(&no_nl).unwrap();
+    assert!(
+        no_nl_text.starts_with("export EXISTING='1'\nexport GROVE_WORKTREE='/tmp/wt-claude'\n"),
+        "expected separating newline before appended exports, got:\n{no_nl_text}"
+    );
+
+    // 3. Existing file already ending with `\n` does not get a double blank line
+    let with_nl = dir.join("claude-nl.env");
+    fs::write(&with_nl, "export EXISTING='1'\n").expect("write newline-terminated file");
+    append_claude_env_file(&with_nl, wt, &vars).expect("append after newline file");
+    let with_nl_text = fs::read_to_string(&with_nl).unwrap();
+    assert!(
+        with_nl_text.starts_with("export EXISTING='1'\nexport GROVE_WORKTREE='/tmp/wt-claude'\n"),
+        "unexpected extra blank line:\n{with_nl_text}"
+    );
+
+    // 4. Symlink target is refused with SafetyRefusal (ELOOP)
+    let real_target = dir.join("real.env");
+    fs::write(&real_target, "ORIGINAL=1\n").unwrap();
+    let symlink_path = dir.join("link.env");
+    std::os::unix::fs::symlink(&real_target, &symlink_path).expect("create symlink");
+    let sym_err =
+        append_claude_env_file(&symlink_path, wt, &vars).expect_err("symlink must be refused");
+    assert!(
+        matches!(sym_err, GroveError::SafetyRefusal(_)),
+        "expected SafetyRefusal for symlink, got {sym_err:?}"
+    );
+    assert_eq!(fs::read_to_string(&real_target).unwrap(), "ORIGINAL=1\n");
+
+    // 5. FIFO target is refused immediately without blocking with SafetyRefusal
+    let fifo_path = dir.join("claude.fifo");
+    let c_fifo = std::ffi::CString::new(fifo_path.to_str().unwrap()).unwrap();
+    let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+    assert_eq!(rc, 0, "mkfifo failed");
+    let fifo_err = append_claude_env_file(&fifo_path, wt, &vars).expect_err("FIFO must be refused");
+    assert!(
+        matches!(fifo_err, GroveError::SafetyRefusal(_)),
+        "expected SafetyRefusal for FIFO, got {fifo_err:?}"
+    );
 }

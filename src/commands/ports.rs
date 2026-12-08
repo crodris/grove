@@ -26,9 +26,8 @@ pub fn exec(
 
     let assignment = if reallocate {
         let locks = LockManager::from_home(&ctx.home);
-        let secret_mode = ctx.effective_config.env.parsed_secret_mode()?;
         let git = GitRunner::new();
-        reallocate_slot(&ctx.home, &locks, &git, &req, secret_mode)?
+        reallocate_slot(&ctx.home, &locks, &git, &req, &ctx.effective_config.env)?
     } else {
         match get_existing_slot_readonly(&ctx.home, &req)? {
             Some(existing) => existing,

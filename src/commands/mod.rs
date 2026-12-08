@@ -10,7 +10,7 @@ use crate::git::{
     bare_primary_worktrees, list_worktrees, resolve_baseline, resolved_env_source, GitMode,
     GitRunner,
 };
-use crate::ports::{validate_ports_config, SlotRequest};
+use crate::ports::{validate_ports_config, validate_ports_files_against_env_config, SlotRequest};
 use crate::trust::{evaluate_trust, TrustContext, TrustState};
 use std::ffi::OsStr;
 use std::fs;
@@ -129,7 +129,6 @@ pub fn resolve_worktree_context(
         &common_dir,
         &worktree_path,
         &gitdir,
-        is_primary,
         &prelim_effective.trust,
         baseline_res.as_ref().ok(),
     )?;
@@ -141,6 +140,7 @@ pub fn resolve_worktree_context(
         &CliOverrides::default(),
     );
     validate_ports_config(&effective_config.ports)?;
+    validate_ports_files_against_env_config(&effective_config.ports, &effective_config.env)?;
 
     let canon_cwd = canonicalize_best_effort(&caller_cwd);
     let canon_wt = canonicalize_best_effort(&worktree_path);
@@ -190,41 +190,33 @@ fn load_trust_aware_grove_toml(
     common_dir: &Path,
     worktree_path: &Path,
     gitdir: &Path,
-    is_primary: bool,
     trust_config: &crate::config::TrustConfig,
     baseline: Option<&crate::git::ResolvedBaseline>,
 ) -> Result<Option<RepoGroveToml>, GroveError> {
-    let rev_spec = if let Some(baseline) = baseline {
-        if is_primary {
-            Some("HEAD:.grove.toml".to_string())
-        } else {
-            let trust_state = evaluate_trust(&TrustContext {
-                git: git.clone(),
-                enrolled: true,
-                common_dir: common_dir.to_path_buf(),
-                worktree_path: worktree_path.to_path_buf(),
-                gitdir: gitdir.to_path_buf(),
-                trust_config: trust_config.clone(),
-                baseline: baseline.clone(),
-                target_head_oid: None,
-                current_manifest_hash: None,
-                current_grove_toml_hash: None,
-                current_worktreeinclude_hash: None,
-            })?;
-            match trust_state {
-                TrustState::FullTrust { .. } => Some("HEAD:.grove.toml".to_string()),
-                TrustState::UntrustedPr { .. }
-                | TrustState::Unverified { .. }
-                | TrustState::BlockedTrustDowngrade { .. } => {
-                    Some(format!("{}:.grove.toml", baseline.oid))
-                }
-                TrustState::Unenrolled => None,
-            }
-        }
-    } else if is_primary {
-        Some("HEAD:.grove.toml".to_string())
-    } else {
-        None
+    let Some(baseline) = baseline else {
+        return Ok(None);
+    };
+
+    let trust_state = evaluate_trust(&TrustContext {
+        git: git.clone(),
+        enrolled: true,
+        common_dir: common_dir.to_path_buf(),
+        worktree_path: worktree_path.to_path_buf(),
+        gitdir: gitdir.to_path_buf(),
+        trust_config: trust_config.clone(),
+        baseline: baseline.clone(),
+        target_head_oid: None,
+        current_manifest_hash: None,
+        current_grove_toml_hash: None,
+        current_worktreeinclude_hash: None,
+    })?;
+
+    let rev_spec = match trust_state {
+        TrustState::FullTrust { .. } => Some("HEAD:.grove.toml".to_string()),
+        TrustState::UntrustedPr { .. }
+        | TrustState::Unverified { .. }
+        | TrustState::BlockedTrustDowngrade { .. } => Some(format!("{}:.grove.toml", baseline.oid)),
+        TrustState::Unenrolled => None,
     };
 
     let Some(spec) = rev_spec else {
