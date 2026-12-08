@@ -562,3 +562,47 @@ fn disable_all_filter_args_handles_clean_repo_with_no_custom_filters() {
         ]
     );
 }
+
+#[test]
+fn disable_all_filter_args_fails_closed_on_driver_name_with_equals() {
+    let git = GitRunner::new();
+    let repo = TestRepo::new_local("main");
+    let pwned_marker = repo.root.join("pwned-equals-filter");
+
+    repo.commit_file(".gitattributes", "*.txt filter=a=b\n", "add gitattributes");
+    repo.commit_file("sample.txt", "original\n", "add sample");
+
+    let evil_cmd = format!("touch {}", pwned_marker.display());
+    repo.git(&["config", "filter.a=b.smudge", &evil_cmd]);
+    repo.git(&["config", "filter.a=b.clean", &evil_cmd]);
+
+    let err = git.disable_all_filter_args(&repo.path).expect_err(
+        "driver name containing '=' cannot be overridden via `git -c` and must fail closed",
+    );
+    assert!(
+        matches!(err, GroveError::Operational(_)),
+        "expected Operational error, got {err:?}"
+    );
+
+    // PreTrust invocation must also fail closed before spawning git and never execute the filter
+    fs::write(repo.path.join("sample.txt"), "modified\n").unwrap();
+    let pretrust_err = git
+        .run(
+            GitMode::PreTrust,
+            &repo.path,
+            &[
+                OsStr::new("checkout"),
+                OsStr::new("--"),
+                OsStr::new("sample.txt"),
+            ],
+        )
+        .expect_err("PreTrust must fail closed when a filter driver name contains '='");
+    assert!(
+        matches!(pretrust_err, GroveError::Operational(_)),
+        "expected Operational error, got {pretrust_err:?}"
+    );
+    assert!(
+        !pwned_marker.exists(),
+        "PreTrust executed [filter \"a=b\"] smudge/clean command!"
+    );
+}

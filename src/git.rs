@@ -245,8 +245,14 @@ impl GitRunner {
                     if raw_key.is_empty() {
                         continue;
                     }
-                    let key = String::from_utf8_lossy(raw_key);
-                    if let Some(driver) = extract_filter_driver_name(&key) {
+                    let key = std::str::from_utf8(raw_key).map_err(|_| {
+                        GroveError::Operational(format!(
+                            "refusing pre-trust git filter isolation in {}: discovered non-UTF-8 filter config key that cannot be safely overridden with `git -c`",
+                            repo_or_git_dir.display()
+                        ))
+                    })?;
+                    if let Some(driver) = extract_filter_driver_name(key) {
+                        validate_filter_driver_name(driver)?;
                         drivers.insert(driver.to_string());
                     }
                 }
@@ -940,6 +946,15 @@ fn extract_filter_driver_name(config_key: &str) -> Option<&str> {
     Some(name)
 }
 
+fn validate_filter_driver_name(name: &str) -> Result<(), GroveError> {
+    if name.contains(['=', '\n', '\r', '\0']) {
+        return Err(GroveError::Operational(format!(
+            "refusing pre-trust git filter isolation: filter driver {name:?} contains `=`, newline, or NUL and cannot be safely overridden via `git -c`"
+        )));
+    }
+    Ok(())
+}
+
 fn parse_leading_u32(segment: Option<&str>) -> Option<u32> {
     let seg = segment?;
     let digits: String = seg.chars().take_while(|c| c.is_ascii_digit()).collect();
@@ -977,4 +992,25 @@ fn normalize_lexical(path: &Path) -> PathBuf {
 
 fn bytes_to_trimmed_path(bytes: &[u8]) -> PathBuf {
     PathBuf::from(OsStr::from_bytes(trim_line_endings(bytes)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_filter_driver_name_rejects_equals_newlines_and_nul() {
+        assert!(validate_filter_driver_name("custom").is_ok());
+        assert!(validate_filter_driver_name("my.dotted-driver_1").is_ok());
+
+        for bad in ["a=b", "a\nb", "a\rb", "a\0b"] {
+            assert!(
+                matches!(
+                    validate_filter_driver_name(bad),
+                    Err(GroveError::Operational(_))
+                ),
+                "expected Operational error for {bad:?}"
+            );
+        }
+    }
 }
