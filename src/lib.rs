@@ -44,7 +44,22 @@ pub const SCRUBBED_GIT_ENV_VARS: &[&str] = &[
     "GIT_QUARANTINE_PATH",
 ];
 
-pub fn scrub_git_env() {
+/// Removes [`SCRUBBED_GIT_ENV_VARS`] from a child [`std::process::Command`] without
+/// mutating the current process environment.
+pub fn scrub_git_command_env(cmd: &mut std::process::Command) {
+    for var in SCRUBBED_GIT_ENV_VARS {
+        cmd.env_remove(var);
+    }
+}
+
+/// Removes [`SCRUBBED_GIT_ENV_VARS`] from the current process environment during
+/// single-threaded CLI binary startup before any threads are spawned.
+///
+/// # Safety
+/// Must only be called before the process spawns any other threads (at the start of
+/// `main`) so no concurrent thread can read or mutate the process environment.
+#[doc(hidden)]
+pub unsafe fn scrub_git_env_for_cli_startup() {
     for var in SCRUBBED_GIT_ENV_VARS {
         std::env::remove_var(var);
     }

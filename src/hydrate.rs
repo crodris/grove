@@ -1,8 +1,8 @@
 use crate::config::{
-    read_json, read_json_optional, write_json_atomic, ActiveInstall, CliOverrides, EffectiveConfig,
-    EnvConfig, GroveHome, HydratedMarker, LocalSumEntry, LocalSums, NpmBackupEntry,
-    NpmBackupJournal, NpmBackupPhase, PortsConfig, RepoGroveToml, StartMarker, TrustedReceipt,
-    UserConfig, STATE_SCHEMA_VERSION,
+    read_json, read_json_optional, write_json_atomic, CliOverrides, EffectiveConfig, EnvConfig,
+    GroveHome, LocalSumEntry, LocalSums, NpmBackupEntry, NpmBackupJournal, NpmBackupPhase,
+    PortsConfig, RepoGroveToml, StartMarker, TrustedReceipt, UserConfig, VersionedState,
+    STATE_SCHEMA_VERSION,
 };
 use crate::env_sync::{check_denylist, sync_local_files, DenylistVerdict, EnvSyncParams};
 use crate::exit::GroveError;
@@ -23,7 +23,9 @@ use crate::{
     canonicalize_best_effort, digest_to_hex, home_dir, resolve_target_dir, sha256_hex,
     stdin_is_tty, trim_line_endings,
 };
+use globset::{GlobBuilder, GlobMatcher};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -531,21 +533,115 @@ impl HydrateOutcome {
 // Platform-Native `started_at_os` & Process-Group Control (§5.2, §6.3)
 // ---------------------------------------------------------------------------
 
-/// Queries the platform-native process start identifier for `pid` (§5.2):
-/// - macOS: `proc_pidinfo(PROC_PIDTBSDINFO)` formatted as `<pbi_start_tvsec>:<pbi_start_tvusec>`
-/// - Linux: `/proc/<pid>/stat` field 22 (`starttime` clock ticks)
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProcessIdentity {
+    pgid: u32,
+    started_at_os: String,
+    is_zombie: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct SurvivingProcess {
+    pid: u32,
+    started_at_os: String,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+/// Internal read/write representation of `<gitdir>/grove-active-install.json`.
 ///
-/// Returns `None` if `pid` does not exist or cannot be inspected.
-#[cfg(target_os = "macos")]
-pub fn query_process_start_id(pid: u32) -> Option<String> {
-    if pid == 0 {
-        return None;
+/// Backward-compatible with [`crate::config::ActiveInstall`]: normal active installs
+/// omit `helpers_survived` and `surviving_members`, while `HelpersSurvived` persists
+/// verified live member identities so recovery can prove the group stopped without
+/// signaling a potentially reused PGID.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct ActiveInstallRecord {
+    version: u32,
+    pgid: u32,
+    started_at_os: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    helpers_survived: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    surviving_members: Vec<SurvivingProcess>,
+}
+
+impl VersionedState for ActiveInstallRecord {
+    const SCHEMA_NAME: &'static str = "grove-active-install.json";
+
+    fn schema_version(&self) -> u32 {
+        self.version
     }
+}
+
+/// Internal read/write representation of `<gitdir>/grove-hydrated.json`.
+///
+/// Backward-compatible with [`crate::config::HydratedMarker`]: adds an optional
+/// `installed_ecosystems` set recording successful installs independently of
+/// fingerprint completeness so `hydrate.on_switch = false` is honored even when
+/// an oversized lockfile omits its hash from `ecosystem_hashes`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct HydratedMarkerRecord {
+    version: u32,
+    #[serde(default)]
+    ecosystem_hashes: BTreeMap<String, String>,
+    #[serde(default)]
+    ports_config_hash: String,
+    #[serde(default)]
+    installed_paths: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    installed_ecosystems: BTreeSet<String>,
+}
+
+impl Default for HydratedMarkerRecord {
+    fn default() -> Self {
+        Self {
+            version: STATE_SCHEMA_VERSION,
+            ecosystem_hashes: BTreeMap::new(),
+            ports_config_hash: String::new(),
+            installed_paths: BTreeMap::new(),
+            installed_ecosystems: BTreeSet::new(),
+        }
+    }
+}
+
+impl VersionedState for HydratedMarkerRecord {
+    const SCHEMA_NAME: &'static str = "grove-hydrated.json";
+
+    fn schema_version(&self) -> u32 {
+        self.version
+    }
+}
+
+impl HydratedMarkerRecord {
+    fn has_successful_install(&self) -> bool {
+        !self.installed_ecosystems.is_empty()
+            || !self.ecosystem_hashes.is_empty()
+            || !self.installed_paths.is_empty()
+    }
+}
+
+#[cfg(target_os = "macos")]
+enum MacOsProcLookup {
+    Found(ProcessIdentity),
+    NotActive,
+    Uninspectable,
+}
+
+#[cfg(target_os = "macos")]
+fn lookup_process_identity_macos(pid: u32) -> MacOsProcLookup {
+    if pid == 0 {
+        return MacOsProcLookup::NotActive;
+    }
+    let Ok(pid_int) = libc::c_int::try_from(pid) else {
+        return MacOsProcLookup::NotActive;
+    };
     let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
     let expected = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
     let ret = unsafe {
         libc::proc_pidinfo(
-            pid as libc::c_int,
+            pid_int,
             libc::PROC_PIDTBSDINFO,
             0,
             (&mut info as *mut libc::proc_bsdinfo).cast::<libc::c_void>(),
@@ -553,33 +649,214 @@ pub fn query_process_start_id(pid: u32) -> Option<String> {
         )
     };
     if ret == expected {
-        Some(format!(
-            "{}:{}",
-            info.pbi_start_tvsec, info.pbi_start_tvusec
-        ))
+        MacOsProcLookup::Found(ProcessIdentity {
+            pgid: info.pbi_pgid,
+            started_at_os: format!("{}:{}", info.pbi_start_tvsec, info.pbi_start_tvusec),
+            is_zombie: info.pbi_status == libc::SZOMB,
+        })
+    } else if ret <= 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+        // XNU's `proc_find` returns `ESRCH` for both nonexistent PIDs and unreaped zombies.
+        MacOsProcLookup::NotActive
     } else {
-        None
+        MacOsProcLookup::Uninspectable
     }
 }
 
-/// Queries the platform-native process start identifier for `pid` (§5.2).
+#[cfg(target_os = "macos")]
+fn query_process_identity(pid: u32) -> Option<ProcessIdentity> {
+    match lookup_process_identity_macos(pid) {
+        MacOsProcLookup::Found(id) => Some(id),
+        MacOsProcLookup::NotActive | MacOsProcLookup::Uninspectable => None,
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_linux_proc_stat(stat: &str) -> Option<ProcessIdentity> {
+    let after_comm = stat.rsplit_once(") ")?.1;
+    let parts: Vec<&str> = after_comm.split_whitespace().collect();
+    let state = *parts.first()?;
+    let pgid = parts.get(2)?.parse::<u32>().ok()?;
+    let starttime = *parts.get(19)?;
+    if starttime.is_empty() || !starttime.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(ProcessIdentity {
+        pgid,
+        started_at_os: starttime.to_string(),
+        is_zombie: matches!(state, "Z" | "X" | "x"),
+    })
+}
+
 #[cfg(target_os = "linux")]
-pub fn query_process_start_id(pid: u32) -> Option<String> {
+fn query_process_identity(pid: u32) -> Option<ProcessIdentity> {
     if pid == 0 {
         return None;
     }
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let after_comm = stat.rsplit_once(") ")?.1;
-    let starttime = after_comm.split_whitespace().nth(19)?;
-    if starttime.is_empty() || !starttime.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    Some(starttime.to_string())
+    parse_linux_proc_stat(&stat)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-pub fn query_process_start_id(_pid: u32) -> Option<String> {
+fn query_process_identity(_pid: u32) -> Option<ProcessIdentity> {
     None
+}
+
+/// Queries the platform-native process start identifier for `pid` (§5.2):
+/// - macOS: `proc_pidinfo(PROC_PIDTBSDINFO)` formatted as `<pbi_start_tvsec>:<pbi_start_tvusec>`
+/// - Linux: `/proc/<pid>/stat` field 22 (`starttime` clock ticks)
+///
+/// Returns `None` if `pid` does not exist or cannot be inspected.
+pub fn query_process_start_id(pid: u32) -> Option<String> {
+    query_process_identity(pid).map(|id| id.started_at_os)
+}
+
+/// Enumerates live (non-zombie) members of process group `pgid`.
+///
+/// Returns `Some(members)` when enumeration completed reliably, or `None` if inspection
+/// failed or could not verify every member (callers must fail closed).
+#[cfg(target_os = "macos")]
+fn list_live_process_group_members(pgid: u32) -> Option<Vec<SurvivingProcess>> {
+    if pgid <= 1 {
+        return Some(Vec::new());
+    }
+    let pgid_t = libc::pid_t::try_from(pgid).ok()?;
+    let approx = unsafe { libc::proc_listpgrppids(pgid_t, std::ptr::null_mut(), 0) };
+    if approx < 0 {
+        return None;
+    }
+    if approx == 0 {
+        return Some(Vec::new());
+    }
+    let cap = (approx as usize).saturating_add(32).min(65_536);
+    let mut buf: Vec<libc::pid_t> = vec![0; cap];
+    let buf_bytes =
+        libc::c_int::try_from(buf.len().saturating_mul(std::mem::size_of::<libc::pid_t>())).ok()?;
+    let count = unsafe {
+        libc::proc_listpgrppids(pgid_t, buf.as_mut_ptr().cast::<libc::c_void>(), buf_bytes)
+    };
+    if count < 0 || (count as usize) >= buf.len() {
+        return None;
+    }
+    let len = count as usize;
+    let mut out = Vec::new();
+    for &raw_pid in &buf[..len] {
+        if raw_pid <= 0 {
+            continue;
+        }
+        let pid = raw_pid as u32;
+        match lookup_process_identity_macos(pid) {
+            MacOsProcLookup::Found(id) => {
+                if id.pgid == pgid && !id.is_zombie {
+                    out.push(SurvivingProcess {
+                        pid,
+                        started_at_os: id.started_at_os,
+                    });
+                }
+            }
+            MacOsProcLookup::NotActive => {}
+            MacOsProcLookup::Uninspectable => return None,
+        }
+    }
+    out.sort_by_key(|p| p.pid);
+    out.dedup_by_key(|p| p.pid);
+    Some(out)
+}
+
+/// Enumerates live (non-zombie) members of process group `pgid`.
+///
+/// Returns `Some(members)` when enumeration completed reliably, or `None` if `/proc`
+/// inspection failed or lacked permission for any process (callers must fail closed).
+#[cfg(target_os = "linux")]
+fn list_live_process_group_members(pgid: u32) -> Option<Vec<SurvivingProcess>> {
+    if pgid <= 1 {
+        return Some(Vec::new());
+    }
+    let entries = fs::read_dir("/proc").ok()?;
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let stat_path = format!("/proc/{pid}/stat");
+        let stat = match fs::read_to_string(&stat_path) {
+            Ok(s) => s,
+            Err(err)
+                if err.kind() == io::ErrorKind::NotFound
+                    || err.kind() == io::ErrorKind::PermissionDenied
+                    || err.raw_os_error() == Some(libc::ESRCH) =>
+            {
+                continue;
+            }
+            Err(_) => return None,
+        };
+        let id = parse_linux_proc_stat(&stat)?;
+        if id.pgid != pgid || id.is_zombie {
+            continue;
+        }
+        out.push(SurvivingProcess {
+            pid,
+            started_at_os: id.started_at_os,
+        });
+    }
+    out.sort_by_key(|p| p.pid);
+    out.dedup_by_key(|p| p.pid);
+    Some(out)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn list_live_process_group_members(_pgid: u32) -> Option<Vec<SurvivingProcess>> {
+    None
+}
+
+fn pgid_has_active_processes(pgid: u32) -> bool {
+    if !pgid_is_alive(pgid) {
+        return false;
+    }
+    // `kill(-pgid, 0)` still succeeds if only unreaped zombie process(es) remain in the
+    // process group. Verify whether any non-zombie member actually remains; fail closed if
+    // process-group enumeration is unavailable or incomplete.
+    match list_live_process_group_members(pgid) {
+        Some(members) => !members.is_empty(),
+        None => true,
+    }
+}
+
+fn terminate_verified_pid(pid: u32, expected_start: &str) {
+    if pid <= 1 || expected_start.is_empty() {
+        return;
+    }
+    let Ok(pid_t) = libc::pid_t::try_from(pid) else {
+        return;
+    };
+    let still_matches = || {
+        query_process_identity(pid)
+            .is_some_and(|id| !id.is_zombie && id.started_at_os == expected_start)
+    };
+    if !still_matches() {
+        return;
+    }
+    let _ = unsafe { libc::kill(pid_t, libc::SIGTERM) };
+    let grace_end = Instant::now() + PGID_SIGTERM_GRACE;
+    while Instant::now() < grace_end {
+        if !still_matches() {
+            return;
+        }
+        std::thread::sleep(INSTALL_POLL_INTERVAL);
+    }
+    if still_matches() {
+        let _ = unsafe { libc::kill(pid_t, libc::SIGKILL) };
+        let kill_end = Instant::now() + PGID_SIGKILL_WAIT;
+        while Instant::now() < kill_end {
+            if !still_matches() {
+                return;
+            }
+            std::thread::sleep(INSTALL_POLL_INTERVAL);
+        }
+    }
 }
 
 fn pgid_is_alive(pgid: u32) -> bool {
@@ -608,20 +885,20 @@ fn terminate_process_group(pgid: u32, mut child: Option<&mut Child>) {
         if let Some(ref mut ch) = child {
             let _ = ch.try_wait();
         }
-        if !pgid_is_alive(pgid) {
+        if !pgid_has_active_processes(pgid) {
             break;
         }
         std::thread::sleep(INSTALL_POLL_INTERVAL);
     }
 
-    if pgid_is_alive(pgid) {
+    if pgid_has_active_processes(pgid) {
         let _ = unsafe { libc::kill(neg_pgid, libc::SIGKILL) };
         let kill_end = Instant::now() + PGID_SIGKILL_WAIT;
         while Instant::now() < kill_end {
             if let Some(ref mut ch) = child {
                 let _ = ch.try_wait();
             }
-            if !pgid_is_alive(pgid) {
+            if !pgid_has_active_processes(pgid) {
                 break;
             }
             std::thread::sleep(INSTALL_POLL_INTERVAL);
@@ -2470,21 +2747,14 @@ pub fn recover_crashed_install(
 ) -> Result<Vec<String>, GroveError> {
     let mut notes = Vec::new();
 
-    // 1. Terminate verified surviving installer `-pgid` first.
+    // 1. Verify/terminate surviving installer processes recorded in `grove-active-install.json`
+    //    BEFORE touching `grove-npm-backup.json`.
     let active_path = gitdir.join("grove-active-install.json");
-    if fs::symlink_metadata(&active_path).is_ok() {
-        if let Ok(active) = read_json::<ActiveInstall>(&active_path) {
-            if let Some(actual_start) = query_process_start_id(active.pgid) {
-                if actual_start == active.started_at_os {
-                    terminate_process_group(active.pgid, None);
-                    notes.push(format!(
-                        "terminated surviving installer process group {}",
-                        active.pgid
-                    ));
-                }
-            }
+    if let Ok(meta) = fs::symlink_metadata(&active_path) {
+        if !meta.is_dir() {
+            let active: ActiveInstallRecord = read_json(&active_path)?;
+            recover_active_install_record(&active_path, active, &mut notes)?;
         }
-        let _ = fs::remove_file(&active_path);
     }
 
     // 2. Recover any interrupted `grove-npm-backup.json` journal.
@@ -2520,6 +2790,121 @@ pub fn recover_crashed_install(
     Ok(notes)
 }
 
+fn recover_active_install_record(
+    active_path: &Path,
+    mut active: ActiveInstallRecord,
+    notes: &mut Vec<String>,
+) -> Result<(), GroveError> {
+    let pgid = active.pgid;
+
+    // 1. Check whether the recorded leader PID is still alive with matching identity and PGID.
+    let leader_identity = query_process_identity(pgid);
+    let leader_matches = !active.started_at_os.is_empty()
+        && leader_identity
+            .as_ref()
+            .is_some_and(|id| id.started_at_os == active.started_at_os && id.pgid == pgid);
+    let leader_pid_reused = !active.started_at_os.is_empty()
+        && leader_identity
+            .as_ref()
+            .is_some_and(|id| id.started_at_os != active.started_at_os);
+
+    // 2. Check whether any recorded surviving helper member is still alive with matching identity.
+    let mut verified_live_members: Vec<(SurvivingProcess, ProcessIdentity)> = Vec::new();
+    for member in &active.surviving_members {
+        if member.started_at_os.is_empty() {
+            continue;
+        }
+        if let Some(actual) = query_process_identity(member.pid) {
+            if actual.started_at_os == member.started_at_os {
+                verified_live_members.push((member.clone(), actual));
+            }
+        }
+    }
+
+    let group_verified_ours = leader_matches
+        || verified_live_members
+            .iter()
+            .any(|(_, actual)| actual.pgid == pgid);
+
+    // 3. Terminate ONLY verified processes / process groups (never signal an unverified PGID).
+    if group_verified_ours {
+        terminate_process_group(pgid, None);
+    }
+    for (member, actual) in &verified_live_members {
+        if actual.pgid != pgid {
+            terminate_verified_pid(member.pid, &member.started_at_os);
+        }
+    }
+
+    // 4. Re-verify after termination attempts.
+    let mut still_live_members: Vec<SurvivingProcess> = Vec::new();
+    for member in &active.surviving_members {
+        if member.started_at_os.is_empty() {
+            continue;
+        }
+        if let Some(actual) = query_process_identity(member.pid) {
+            if !actual.is_zombie && actual.started_at_os == member.started_at_os {
+                still_live_members.push(member.clone());
+            }
+        }
+    }
+
+    let pgid_alive = pgid > 1 && pgid_has_active_processes(pgid);
+    if pgid_alive && group_verified_ours {
+        let mut refreshed = list_live_process_group_members(pgid).unwrap_or_default();
+        for m in still_live_members {
+            if !refreshed.iter().any(|r| r.pid == m.pid) {
+                refreshed.push(m);
+            }
+        }
+        refreshed.sort_by_key(|p| p.pid);
+        active.helpers_survived = true;
+        active.surviving_members = refreshed;
+        let _ = write_json_atomic(active_path, &active, 0o600);
+        return Err(GroveError::Operational(format!(
+            "surviving installer process group {pgid} did not terminate during recovery; retaining active-install and backup journals"
+        )));
+    }
+
+    if !still_live_members.is_empty() {
+        active.helpers_survived = true;
+        active.surviving_members = still_live_members;
+        let _ = write_json_atomic(active_path, &active, 0o600);
+        return Err(GroveError::Operational(format!(
+            "surviving installer helper process(es) for group {pgid} did not terminate during recovery; retaining active-install and backup journals"
+        )));
+    }
+
+    // 5. No verified leader or recorded member is alive; confirm the process group is gone before
+    //    allowing journal removal or npm backup rollback.
+    if pgid_alive {
+        // Under POSIX (Linux & macOS), PID `pgid` cannot be reallocated to a new process while any
+        // member still belongs to process group `pgid`. For a normal (non-`helpers_survived`)
+        // active-install journal, a different process now occupying PID `pgid` proves the old
+        // installer group exited completely. Never signal `-pgid`.
+        if leader_pid_reused && !active.helpers_survived {
+            let _ = fs::remove_file(active_path);
+            return Ok(());
+        }
+        return Err(GroveError::Operational(format!(
+            "cannot verify surviving installer process group {pgid} has exited (group still active without a verifiable member identity); retaining active-install and backup journals without signaling"
+        )));
+    }
+
+    // 6. Group is proven gone (`ESRCH` and all verified members exited).
+    if group_verified_ours || !verified_live_members.is_empty() {
+        notes.push(format!(
+            "terminated surviving installer process group {pgid}"
+        ));
+    } else if active.helpers_survived {
+        notes.push(format!(
+            "verified surviving installer process group {pgid} has exited"
+        ));
+    }
+    let _ = fs::remove_file(active_path);
+    Ok(())
+}
+
 struct ActiveNpmBackup {
     journal_path: PathBuf,
     wt_parent: PathBuf,
@@ -2540,6 +2925,7 @@ impl ActiveNpmBackup {
         let existing_dirs = discover_existing_node_modules(
             &wt_root,
             dir_rel,
+            PackageManager::Npm,
             recorded_installed_paths,
             all_detected,
         )?;
@@ -2761,7 +3147,95 @@ fn dir_has_js_lockfile(wt_root: &SafeRoot, dir: &Path) -> bool {
         .any(|name| file_exists_regular(wt_root, &join_rel(dir, name)))
 }
 
-fn is_independent_nested_root(
+struct NpmWorkspaceMatcher {
+    rules: Vec<(bool, GlobMatcher)>,
+}
+
+impl NpmWorkspaceMatcher {
+    fn from_package_json(wt_root: &SafeRoot, dir_rel: &Path) -> Self {
+        let Some(text) = read_small_text(wt_root, &join_rel(dir_rel, "package.json")) else {
+            return Self { rules: Vec::new() };
+        };
+        Self::from_json_str(&text)
+    }
+
+    fn from_json_str(text: &str) -> Self {
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(text) else {
+            return Self { rules: Vec::new() };
+        };
+        let Some(ws) = val.get("workspaces") else {
+            return Self { rules: Vec::new() };
+        };
+        let raw_patterns: Option<&Vec<serde_json::Value>> = if let Some(arr) = ws.as_array() {
+            Some(arr)
+        } else {
+            ws.as_object()
+                .and_then(|obj| obj.get("packages"))
+                .and_then(|pkgs| pkgs.as_array())
+        };
+        let Some(items) = raw_patterns else {
+            return Self { rules: Vec::new() };
+        };
+
+        let mut rules = Vec::new();
+        for item in items {
+            let Some(raw) = item.as_str() else {
+                continue;
+            };
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let (negated, pat_body) = match trimmed.strip_prefix('!') {
+                Some(rest) => (true, rest.trim()),
+                None => (false, trimmed),
+            };
+            let normalized = normalize_workspace_glob(pat_body);
+            if normalized.is_empty() {
+                continue;
+            }
+            if let Ok(glob) = GlobBuilder::new(&normalized)
+                .literal_separator(true)
+                .build()
+            {
+                rules.push((negated, glob.compile_matcher()));
+            }
+        }
+        Self { rules }
+    }
+
+    fn is_member(&self, sub_rel: &Path) -> bool {
+        if self.rules.is_empty() || sub_rel.as_os_str().is_empty() {
+            return false;
+        }
+        let mut matched = false;
+        for (negated, matcher) in &self.rules {
+            if matcher.is_match(sub_rel) {
+                matched = !*negated;
+            }
+        }
+        matched
+    }
+}
+
+fn normalize_workspace_glob(raw: &str) -> String {
+    let mut s = raw.trim();
+    loop {
+        if let Some(rest) = s.strip_prefix("./") {
+            s = rest;
+        } else if let Some(rest) = s.strip_prefix('/') {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some(rest) = s.strip_suffix('/') {
+        s = rest;
+    }
+    s.to_string()
+}
+
+fn is_independent_nested_js_root(
     wt_root: &SafeRoot,
     dir_rel: &Path,
     candidate_dir: &Path,
@@ -2770,13 +3244,16 @@ fn is_independent_nested_root(
     if !is_strict_descendant_dir(dir_rel, candidate_dir) {
         return false;
     }
-    if all_detected.iter().any(|eco| eco.dir_rel == candidate_dir) {
+    if all_detected
+        .iter()
+        .any(|eco| eco.ecosystem == Ecosystem::Js && eco.dir_rel == candidate_dir)
+    {
         return true;
     }
     dir_has_js_lockfile(wt_root, candidate_dir)
 }
 
-fn is_inside_independent_nested_root(
+fn is_inside_independent_nested_js_root(
     wt_root: &SafeRoot,
     dir_rel: &Path,
     nm_path: &Path,
@@ -2787,7 +3264,7 @@ fn is_inside_independent_nested_root(
         if dir == dir_rel || (dir_rel.as_os_str().is_empty() && dir.as_os_str().is_empty()) {
             break;
         }
-        if is_independent_nested_root(wt_root, dir_rel, dir, all_detected) {
+        if is_independent_nested_js_root(wt_root, dir_rel, dir, all_detected) {
             return true;
         }
         cur = dir.parent();
@@ -2795,24 +3272,61 @@ fn is_inside_independent_nested_root(
     false
 }
 
+fn is_owned_js_node_modules(
+    wt_root: &SafeRoot,
+    dir_rel: &Path,
+    nm_path: &Path,
+    npm_workspaces: Option<&NpmWorkspaceMatcher>,
+    all_detected: &[DetectedEcosystem],
+) -> bool {
+    if nm_path.file_name() != Some(OsStr::new("node_modules")) {
+        return false;
+    }
+    if !dir_rel.as_os_str().is_empty() && !nm_path.starts_with(dir_rel) {
+        return false;
+    }
+    let nm_parent = nm_path.parent().unwrap_or_else(|| Path::new(""));
+    if nm_parent == dir_rel || (dir_rel.as_os_str().is_empty() && nm_parent.as_os_str().is_empty())
+    {
+        return true;
+    }
+    if !is_strict_descendant_dir(dir_rel, nm_parent) {
+        return false;
+    }
+    if is_inside_independent_nested_js_root(wt_root, dir_rel, nm_path, all_detected) {
+        return false;
+    }
+    if let Some(workspaces) = npm_workspaces {
+        let sub_rel = if dir_rel.as_os_str().is_empty() {
+            nm_parent
+        } else {
+            let Ok(stripped) = nm_parent.strip_prefix(dir_rel) else {
+                return false;
+            };
+            stripped
+        };
+        return workspaces.is_member(sub_rel)
+            && file_exists_regular(wt_root, &join_rel(nm_parent, "package.json"));
+    }
+    true
+}
+
 fn discover_existing_node_modules(
     wt_root: &SafeRoot,
     dir_rel: &Path,
+    pm: PackageManager,
     recorded_installed_paths: Option<&[String]>,
     all_detected: &[DetectedEcosystem],
 ) -> Result<Vec<String>, GroveError> {
+    let npm_workspaces = (pm == PackageManager::Npm)
+        .then(|| NpmWorkspaceMatcher::from_package_json(wt_root, dir_rel));
     let mut found = BTreeSet::new();
 
     if let Some(recorded) = recorded_installed_paths {
         for raw in recorded {
             let p = Path::new(raw);
-            if p.file_name() != Some(OsStr::new("node_modules")) {
-                continue;
-            }
-            if !dir_rel.as_os_str().is_empty() && !p.starts_with(dir_rel) {
-                continue;
-            }
-            if is_inside_independent_nested_root(wt_root, dir_rel, p, all_detected) {
+            if !is_owned_js_node_modules(wt_root, dir_rel, p, npm_workspaces.as_ref(), all_detected)
+            {
                 continue;
             }
             if let Ok(Some(meta)) = wt_root.lstat(p) {
@@ -2833,7 +3347,7 @@ fn discover_existing_node_modules(
     }
 
     // Also scan for nested workspace `node_modules` directories (without descending into `node_modules`
-    // or independent nested application roots that own their own lockfile / detected ecosystem root).
+    // or independent nested JS application roots that own their own JS lockfile / JS ecosystem root).
     let walked = wt_root.walk_files_with_kind(&|rel, is_dir| {
         if !is_dir {
             return true;
@@ -2851,7 +3365,7 @@ fn discover_existing_node_modules(
                 return true;
             }
         }
-        if is_independent_nested_root(wt_root, dir_rel, rel, all_detected) {
+        if is_independent_nested_js_root(wt_root, dir_rel, rel, all_detected) {
             return true;
         }
         // Do not descend *inside* a `node_modules` directory, but allow visiting `node_modules` itself.
@@ -2864,9 +3378,13 @@ fn discover_existing_node_modules(
     for entry in walked {
         if entry.is_dir
             && !entry.is_symlink
-            && entry.rel_path.file_name() == Some(OsStr::new("node_modules"))
-            && (dir_rel.as_os_str().is_empty() || entry.rel_path.starts_with(dir_rel))
-            && !is_inside_independent_nested_root(wt_root, dir_rel, &entry.rel_path, all_detected)
+            && is_owned_js_node_modules(
+                wt_root,
+                dir_rel,
+                &entry.rel_path,
+                npm_workspaces.as_ref(),
+                all_detected,
+            )
         {
             if let Ok(key) = rel_path_key(&entry.rel_path) {
                 found.insert(key);
@@ -3101,38 +3619,34 @@ fn run_pgid_subprocess(
     let pgid = child.id();
 
     let active_path = active_install_gitdir.map(|gd| gd.join("grove-active-install.json"));
+    let mut active_record: Option<ActiveInstallRecord> = None;
     if let Some(ref path) = active_path {
         let started_at_os = query_process_start_id(pgid).unwrap_or_default();
-        if let Err(err) = write_json_atomic(
-            path,
-            &ActiveInstall {
-                version: STATE_SCHEMA_VERSION,
-                pgid,
-                started_at_os,
-            },
-            0o600,
-        ) {
+        let record = ActiveInstallRecord {
+            version: STATE_SCHEMA_VERSION,
+            pgid,
+            started_at_os,
+            helpers_survived: false,
+            surviving_members: Vec::new(),
+        };
+        if let Err(err) = write_json_atomic(path, &record, 0o600) {
             terminate_process_group(pgid, Some(&mut child));
             return Err(err);
         }
+        active_record = Some(record);
     }
 
     let result = loop {
         match child.try_wait()? {
             Some(status) => {
-                if !status.success() && pgid > 1 {
-                    let neg_pgid = -(pgid as libc::pid_t);
-                    let rc = unsafe { libc::kill(neg_pgid, 0) };
-                    let group_gone =
-                        rc < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
-                    if !group_gone {
-                        terminate_process_group(pgid, None);
-                        let rc_after = unsafe { libc::kill(neg_pgid, 0) };
-                        let gone_after = rc_after < 0
-                            && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
-                        if !gone_after {
-                            break SubprocessOutcome::HelpersSurvived;
-                        }
+                // Check for remaining helper processes in the installer's process group on ALL
+                // exits (including exit 0) before committing/deleting npm backups or recording
+                // the install as current. When no helpers remain, `pgid_is_alive` immediately
+                // returns `false` (ESRCH) and preserves the normal success path.
+                if pgid > 1 && pgid_has_active_processes(pgid) {
+                    terminate_process_group(pgid, None);
+                    if pgid_has_active_processes(pgid) {
+                        break SubprocessOutcome::HelpersSurvived;
                     }
                 }
                 let log_tail = log_guard.read_tail(MAX_INSTALL_LOG_TAIL_BYTES);
@@ -3141,11 +3655,17 @@ fn run_pgid_subprocess(
             None => {
                 if let Some(sig) = SignalTrapGuard::take_signal() {
                     terminate_process_group(pgid, Some(&mut child));
+                    if pgid > 1 && pgid_has_active_processes(pgid) {
+                        break SubprocessOutcome::HelpersSurvived;
+                    }
                     break SubprocessOutcome::Interrupted(sig);
                 }
                 let now = Instant::now();
                 if now >= deadline {
                     terminate_process_group(pgid, Some(&mut child));
+                    if pgid > 1 && pgid_has_active_processes(pgid) {
+                        break SubprocessOutcome::HelpersSurvived;
+                    }
                     break SubprocessOutcome::TimedOut;
                 }
                 let remaining = deadline.saturating_duration_since(now);
@@ -3154,10 +3674,14 @@ fn run_pgid_subprocess(
         }
     };
 
-    if !matches!(result, SubprocessOutcome::HelpersSurvived) {
-        if let Some(path) = active_path {
-            let _ = fs::remove_file(path);
+    if matches!(result, SubprocessOutcome::HelpersSurvived) {
+        if let (Some(ref path), Some(mut record)) = (active_path, active_record) {
+            record.helpers_survived = true;
+            record.surviving_members = list_live_process_group_members(pgid).unwrap_or_default();
+            let _ = write_json_atomic(path, &record, 0o600);
         }
+    } else if let Some(path) = active_path {
+        let _ = fs::remove_file(path);
     }
     Ok(result)
 }
@@ -3255,8 +3779,13 @@ fn scan_installed_paths(
 ) -> Result<Vec<String>, GroveError> {
     match target.ecosystem {
         Ecosystem::Js => {
-            let mut paths =
-                discover_existing_node_modules(wt_root, &target.dir_rel, None, all_detected)?;
+            let mut paths = discover_existing_node_modules(
+                wt_root,
+                &target.dir_rel,
+                target.pm,
+                None,
+                all_detected,
+            )?;
             for pnp in [".pnp.cjs", ".pnp.loader.mjs"] {
                 let rel = join_rel(&target.dir_rel, pnp);
                 if file_exists_regular(wt_root, &rel) {
@@ -3292,7 +3821,7 @@ fn scan_installed_paths(
 
 fn is_ecosystem_up_to_date(
     wt_root: &SafeRoot,
-    marker: &HydratedMarker,
+    marker: &HydratedMarkerRecord,
     target: &DetectedEcosystem,
     current_hash: &str,
 ) -> bool {
@@ -3612,7 +4141,7 @@ pub fn run_hydrate_with_io(
     };
 
     if Instant::now() >= deadline {
-        return Ok(make_timed_out(
+        let mut out = make_timed_out(
             TrustState::Unverified {
                 reason: "hydration timed out".to_string(),
             },
@@ -3620,7 +4149,9 @@ pub fn run_hydrate_with_io(
             warnings,
             prelim_effective,
             "after acquiring worktree.lock",
-        ));
+        );
+        out.trust_evaluated = false;
+        return Ok(out);
     }
 
     // Re-verify `<gitdir>` and worktree identity inside `worktree.lock` (§5.3).
@@ -3632,7 +4163,7 @@ pub fn run_hydrate_with_io(
     warnings.extend(recovery_notes);
 
     if Instant::now() >= deadline {
-        return Ok(make_timed_out(
+        let mut out = make_timed_out(
             TrustState::Unverified {
                 reason: "hydration timed out".to_string(),
             },
@@ -3640,7 +4171,9 @@ pub fn run_hydrate_with_io(
             warnings,
             prelim_effective,
             "after crash recovery",
-        ));
+        );
+        out.trust_evaluated = false;
+        return Ok(out);
     }
 
     // Re-resolve HEAD inside `worktree.lock` so `target_head_oid` always matches the locked
@@ -3858,7 +4391,7 @@ pub fn run_hydrate_with_io(
     let current_ports_hash = compute_ports_config_hash(&effective_config.ports);
 
     let marker_path = gitdir.join("grove-hydrated.json");
-    let existing_marker = read_json_optional::<HydratedMarker>(&marker_path)?;
+    let existing_marker = read_json_optional::<HydratedMarkerRecord>(&marker_path)?;
 
     // Existing branch switch in `--git-post-checkout` when deps already exist:
     // refresh `.env`/ports only unless `hydrate.on_switch = true` (§6.3).
@@ -3868,7 +4401,7 @@ pub fn run_hydrate_with_io(
             && !effective_config.hydrate.on_switch
             && existing_marker
                 .as_ref()
-                .is_some_and(|m| !m.ecosystem_hashes.is_empty())
+                .is_some_and(HydratedMarkerRecord::has_successful_install)
         {
             if let Some(mut marker) = existing_marker {
                 let lockfile_changed = detected.iter().any(|t| {
@@ -4099,6 +4632,7 @@ pub fn run_hydrate_with_io(
         match install_res {
             InstallOutcome::Success => {
                 let installed_paths = scan_installed_paths(&wt_root, target, &detected)?;
+                marker.installed_ecosystems.insert(key.clone());
                 if let Some(hash) = current_hashes.ecosystem_hashes.get(&key) {
                     if is_incomplete_ecosystem_hash(hash) {
                         marker.ecosystem_hashes.remove(&key);
@@ -4446,4 +4980,58 @@ fn rel_path_key(rel: &Path) -> Result<String, GroveError> {
         parts.push(s.to_string());
     }
     Ok(parts.join("/"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn npm_workspace_matcher_supports_array_object_negation_and_literal_separator() {
+        let arr = NpmWorkspaceMatcher::from_json_str(
+            r#"{"name":"root","workspaces":["./packages/*/","tools/cli","!packages/ignored"]}"#,
+        );
+        assert!(arr.is_member(Path::new("packages/ui")));
+        assert!(arr.is_member(Path::new("tools/cli")));
+        assert!(!arr.is_member(Path::new("packages/ignored")));
+        assert!(!arr.is_member(Path::new("packages/ui/nested")));
+        assert!(!arr.is_member(Path::new("apps/web")));
+
+        let obj = NpmWorkspaceMatcher::from_json_str(
+            r#"{"name":"root","workspaces":{"packages":["packages/**","!packages/skip"]}}"#,
+        );
+        assert!(obj.is_member(Path::new("packages/ui")));
+        assert!(obj.is_member(Path::new("packages/ui/nested")));
+        assert!(!obj.is_member(Path::new("packages/skip")));
+        assert!(!obj.is_member(Path::new("services/api")));
+
+        let empty = NpmWorkspaceMatcher::from_json_str(r#"{"name":"plain"}"#);
+        assert!(!empty.is_member(Path::new("packages/ui")));
+    }
+
+    #[test]
+    fn parse_linux_proc_stat_extracts_pgid_starttime_and_zombie_state() {
+        // Real Linux `/proc/<pid>/stat` format including spaces and parens in comm:
+        // fields: 1(pid) 2(comm) 3(state) 4(ppid) 5(pgrp) ... 22(starttime)
+        let live = "4321 (npm (ci) worker) S 1 4300 4300 0 -1 4194304 100 0 0 0 1 2 0 0 20 0 1 0 987654321 1000 50";
+        assert_eq!(
+            parse_linux_proc_stat(live),
+            Some(ProcessIdentity {
+                pgid: 4300,
+                started_at_os: "987654321".to_string(),
+                is_zombie: false,
+            })
+        );
+
+        let zombie =
+            "4322 (sleep) Z 100 4300 4300 0 -1 4194304 10 0 0 0 0 0 0 0 20 0 1 0 123456 0 0";
+        assert_eq!(
+            parse_linux_proc_stat(zombie),
+            Some(ProcessIdentity {
+                pgid: 4300,
+                started_at_os: "123456".to_string(),
+                is_zombie: true,
+            })
+        );
+    }
 }

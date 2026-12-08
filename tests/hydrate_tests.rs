@@ -17,6 +17,7 @@ use grove::hydrate::{
     check_runtime_pin_abi_in_dir, query_process_start_id, recover_crashed_install, run_hydrate,
     run_hydrate_with_io, AbiCheck, Ecosystem, HydrateOptions, SanitizedToolEnv,
 };
+use grove::locks::LockManager;
 use grove::trust::{FullTrustSource, TrustState};
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -2433,4 +2434,698 @@ fn hook_wrappers_skip_non_v2_executable_and_fall_through_to_v2_or_orig() {
             "post-checkout wrapper must fall through to post-checkout.grove-orig when no v2 candidate matches"
         );
     }
+}
+
+#[test]
+fn npm_ci_backup_includes_workspace_with_other_ecosystem_and_excludes_non_workspace_app() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(
+        ".gitignore",
+        "node_modules/\npackages/*/node_modules/\nservices/api/node_modules/\napps/standalone/node_modules/\n.venv/\npackages/ui/.venv/\nservices/api/.venv/\n.env.local\n",
+        "gitignore",
+    );
+    repo.commit_file(
+        ".grove.toml",
+        "version = 1\n\n[hydrate]\ndirs = [\".\", \"packages/ui\", \"services/api\"]\n",
+        "grove.toml with uv targets",
+    );
+    // Object-form npm workspaces with negation.
+    repo.commit_file(
+        "package.json",
+        "{\"name\":\"root-app\",\"workspaces\":{\"packages\":[\"packages/*\",\"!packages/excluded\"]}}\n",
+        "root package.json",
+    );
+    repo.commit_file(
+        "package-lock.json",
+        "{\"name\":\"root-app\",\"lockfileVersion\":3}\n",
+        "root package-lock.json",
+    );
+    // packages/ui: BOTH a root npm workspace AND a configured uv target (no JS lockfile) -> MUST be backed up!
+    repo.commit_file(
+        "packages/ui/package.json",
+        "{\"name\":\"@root/ui\"}\n",
+        "workspace ui package.json",
+    );
+    repo.commit_file(
+        "packages/ui/uv.lock",
+        "version = 1\n",
+        "workspace ui uv.lock",
+    );
+    // packages/excluded: explicitly excluded by `!packages/excluded` -> MUST NOT be backed up.
+    repo.commit_file(
+        "packages/excluded/package.json",
+        "{\"name\":\"@root/excluded\"}\n",
+        "excluded workspace package.json",
+    );
+    // services/api: configured uv target OUTSIDE npm workspaces (no JS lockfile) -> MUST NOT be backed up.
+    repo.commit_file(
+        "services/api/package.json",
+        "{\"name\":\"separate-api\"}\n",
+        "separate api package.json",
+    );
+    repo.commit_file("services/api/uv.lock", "version = 1\n", "api uv.lock");
+    // apps/standalone: outside npm workspaces with no lockfile at all -> MUST NOT be backed up.
+    repo.commit_file(
+        "apps/standalone/package.json",
+        "{\"name\":\"standalone\"}\n",
+        "standalone package.json",
+    );
+
+    let wt = repo.add_worktree("wt-npm-ws-uv", "feat/npm-ws-uv");
+
+    fs::create_dir_all(wt.join("node_modules")).unwrap();
+    fs::write(wt.join("node_modules/root-keep.txt"), "root-orig\n").unwrap();
+    fs::create_dir_all(wt.join("packages/ui/node_modules")).unwrap();
+    fs::write(wt.join("packages/ui/node_modules/ui-keep.txt"), "ui-orig\n").unwrap();
+    fs::create_dir_all(wt.join("packages/excluded/node_modules")).unwrap();
+    fs::write(
+        wt.join("packages/excluded/node_modules/excl-keep.txt"),
+        "excl-orig\n",
+    )
+    .unwrap();
+    fs::create_dir_all(wt.join("services/api/node_modules")).unwrap();
+    fs::write(
+        wt.join("services/api/node_modules/api-keep.txt"),
+        "api-orig\n",
+    )
+    .unwrap();
+    fs::create_dir_all(wt.join("apps/standalone/node_modules")).unwrap();
+    fs::write(
+        wt.join("apps/standalone/node_modules/standalone-keep.txt"),
+        "standalone-orig\n",
+    )
+    .unwrap();
+
+    let fake_bin = home_tmp.path().join("bin-npm-ws-uv");
+    let check_marker = home_tmp.path().join("npm-ws-uv-check.ok");
+    write_executable(
+        &fake_bin,
+        "npm",
+        &format!(
+            "#!/bin/sh\nif [ ! -e node_modules ] && [ ! -e packages/ui/node_modules ] && [ -f packages/excluded/node_modules/excl-keep.txt ] && [ -f services/api/node_modules/api-keep.txt ] && [ -f apps/standalone/node_modules/standalone-keep.txt ]; then\n  echo ok > '{}'\nfi\nmkdir -p node_modules packages/ui/node_modules\necho partial > node_modules/partial.txt\necho partial > packages/ui/node_modules/partial.txt\nexit 1\n",
+            check_marker.display()
+        ),
+    );
+    write_executable(&fake_bin, "uv", "#!/bin/sh\nmkdir -p .venv\nexit 0\n");
+
+    enroll_repo(
+        &home,
+        &repo,
+        "npm-ws-uv-0001",
+        vec![fake_bin.clone()],
+        HydrateConfigPatch::default(),
+    );
+
+    let new_path = base_path_with(&fake_bin);
+    let _env = EnvGuard::set(&[
+        ("GROVE_HOME", Some(home.root.as_os_str())),
+        ("PATH", Some(&new_path)),
+    ]);
+
+    let outcome = run_hydrate(&HydrateOptions {
+        target_path: Some(wt.clone()),
+        global_repo: None,
+        quiet: true,
+        git_post_checkout: None,
+        session_start: false,
+        trust: false,
+        allow_dirty: false,
+    })
+    .expect("run_hydrate with npm workspace + uv target");
+
+    assert!(
+        outcome.failed_ecosystems.iter().any(|(k, _)| k == ".:js"),
+        "expected root .:js failure, got: {:?}",
+        outcome.failed_ecosystems
+    );
+    assert!(
+        check_marker.exists(),
+        "root + packages/ui (npm workspace + uv target) must be backed up while non-workspace/excluded dirs remain untouched"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("node_modules/root-keep.txt")).unwrap(),
+        "root-orig\n"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("packages/ui/node_modules/ui-keep.txt")).unwrap(),
+        "ui-orig\n"
+    );
+    assert!(!wt.join("node_modules/partial.txt").exists());
+    assert!(!wt.join("packages/ui/node_modules/partial.txt").exists());
+    assert_eq!(
+        fs::read_to_string(wt.join("packages/excluded/node_modules/excl-keep.txt")).unwrap(),
+        "excl-orig\n"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("services/api/node_modules/api-keep.txt")).unwrap(),
+        "api-orig\n"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("apps/standalone/node_modules/standalone-keep.txt")).unwrap(),
+        "standalone-orig\n"
+    );
+}
+
+#[test]
+fn npm_ci_zero_exit_terminates_remaining_helpers_before_committing_backup_and_marker() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(".gitignore", "node_modules/\n.env.local\n", "gitignore");
+    repo.commit_file(
+        "package.json",
+        "{\"name\":\"zero-helper\"}\n",
+        "package.json",
+    );
+    repo.commit_file(
+        "package-lock.json",
+        "{\"name\":\"zero-helper\",\"lockfileVersion\":3}\n",
+        "package-lock.json",
+    );
+
+    let wt = repo.add_worktree("wt-zero-helper", "feat/zero-helper");
+    let gitdir = worktree_gitdir(&wt);
+    fs::create_dir_all(wt.join("node_modules")).unwrap();
+    fs::write(wt.join("node_modules/old.txt"), "old-deps\n").unwrap();
+
+    let fake_bin = home_tmp.path().join("bin-zero-helper");
+    let helper_pid_file = home_tmp.path().join("helper.pid");
+    let helper_saw_uncommitted = home_tmp.path().join("helper-saw-uncommitted.txt");
+    let active_json = gitdir.join("grove-active-install.json");
+    let backup_json = gitdir.join("grove-npm-backup.json");
+    let hydrated_json = gitdir.join("grove-hydrated.json");
+
+    // Fake `npm` creates new node_modules, spawns a background helper that traps SIGTERM
+    // (staying alive past leader exit 0 until SIGKILL) and checks that Grove has NOT deleted
+    // the active/backup journals or written grove-hydrated.json while the helper is alive.
+    write_executable(
+        &fake_bin,
+        "npm",
+        &format!(
+            "#!/bin/sh\nmkdir -p node_modules\necho fresh > node_modules/fresh.txt\n(\n  trap '' TERM\n  echo $$ > '{helper_pid}'\n  sleep 0.12\n  if [ -f '{active}' ] && [ -f '{backup}' ] && [ ! -e '{hydrated}' ]; then\n    echo held > '{saw}'\n  fi\n  sleep 30\n) &\nwhile [ ! -s '{helper_pid}' ]; do sleep 0.01; done\nexit 0\n",
+            helper_pid = helper_pid_file.display(),
+            active = active_json.display(),
+            backup = backup_json.display(),
+            hydrated = hydrated_json.display(),
+            saw = helper_saw_uncommitted.display(),
+        ),
+    );
+
+    enroll_repo(
+        &home,
+        &repo,
+        "zero-helper-0001",
+        vec![fake_bin.clone()],
+        HydrateConfigPatch::default(),
+    );
+
+    let new_path = base_path_with(&fake_bin);
+    let _env = EnvGuard::set(&[
+        ("GROVE_HOME", Some(home.root.as_os_str())),
+        ("PATH", Some(&new_path)),
+    ]);
+
+    let outcome = run_hydrate(&HydrateOptions {
+        target_path: Some(wt.clone()),
+        global_repo: None,
+        quiet: true,
+        git_post_checkout: None,
+        session_start: false,
+        trust: false,
+        allow_dirty: false,
+    })
+    .expect("run_hydrate after zero-exit leader with lingering helper");
+
+    assert!(
+        outcome.hydrated_ecosystems.iter().any(|k| k == ".:js"),
+        "expected .:js to commit after helper process group stopped, got: {:?}",
+        outcome.hydrated_ecosystems
+    );
+    assert_eq!(
+        fs::read_to_string(&helper_saw_uncommitted).unwrap_or_default().trim(),
+        "held",
+        "Grove must keep active/backup journals and omit grove-hydrated.json while helper is still alive after exit 0"
+    );
+
+    let helper_pid: libc::pid_t = fs::read_to_string(&helper_pid_file)
+        .expect("read helper pid")
+        .trim()
+        .parse()
+        .expect("parse helper pid");
+    let rc = unsafe { libc::kill(helper_pid, 0) };
+    assert!(
+        rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH),
+        "remaining helper pid {helper_pid} must be terminated before commit completes"
+    );
+    assert!(!active_json.exists());
+    assert!(!backup_json.exists());
+    assert!(hydrated_json.exists());
+    assert_eq!(
+        fs::read_to_string(wt.join("node_modules/fresh.txt")).unwrap(),
+        "fresh\n"
+    );
+}
+
+#[test]
+fn recover_crashed_install_handles_reaped_leader_survivors_without_signaling_reused_pgid() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (home_tmp, _home) = setup_grove_home();
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(".gitignore", "node_modules/\n", "gitignore");
+    let wt = repo.add_worktree("wt-survivor-rec", "feat/survivor-rec");
+    let gitdir = worktree_gitdir(&wt);
+    let wt_parent = wt.parent().expect("worktree parent");
+
+    let stage_backup = |tag: &str, original_text: &str| -> PathBuf {
+        let _ = fs::remove_dir_all(wt.join("node_modules"));
+        let backup_dir = wt_parent.join(format!(".grove-npm-backup-88888-{tag}"));
+        let _ = fs::remove_dir_all(&backup_dir);
+        fs::create_dir_all(backup_dir.join("0")).unwrap();
+        fs::write(backup_dir.join("0/keep.txt"), original_text).unwrap();
+        fs::create_dir_all(wt.join("node_modules")).unwrap();
+        fs::write(wt.join("node_modules/corrupt.txt"), "half-baked\n").unwrap();
+        write_json_atomic(
+            &gitdir.join("grove-npm-backup.json"),
+            &NpmBackupJournal {
+                version: STATE_SCHEMA_VERSION,
+                phase: NpmBackupPhase::Installing,
+                backup_dir: backup_dir.to_string_lossy().into_owned(),
+                entries: vec![NpmBackupEntry {
+                    rel_path: "node_modules".to_string(),
+                    backup_name: "0".to_string(),
+                }],
+            },
+            0o600,
+        )
+        .unwrap();
+        backup_dir
+    };
+
+    // Case A: Leader exited & was reaped, leaving a live helper in leaderless PGID `P`,
+    // with helper identity recorded in `surviving_members`. Recovery must verify & terminate
+    // the helper group, then restore the npm backup.
+    let helper_pid_file = home_tmp.path().join("case-a-helper.pid");
+    let mut leader_cmd = Command::new("/bin/sh");
+    leader_cmd
+        .args([
+            "-c",
+            &format!(
+                "/bin/sleep 60 &\necho $! > '{}'\nexit 0\n",
+                helper_pid_file.display()
+            ),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    unsafe {
+        leader_cmd.pre_exec(|| {
+            if libc::setpgid(0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut leader = leader_cmd.spawn().expect("spawn case A leader");
+    let leader_pgid = leader.id();
+    let _ = leader.wait().expect("reap case A leader");
+    let wait_deadline = Instant::now() + Duration::from_secs(3);
+    while fs::read_to_string(&helper_pid_file)
+        .unwrap_or_default()
+        .trim()
+        .is_empty()
+        && Instant::now() < wait_deadline
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let helper_pid: u32 = fs::read_to_string(&helper_pid_file)
+        .expect("read helper pid")
+        .trim()
+        .parse()
+        .expect("parse helper pid");
+    let helper_start = query_process_start_id(helper_pid).expect("query surviving helper start id");
+    assert!(
+        query_process_start_id(leader_pgid).is_none(),
+        "leader PID {leader_pgid} should already be reaped"
+    );
+
+    let backup_a = stage_backup("caseaa", "case-a-original\n");
+    let survivor_json = serde_json::json!({
+        "version": STATE_SCHEMA_VERSION,
+        "pgid": leader_pgid,
+        "started_at_os": "dead-leader-token",
+        "helpers_survived": true,
+        "surviving_members": [
+            { "pid": helper_pid, "started_at_os": helper_start }
+        ]
+    });
+    fs::write(
+        gitdir.join("grove-active-install.json"),
+        serde_json::to_vec_pretty(&survivor_json).unwrap(),
+    )
+    .unwrap();
+
+    let notes_a = recover_crashed_install(&gitdir, &wt)
+        .expect("recovery must terminate verified helper and restore backup");
+    assert!(
+        notes_a.iter().any(|n| n.contains("terminated surviving")),
+        "expected termination note, got: {notes_a:?}"
+    );
+    let kill_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let rc = unsafe { libc::kill(helper_pid as libc::pid_t, 0) };
+        if rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+            break;
+        }
+        assert!(
+            Instant::now() < kill_deadline,
+            "verified surviving helper pid {helper_pid} was not terminated"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        fs::read_to_string(wt.join("node_modules/keep.txt")).unwrap(),
+        "case-a-original\n"
+    );
+    assert!(!backup_a.exists());
+    assert!(!gitdir.join("grove-active-install.json").exists());
+    assert!(!gitdir.join("grove-npm-backup.json").exists());
+
+    // Case B: Unverified survivor journal (`helpers_survived: true`, no matching member) whose
+    // saved PGID is currently occupied by an unrelated live process. Recovery MUST NOT signal
+    // that PGID and MUST retain both journals + refuse rollback until the group is gone.
+    let mut unrelated_cmd = Command::new("/bin/sleep");
+    unrelated_cmd
+        .arg("60")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    unsafe {
+        unrelated_cmd.pre_exec(|| {
+            if libc::setpgid(0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut unrelated = unrelated_cmd.spawn().expect("spawn unrelated process");
+    let unrelated_pgid = unrelated.id();
+
+    let backup_b = stage_backup("casebb", "case-b-original\n");
+    let unverified_json = serde_json::json!({
+        "version": STATE_SCHEMA_VERSION,
+        "pgid": unrelated_pgid,
+        "started_at_os": "old-reaped-leader",
+        "helpers_survived": true,
+        "surviving_members": []
+    });
+    fs::write(
+        gitdir.join("grove-active-install.json"),
+        serde_json::to_vec_pretty(&unverified_json).unwrap(),
+    )
+    .unwrap();
+
+    let err = recover_crashed_install(&gitdir, &wt)
+        .expect_err("must refuse rollback while unverified survivor group is still active");
+    assert!(
+        matches!(err, GroveError::Operational(_)),
+        "expected Operational error, got: {err:?}"
+    );
+    assert!(
+        unrelated.try_wait().unwrap().is_none(),
+        "unrelated process in potentially reused PGID {unrelated_pgid} must NEVER be signaled"
+    );
+    assert!(
+        gitdir.join("grove-active-install.json").exists(),
+        "grove-active-install.json must be retained while unverified"
+    );
+    assert!(
+        gitdir.join("grove-npm-backup.json").exists(),
+        "grove-npm-backup.json must be retained while unverified"
+    );
+    assert!(backup_b.exists(), "backup dir must remain intact");
+    assert!(
+        wt.join("node_modules/corrupt.txt").exists(),
+        "backup must NOT be restored while unverified"
+    );
+
+    // Once the process group is genuinely gone (`ESRCH`), recovery restores normally.
+    let _ = unrelated.kill();
+    let _ = unrelated.wait();
+
+    let notes_b = recover_crashed_install(&gitdir, &wt)
+        .expect("recovery must restore backup once surviving group is proven gone");
+    assert!(
+        notes_b.iter().any(|n| n.contains("has exited")),
+        "expected exit verification note, got: {notes_b:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("node_modules/keep.txt")).unwrap(),
+        "case-b-original\n"
+    );
+    assert!(!backup_b.exists());
+    assert!(!gitdir.join("grove-active-install.json").exists());
+    assert!(!gitdir.join("grove-npm-backup.json").exists());
+}
+
+#[test]
+fn oversized_lockfile_honors_on_switch_false_while_remaining_uncached() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(".gitignore", "node_modules/\n.env.local\n", "gitignore");
+    repo.commit_file("package.json", "{\"name\":\"big-lock\"}\n", "package.json");
+    // >32 MiB lockfile triggers incomplete fingerprint omission from `ecosystem_hashes`.
+    let oversized_lock = format!(
+        "lockfileVersion: '9.0'\n# {}\n",
+        "x".repeat(33 * 1024 * 1024)
+    );
+    repo.commit_file(
+        "pnpm-lock.yaml",
+        &oversized_lock,
+        "add >32 MiB pnpm-lock.yaml",
+    );
+
+    let wt = repo.add_worktree("wt-big-lock", "feat/big-lock-a");
+    let gitdir = worktree_gitdir(&wt);
+    let prev_head = git_ok(&wt, &["rev-parse", "HEAD"]);
+    // Create a second commit on another branch in the same repo.
+    git_ok(&wt, &["checkout", "-b", "feat/big-lock-b"]);
+    fs::write(wt.join("README.md"), "branch b\n").unwrap();
+    git_ok(&wt, &["add", "README.md"]);
+    git_ok(&wt, &["commit", "-m", "branch b commit"]);
+    let new_head = git_ok(&wt, &["rev-parse", "HEAD"]);
+
+    let fake_bin = home_tmp.path().join("bin-big-lock");
+    let run_log = home_tmp.path().join("pnpm-runs.log");
+    write_executable(
+        &fake_bin,
+        "pnpm",
+        &format!(
+            "#!/bin/sh\necho ran >> '{}'\nmkdir -p node_modules\necho ok > node_modules/.ok\nexit 0\n",
+            run_log.display()
+        ),
+    );
+
+    enroll_repo(
+        &home,
+        &repo,
+        "big-lock-0001",
+        vec![fake_bin.clone()],
+        HydrateConfigPatch {
+            on_switch: Some(false),
+            ..HydrateConfigPatch::default()
+        },
+    );
+
+    let new_path = base_path_with(&fake_bin);
+    let _env = EnvGuard::set(&[
+        ("GROVE_HOME", Some(home.root.as_os_str())),
+        ("PATH", Some(&new_path)),
+    ]);
+
+    // 1. Initial hydrate runs pnpm, omits incomplete hash from ecosystem_hashes, and records
+    //    the successful install independently.
+    let out1 = run_hydrate(&HydrateOptions {
+        target_path: Some(wt.clone()),
+        global_repo: None,
+        quiet: true,
+        git_post_checkout: None,
+        session_start: false,
+        trust: false,
+        allow_dirty: false,
+    })
+    .expect("initial hydrate with oversized lockfile");
+    assert!(out1.hydrated_ecosystems.iter().any(|k| k == ".:js"));
+    assert!(
+        out1.warnings
+            .iter()
+            .any(|w| w.contains("exceeded the hashing cap")),
+        "expected incomplete hash warning, got: {:?}",
+        out1.warnings
+    );
+    assert_eq!(
+        fs::read_to_string(&run_log).unwrap().lines().count(),
+        1,
+        "pnpm should run once on initial hydrate"
+    );
+
+    let marker_path = gitdir.join("grove-hydrated.json");
+    let marker: HydratedMarker = read_json(&marker_path).expect("read HydratedMarker");
+    assert!(
+        marker.ecosystem_hashes.is_empty(),
+        "incomplete fingerprint must NOT be cached in ecosystem_hashes, got: {:?}",
+        marker.ecosystem_hashes
+    );
+    let raw_marker: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&marker_path).unwrap()).unwrap();
+    assert_eq!(
+        raw_marker["installed_ecosystems"],
+        serde_json::json!([".:js"])
+    );
+
+    // 2. Existing branch switch (`--git-post-checkout` with non-zero prev) must honor
+    //    `hydrate.on_switch = false` and NOT re-run pnpm even though ecosystem_hashes is empty.
+    let out_switch = run_hydrate(&HydrateOptions {
+        target_path: Some(wt.clone()),
+        global_repo: None,
+        quiet: true,
+        git_post_checkout: Some((prev_head, new_head, "1".to_string())),
+        session_start: false,
+        trust: false,
+        allow_dirty: false,
+    })
+    .expect("branch switch hydrate with on_switch = false");
+    assert!(
+        out_switch.hydrated_ecosystems.is_empty(),
+        "branch switch with on_switch=false must not re-run installer"
+    );
+    assert!(
+        out_switch
+            .warnings
+            .iter()
+            .any(|w| w.contains("lockfile changed on branch switch")),
+        "expected lockfile-changed hint on branch switch, got: {:?}",
+        out_switch.warnings
+    );
+    assert_eq!(
+        fs::read_to_string(&run_log).unwrap().lines().count(),
+        1,
+        "pnpm must NOT run on existing branch switch when on_switch=false"
+    );
+
+    // 3. Explicit manual hydrate must STILL treat the incomplete fingerprint as ineligible for
+    //    cache hits and run pnpm again.
+    let out_manual = run_hydrate(&HydrateOptions {
+        target_path: Some(wt.clone()),
+        global_repo: None,
+        quiet: true,
+        git_post_checkout: None,
+        session_start: false,
+        trust: false,
+        allow_dirty: false,
+    })
+    .expect("manual hydrate after oversized lockfile");
+    assert!(out_manual.hydrated_ecosystems.iter().any(|k| k == ".:js"));
+    assert_eq!(
+        fs::read_to_string(&run_log).unwrap().lines().count(),
+        2,
+        "incomplete fingerprint must stay ineligible for cache hits on manual hydrate"
+    );
+}
+
+#[test]
+fn pre_trust_timeout_after_worktree_lock_sets_trust_evaluated_false() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (_home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_local("main");
+    let wt = repo.add_worktree("wt-pretrust-to", "feat/pretrust-to");
+    let gitdir = worktree_gitdir(&wt);
+
+    // Configure 1s manual timeout.
+    enroll_repo(
+        &home,
+        &repo,
+        "pretrust-to-0001",
+        Vec::new(),
+        HydrateConfigPatch {
+            manual_timeout_secs: Some(1),
+            ..HydrateConfigPatch::default()
+        },
+    );
+
+    // Spawn a SIGTERM-ignoring process in its own PGID and record grove-active-install.json so
+    // `recover_crashed_install` takes ~300ms (PGID_SIGTERM_GRACE) before SIGKILLing it.
+    let mut sleeper_cmd = Command::new("/bin/sh");
+    sleeper_cmd
+        .args(["-c", "trap '' TERM; sleep 60"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    unsafe {
+        sleeper_cmd.pre_exec(|| {
+            if libc::setpgid(0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut survivor = sleeper_cmd
+        .spawn()
+        .expect("spawn SIGTERM-ignoring survivor");
+    let survivor_pgid = survivor.id();
+    let started_at_os = query_process_start_id(survivor_pgid).expect("query survivor start id");
+    // Give the shell a brief moment to install its `trap '' TERM` before recovery runs.
+    std::thread::sleep(Duration::from_millis(80));
+    write_json_atomic(
+        &gitdir.join("grove-active-install.json"),
+        &ActiveInstall {
+            version: STATE_SCHEMA_VERSION,
+            pgid: survivor_pgid,
+            started_at_os,
+        },
+        0o600,
+    )
+    .expect("write active-install");
+
+    // Hold `worktree.lock` on a background thread for 800ms (succeeding before the 1s deadline),
+    // then `recover_crashed_install` pushes past the 1s deadline right BEFORE `evaluate_trust`!
+    let locks = LockManager::from_home(&home);
+    let wt_lock = locks
+        .acquire_worktree_path(&gitdir, None)
+        .expect("acquire worktree.lock on test thread");
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(800));
+        drop(wt_lock);
+    });
+
+    let _env = EnvGuard::set(&[("GROVE_HOME", Some(home.root.as_os_str()))]);
+    let outcome = run_hydrate(&HydrateOptions {
+        target_path: Some(wt.clone()),
+        global_repo: None,
+        quiet: true,
+        git_post_checkout: None,
+        session_start: false,
+        trust: false,
+        allow_dirty: false,
+    })
+    .expect("run_hydrate should return timed-out outcome");
+
+    let _ = releaser.join();
+    let _ = survivor.wait();
+
+    assert!(outcome.timed_out, "expected outcome.timed_out == true");
+    assert!(
+        !outcome.trust_evaluated,
+        "timeout before evaluate_trust must report trust_evaluated == false, warnings={:?}",
+        outcome.warnings
+    );
+    assert!(
+        outcome.warnings.iter().any(|w| {
+            w.contains("after acquiring worktree.lock") || w.contains("after crash recovery")
+        }),
+        "expected pre-trust timeout stage warning, got: {:?}",
+        outcome.warnings
+    );
 }

@@ -1834,26 +1834,28 @@ fn is_valid_hex_oid(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::SCRUBBED_GIT_ENV_VARS;
+    use crate::{scrub_git_command_env, SCRUBBED_GIT_ENV_VARS};
+    use std::collections::HashMap;
+    use std::ffi::OsStr;
     use std::process::Command;
     use tempfile::TempDir;
 
-    fn git_ok(cwd: &Path, args: &[&str]) -> String {
+    fn git_command(cwd: &Path, args: &[&str]) -> Command {
         let mut cmd = Command::new("git");
-        for var in SCRUBBED_GIT_ENV_VARS {
-            cmd.env_remove(var);
-        }
-        let out = cmd
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        scrub_git_command_env(&mut cmd);
+        cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_AUTHOR_NAME", "Grove Test")
             .env("GIT_AUTHOR_EMAIL", "grove-test@example.com")
             .env("GIT_COMMITTER_NAME", "Grove Test")
             .env("GIT_COMMITTER_EMAIL", "grove-test@example.com")
             .current_dir(cwd)
-            .args(args)
-            .output()
-            .expect("run git");
+            .args(args);
+        cmd
+    }
+
+    fn git_ok(cwd: &Path, args: &[&str]) -> String {
+        let out = git_command(cwd, args).output().expect("run git");
         assert!(
             out.status.success(),
             "git {:?} failed: {}",
@@ -1861,6 +1863,20 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn trust_git_subprocess_scrubs_inherited_git_env_vars() {
+        let tmp = TempDir::new().unwrap();
+        let cmd = git_command(tmp.path(), &["status"]);
+        let envs: HashMap<&OsStr, Option<&OsStr>> = cmd.get_envs().collect();
+        for var in SCRUBBED_GIT_ENV_VARS {
+            assert_eq!(
+                envs.get(OsStr::new(var)),
+                Some(&None),
+                "trust test git Command must remove inherited {var}"
+            );
+        }
     }
 
     #[test]

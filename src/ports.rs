@@ -1154,7 +1154,9 @@ pub fn allocate_or_get_slot(
     let _slots_lock = locks.acquire_slots(req.lock_deadline)?;
 
     let mut slots = read_json_optional::<SlotsState>(&home.slots_path())?.unwrap_or_default();
+    let mut pending = load_pending_slots(home)?;
     let mut dirty = prune_stale_slots(home, &mut slots, Some(&gitdir_key));
+    let pending_dirty = prune_stale_pending_slots(home, &mut pending, Some(&gitdir_key));
     if refresh_previous_ports(&mut slots) {
         dirty = true;
     }
@@ -1167,11 +1169,14 @@ pub fn allocate_or_get_slot(
                 {
                     let reserved = collect_reserved_ports(
                         &slots,
+                        &pending,
                         Some(&gitdir_key),
                         &req.ports_config,
                         &entry.previous_ports,
                     );
                     let repo_slot_taken = slots.entries.iter().any(|(k, e)| {
+                        k != &gitdir_key && e.repo_id == req.repo_id && e.slot == entry.slot
+                    }) || pending.entries.iter().any(|(k, e)| {
                         k != &gitdir_key && e.repo_id == req.repo_id && e.slot == entry.slot
                     });
                     let owned: HashSet<u16> = entry.ports.iter().copied().collect();
@@ -1200,6 +1205,9 @@ pub fn allocate_or_get_slot(
                         }
                         if dirty {
                             write_json_atomic(&home.slots_path(), &slots, 0o600)?;
+                        }
+                        if pending_dirty {
+                            save_pending_slots(home, &pending)?;
                         }
                         return Ok(SlotAssignment {
                             repo_id: req.repo_id.clone(),
@@ -1233,15 +1241,14 @@ pub fn allocate_or_get_slot(
         }
     }
 
-    let chosen = find_available_slot(
-        &slots,
-        Some(&gitdir_key),
-        &req.repo_id,
-        &req.ports_config,
-        &previous_ports,
-        &owned,
-        None,
-    )?;
+    let lookup_ctx = SlotLookupContext {
+        slots: &slots,
+        pending: &pending,
+        self_gitdir_key: Some(&gitdir_key),
+        repo_id: &req.repo_id,
+        ports_config: &req.ports_config,
+    };
+    let chosen = find_available_slot(&lookup_ctx, &previous_ports, &owned, &[])?;
 
     let wt_str = path_to_utf8_key(&canon_wt)?;
     slots.entries.insert(
@@ -1256,6 +1263,9 @@ pub fn allocate_or_get_slot(
         },
     );
     write_json_atomic(&home.slots_path(), &slots, 0o600)?;
+    if pending_dirty {
+        save_pending_slots(home, &pending)?;
+    }
 
     Ok(SlotAssignment {
         repo_id: req.repo_id.clone(),
@@ -1272,11 +1282,14 @@ pub fn allocate_or_get_slot(
 /// Safely reallocates a linked worktree to a fresh port slot (§6.5):
 /// 1. Acquires locks in canonical ascending [`LockRank`] order (`worktree.lock` → `slots.lock`).
 /// 2. Moves any currently bound old ports into `previous_ports` so live listeners are never
-///    double-assigned to sibling worktrees.
+///    double-assigned to sibling worktrees, and holds the prior slot + ports in
+///    `$GROVE_HOME/slots-pending.json` until patching commits or rollback completes so no
+///    sibling worktree can steal the old slot while `slots.lock` is released.
 /// 3. Preflights all managed `.env*` targets, then claims a fresh slot (never reusing the prior
 ///    slot) and atomically writes `slots.json`.
-/// 4. Re-patches managed `.env*` files and updates `<gitdir>/grove-local-sums.json`, rolling
-///    back `slots.json` if patching still fails.
+/// 4. Stages and patches managed `.env*` files with a recovery journal so partial multi-target
+///    failures roll back completed dotenv writes before restoring `slots.json`, never restoring
+///    the old reservation while leaving any dotenv file published on the new assignment.
 pub fn reallocate_slot(
     home: &GroveHome,
     locks: &LockManager,
@@ -1284,6 +1297,22 @@ pub fn reallocate_slot(
     req: &SlotRequest,
     env_config: &EnvConfig,
 ) -> Result<SlotAssignment, GroveError> {
+    reallocate_slot_with_hooks(home, locks, git, req, env_config, || {}, |_| {})
+}
+
+fn reallocate_slot_with_hooks<FBeforePatch, FAfterTarget>(
+    home: &GroveHome,
+    locks: &LockManager,
+    git: &GitRunner,
+    req: &SlotRequest,
+    env_config: &EnvConfig,
+    before_patch: FBeforePatch,
+    after_each_target_publish: FAfterTarget,
+) -> Result<SlotAssignment, GroveError>
+where
+    FBeforePatch: FnOnce(),
+    FAfterTarget: FnMut(&Path),
+{
     validate_ports_config(&req.ports_config)?;
     validate_ports_files_against_env_config(&req.ports_config, env_config)?;
     if req.is_primary {
@@ -1301,14 +1330,26 @@ pub fn reallocate_slot(
     // Re-verify `<gitdir>` and worktree identity inside `worktree.lock` (§5.3).
     crate::hydrate::verify_worktree_identity_locked(&canon_gitdir, &canon_wt)?;
 
-    let (assignment, prev_slots) = {
+    let (assignment, old_entry, has_pending_entry) = {
         let _slots_lock = locks.acquire_slots(req.lock_deadline)?;
         let mut slots = read_json_optional::<SlotsState>(&home.slots_path())?.unwrap_or_default();
+        let mut pending = load_pending_slots(home)?;
         let _ = prune_stale_slots(home, &mut slots, Some(&gitdir_key));
+        let _ = prune_stale_pending_slots(home, &mut pending, Some(&gitdir_key));
         let _ = refresh_previous_ports(&mut slots);
 
         let existing = slots.entries.get(&gitdir_key).cloned();
-        let old_slot = existing.as_ref().map(|e| e.slot);
+        let prior_pending = pending.entries.get(&gitdir_key).cloned();
+
+        let mut excluded_slots = Vec::new();
+        if let Some(ref entry) = existing {
+            excluded_slots.push(entry.slot);
+        }
+        if let Some(ref prev_pending) = prior_pending {
+            if !excluded_slots.contains(&prev_pending.slot) {
+                excluded_slots.push(prev_pending.slot);
+            }
+        }
 
         let mut new_previous_ports = BTreeSet::new();
         let mut excluded_old_ports = BTreeSet::new();
@@ -1320,19 +1361,31 @@ pub fn reallocate_slot(
                 }
             }
         }
+        if let Some(ref prev_pending) = prior_pending {
+            for &p in &prev_pending.ports {
+                excluded_old_ports.insert(p);
+                if probe_loopback_port(p) != PortProbeStatus::Available {
+                    new_previous_ports.insert(p);
+                }
+            }
+        }
         let previous_ports: Vec<u16> = new_previous_ports.into_iter().collect();
-        let extra_excluded: Vec<u16> = excluded_old_ports.into_iter().collect();
+        let extra_excluded: Vec<u16> = excluded_old_ports.iter().copied().collect();
 
         // During `--reallocate`, probe all candidate ports (pass empty `owned` set)
         // and exclude the old slot + old ports so a genuinely fresh slot is chosen.
+        let lookup_ctx = SlotLookupContext {
+            slots: &slots,
+            pending: &pending,
+            self_gitdir_key: Some(&gitdir_key),
+            repo_id: &req.repo_id,
+            ports_config: &req.ports_config,
+        };
         let chosen = find_available_slot(
-            &slots,
-            Some(&gitdir_key),
-            &req.repo_id,
-            &req.ports_config,
+            &lookup_ctx,
             &extra_excluded,
             &HashSet::new(),
-            old_slot,
+            &excluded_slots,
         )?;
 
         let assignment = SlotAssignment {
@@ -1349,7 +1402,30 @@ pub fn reallocate_slot(
         // Preflight all managed dotenv targets before mutating `slots.json`.
         preflight_patch_worktree_env_files(git, &canon_wt, &canon_gitdir, &assignment, env_config)?;
 
-        let prev_slots = slots.clone();
+        // Keep the old slot and all its ports reserved in `slots-pending.json` BEFORE
+        // publishing the new slot in `slots.json`, so sibling worktrees cannot claim the
+        // old slot while `slots.lock` is released for dotenv patching.
+        let has_pending_entry = if let Some(ref old) = existing {
+            let mut reserved_old_ports: BTreeSet<u16> = old.ports.iter().copied().collect();
+            reserved_old_ports.extend(old.previous_ports.iter().copied());
+            if let Some(ref prev_pending) = prior_pending {
+                reserved_old_ports.extend(prev_pending.ports.iter().copied());
+            }
+            pending.entries.insert(
+                gitdir_key.clone(),
+                PendingSlotReservation {
+                    repo_id: old.repo_id.clone(),
+                    worktree_path: old.worktree_path.clone(),
+                    slot: old.slot,
+                    ports: reserved_old_ports.into_iter().collect(),
+                },
+            );
+            save_pending_slots(home, &pending)?;
+            true
+        } else {
+            prior_pending.is_some()
+        };
+
         let wt_str = path_to_utf8_key(&canon_wt)?;
         slots.entries.insert(
             gitdir_key.clone(),
@@ -1362,36 +1438,94 @@ pub fn reallocate_slot(
                 previous_ports,
             },
         );
-        write_json_atomic(&home.slots_path(), &slots, 0o600)?;
+        if let Err(err) = write_json_atomic(&home.slots_path(), &slots, 0o600) {
+            if existing.is_some() {
+                match prior_pending {
+                    Some(prev) => {
+                        pending.entries.insert(gitdir_key.clone(), prev);
+                    }
+                    None => {
+                        pending.entries.remove(&gitdir_key);
+                    }
+                }
+                let _ = save_pending_slots(home, &pending);
+            }
+            return Err(err);
+        }
 
-        (assignment, prev_slots)
+        (assignment, existing, has_pending_entry)
     };
 
-    // Still holding `worktree.lock` (after releasing `slots.lock`): re-patch `.env*` & sums.
-    if let Err(err) =
-        patch_worktree_env_files(git, &canon_wt, &canon_gitdir, &assignment, env_config)
-    {
-        if let Ok(_slots_lock) = locks.acquire_slots(req.lock_deadline) {
-            let mut restored = read_json_optional::<SlotsState>(&home.slots_path())
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| prev_slots.clone());
-            match prev_slots.entries.get(&gitdir_key) {
-                Some(old_entry) => {
-                    restored
-                        .entries
-                        .insert(gitdir_key.clone(), old_entry.clone());
-                }
-                None => {
-                    restored.entries.remove(&gitdir_key);
+    before_patch();
+
+    // Still holding `worktree.lock` (after releasing `slots.lock`): patch `.env*` & sums
+    // transactionally with snapshot rollback and recovery journal.
+    match patch_worktree_env_files_transactional(
+        git,
+        &canon_wt,
+        &canon_gitdir,
+        &assignment,
+        env_config,
+        after_each_target_publish,
+    ) {
+        Ok(_outcomes) => {
+            if has_pending_entry {
+                let _slots_lock = locks.acquire_slots(req.lock_deadline)?;
+                let mut pending = load_pending_slots(home)?;
+                if pending.entries.remove(&gitdir_key).is_some() {
+                    save_pending_slots(home, &pending)?;
                 }
             }
-            let _ = write_json_atomic(&home.slots_path(), &restored, 0o600);
+            Ok(assignment)
         }
-        return Err(err);
+        Err(PatchRollbackError::RolledBack { cause }) => {
+            match locks.acquire_slots(req.lock_deadline) {
+                Ok(_slots_lock) => {
+                    let mut restored =
+                        read_json_optional::<SlotsState>(&home.slots_path())?.unwrap_or_default();
+                    let mut pending = load_pending_slots(home)?;
+                    pending.entries.remove(&gitdir_key);
+                    match old_entry {
+                        Some(ref prev_entry) => {
+                            if entry_conflicts_with_other_reservations(
+                                &restored,
+                                &pending,
+                                &gitdir_key,
+                                prev_entry,
+                            ) {
+                                return Err(GroveError::Operational(format!(
+                                    "reallocation failed ({cause}) and previous slot {} is already claimed by another worktree; keeping slots.json on slot {} to avoid collision",
+                                    prev_entry.slot, assignment.slot
+                                )));
+                            }
+                            restored
+                                .entries
+                                .insert(gitdir_key.clone(), prev_entry.clone());
+                        }
+                        None => {
+                            restored.entries.remove(&gitdir_key);
+                        }
+                    }
+                    write_json_atomic(&home.slots_path(), &restored, 0o600)?;
+                    let _ = save_pending_slots(home, &pending);
+                    Err(cause)
+                }
+                Err(lock_err) => Err(GroveError::Operational(format!(
+                    "reallocation failed ({cause}) and failed to re-acquire slots.lock to restore previous slot ({lock_err})"
+                ))),
+            }
+        }
+        Err(PatchRollbackError::RollbackFailed {
+            cause,
+            rollback_errors,
+            recovery_path,
+        }) => Err(GroveError::Operational(format!(
+            "reallocation dotenv patch failed ({cause}) and rolling back already-updated dotenv files failed ({}); kept slots.json on slot {} with recovery state at {} so slots.json does not diverge from published dotenv files",
+            rollback_errors.join("; "),
+            assignment.slot,
+            recovery_path.display()
+        ))),
     }
-
-    Ok(assignment)
 }
 
 struct SelectedSlot {
@@ -1401,37 +1535,60 @@ struct SelectedSlot {
     rendered_files: BTreeMap<String, BTreeMap<String, String>>,
 }
 
+struct SlotLookupContext<'a> {
+    slots: &'a SlotsState,
+    pending: &'a PendingSlotsState,
+    self_gitdir_key: Option<&'a str>,
+    repo_id: &'a str,
+    ports_config: &'a PortsConfig,
+}
+
 fn find_available_slot(
-    slots: &SlotsState,
-    self_gitdir_key: Option<&str>,
-    repo_id: &str,
-    ports_config: &PortsConfig,
+    ctx: &SlotLookupContext<'_>,
     extra_reserved_ports: &[u16],
     owned_ports: &HashSet<u16>,
-    exclude_slot: Option<u16>,
+    exclude_slots: &[u16],
 ) -> Result<SelectedSlot, GroveError> {
-    let reserved =
-        collect_reserved_ports(slots, self_gitdir_key, ports_config, extra_reserved_ports);
+    let reserved = collect_reserved_ports(
+        ctx.slots,
+        ctx.pending,
+        ctx.self_gitdir_key,
+        ctx.ports_config,
+        extra_reserved_ports,
+    );
 
-    let taken_repo_slots: HashSet<u16> = slots
+    let taken_repo_slots: HashSet<u16> = ctx
+        .slots
         .entries
         .iter()
-        .filter(|(k, e)| self_gitdir_key.is_none_or(|sk| k.as_str() != sk) && e.repo_id == repo_id)
+        .filter(|(k, e)| {
+            ctx.self_gitdir_key.is_none_or(|sk| k.as_str() != sk) && e.repo_id == ctx.repo_id
+        })
         .map(|(_, e)| e.slot)
+        .chain(
+            ctx.pending
+                .entries
+                .iter()
+                .filter(|(k, e)| {
+                    ctx.self_gitdir_key.is_none_or(|sk| k.as_str() != sk)
+                        && e.repo_id == ctx.repo_id
+                })
+                .map(|(_, e)| e.slot),
+        )
         .collect();
 
     for slot in MIN_SLOT..=MAX_SLOT {
-        if exclude_slot == Some(slot) || taken_repo_slots.contains(&slot) {
+        if exclude_slots.contains(&slot) || taken_repo_slots.contains(&slot) {
             continue;
         }
-        let Some((vars, ports)) = compute_slot_vars(ports_config, slot) else {
+        let Some((vars, ports)) = compute_slot_vars(ctx.ports_config, slot) else {
             // Higher slots will only increase derived ports further above 65535.
             break;
         };
         if ports.iter().any(|p| reserved.contains(p)) {
             continue;
         }
-        let Ok(rendered_files) = render_ports_files(ports_config, slot, &vars) else {
+        let Ok(rendered_files) = render_ports_files(ctx.ports_config, slot, &vars) else {
             continue;
         };
         let all_free = ports
@@ -1449,12 +1606,14 @@ fn find_available_slot(
     }
 
     Err(GroveError::Operational(format!(
-        "no available port slot in {MIN_SLOT}..={MAX_SLOT} for repository '{repo_id}'"
+        "no available port slot in {MIN_SLOT}..={MAX_SLOT} for repository '{}'",
+        ctx.repo_id
     )))
 }
 
 fn collect_reserved_ports(
     slots: &SlotsState,
+    pending: &PendingSlotsState,
     self_gitdir_key: Option<&str>,
     ports_config: &PortsConfig,
     extra_reserved: &[u16],
@@ -1472,7 +1631,117 @@ fn collect_reserved_ports(
         reserved.extend(entry.previous_ports.iter().copied());
     }
 
+    for (k, entry) in &pending.entries {
+        if self_gitdir_key.is_some_and(|sk| k.as_str() == sk) {
+            continue;
+        }
+        reserved.extend(entry.ports.iter().copied());
+    }
+
     reserved
+}
+
+const PENDING_SLOTS_FILE: &str = "slots-pending.json";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PendingSlotsState {
+    pub version: u32,
+    #[serde(default)]
+    pub entries: BTreeMap<String, PendingSlotReservation>,
+}
+
+impl Default for PendingSlotsState {
+    fn default() -> Self {
+        Self {
+            version: STATE_SCHEMA_VERSION,
+            entries: BTreeMap::new(),
+        }
+    }
+}
+
+impl VersionedState for PendingSlotsState {
+    const SCHEMA_NAME: &'static str = PENDING_SLOTS_FILE;
+    fn schema_version(&self) -> u32 {
+        self.version
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PendingSlotReservation {
+    pub repo_id: String,
+    pub worktree_path: String,
+    pub slot: u16,
+    #[serde(default)]
+    pub ports: Vec<u16>,
+}
+
+fn pending_slots_path(home: &GroveHome) -> PathBuf {
+    home.root.join(PENDING_SLOTS_FILE)
+}
+
+fn load_pending_slots(home: &GroveHome) -> Result<PendingSlotsState, GroveError> {
+    Ok(read_json_optional::<PendingSlotsState>(&pending_slots_path(home))?.unwrap_or_default())
+}
+
+fn save_pending_slots(home: &GroveHome, pending: &PendingSlotsState) -> Result<(), GroveError> {
+    let path = pending_slots_path(home);
+    if pending.entries.is_empty() {
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err.into()),
+        }
+    } else {
+        write_json_atomic(&path, pending, 0o600)
+    }
+}
+
+fn prune_stale_pending_slots(
+    home: &GroveHome,
+    pending: &mut PendingSlotsState,
+    preserve_gitdir_key: Option<&str>,
+) -> bool {
+    let before = pending.entries.len();
+    pending.entries.retain(|gitdir_key, entry| {
+        if preserve_gitdir_key.is_some_and(|pk| pk == gitdir_key) {
+            return true;
+        }
+        let gitdir = Path::new(gitdir_key);
+        if fs::symlink_metadata(gitdir.join("locked")).is_ok() {
+            return true;
+        }
+        if has_active_quarantine_record(home, &entry.repo_id, gitdir_key) {
+            return true;
+        }
+        is_gitdir_live(gitdir)
+    });
+    pending.entries.len() != before
+}
+
+fn entry_conflicts_with_other_reservations(
+    slots: &SlotsState,
+    pending: &PendingSlotsState,
+    self_gitdir_key: &str,
+    candidate: &SlotEntry,
+) -> bool {
+    let candidate_ports: HashSet<u16> = candidate.ports.iter().copied().collect();
+    let slots_conflict = slots.entries.iter().any(|(k, other)| {
+        k != self_gitdir_key
+            && ((other.repo_id == candidate.repo_id && other.slot == candidate.slot)
+                || other
+                    .ports
+                    .iter()
+                    .chain(other.previous_ports.iter())
+                    .any(|p| candidate_ports.contains(p)))
+    });
+    if slots_conflict {
+        return true;
+    }
+    pending.entries.iter().any(|(k, other)| {
+        k != self_gitdir_key
+            && ((other.repo_id == candidate.repo_id && other.slot == candidate.slot)
+                || other.ports.iter().any(|p| candidate_ports.contains(p)))
+    })
 }
 
 fn compute_slot_vars(
@@ -1958,6 +2227,155 @@ pub fn patch_managed_env_file(
     })
 }
 
+const PORT_PATCH_RECOVERY_FILE: &str = "grove-port-patch-recovery.json";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PortPatchRecoveryJournal {
+    pub version: u32,
+    pub target_slot: u16,
+    #[serde(default)]
+    pub entries: Vec<PortPatchRecoveryEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PortPatchRecoveryEntry {
+    pub rel_key: String,
+    pub existed: bool,
+    pub secret_mode: u32,
+    #[serde(default)]
+    pub original_bytes_hex: Option<String>,
+    pub new_bytes_hex: String,
+}
+
+impl VersionedState for PortPatchRecoveryJournal {
+    const SCHEMA_NAME: &'static str = PORT_PATCH_RECOVERY_FILE;
+    fn schema_version(&self) -> u32 {
+        self.version
+    }
+}
+
+struct PlannedEnvWrite {
+    rel: PathBuf,
+    rel_key: String,
+    created_new: bool,
+    changed: bool,
+    original_bytes: Option<Vec<u8>>,
+    new_bytes: Vec<u8>,
+    normalized_sha256: String,
+    shadowed_keys: Vec<String>,
+    unshadowed_keys: Vec<String>,
+    is_active_target: bool,
+}
+
+enum PatchRollbackError {
+    RolledBack {
+        cause: GroveError,
+    },
+    RollbackFailed {
+        cause: GroveError,
+        rollback_errors: Vec<String>,
+        recovery_path: PathBuf,
+    },
+}
+
+fn bytes_to_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn plan_managed_env_write(
+    root: &SafeRoot,
+    rel: PathBuf,
+    rel_key: String,
+    vars: &BTreeMap<String, String>,
+    is_active_target: bool,
+) -> Result<PlannedEnvWrite, GroveError> {
+    for (k, v) in vars {
+        validate_port_env_key(k)?;
+        if v.bytes().any(|b| b == b'\n' || b == b'\r' || b == 0) {
+            return Err(GroveError::SafetyRefusal(format!(
+                "managed env value for '{k}' contains newline or NUL byte"
+            )));
+        }
+    }
+
+    let (created_new, original_bytes, existing_bytes) = match root.lstat(&rel)? {
+        None => (true, None, Vec::new()),
+        Some(entry) => {
+            if entry.is_symlink {
+                return Err(GroveError::SafetyRefusal(format!(
+                    "refusing symlink at managed env file {}",
+                    rel.display()
+                )));
+            }
+            if entry.is_dir {
+                return Err(GroveError::SafetyRefusal(format!(
+                    "refusing directory at managed env file {}",
+                    rel.display()
+                )));
+            }
+            let bytes = root.read_capped(&rel, MAX_ENV_FILE_BYTES)?;
+            (false, Some(bytes.clone()), bytes)
+        }
+    };
+
+    let PatchedEnvResult {
+        new_bytes,
+        shadowed_keys,
+        unshadowed_keys,
+    } = compute_patched_env_bytes(&existing_bytes, &rel, vars)?;
+
+    let changed = created_new || new_bytes != existing_bytes;
+    let normalized = normalize_env_bytes(&new_bytes);
+    let normalized_sha256 = sha256_hex(&normalized);
+
+    Ok(PlannedEnvWrite {
+        rel,
+        rel_key,
+        created_new,
+        changed,
+        original_bytes,
+        new_bytes,
+        normalized_sha256,
+        shadowed_keys,
+        unshadowed_keys,
+        is_active_target,
+    })
+}
+
+fn rollback_published_env_writes(
+    wt_root: &SafeRoot,
+    planned: &[PlannedEnvWrite],
+    published_indices: &[usize],
+    secret_mode: u32,
+) -> Vec<String> {
+    let mut errors = Vec::new();
+    for &idx in published_indices.iter().rev() {
+        let item = &planned[idx];
+        let res = match item.original_bytes.as_ref() {
+            Some(orig) => wt_root.write_atomic_replace(&item.rel, orig, secret_mode, true),
+            None => wt_root.unlink_file_beneath(&item.rel),
+        };
+        if let Err(err) = res {
+            errors.push(format!("{}: {err}", item.rel.display()));
+        }
+    }
+    errors
+}
+
+fn remove_file_if_exists(path: &Path) -> Result<(), GroveError> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err.into()),
+    }
+}
+
 /// Patches all managed `.env*` files for `assignment` in `worktree_path` and updates
 /// `<gitdir>/grove-local-sums.json` (§6.5).
 ///
@@ -1967,6 +2385,8 @@ pub fn patch_managed_env_file(
 ///   or creates untracked non-gitignored files that pollute `git status`.
 /// - Strips Grove's managed port block and restores shadowed assignments from any previously
 ///   managed target removed from `[ports.files]`.
+/// - Stages all planned updates and writes a recovery journal before publishing so any
+///   mid-patch failure rolls back completed replacements to their pre-patch content.
 /// - Never overwrites `normalized_sha256` or `synthesized` on existing `grove-local-sums.json`
 ///   entries so user edits to copied or synthesized files remain detectable.
 pub fn patch_worktree_env_files(
@@ -1976,42 +2396,79 @@ pub fn patch_worktree_env_files(
     assignment: &SlotAssignment,
     env_config: &EnvConfig,
 ) -> Result<Vec<PatchOutcome>, GroveError> {
-    let secret_mode = env_config.parsed_secret_mode()?;
-    let wt_root = SafeRoot::open(worktree_path)?;
-    let sums_path = gitdir.join("grove-local-sums.json");
-    let mut sums = read_json_optional::<LocalSums>(&sums_path)?.unwrap_or_default();
-    let mut sums_dirty = false;
-    let mut outcomes = Vec::new();
+    match patch_worktree_env_files_transactional(
+        git,
+        worktree_path,
+        gitdir,
+        assignment,
+        env_config,
+        |_| {},
+    ) {
+        Ok(outcomes) => Ok(outcomes),
+        Err(PatchRollbackError::RolledBack { cause }) => Err(cause),
+        Err(PatchRollbackError::RollbackFailed {
+            cause,
+            rollback_errors,
+            recovery_path,
+        }) => Err(GroveError::Operational(format!(
+            "dotenv patch failed ({cause}) and rolling back already-updated files also failed ({}); recovery state retained at {}",
+            rollback_errors.join("; "),
+            recovery_path.display()
+        ))),
+    }
+}
 
-    let prev_managed = load_port_managed_targets(gitdir)?;
+fn patch_worktree_env_files_transactional<FAfterTarget>(
+    git: &GitRunner,
+    worktree_path: &Path,
+    gitdir: &Path,
+    assignment: &SlotAssignment,
+    env_config: &EnvConfig,
+    mut after_each_target_publish: FAfterTarget,
+) -> Result<Vec<PatchOutcome>, PatchRollbackError>
+where
+    FAfterTarget: FnMut(&Path),
+{
+    let secret_mode = env_config
+        .parsed_secret_mode()
+        .map_err(|cause| PatchRollbackError::RolledBack { cause })?;
+    let wt_root =
+        SafeRoot::open(worktree_path).map_err(|cause| PatchRollbackError::RolledBack { cause })?;
+    let sums_path = gitdir.join("grove-local-sums.json");
+    let orig_sums_opt = read_json_optional::<LocalSums>(&sums_path)
+        .map_err(|cause| PatchRollbackError::RolledBack { cause })?;
+    let mut sums = orig_sums_opt.clone().unwrap_or_default();
+    let mut sums_dirty = false;
+
+    let prev_managed = load_port_managed_targets(gitdir)
+        .map_err(|cause| PatchRollbackError::RolledBack { cause })?;
     let mut active_managed = BTreeSet::new();
+    let mut planned = Vec::new();
 
     let targets = worktree_patch_targets(assignment);
 
+    // Phase 1: plan & snapshot all targets before mutating any file on disk.
     for (rel, vars) in targets {
-        validate_ports_file_path(&rel, Some(env_config))?;
+        validate_ports_file_path(&rel, Some(env_config))
+            .map_err(|cause| PatchRollbackError::RolledBack { cause })?;
 
-        if is_tracked_in_worktree(git, worktree_path, &rel)? {
+        if is_tracked_in_worktree(git, worktree_path, &rel)
+            .map_err(|cause| PatchRollbackError::RolledBack { cause })?
+        {
             continue;
         }
-        if !is_gitignored_in_worktree(git, worktree_path, &rel)? {
+        if !is_gitignored_in_worktree(git, worktree_path, &rel)
+            .map_err(|cause| PatchRollbackError::RolledBack { cause })?
+        {
             continue;
         }
 
-        let rel_key = normalize_rel_key(&rel)?;
-        let outcome = patch_managed_env_file(&wt_root, &rel, &vars, secret_mode)?;
-        active_managed.insert(rel_key.clone());
-        if outcome.created_new {
-            sums.files.insert(
-                rel_key,
-                LocalSumEntry {
-                    normalized_sha256: outcome.normalized_sha256.clone(),
-                    synthesized: true,
-                },
-            );
-            sums_dirty = true;
-        }
-        outcomes.push(outcome);
+        let rel_key =
+            normalize_rel_key(&rel).map_err(|cause| PatchRollbackError::RolledBack { cause })?;
+        let item = plan_managed_env_write(&wt_root, rel, rel_key.clone(), &vars, true)
+            .map_err(|cause| PatchRollbackError::RolledBack { cause })?;
+        active_managed.insert(rel_key);
+        planned.push(item);
     }
 
     for old_key in &prev_managed {
@@ -2022,30 +2479,168 @@ pub fn patch_worktree_env_files(
         if validate_ports_file_path(&old_rel, Some(env_config)).is_err() {
             continue;
         }
-        if is_tracked_in_worktree(git, worktree_path, &old_rel)? {
+        if is_tracked_in_worktree(git, worktree_path, &old_rel)
+            .map_err(|cause| PatchRollbackError::RolledBack { cause })?
+        {
             continue;
         }
-        if !is_gitignored_in_worktree(git, worktree_path, &old_rel)? {
+        if !is_gitignored_in_worktree(git, worktree_path, &old_rel)
+            .map_err(|cause| PatchRollbackError::RolledBack { cause })?
+        {
             continue;
         }
-        let Some(entry) = wt_root.lstat(&old_rel)? else {
+        let Some(entry) = wt_root
+            .lstat(&old_rel)
+            .map_err(|cause| PatchRollbackError::RolledBack { cause })?
+        else {
             continue;
         };
         if entry.is_symlink || entry.is_dir {
             continue;
         }
-        let outcome = patch_managed_env_file(&wt_root, &old_rel, &BTreeMap::new(), secret_mode)?;
-        if outcome.changed {
-            outcomes.push(outcome);
+        let item =
+            plan_managed_env_write(&wt_root, old_rel, old_key.clone(), &BTreeMap::new(), false)
+                .map_err(|cause| PatchRollbackError::RolledBack { cause })?;
+        planned.push(item);
+    }
+
+    // Phase 2: persist recovery journal before publishing any changed dotenv file.
+    let recovery_path = gitdir.join(PORT_PATCH_RECOVERY_FILE);
+    let recovery_entries: Vec<PortPatchRecoveryEntry> = planned
+        .iter()
+        .filter(|item| item.changed)
+        .map(|item| PortPatchRecoveryEntry {
+            rel_key: item.rel_key.clone(),
+            existed: !item.created_new,
+            secret_mode,
+            original_bytes_hex: item.original_bytes.as_deref().map(bytes_to_hex),
+            new_bytes_hex: bytes_to_hex(&item.new_bytes),
+        })
+        .collect();
+    let wrote_recovery_journal = !recovery_entries.is_empty();
+    if wrote_recovery_journal {
+        let journal = PortPatchRecoveryJournal {
+            version: STATE_SCHEMA_VERSION,
+            target_slot: assignment.slot,
+            entries: recovery_entries,
+        };
+        write_json_atomic(&recovery_path, &journal, 0o600)
+            .map_err(|cause| PatchRollbackError::RolledBack { cause })?;
+    }
+
+    // Phase 3: publish changed targets while recording every published index for rollback.
+    let mut published_indices = Vec::new();
+    let mut publish_err: Option<GroveError> = None;
+
+    for (idx, item) in planned.iter().enumerate() {
+        if !item.changed {
+            continue;
+        }
+        match wt_root.write_atomic_replace_reporting_sync(
+            &item.rel,
+            &item.new_bytes,
+            secret_mode,
+            true,
+        ) {
+            Ok(None) => {
+                published_indices.push(idx);
+                after_each_target_publish(&item.rel);
+            }
+            Ok(Some(sync_err)) => {
+                // `renameat` already published the new file; include it in rollback!
+                published_indices.push(idx);
+                publish_err = Some(sync_err.into());
+                break;
+            }
+            Err(err) => {
+                publish_err = Some(err);
+                break;
+            }
         }
     }
 
-    if sums_dirty {
-        write_json_atomic(&sums_path, &sums, 0o600)?;
+    if let Some(cause) = publish_err {
+        let rollback_errors =
+            rollback_published_env_writes(&wt_root, &planned, &published_indices, secret_mode);
+        if rollback_errors.is_empty() {
+            if wrote_recovery_journal {
+                let _ = remove_file_if_exists(&recovery_path);
+            }
+            return Err(PatchRollbackError::RolledBack { cause });
+        }
+        return Err(PatchRollbackError::RollbackFailed {
+            cause,
+            rollback_errors,
+            recovery_path,
+        });
     }
 
-    if active_managed != prev_managed {
-        save_port_managed_targets(gitdir, active_managed)?;
+    // Phase 4: update worktree metadata (`grove-local-sums.json` & `grove-port-targets.json`).
+    for item in &planned {
+        if item.is_active_target && item.created_new {
+            sums.files.insert(
+                item.rel_key.clone(),
+                LocalSumEntry {
+                    normalized_sha256: item.normalized_sha256.clone(),
+                    synthesized: true,
+                },
+            );
+            sums_dirty = true;
+        }
+    }
+
+    let mut sums_written = false;
+    let meta_result: Result<(), GroveError> = (|| {
+        if sums_dirty {
+            write_json_atomic(&sums_path, &sums, 0o600)?;
+            sums_written = true;
+        }
+        if active_managed != prev_managed {
+            save_port_managed_targets(gitdir, active_managed)?;
+        }
+        Ok(())
+    })();
+
+    if let Err(cause) = meta_result {
+        let mut rollback_errors =
+            rollback_published_env_writes(&wt_root, &planned, &published_indices, secret_mode);
+        if sums_written {
+            let restore_sums = match orig_sums_opt.as_ref() {
+                Some(orig) => write_json_atomic(&sums_path, orig, 0o600),
+                None => remove_file_if_exists(&sums_path),
+            };
+            if let Err(err) = restore_sums {
+                rollback_errors.push(format!("{}: {err}", sums_path.display()));
+            }
+        }
+        if rollback_errors.is_empty() {
+            if wrote_recovery_journal {
+                let _ = remove_file_if_exists(&recovery_path);
+            }
+            return Err(PatchRollbackError::RolledBack { cause });
+        }
+        return Err(PatchRollbackError::RollbackFailed {
+            cause,
+            rollback_errors,
+            recovery_path,
+        });
+    }
+
+    // All files and metadata committed cleanly; remove any active or stale recovery journal.
+    let _ = remove_file_if_exists(&recovery_path);
+
+    let mut outcomes = Vec::new();
+    for item in planned {
+        if item.is_active_target || item.changed {
+            outcomes.push(PatchOutcome {
+                path: item.rel,
+                created_new: item.created_new,
+                changed: item.changed,
+                normalized_sha256: item.normalized_sha256,
+                shadowed_keys: item.shadowed_keys,
+                unshadowed_keys: item.unshadowed_keys,
+            });
+        }
     }
 
     Ok(outcomes)
@@ -2351,4 +2946,308 @@ fn path_to_utf8_key(path: &Path) -> Result<String, GroveError> {
     path.to_str()
         .map(ToString::to_string)
         .ok_or_else(|| GroveError::SafetyRefusal(format!("non-UTF-8 path: {}", path.display())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        allocate_or_get_slot, patch_worktree_env_files, pending_slots_path,
+        reallocate_slot_with_hooks, PortPatchRecoveryJournal, SlotRequest,
+        PORT_PATCH_RECOVERY_FILE,
+    };
+    use crate::config::{read_json, EnvConfig, GroveHome, PortsConfig, SlotsState};
+    use crate::git::GitRunner;
+    use crate::locks::LockManager;
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::sync::{Arc, Mutex};
+    use tempfile::TempDir;
+
+    fn git_ok(cwd: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .current_dir(cwd)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Grove Test")
+            .env("GIT_AUTHOR_EMAIL", "test@grove.local")
+            .env("GIT_COMMITTER_NAME", "Grove Test")
+            .env("GIT_COMMITTER_EMAIL", "test@grove.local")
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn setup_repo_with_two_worktrees() -> (TempDir, GroveHome, PathBuf, PathBuf, PathBuf, PathBuf) {
+        let temp = TempDir::new().unwrap();
+        let base = fs::canonicalize(temp.path()).unwrap();
+        let home = GroveHome::ensure_initialized_at(base.join("grove-home")).unwrap();
+        let main_wt = base.join("repo");
+        fs::create_dir_all(&main_wt).unwrap();
+        git_ok(&main_wt, &["init", "-b", "main"]);
+        fs::write(main_wt.join(".gitignore"), "**/.env*\n.env*\n").unwrap();
+        fs::write(main_wt.join("README.md"), "hello\n").unwrap();
+        git_ok(&main_wt, &["add", "."]);
+        git_ok(&main_wt, &["commit", "-m", "init"]);
+
+        let wt1 = base.join("wt1");
+        let wt2 = base.join("wt2");
+        git_ok(
+            &main_wt,
+            &["worktree", "add", "-b", "feat/wt1", wt1.to_str().unwrap()],
+        );
+        git_ok(
+            &main_wt,
+            &["worktree", "add", "-b", "feat/wt2", wt2.to_str().unwrap()],
+        );
+        let gd1 = fs::canonicalize(git_ok(
+            &wt1,
+            &["rev-parse", "--path-format=absolute", "--git-dir"],
+        ))
+        .unwrap();
+        let gd2 = fs::canonicalize(git_ok(
+            &wt2,
+            &["rev-parse", "--path-format=absolute", "--git-dir"],
+        ))
+        .unwrap();
+        (temp, home, wt1, gd1, wt2, gd2)
+    }
+
+    struct ModeRestoreGuard {
+        paths: Vec<(PathBuf, u32)>,
+    }
+
+    impl Drop for ModeRestoreGuard {
+        fn drop(&mut self) {
+            for (path, mode) in &self.paths {
+                let _ = fs::set_permissions(path, fs::Permissions::from_mode(*mode));
+            }
+        }
+    }
+
+    #[test]
+    fn reallocate_keeps_old_slot_reserved_while_slots_lock_released_and_rolls_back_without_collision(
+    ) {
+        let (_temp, home, wt1, gd1, wt2, gd2) = setup_repo_with_two_worktrees();
+        let locks = LockManager::from_home(&home);
+        let git = GitRunner::new();
+        let env_cfg = EnvConfig::default();
+
+        let sub_dir = wt1.join("sub");
+        fs::create_dir_all(&sub_dir).unwrap();
+        fs::write(sub_dir.join(".env.local"), "PORT=32100\n").unwrap();
+
+        let ports_cfg = PortsConfig {
+            base_stride: 1,
+            vars: BTreeMap::from([("PORT".to_string(), 32100)]),
+            files: BTreeMap::from([(
+                "sub/.env.local".to_string(),
+                BTreeMap::from([("PORT".to_string(), "{{PORT}}".to_string())]),
+            )]),
+        };
+
+        let req1 = SlotRequest {
+            repo_id: "repo-race".to_string(),
+            gitdir: gd1.clone(),
+            worktree_path: wt1.clone(),
+            ports_config: ports_cfg.clone(),
+            is_primary: false,
+            lock_deadline: None,
+        };
+        let a1 = allocate_or_get_slot(&home, &locks, &req1).unwrap();
+        assert_eq!(a1.slot, 1);
+        patch_worktree_env_files(&git, &wt1, &gd1, &a1, &env_cfg).unwrap();
+
+        let mut _guard = ModeRestoreGuard { paths: Vec::new() };
+        let sibling_slot = Arc::new(Mutex::new(None));
+        let sibling_slot_hook = Arc::clone(&sibling_slot);
+
+        let home_hook = home.clone();
+        let locks_hook = LockManager::from_home(&home);
+        let ports_cfg_hook = ports_cfg.clone();
+        let wt2_hook = wt2.clone();
+        let gd2_hook = gd2.clone();
+        let sub_dir_hook = sub_dir.clone();
+
+        let err = reallocate_slot_with_hooks(
+            &home,
+            &locks,
+            &git,
+            &req1,
+            &env_cfg,
+            move || {
+                // While `slots.lock` is released and `wt1` is about to patch dotenv files,
+                // a sibling worktree allocates a slot. `wt1`'s old slot 1 MUST stay reserved.
+                let a2 = allocate_or_get_slot(
+                    &home_hook,
+                    &locks_hook,
+                    &SlotRequest {
+                        repo_id: "repo-race".to_string(),
+                        gitdir: gd2_hook,
+                        worktree_path: wt2_hook,
+                        ports_config: ports_cfg_hook,
+                        is_primary: false,
+                        lock_deadline: None,
+                    },
+                )
+                .unwrap();
+                *sibling_slot_hook.lock().unwrap() = Some(a2.slot);
+
+                // Force `wt1`'s dotenv patch to fail so `reallocate_slot` rolls back to slot 1.
+                fs::set_permissions(&sub_dir_hook, fs::Permissions::from_mode(0o555)).unwrap();
+            },
+            |_| {},
+        )
+        .expect_err("reallocation must fail when sub/ is read-only");
+        _guard.paths.push((sub_dir.clone(), 0o755));
+        let _ = fs::set_permissions(&sub_dir, fs::Permissions::from_mode(0o755));
+
+        assert!(!err.to_string().is_empty());
+        let wt2_slot = sibling_slot.lock().unwrap().expect("sibling allocated");
+        assert_ne!(
+            wt2_slot, 1,
+            "sibling worktree must not steal old slot 1 while reallocation is in flight"
+        );
+        assert_eq!(
+            wt2_slot, 3,
+            "slot 1 (pending) and slot 2 (new) are reserved"
+        );
+
+        let persisted: SlotsState = read_json(&home.slots_path()).unwrap();
+        let gd1_key = gd1.to_str().unwrap();
+        let gd2_key = gd2.to_str().unwrap();
+        assert_eq!(persisted.entries[gd1_key].slot, 1);
+        assert_eq!(persisted.entries[gd2_key].slot, wt2_slot);
+        assert!(
+            !pending_slots_path(&home).exists(),
+            "slots-pending.json must be cleaned up after rollback"
+        );
+    }
+
+    #[test]
+    fn reallocate_keeps_new_slot_and_recovery_journal_when_dotenv_rollback_fails() {
+        let (_temp, home, wt1, gd1, wt2, gd2) = setup_repo_with_two_worktrees();
+        let locks = LockManager::from_home(&home);
+        let git = GitRunner::new();
+        let env_cfg = EnvConfig::default();
+
+        let dir_a = wt1.join("a");
+        let dir_b = wt1.join("b");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        fs::write(dir_a.join(".env.local"), "PORT=32300\n").unwrap();
+        fs::write(dir_b.join(".env.local"), "PORT=32300\n").unwrap();
+
+        let ports_cfg = PortsConfig {
+            base_stride: 1,
+            vars: BTreeMap::from([("PORT".to_string(), 32300)]),
+            files: BTreeMap::from([
+                (
+                    "a/.env.local".to_string(),
+                    BTreeMap::from([("PORT".to_string(), "{{PORT}}".to_string())]),
+                ),
+                (
+                    "b/.env.local".to_string(),
+                    BTreeMap::from([("PORT".to_string(), "{{PORT}}".to_string())]),
+                ),
+            ]),
+        };
+
+        let req1 = SlotRequest {
+            repo_id: "repo-rollback-fail".to_string(),
+            gitdir: gd1.clone(),
+            worktree_path: wt1.clone(),
+            ports_config: ports_cfg.clone(),
+            is_primary: false,
+            lock_deadline: None,
+        };
+        let a1 = allocate_or_get_slot(&home, &locks, &req1).unwrap();
+        assert_eq!(a1.slot, 1);
+        patch_worktree_env_files(&git, &wt1, &gd1, &a1, &env_cfg).unwrap();
+
+        // Make `b/` read-only so target 2 fails after target 1 (`a/.env.local`) succeeds.
+        fs::set_permissions(&dir_b, fs::Permissions::from_mode(0o555)).unwrap();
+        let _guard = ModeRestoreGuard {
+            paths: vec![(dir_a.clone(), 0o755), (dir_b.clone(), 0o755)],
+        };
+
+        let dir_a_hook = dir_a.clone();
+        let err = reallocate_slot_with_hooks(
+            &home,
+            &locks,
+            &git,
+            &req1,
+            &env_cfg,
+            || {},
+            move |rel| {
+                if rel == Path::new("a/.env.local") {
+                    // Prevent rollback of `a/.env.local` too!
+                    fs::set_permissions(&dir_a_hook, fs::Permissions::from_mode(0o555)).unwrap();
+                }
+            },
+        )
+        .expect_err("must surface explicit error when dotenv rollback fails");
+
+        let msg = err.to_string();
+        assert!(
+            msg.contains("rolling back") && msg.contains("recovery state"),
+            "unexpected error message: {msg}"
+        );
+
+        // `a/.env.local` was published on slot 2 (32302); `slots.json` MUST NOT revert to slot 1.
+        let a_body = fs::read_to_string(dir_a.join(".env.local")).unwrap();
+        assert!(a_body.contains("PORT=32302"), "got:\n{a_body}");
+        let persisted: SlotsState = read_json(&home.slots_path()).unwrap();
+        assert_eq!(
+            persisted.entries[gd1.to_str().unwrap()].slot,
+            2,
+            "slots.json must remain on slot 2 when dotenv rollback fails"
+        );
+
+        // Recovery journal must be retained with original & new snapshots.
+        let recovery_path = gd1.join(PORT_PATCH_RECOVERY_FILE);
+        assert!(recovery_path.exists(), "recovery journal must be retained");
+        let journal: PortPatchRecoveryJournal = read_json(&recovery_path).unwrap();
+        assert_eq!(journal.target_slot, 2);
+        assert_eq!(journal.entries.len(), 2);
+
+        // Old slot 1 must remain reserved in `slots-pending.json` while `b/.env.local` is still on slot 1.
+        let a2 = allocate_or_get_slot(
+            &home,
+            &locks,
+            &SlotRequest {
+                repo_id: "repo-rollback-fail".to_string(),
+                gitdir: gd2.clone(),
+                worktree_path: wt2.clone(),
+                ports_config: ports_cfg,
+                is_primary: false,
+                lock_deadline: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(a2.slot, 3);
+
+        // Once permissions are restored, a subsequent `reallocate_slot` self-heals cleanly.
+        fs::set_permissions(&dir_a, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&dir_b, fs::Permissions::from_mode(0o755)).unwrap();
+        let healed =
+            reallocate_slot_with_hooks(&home, &locks, &git, &req1, &env_cfg, || {}, |_| {})
+                .unwrap();
+        assert_eq!(healed.slot, 4);
+        assert!(fs::read_to_string(dir_a.join(".env.local"))
+            .unwrap()
+            .contains("PORT=32304"));
+        assert!(fs::read_to_string(dir_b.join(".env.local"))
+            .unwrap()
+            .contains("PORT=32304"));
+        assert!(!recovery_path.exists());
+        assert!(!pending_slots_path(&home).exists());
+    }
 }

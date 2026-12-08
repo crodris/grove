@@ -1,8 +1,11 @@
 use assert_cmd::Command;
 use grove::cli::{Cli, Command as GroveCommand};
 use grove::exit::{ExitCode, GroveError};
-use grove::{run, SCRUBBED_GIT_ENV_VARS};
+use grove::git::{GitMode, GitRunner};
+use grove::{run, scrub_git_command_env, SCRUBBED_GIT_ENV_VARS};
 use predicates::prelude::*;
+use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::fs;
 use tempfile::TempDir;
 
@@ -83,7 +86,7 @@ fn startup_scrubs_static_git_env_vars_and_warns_on_legacy_asif() {
 }
 
 #[test]
-fn scrub_list_has_all_18_vars_and_run_scrubs_them() {
+fn scrub_list_has_all_18_vars_and_child_commands_scrub_them() {
     let expected = [
         "GIT_DIR",
         "GIT_COMMON_DIR",
@@ -110,36 +113,70 @@ fn scrub_list_has_all_18_vars_and_run_scrubs_them() {
             SCRUBBED_GIT_ENV_VARS.contains(&var),
             "missing scrubbed env var {var}"
         );
-        std::env::set_var(var, "contaminated");
     }
 
-    let prev_grove_home = std::env::var_os("GROVE_HOME");
-    let temp = TempDir::new().unwrap();
-    std::env::set_var("GROVE_HOME", temp.path());
-    let code = run(["grove", "skill"]);
-    match prev_grove_home {
-        Some(v) => std::env::set_var("GROVE_HOME", v),
-        None => std::env::remove_var("GROVE_HOME"),
+    // `scrub_git_command_env` removes all 18 vars from a child `Command` without
+    // mutating the current process environment.
+    let mut cmd = std::process::Command::new("/bin/sh");
+    for var in expected {
+        cmd.env(var, "contaminated");
     }
-    assert_eq!(code, ExitCode::Success);
-
-    // Library entrypoint `grove::run` must preserve the host environment; binary startup
-    // calls `grove::scrub_git_env()` explicitly.
+    scrub_git_command_env(&mut cmd);
+    let envs: HashMap<&OsStr, Option<&OsStr>> = cmd.get_envs().collect();
     for var in expected {
         assert_eq!(
-            std::env::var_os(var).as_deref(),
-            Some(std::ffi::OsStr::new("contaminated")),
-            "library entrypoint grove::run must not mutate host env var {var}"
+            envs.get(OsStr::new(var)),
+            Some(&None),
+            "scrub_git_command_env must clear {var} on child Command"
+        );
+    }
+    let out = cmd.args(["-c", "env"]).output().expect("run sh -c env");
+    assert!(out.status.success());
+    let env_stdout = String::from_utf8_lossy(&out.stdout);
+    for var in expected {
+        let prefix = format!("{var}=");
+        assert!(
+            !env_stdout.lines().any(|l| l.starts_with(&prefix)),
+            "child environment leaked scrubbed var {var}"
         );
     }
 
-    grove::scrub_git_env();
-    for var in expected {
-        assert!(
-            std::env::var_os(var).is_none(),
-            "env var {var} was not scrubbed by grove::scrub_git_env"
-        );
+    // Both CLI binaries scrub all 18 Git env vars at single-threaded startup before
+    // executing subcommands.
+    let temp = TempDir::new().unwrap();
+    for bin in ["grove", "git-grove"] {
+        let mut bin_cmd = Command::cargo_bin(bin).unwrap();
+        bin_cmd.env("GROVE_HOME", temp.path());
+        for var in expected {
+            bin_cmd.env(var, "/nonexistent/contaminated");
+        }
+        bin_cmd.arg("skill").assert().success();
     }
+
+    // Library entrypoint `grove::run` works without exposing process-wide mutation.
+    let code = run(["grove", "--version"]);
+    assert_eq!(code, ExitCode::Success);
+
+    // `GitRunner` runs cleanly on a real repository with its own scrubbed child Command.
+    let repo_dir = temp.path().join("repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    let git = GitRunner::new();
+    let init = git
+        .run_strs(GitMode::Mutating, &repo_dir, &["init", "-b", "main"])
+        .expect("git init");
+    assert!(init.status.success());
+    let top = git
+        .run_strs(
+            GitMode::ReadOnly,
+            &repo_dir,
+            &["rev-parse", "--show-toplevel"],
+        )
+        .expect("git rev-parse");
+    assert!(top.status.success());
+    assert_eq!(
+        fs::canonicalize(top.stdout_lossy().trim()).unwrap(),
+        fs::canonicalize(&repo_dir).unwrap()
+    );
 }
 
 #[test]
