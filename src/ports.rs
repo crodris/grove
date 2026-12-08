@@ -1377,6 +1377,46 @@ where
     FBeforePatch: FnOnce(),
     FAfterTarget: FnMut(&Path),
 {
+    reallocate_slot_with_all_hooks(
+        home,
+        locks,
+        git,
+        req,
+        env_config,
+        publish_slots,
+        before_patch,
+        after_each_target_publish,
+        save_port_managed_targets_with_tx,
+        |gitdir_root| gitdir_root.unlink_file_beneath(Path::new(PORT_PATCH_RECOVERY_FILE)),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reallocate_slot_with_all_hooks<
+    FPublishSlots,
+    FBeforePatch,
+    FAfterTarget,
+    FSaveManagedTargets,
+    FUnlinkRecovery,
+>(
+    home: &GroveHome,
+    locks: &LockManager,
+    git: &GitRunner,
+    req: &SlotRequest,
+    env_config: &EnvConfig,
+    publish_slots: FPublishSlots,
+    before_patch: FBeforePatch,
+    after_each_target_publish: FAfterTarget,
+    save_managed_targets: FSaveManagedTargets,
+    unlink_recovery_journal: FUnlinkRecovery,
+) -> Result<SlotAssignment, GroveError>
+where
+    FPublishSlots: FnOnce(&GroveHome, &SlotsState) -> Result<Option<io::Error>, GroveError>,
+    FBeforePatch: FnOnce(),
+    FAfterTarget: FnMut(&Path),
+    FSaveManagedTargets: FnOnce(&Path, BTreeSet<String>, Option<String>) -> Result<(), GroveError>,
+    FUnlinkRecovery: FnOnce(&SafeRoot) -> Result<(), GroveError>,
+{
     validate_ports_config(&req.ports_config)?;
     validate_ports_files_against_env_config(&req.ports_config, env_config)?;
     if req.is_primary {
@@ -1553,13 +1593,15 @@ where
 
     // Still holding `worktree.lock` (after releasing `slots.lock`): patch `.env*` & sums
     // transactionally with snapshot rollback and recovery journal.
-    match patch_worktree_env_files_transactional(
+    match patch_worktree_env_files_transactional_with_all_hooks(
         git,
         &canon_wt,
         &canon_gitdir,
         &assignment,
         env_config,
         after_each_target_publish,
+        save_managed_targets,
+        unlink_recovery_journal,
     ) {
         Ok(_outcomes) => {
             if has_pending_entry {
@@ -1580,6 +1622,39 @@ where
                 }
             }
             Ok(assignment)
+        }
+        Err(PatchRollbackError::CommittedJournalCleanupFailed {
+            cause,
+            recovery_path,
+        }) => {
+            let pending_cleanup_err = if has_pending_entry {
+                let cleanup_res: Result<(), GroveError> = (|| {
+                    let _slots_lock = locks.acquire_slots(req.lock_deadline)?;
+                    let mut pending = load_pending_slots(home)?;
+                    if pending.entries.remove(&gitdir_key).is_some() {
+                        save_pending_slots(home, &pending)?;
+                    }
+                    Ok(())
+                })();
+                cleanup_res.err()
+            } else {
+                None
+            };
+            match pending_cleanup_err {
+                Some(pending_err) => Err(GroveError::Operational(format!(
+                    "reallocation to slot {} already committed (slots.json, dotenv files, and {} are updated), but removing the recovery journal {} failed ({cause}) and clearing the prior pending reservation in {} also failed ({pending_err}); retry `grove hydrate` to finish cleanup without rolling back or selecting another slot",
+                    assignment.slot,
+                    PORT_TARGETS_FILE,
+                    recovery_path.display(),
+                    pending_slots_path(home).display()
+                ))),
+                None => Err(GroveError::Operational(format!(
+                    "reallocation to slot {} already committed (slots.json, dotenv files, and {} are updated), but removing the recovery journal {} failed ({cause}); retry `grove hydrate` to finish journal cleanup without rolling back or selecting another slot",
+                    assignment.slot,
+                    PORT_TARGETS_FILE,
+                    recovery_path.display()
+                ))),
+            }
         }
         Err(PatchRollbackError::RolledBack { cause }) => {
             match locks.acquire_slots(req.lock_deadline) {
@@ -2153,6 +2228,8 @@ struct PortManagedTargets {
     pub version: u32,
     #[serde(default)]
     pub files: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub committed_tx_id: Option<String>,
 }
 
 impl Default for PortManagedTargets {
@@ -2160,6 +2237,7 @@ impl Default for PortManagedTargets {
         Self {
             version: STATE_SCHEMA_VERSION,
             files: BTreeSet::new(),
+            committed_tx_id: None,
         }
     }
 }
@@ -2176,14 +2254,24 @@ struct StateVersionEnvelope {
     version: u32,
 }
 
+struct PortManagedTargetsSnapshot {
+    files: BTreeSet<String>,
+    committed_tx_id: Option<String>,
+    raw_bytes: Option<Vec<u8>>,
+}
+
 fn read_port_managed_targets_snapshot(
     gitdir_root: &SafeRoot,
     gitdir: &Path,
-) -> Result<(BTreeSet<String>, Option<Vec<u8>>), GroveError> {
+) -> Result<PortManagedTargetsSnapshot, GroveError> {
     let rel = Path::new(PORT_TARGETS_FILE);
     let path = gitdir.join(PORT_TARGETS_FILE);
     let Some(entry) = gitdir_root.lstat(rel)? else {
-        return Ok((BTreeSet::new(), None));
+        return Ok(PortManagedTargetsSnapshot {
+            files: BTreeSet::new(),
+            committed_tx_id: None,
+            raw_bytes: None,
+        });
     };
     if entry.is_symlink || entry.is_dir {
         return Err(GroveError::SafetyRefusal(format!(
@@ -2220,14 +2308,28 @@ fn read_port_managed_targets_snapshot(
             PortManagedTargets::EXPECTED_VERSION
         )));
     }
-    Ok((state.files, Some(bytes)))
+    Ok(PortManagedTargetsSnapshot {
+        files: state.files,
+        committed_tx_id: state.committed_tx_id,
+        raw_bytes: Some(bytes),
+    })
 }
 
+#[cfg(test)]
 fn save_port_managed_targets(gitdir: &Path, files: BTreeSet<String>) -> Result<(), GroveError> {
+    save_port_managed_targets_with_tx(gitdir, files, None)
+}
+
+fn save_port_managed_targets_with_tx(
+    gitdir: &Path,
+    files: BTreeSet<String>,
+    committed_tx_id: Option<String>,
+) -> Result<(), GroveError> {
     let path = gitdir.join(PORT_TARGETS_FILE);
     let state = PortManagedTargets {
         version: STATE_SCHEMA_VERSION,
         files,
+        committed_tx_id,
     };
     write_json_atomic(&path, &state, 0o600)
 }
@@ -2448,6 +2550,12 @@ struct PortPatchRecoveryJournal {
     pub entries: Vec<PortPatchRecoveryEntry>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub managed_targets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub synthesized_managed_targets: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub committed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tx_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2502,6 +2610,7 @@ struct PlannedWorktreeEnvPatch {
     prior_managed_targets_bytes: Option<Vec<u8>>,
     active_managed: BTreeSet<String>,
     planned: Vec<PlannedEnvWrite>,
+    tx_id: Option<String>,
     recovery_journal_bytes: Option<Vec<u8>>,
 }
 
@@ -2514,6 +2623,20 @@ enum PatchRollbackError {
         rollback_errors: Vec<String>,
         recovery_path: PathBuf,
     },
+    CommittedJournalCleanupFailed {
+        cause: GroveError,
+        recovery_path: PathBuf,
+    },
+}
+
+fn next_recovery_tx_id() -> String {
+    static TX_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = TX_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    format!("{:x}-{:x}-{:x}", std::process::id(), nanos, seq)
 }
 
 fn bytes_to_hex(bytes: &[u8]) -> String {
@@ -2818,6 +2941,7 @@ fn plan_incoming_managed_target_reconciliation(
     wt_root: &SafeRoot,
     rel_key: &str,
     orig_sums: Option<&LocalSums>,
+    incoming_synthesized_targets: &BTreeSet<String>,
     env_config: &EnvConfig,
 ) -> Result<Option<PlannedEnvWrite>, GroveError> {
     let rel = PathBuf::from(rel_key);
@@ -2867,10 +2991,11 @@ fn plan_incoming_managed_target_reconciliation(
         shadowed_keys,
         unshadowed_keys,
     } = compute_patched_env_bytes(&current_bytes, &rel, &BTreeMap::new())?;
-    let known_non_synthesized = orig_sums
-        .and_then(|s| s.files.get(rel_key))
-        .is_some_and(|entry| !entry.synthesized);
-    if new_bytes.is_empty() && !known_non_synthesized {
+    let known_synthesized = incoming_synthesized_targets.contains(rel_key)
+        || orig_sums
+            .and_then(|s| s.files.get(rel_key))
+            .is_some_and(|entry| entry.synthesized);
+    if new_bytes.is_empty() && known_synthesized {
         return Ok(Some(PlannedEnvWrite {
             rel,
             rel_key: rel_key.to_string(),
@@ -2917,32 +3042,49 @@ fn plan_worktree_env_patch(
     let recovery_path = gitdir.join(PORT_PATCH_RECOVERY_FILE);
     let prior_recovery_bytes = read_optional_recovery_journal_bytes(&gitdir_root)?;
 
+    let PortManagedTargetsSnapshot {
+        files: prev_managed,
+        committed_tx_id: prev_committed_tx_id,
+        raw_bytes: prior_managed_targets_bytes,
+    } = read_port_managed_targets_snapshot(&gitdir_root, gitdir)?;
+
     let incoming_journal = match prior_recovery_bytes.as_deref() {
         Some(bytes) => Some(parse_recovery_journal(bytes, &recovery_path)?),
         None => None,
     };
+    let incoming_journal_committed = incoming_journal.as_ref().is_some_and(|journal| {
+        journal.committed || (journal.tx_id.is_some() && journal.tx_id == prev_committed_tx_id)
+    });
     let mut incoming_entries: BTreeMap<String, &PortPatchRecoveryEntry> = BTreeMap::new();
     let mut incoming_managed_targets: BTreeSet<String> = BTreeSet::new();
+    let mut incoming_synthesized_targets: BTreeSet<String> = BTreeSet::new();
     if let Some(ref journal) = incoming_journal {
-        for entry in &journal.entries {
-            let norm_key = normalize_rel_key(Path::new(&entry.rel_key))?;
-            if incoming_entries.insert(norm_key.clone(), entry).is_some() {
-                return Err(GroveError::Operational(format!(
-                    "invalid recovery journal at {}: duplicate entry for '{}'",
-                    recovery_path.display(),
-                    norm_key
-                )));
+        if !incoming_journal_committed {
+            for entry in &journal.entries {
+                let norm_key = normalize_rel_key(Path::new(&entry.rel_key))?;
+                if incoming_entries.insert(norm_key.clone(), entry).is_some() {
+                    return Err(GroveError::Operational(format!(
+                        "invalid recovery journal at {}: duplicate entry for '{}'",
+                        recovery_path.display(),
+                        norm_key
+                    )));
+                }
+                if !entry.existed || entry.removed {
+                    incoming_synthesized_targets.insert(norm_key.clone());
+                }
+                incoming_managed_targets.insert(norm_key);
             }
-            incoming_managed_targets.insert(norm_key);
-        }
-        for target in &journal.managed_targets {
-            let norm_key = normalize_rel_key(Path::new(target))?;
-            incoming_managed_targets.insert(norm_key);
+            for target in &journal.managed_targets {
+                let norm_key = normalize_rel_key(Path::new(target))?;
+                incoming_managed_targets.insert(norm_key);
+            }
+            for target in &journal.synthesized_managed_targets {
+                let norm_key = normalize_rel_key(Path::new(target))?;
+                incoming_synthesized_targets.insert(norm_key);
+            }
         }
     }
 
-    let (prev_managed, prior_managed_targets_bytes) =
-        read_port_managed_targets_snapshot(&gitdir_root, gitdir)?;
     let mut active_managed = BTreeSet::new();
     let mut planned = Vec::new();
 
@@ -3031,6 +3173,7 @@ fn plan_worktree_env_patch(
             &wt_root,
             managed_key,
             orig_sums_opt.as_ref(),
+            &incoming_synthesized_targets,
             env_config,
         )? {
             planned.push(item);
@@ -3052,21 +3195,46 @@ fn plan_worktree_env_patch(
         .collect();
     let mut journal_managed_targets: BTreeSet<String> = active_managed.clone();
     journal_managed_targets.extend(incoming_managed_targets);
+    let mut journal_synthesized_managed_targets: BTreeSet<String> = BTreeSet::new();
+    for item in &planned {
+        if item.created_new || item.action == PlannedEnvAction::Unlink {
+            journal_synthesized_managed_targets.insert(item.rel_key.clone());
+        }
+    }
+    for key in &journal_managed_targets {
+        if incoming_synthesized_targets.contains(key)
+            || orig_sums_opt
+                .as_ref()
+                .and_then(|s| s.files.get(key))
+                .is_some_and(|e| e.synthesized)
+        {
+            journal_synthesized_managed_targets.insert(key.clone());
+        }
+    }
     let managed_targets_changed = active_managed != prev_managed;
+    let has_uncommitted_prior_recovery =
+        prior_recovery_bytes.is_some() && !incoming_journal_committed;
 
-    let recovery_journal_bytes = if recovery_entries.is_empty()
-        && prior_recovery_bytes.is_none()
+    let (tx_id, recovery_journal_bytes) = if recovery_entries.is_empty()
+        && !has_uncommitted_prior_recovery
         && !managed_targets_changed
     {
-        None
+        (None, None)
     } else {
+        let tx_id = next_recovery_tx_id();
         let journal = PortPatchRecoveryJournal {
             version: STATE_SCHEMA_VERSION,
             target_slot: assignment.slot,
             entries: recovery_entries,
             managed_targets: journal_managed_targets.into_iter().collect(),
+            synthesized_managed_targets: journal_synthesized_managed_targets.into_iter().collect(),
+            committed: false,
+            tx_id: Some(tx_id.clone()),
         };
-        Some(serialize_recovery_journal(&journal, &recovery_path)?)
+        (
+            Some(tx_id),
+            Some(serialize_recovery_journal(&journal, &recovery_path)?),
+        )
     };
 
     Ok(PlannedWorktreeEnvPatch {
@@ -3080,6 +3248,7 @@ fn plan_worktree_env_patch(
         prior_managed_targets_bytes,
         active_managed,
         planned,
+        tx_id,
         recovery_journal_bytes,
     })
 }
@@ -3351,6 +3520,14 @@ pub fn patch_worktree_env_files(
             rollback_errors.join("; "),
             recovery_path.display()
         ))),
+        Err(PatchRollbackError::CommittedJournalCleanupFailed {
+            cause,
+            recovery_path,
+        }) => Err(GroveError::Operational(format!(
+            "dotenv patch already committed (dotenv files and {} are updated), but removing the recovery journal {} failed ({cause}); retry `grove hydrate` to finish journal cleanup without rolling back",
+            PORT_TARGETS_FILE,
+            recovery_path.display()
+        ))),
     }
 }
 
@@ -3365,18 +3542,50 @@ fn patch_worktree_env_files_transactional<FAfterTarget>(
 where
     FAfterTarget: FnMut(&Path),
 {
-    patch_worktree_env_files_transactional_with_hooks(
+    patch_worktree_env_files_transactional_with_all_hooks(
         git,
         worktree_path,
         gitdir,
         assignment,
         env_config,
         after_each_target_publish,
-        save_port_managed_targets,
+        save_port_managed_targets_with_tx,
+        |gitdir_root| gitdir_root.unlink_file_beneath(Path::new(PORT_PATCH_RECOVERY_FILE)),
     )
 }
 
+#[cfg(test)]
 fn patch_worktree_env_files_transactional_with_hooks<FAfterTarget, FSaveManagedTargets>(
+    git: &GitRunner,
+    worktree_path: &Path,
+    gitdir: &Path,
+    assignment: &SlotAssignment,
+    env_config: &EnvConfig,
+    after_each_target_publish: FAfterTarget,
+    save_managed_targets: FSaveManagedTargets,
+) -> Result<Vec<PatchOutcome>, PatchRollbackError>
+where
+    FAfterTarget: FnMut(&Path),
+    FSaveManagedTargets: FnOnce(&Path, BTreeSet<String>) -> Result<(), GroveError>,
+{
+    patch_worktree_env_files_transactional_with_all_hooks(
+        git,
+        worktree_path,
+        gitdir,
+        assignment,
+        env_config,
+        after_each_target_publish,
+        |gd, files, _tx_id| save_managed_targets(gd, files),
+        |gitdir_root| gitdir_root.unlink_file_beneath(Path::new(PORT_PATCH_RECOVERY_FILE)),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn patch_worktree_env_files_transactional_with_all_hooks<
+    FAfterTarget,
+    FSaveManagedTargets,
+    FUnlinkRecovery,
+>(
     git: &GitRunner,
     worktree_path: &Path,
     gitdir: &Path,
@@ -3384,10 +3593,12 @@ fn patch_worktree_env_files_transactional_with_hooks<FAfterTarget, FSaveManagedT
     env_config: &EnvConfig,
     mut after_each_target_publish: FAfterTarget,
     save_managed_targets: FSaveManagedTargets,
+    unlink_recovery_journal: FUnlinkRecovery,
 ) -> Result<Vec<PatchOutcome>, PatchRollbackError>
 where
     FAfterTarget: FnMut(&Path),
-    FSaveManagedTargets: FnOnce(&Path, BTreeSet<String>) -> Result<(), GroveError>,
+    FSaveManagedTargets: FnOnce(&Path, BTreeSet<String>, Option<String>) -> Result<(), GroveError>,
+    FUnlinkRecovery: FnOnce(&SafeRoot) -> Result<(), GroveError>,
 {
     let sums_path = gitdir.join("grove-local-sums.json");
 
@@ -3405,6 +3616,7 @@ where
         prior_managed_targets_bytes,
         active_managed,
         planned,
+        tx_id,
         recovery_journal_bytes,
     } = plan_worktree_env_patch(git, worktree_path, gitdir, assignment, env_config)
         .map_err(|cause| PatchRollbackError::RolledBack { cause })?;
@@ -3580,36 +3792,22 @@ where
     let mut sums_written = false;
     let mut managed_targets_written = false;
     let managed_targets_path = gitdir.join(PORT_TARGETS_FILE);
+    let need_save_managed_targets = active_managed != prev_managed || tx_id.is_some();
     let meta_result: Result<(), GroveError> = (|| {
         if sums_dirty {
             sums_written = true;
             write_json_atomic(&sums_path, &sums, 0o600)?;
         }
-        if active_managed != prev_managed {
+        if need_save_managed_targets {
             managed_targets_written = true;
-            save_managed_targets(gitdir, active_managed)?;
+            save_managed_targets(gitdir, active_managed, tx_id.clone())?;
         }
         Ok(())
     })();
 
     if let Err(cause) = meta_result {
-        let mut rollback_errors = rollback_published_env_writes(
-            git,
-            worktree_path,
-            &wt_root,
-            &planned,
-            &published_indices,
-            secret_mode,
-        );
-        if sums_written {
-            let restore_sums = match orig_sums_opt.as_ref() {
-                Some(orig) => write_json_atomic(&sums_path, orig, 0o600),
-                None => gitdir_root.unlink_file_beneath(Path::new("grove-local-sums.json")),
-            };
-            if let Err(err) = restore_sums {
-                rollback_errors.push(format!("{}: {err}", sums_path.display()));
-            }
-        }
+        let mut rollback_errors = Vec::new();
+        let mut ledger_still_commits_tx = false;
         if managed_targets_written {
             let restore_targets = match prior_managed_targets_bytes.as_deref() {
                 Some(orig_bytes) => gitdir_root.write_atomic_replace(
@@ -3622,6 +3820,31 @@ where
             };
             if let Err(err) = restore_targets {
                 rollback_errors.push(format!("{}: {err}", managed_targets_path.display()));
+                if tx_id.is_some() {
+                    ledger_still_commits_tx =
+                        read_port_managed_targets_snapshot(&gitdir_root, gitdir)
+                            .ok()
+                            .is_some_and(|snap| snap.committed_tx_id == tx_id);
+                }
+            }
+        }
+        if !ledger_still_commits_tx {
+            rollback_errors.extend(rollback_published_env_writes(
+                git,
+                worktree_path,
+                &wt_root,
+                &planned,
+                &published_indices,
+                secret_mode,
+            ));
+            if sums_written {
+                let restore_sums = match orig_sums_opt.as_ref() {
+                    Some(orig) => write_json_atomic(&sums_path, orig, 0o600),
+                    None => gitdir_root.unlink_file_beneath(Path::new("grove-local-sums.json")),
+                };
+                if let Err(err) = restore_sums {
+                    rollback_errors.push(format!("{}: {err}", sums_path.display()));
+                }
             }
         }
         finalize_rollback_recovery_journal(
@@ -3645,7 +3868,41 @@ where
     // cleanly; remove any active or stale recovery journal strictly AFTER
     // `save_port_managed_targets` has succeeded.
     if wrote_recovery_journal || prior_recovery_bytes.is_some() {
-        let _ = gitdir_root.unlink_file_beneath(Path::new(PORT_PATCH_RECOVERY_FILE));
+        if let Err(unlink_err) = unlink_recovery_journal(&gitdir_root) {
+            // Best-effort mark any remaining recovery journal as committed (clearing replay
+            // entries) so a retry cleans it up without replaying the committed transaction.
+            // Even if this write also fails (e.g. read-only gitdir), `grove-port-targets.json`
+            // already carries `committed_tx_id` matching `tx_id` so the next run recognizes
+            // the transaction as committed without replaying stale cleanup entries.
+            if matches!(
+                gitdir_root.lstat(Path::new(PORT_PATCH_RECOVERY_FILE)),
+                Ok(Some(_))
+            ) {
+                let committed_journal = PortPatchRecoveryJournal {
+                    version: STATE_SCHEMA_VERSION,
+                    target_slot: assignment.slot,
+                    entries: Vec::new(),
+                    managed_targets: Vec::new(),
+                    synthesized_managed_targets: Vec::new(),
+                    committed: true,
+                    tx_id,
+                };
+                if let Ok(committed_bytes) =
+                    serialize_recovery_journal(&committed_journal, &recovery_path)
+                {
+                    let _ = gitdir_root.write_atomic_replace(
+                        Path::new(PORT_PATCH_RECOVERY_FILE),
+                        &committed_bytes,
+                        0o600,
+                        true,
+                    );
+                }
+            }
+            return Err(PatchRollbackError::CommittedJournalCleanupFailed {
+                cause: unlink_err,
+                recovery_path,
+            });
+        }
     }
 
     let mut outcomes = Vec::new();
@@ -3973,9 +4230,10 @@ mod tests {
         allocate_or_get_slot, bytes_to_hex, check_recomputed_slot_against_saved_reservations,
         clear_pending_slot_reservation, finalize_rollback_recovery_journal,
         patch_worktree_env_files, patch_worktree_env_files_transactional_with_hooks,
-        pending_slots_path, publish_slots_json_reporting_sync, reallocate_slot_with_hooks,
-        reallocate_slot_with_publish_and_hooks, report_rollback_pending_save_error,
-        save_pending_slots, save_port_managed_targets, PatchRollbackError, PendingSlotReservation,
+        pending_slots_path, publish_slots_json_reporting_sync, reallocate_slot_with_all_hooks,
+        reallocate_slot_with_hooks, reallocate_slot_with_publish_and_hooks,
+        report_rollback_pending_save_error, save_pending_slots, save_port_managed_targets,
+        save_port_managed_targets_with_tx, PatchRollbackError, PendingSlotReservation,
         PendingSlotsState, PortManagedTargets, PortPatchRecoveryEntry, PortPatchRecoveryJournal,
         SlotAssignment, SlotRequest, PORT_PATCH_RECOVERY_FILE, PORT_TARGETS_FILE,
     };
@@ -5381,8 +5639,11 @@ mod tests {
 
         let ports_cfg = PortsConfig {
             base_stride: 1,
-            vars: BTreeMap::from([("PORT".to_string(), 33300)]),
-            files: BTreeMap::new(),
+            vars: BTreeMap::new(),
+            files: BTreeMap::from([(
+                ".env.local".to_string(),
+                BTreeMap::from([("DB_SCHEMA".to_string(), "schema_{{GROVE_SLOT}}".to_string())]),
+            )]),
         };
         let req1 = SlotRequest {
             repo_id: "repo-slots-sync-fail".to_string(),
@@ -5395,6 +5656,9 @@ mod tests {
         let a1 = allocate_or_get_slot(&home, &locks, &req1).unwrap();
         assert_eq!(a1.slot, 1);
         patch_worktree_env_files(&git, &wt1, &gd1, &a1, &env_cfg).unwrap();
+        assert!(fs::read_to_string(wt1.join(".env.local"))
+            .unwrap()
+            .contains("DB_SCHEMA=schema_1"));
 
         // Case A: Pre-publication failure (`Err`) leaves `slots.json` on slot 1 and cleans up
         // `slots-pending.json`.
@@ -5456,6 +5720,12 @@ mod tests {
             pending_after.entries[gd1_key].slot, 1,
             "old slot 1 must remain reserved in slots-pending.json after post-publication sync failure"
         );
+        assert!(
+            fs::read_to_string(wt1.join(".env.local"))
+                .unwrap()
+                .contains("DB_SCHEMA=schema_1"),
+            "wt1 .env.local still references old slot 1 before dotenv patching runs"
+        );
 
         // Sibling worktree MUST NOT steal slot 1 while wt1's `.env.local` still uses slot 1.
         let a2 = allocate_or_get_slot(
@@ -5486,8 +5756,11 @@ mod tests {
 
         let ports_cfg = PortsConfig {
             base_stride: 1,
-            vars: BTreeMap::from([("PORT".to_string(), 33400)]),
-            files: BTreeMap::new(),
+            vars: BTreeMap::new(),
+            files: BTreeMap::from([(
+                ".env.local".to_string(),
+                BTreeMap::from([("DB_SCHEMA".to_string(), "schema_{{GROVE_SLOT}}".to_string())]),
+            )]),
         };
         let req1 = SlotRequest {
             repo_id: "repo-commit-cleanup-fail".to_string(),
@@ -5538,7 +5811,7 @@ mod tests {
         assert_eq!(persisted.entries[gd1.to_str().unwrap()].slot, 2);
         assert!(fs::read_to_string(wt1.join(".env.local"))
             .unwrap()
-            .contains("PORT=33402"));
+            .contains("DB_SCHEMA=schema_2"));
         assert!(pending_slots_path(&home).exists());
 
         // Releasing `slots.lock` lets `clear_pending_slot_reservation` finish cleanup without
@@ -5619,6 +5892,9 @@ mod tests {
                 cleanup: true,
             }],
             managed_targets: vec!["a/.env.local".to_string(), "b/.env.local".to_string()],
+            synthesized_managed_targets: Vec::new(),
+            committed: false,
+            tx_id: None,
         };
         write_json_atomic(&recovery_path, &cleanup_journal, 0o600).unwrap();
 
@@ -6259,5 +6535,372 @@ mod tests {
         let moved = reallocate_slot(&home, &locks, &git, &req_b, &env_cfg)
             .expect("reallocation succeeds once tracked file no longer has managed block");
         assert_ne!(moved.slot, 1);
+    }
+
+    #[test]
+    fn incoming_managed_target_preserves_preexisting_empty_file_when_origin_unknown() {
+        let (_temp, home, wt1, gd1, _wt2, _gd2) = setup_repo_with_two_worktrees();
+        let locks = LockManager::from_home(&home);
+        let git = GitRunner::new();
+        let env_cfg = EnvConfig::default();
+
+        let dir_a = wt1.join("a");
+        let dir_b = wt1.join("b");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        // Pre-existing empty `a/.env.local` with NO `grove-local-sums.json` entry.
+        let a_file = dir_a.join(".env.local");
+        fs::write(&a_file, "").unwrap();
+        fs::write(dir_b.join(".env.local"), "DB_SCHEMA=schema_0\n").unwrap();
+
+        let cfg_b_only = PortsConfig {
+            base_stride: 1,
+            vars: BTreeMap::new(),
+            files: BTreeMap::from([(
+                "b/.env.local".to_string(),
+                BTreeMap::from([("DB_SCHEMA".to_string(), "schema_{{GROVE_SLOT}}".to_string())]),
+            )]),
+        };
+        let cfg_a_and_b = PortsConfig {
+            base_stride: 1,
+            vars: BTreeMap::new(),
+            files: BTreeMap::from([
+                (
+                    "a/.env.local".to_string(),
+                    BTreeMap::from([(
+                        "DB_SCHEMA".to_string(),
+                        "schema_{{GROVE_SLOT}}".to_string(),
+                    )]),
+                ),
+                (
+                    "b/.env.local".to_string(),
+                    BTreeMap::from([(
+                        "DB_SCHEMA".to_string(),
+                        "schema_{{GROVE_SLOT}}".to_string(),
+                    )]),
+                ),
+            ]),
+        };
+
+        // Initial patch manages ONLY `b/.env.local`.
+        let req_b = SlotRequest {
+            repo_id: "repo-preexisting-empty-origin".to_string(),
+            gitdir: gd1.clone(),
+            worktree_path: wt1.clone(),
+            ports_config: cfg_b_only,
+            is_primary: false,
+            lock_deadline: None,
+        };
+        let a1 = allocate_or_get_slot(&home, &locks, &req_b).unwrap();
+        assert_eq!(a1.slot, 1);
+        patch_worktree_env_files(&git, &wt1, &gd1, &a1, &env_cfg).unwrap();
+        assert!(!gd1.join("grove-local-sums.json").exists());
+
+        // Failed reallocation to slot 2 adds a managed block to the pre-existing empty
+        // `a/.env.local` (`existed: true`) and fails rollback on A while B stays on slot 1.
+        let req_both = SlotRequest {
+            ports_config: cfg_a_and_b,
+            ..req_b.clone()
+        };
+        fs::set_permissions(&dir_b, fs::Permissions::from_mode(0o555)).unwrap();
+        let _guard = ModeRestoreGuard {
+            paths: vec![(dir_a.clone(), 0o755), (dir_b.clone(), 0o755)],
+        };
+        let dir_a_hook = dir_a.clone();
+        reallocate_slot_with_hooks(
+            &home,
+            &locks,
+            &git,
+            &req_both,
+            &env_cfg,
+            || {},
+            move |rel| {
+                if rel == Path::new("a/.env.local") {
+                    fs::set_permissions(&dir_a_hook, fs::Permissions::from_mode(0o555)).unwrap();
+                }
+            },
+        )
+        .expect_err("initial reallocation must fail rollback");
+
+        // Interrupted retry for slot 2 replaces A's detailed journal entry with name-only
+        // `managed_targets` before crashing prior to `save_port_managed_targets`.
+        fs::set_permissions(&dir_a, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&dir_b, fs::Permissions::from_mode(0o755)).unwrap();
+        let slot2_assignment = allocate_or_get_slot(&home, &locks, &req_both).unwrap();
+        assert_eq!(slot2_assignment.slot, 2);
+
+        let recovery_path = gd1.join(PORT_PATCH_RECOVERY_FILE);
+        let captured_retry_journal = Arc::new(Mutex::new(None));
+        let captured_retry_journal_hook = Arc::clone(&captured_retry_journal);
+        let recovery_path_hook = recovery_path.clone();
+
+        let _ = patch_worktree_env_files_transactional_with_hooks(
+            &git,
+            &wt1,
+            &gd1,
+            &slot2_assignment,
+            &env_cfg,
+            move |_rel| {
+                *captured_retry_journal_hook.lock().unwrap() =
+                    Some(fs::read(&recovery_path_hook).unwrap());
+            },
+            |_gitdir, _files| {
+                Err(GroveError::Operational(
+                    "simulated crash before save_port_managed_targets".into(),
+                ))
+            },
+        );
+
+        let retry_journal_bytes = captured_retry_journal
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("retry must write recovery journal");
+        let retry_journal: PortPatchRecoveryJournal =
+            serde_json::from_slice(&retry_journal_bytes).unwrap();
+        assert!(retry_journal
+            .entries
+            .iter()
+            .all(|e| e.rel_key != "a/.env.local"));
+        assert!(retry_journal
+            .managed_targets
+            .contains(&"a/.env.local".to_string()));
+        assert!(
+            !retry_journal
+                .synthesized_managed_targets
+                .contains(&"a/.env.local".to_string()),
+            "pre-existing empty a/.env.local must NOT be marked synthesized: {retry_journal:?}"
+        );
+
+        // Put the interrupted retry journal on disk, then remove `a/.env.local` from config.
+        fs::write(&recovery_path, &retry_journal_bytes).unwrap();
+        let healed =
+            reallocate_slot_with_hooks(&home, &locks, &git, &req_b, &env_cfg, || {}, |_| {})
+                .unwrap();
+        assert_eq!(healed.slot, 3);
+        assert!(
+            a_file.exists(),
+            "pre-existing empty a/.env.local must be preserved (NOT unlinked)"
+        );
+        assert_eq!(
+            fs::read_to_string(&a_file).unwrap(),
+            "",
+            "managed port block must be stripped while preserving the pre-existing empty file"
+        );
+        assert!(fs::read_to_string(dir_b.join(".env.local"))
+            .unwrap()
+            .contains("DB_SCHEMA=schema_3"));
+        assert!(!recovery_path.exists());
+        assert!(!pending_slots_path(&home).exists());
+
+        // Case B: Older name-only journal (no `synthesized_managed_targets`, no local-sums entry)
+        // must also preserve the file and strip only the managed block.
+        fs::write(
+            &a_file,
+            "# >>> grove managed ports >>>\nDB_SCHEMA=schema_9\n# <<< grove managed ports <<<\n",
+        )
+        .unwrap();
+        let legacy_journal = PortPatchRecoveryJournal {
+            version: STATE_SCHEMA_VERSION,
+            target_slot: 3,
+            entries: Vec::new(),
+            managed_targets: vec!["a/.env.local".to_string(), "b/.env.local".to_string()],
+            synthesized_managed_targets: Vec::new(),
+            committed: false,
+            tx_id: None,
+        };
+        write_json_atomic(&recovery_path, &legacy_journal, 0o600).unwrap();
+        patch_worktree_env_files(&git, &wt1, &gd1, &healed, &env_cfg).unwrap();
+        assert!(
+            a_file.exists(),
+            "file with unknown origin in legacy name-only journal must NOT be unlinked"
+        );
+        assert_eq!(fs::read_to_string(&a_file).unwrap(), "");
+        assert!(!recovery_path.exists());
+    }
+
+    #[test]
+    fn committed_patch_reports_journal_unlink_failure_and_retries_without_replaying() {
+        let (_temp, home, wt1, gd1, _wt2, _gd2) = setup_repo_with_two_worktrees();
+        let locks = LockManager::from_home(&home);
+        let git = GitRunner::new();
+        let env_cfg = EnvConfig::default();
+
+        let dir_a = wt1.join("a");
+        let dir_b = wt1.join("b");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        let a_file = dir_a.join(".env.local");
+        let b_file = dir_b.join(".env.local");
+        fs::write(&a_file, "CUSTOM_A=keep\n").unwrap();
+        fs::write(&b_file, "CUSTOM_B=keep\n").unwrap();
+
+        let cfg_a_and_b = PortsConfig {
+            base_stride: 1,
+            vars: BTreeMap::new(),
+            files: BTreeMap::from([
+                (
+                    "a/.env.local".to_string(),
+                    BTreeMap::from([(
+                        "DB_SCHEMA".to_string(),
+                        "schema_{{GROVE_SLOT}}".to_string(),
+                    )]),
+                ),
+                (
+                    "b/.env.local".to_string(),
+                    BTreeMap::from([(
+                        "DB_SCHEMA".to_string(),
+                        "schema_{{GROVE_SLOT}}".to_string(),
+                    )]),
+                ),
+            ]),
+        };
+        let cfg_b_only = PortsConfig {
+            base_stride: 1,
+            vars: BTreeMap::new(),
+            files: BTreeMap::from([(
+                "b/.env.local".to_string(),
+                BTreeMap::from([("DB_SCHEMA".to_string(), "schema_{{GROVE_SLOT}}".to_string())]),
+            )]),
+        };
+
+        let req_both = SlotRequest {
+            repo_id: "repo-committed-journal-unlink".to_string(),
+            gitdir: gd1.clone(),
+            worktree_path: wt1.clone(),
+            ports_config: cfg_a_and_b,
+            is_primary: false,
+            lock_deadline: None,
+        };
+        let a1 = allocate_or_get_slot(&home, &locks, &req_both).unwrap();
+        assert_eq!(a1.slot, 1);
+        patch_worktree_env_files(&git, &wt1, &gd1, &a1, &env_cfg).unwrap();
+
+        // Case A: Reallocate after removing `a/.env.local` from config, and inject an unlink
+        // failure on `grove-port-patch-recovery.json` AFTER `grove-port-targets.json` commits.
+        let req_b = SlotRequest {
+            ports_config: cfg_b_only,
+            ..req_both.clone()
+        };
+        let err = reallocate_slot_with_all_hooks(
+            &home,
+            &locks,
+            &git,
+            &req_b,
+            &env_cfg,
+            publish_slots_json_reporting_sync,
+            || {},
+            |_| {},
+            save_port_managed_targets_with_tx,
+            |_gitdir_root| {
+                Err(GroveError::Io(io::Error::other(
+                    "simulated recovery journal unlink failure",
+                )))
+            },
+        )
+        .expect_err("post-commit journal unlink failure must be reported");
+
+        let msg = err.to_string();
+        assert!(
+            msg.contains("reallocation to slot 2 already committed")
+                && msg.contains(PORT_PATCH_RECOVERY_FILE)
+                && msg.contains("without rolling back"),
+            "unexpected error message: {msg}"
+        );
+
+        // Neither `slots.json`, `grove-port-targets.json`, nor dotenv files were rolled back.
+        let persisted: SlotsState = read_json(&home.slots_path()).unwrap();
+        assert_eq!(persisted.entries[gd1.to_str().unwrap()].slot, 2);
+        assert_eq!(fs::read_to_string(&a_file).unwrap(), "CUSTOM_A=keep\n");
+        assert!(fs::read_to_string(&b_file)
+            .unwrap()
+            .contains("DB_SCHEMA=schema_2"));
+        let ledger: PortManagedTargets = read_json(&gd1.join(PORT_TARGETS_FILE)).unwrap();
+        assert_eq!(ledger.files, BTreeSet::from(["b/.env.local".to_string()]));
+        assert!(!pending_slots_path(&home).exists());
+
+        // The leftover journal on disk was marked `committed: true` with empty entries.
+        let recovery_path = gd1.join(PORT_PATCH_RECOVERY_FILE);
+        assert!(recovery_path.exists());
+        let leftover_journal: PortPatchRecoveryJournal = read_json(&recovery_path).unwrap();
+        assert!(leftover_journal.committed);
+        assert!(leftover_journal.entries.is_empty());
+
+        // User edits the already-cleaned inactive file `a/.env.local`, then retries hydration
+        // (`allocate_or_get_slot` + `patch_worktree_env_files`). Retry must keep slot 2, must NOT
+        // replay or reject the edit on `a/.env.local`, and must unlink the stale journal.
+        let user_edited_a = "CUSTOM_A=keep\nUSER_POST_CLEANUP_EDIT=1\n";
+        fs::write(&a_file, user_edited_a).unwrap();
+        let retry_assignment = allocate_or_get_slot(&home, &locks, &req_b).unwrap();
+        assert_eq!(retry_assignment.slot, 2);
+        patch_worktree_env_files(&git, &wt1, &gd1, &retry_assignment, &env_cfg).unwrap();
+        assert_eq!(fs::read_to_string(&a_file).unwrap(), user_edited_a);
+        assert!(fs::read_to_string(&b_file)
+            .unwrap()
+            .contains("DB_SCHEMA=schema_2"));
+        assert!(
+            !recovery_path.exists(),
+            "retry must unlink stale committed journal"
+        );
+
+        // Case B: Even when `<gitdir>` becomes read-only (`0o555`) immediately after
+        // `save_port_managed_targets_with_tx` so BOTH journal unlink AND marking `committed: true`
+        // fail, `grove-port-targets.json`'s `committed_tx_id` still lets retry skip replaying the
+        // stale cleanup entry after permissions are restored and the user edits `a/.env.local`.
+        fs::write(&a_file, "CUSTOM_A=keep\n").unwrap();
+        let a2_both = allocate_or_get_slot(&home, &locks, &req_both).unwrap();
+        assert_eq!(a2_both.slot, 2);
+        patch_worktree_env_files(&git, &wt1, &gd1, &a2_both, &env_cfg).unwrap();
+
+        let _guard = ModeRestoreGuard {
+            paths: vec![(gd1.clone(), 0o755)],
+        };
+        let gd1_hook = gd1.clone();
+        let err_ro = reallocate_slot_with_all_hooks(
+            &home,
+            &locks,
+            &git,
+            &req_b,
+            &env_cfg,
+            publish_slots_json_reporting_sync,
+            || {},
+            |_| {},
+            move |gd, files, tx_id| {
+                save_port_managed_targets_with_tx(gd, files, tx_id)?;
+                fs::set_permissions(&gd1_hook, fs::Permissions::from_mode(0o555)).unwrap();
+                Ok(())
+            },
+            |gitdir_root| gitdir_root.unlink_file_beneath(Path::new(PORT_PATCH_RECOVERY_FILE)),
+        )
+        .expect_err("read-only gitdir journal unlink failure must be reported");
+        fs::set_permissions(&gd1, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(
+            err_ro
+                .to_string()
+                .contains("reallocation to slot 1 already committed"),
+            "unexpected error: {err_ro}"
+        );
+        let persisted_ro: SlotsState = read_json(&home.slots_path()).unwrap();
+        assert_eq!(persisted_ro.entries[gd1.to_str().unwrap()].slot, 1);
+        assert_eq!(fs::read_to_string(&a_file).unwrap(), "CUSTOM_A=keep\n");
+        assert!(fs::read_to_string(&b_file)
+            .unwrap()
+            .contains("DB_SCHEMA=schema_1"));
+        let ro_journal: PortPatchRecoveryJournal = read_json(&recovery_path).unwrap();
+        assert!(
+            !ro_journal.committed && !ro_journal.entries.is_empty(),
+            "read-only gitdir prevented overwriting journal with committed=true"
+        );
+        let ro_ledger: PortManagedTargets = read_json(&gd1.join(PORT_TARGETS_FILE)).unwrap();
+        assert_eq!(ro_ledger.committed_tx_id, ro_journal.tx_id);
+
+        let user_edited_a_ro = "CUSTOM_A=keep\nUSER_EDIT_AFTER_RO_DIR=1\n";
+        fs::write(&a_file, user_edited_a_ro).unwrap();
+        let retry_ro = allocate_or_get_slot(&home, &locks, &req_b).unwrap();
+        assert_eq!(retry_ro.slot, 1);
+        patch_worktree_env_files(&git, &wt1, &gd1, &retry_ro, &env_cfg).unwrap();
+        assert_eq!(fs::read_to_string(&a_file).unwrap(), user_edited_a_ro);
+        assert!(!recovery_path.exists());
     }
 }

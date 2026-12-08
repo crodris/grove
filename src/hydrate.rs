@@ -3556,29 +3556,41 @@ struct ActiveNpmBackup {
     journal: NpmBackupJournal,
 }
 
+enum NpmBackupCreateOutcome {
+    Created(Option<ActiveNpmBackup>),
+    TimedOut,
+}
+
 impl ActiveNpmBackup {
     fn create(
         gitdir: &Path,
         worktree_path: &Path,
         dir_rel: &Path,
-        npm_bin: &Path,
-        tool_env: &SanitizedToolEnv,
+        npm_workspaces: &ResolvedNpmWorkspaces,
         recorded_installed_paths: Option<&[String]>,
         all_detected: &[DetectedEcosystem],
-    ) -> Result<Option<Self>, GroveError> {
+        deadline: Option<Instant>,
+    ) -> Result<NpmBackupCreateOutcome, GroveError> {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return Ok(NpmBackupCreateOutcome::TimedOut);
+        }
         let wt_root = SafeRoot::open(worktree_path)?;
-        let existing_dirs = discover_existing_node_modules(
+        let existing_dirs = match discover_existing_node_modules(
             &wt_root,
-            worktree_path,
             dir_rel,
-            PackageManager::Npm,
-            Some(npm_bin),
-            Some(tool_env),
+            Some(npm_workspaces),
             recorded_installed_paths,
             all_detected,
-        )?;
+            deadline,
+        )? {
+            NodeModulesScan::Found(dirs) => dirs,
+            NodeModulesScan::TimedOut => return Ok(NpmBackupCreateOutcome::TimedOut),
+        };
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return Ok(NpmBackupCreateOutcome::TimedOut);
+        }
         if existing_dirs.is_empty() {
-            return Ok(None);
+            return Ok(NpmBackupCreateOutcome::Created(None));
         }
 
         let wt_parent = worktree_path.parent().ok_or_else(|| {
@@ -3651,13 +3663,13 @@ impl ActiveNpmBackup {
         journal.phase = NpmBackupPhase::Installing;
         write_json_atomic(&journal_path, &journal, 0o600)?;
 
-        Ok(Some(Self {
+        Ok(NpmBackupCreateOutcome::Created(Some(Self {
             journal_path,
             wt_parent: wt_parent.to_path_buf(),
             backup_dir_path,
             backup_dir_name,
             journal,
-        }))
+        })))
     }
 
     fn commit(mut self) -> Result<(), GroveError> {
@@ -3802,7 +3814,8 @@ const fs = require('fs');
 const path = require('path');
 const mapWorkspaces = require(process.argv[1]);
 const cwd = process.argv[2];
-const pkg = JSON.parse(fs.readFileSync(path.join(cwd, 'package.json'), 'utf8'));
+const raw = fs.readFileSync(path.join(cwd, 'package.json'), 'utf8');
+const pkg = JSON.parse(raw.replace(/^\uFEFF/, ''));
 Promise.resolve(mapWorkspaces({ cwd, pkg }))
   .then((ws) => {
     const out = [];
@@ -3818,9 +3831,78 @@ Promise.resolve(mapWorkspaces({ cwd, pkg }))
   });
 "#;
 
+enum PatternSegment {
+    GlobStar,
+    Single {
+        matcher: GlobMatcher,
+        allows_dot: bool,
+    },
+}
+
 struct WorkspacePattern {
     raw: String,
-    matcher: GlobMatcher,
+    segments: Vec<PatternSegment>,
+}
+
+impl WorkspacePattern {
+    fn from_normalized(raw: &str, normalized: String) -> Result<Self, String> {
+        if has_unsupported_dot_rule_pattern(&normalized) {
+            return Err(format!(
+                "workspace glob `{raw}` cannot be evaluated safely under npm's dot-directory rule without `@npmcli/map-workspaces`"
+            ));
+        }
+        let mut segments = Vec::new();
+        for seg in normalized.split('/').filter(|s| !s.is_empty()) {
+            if seg == "**" {
+                segments.push(PatternSegment::GlobStar);
+            } else {
+                let allows_dot = seg.starts_with('.');
+                let matcher = GlobBuilder::new(seg)
+                    .literal_separator(true)
+                    .build()
+                    .map_err(|err| format!("invalid workspace glob `{raw}`: {err}"))?
+                    .compile_matcher();
+                segments.push(PatternSegment::Single {
+                    matcher,
+                    allows_dot,
+                });
+            }
+        }
+        Ok(Self {
+            raw: normalized,
+            segments,
+        })
+    }
+
+    fn matches_path(&self, rel_str: &str, enforce_dot_rule: bool) -> bool {
+        let path_segs: Vec<&str> = rel_str.split('/').filter(|s| !s.is_empty()).collect();
+        let m = self.segments.len();
+        let n = path_segs.len();
+        let mut dp = vec![vec![false; n + 1]; m + 1];
+        dp[0][0] = true;
+        for i in 1..=m {
+            match &self.segments[i - 1] {
+                PatternSegment::GlobStar => {
+                    dp[i][0] = dp[i - 1][0];
+                    for j in 1..=n {
+                        let dot_ok = !enforce_dot_rule || !path_segs[j - 1].starts_with('.');
+                        dp[i][j] = dp[i - 1][j] || (dp[i][j - 1] && dot_ok);
+                    }
+                }
+                PatternSegment::Single {
+                    matcher,
+                    allows_dot,
+                } => {
+                    for j in 1..=n {
+                        let seg = path_segs[j - 1];
+                        let dot_ok = !enforce_dot_rule || *allows_dot || !seg.starts_with('.');
+                        dp[i][j] = dp[i - 1][j - 1] && dot_ok && matcher.is_match(seg);
+                    }
+                }
+            }
+        }
+        dp[m][n]
+    }
 }
 
 struct NpmWorkspaceMatcher {
@@ -3831,6 +3913,18 @@ struct NpmWorkspaceMatcher {
 enum ResolvedNpmWorkspaces {
     ExactSet(BTreeSet<PathBuf>),
     Matcher(NpmWorkspaceMatcher),
+}
+
+enum NpmWorkspaceResolution {
+    Resolved(ResolvedNpmWorkspaces),
+    TimedOut,
+    Interrupted(i32),
+}
+
+enum MapWorkspacesInvokeOutcome {
+    Resolved(BTreeSet<PathBuf>),
+    TimedOut,
+    Interrupted(i32),
 }
 
 impl ResolvedNpmWorkspaces {
@@ -3912,6 +4006,55 @@ fn read_npm_workspace_patterns(
     })
 }
 
+fn has_unsupported_dot_rule_pattern(normalized: &str) -> bool {
+    let mut brace_depth: usize = 0;
+    for ch in normalized.chars() {
+        match ch {
+            '{' => {
+                brace_depth += 1;
+                if brace_depth > 1 {
+                    return true;
+                }
+            }
+            '}' => {
+                if brace_depth == 0 {
+                    return true;
+                }
+                brace_depth -= 1;
+            }
+            '/' if brace_depth > 0 => return true,
+            _ => {}
+        }
+    }
+    if brace_depth != 0 {
+        return true;
+    }
+
+    for seg in normalized.split('/').filter(|s| !s.is_empty()) {
+        if seg.starts_with('[') || seg.starts_with('\\') {
+            return true;
+        }
+        if let Some(rest) = seg.strip_prefix('{') {
+            let Some(end) = rest.find('}') else {
+                return true;
+            };
+            let inner = &rest[..end];
+            for alt in inner.split(',') {
+                if alt.is_empty()
+                    || alt.starts_with('.')
+                    || alt.starts_with('*')
+                    || alt.starts_with('?')
+                    || alt.starts_with('[')
+                    || alt.starts_with('\\')
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn has_ambiguous_or_extglob_workspace_patterns(raw_patterns: &[String]) -> bool {
     let mut seen_negated = false;
     for raw in raw_patterns {
@@ -3933,6 +4076,9 @@ fn has_ambiguous_or_extglob_workspace_patterns(raw_patterns: &[String]) -> bool 
         let normalized = normalize_workspace_glob(pat_body);
         if normalized.is_empty() {
             continue;
+        }
+        if has_unsupported_dot_rule_pattern(&normalized) {
+            return true;
         }
         if negated {
             seen_negated = true;
@@ -3991,13 +4137,25 @@ fn invoke_npm_map_workspaces(
     map_workspaces_dir: &Path,
     npm_root: &Path,
     tool_env: Option<&SanitizedToolEnv>,
-    timeout: Duration,
-) -> Result<BTreeSet<PathBuf>, GroveError> {
+    deadline: Option<Instant>,
+) -> Result<MapWorkspacesInvokeOutcome, GroveError> {
     if let Some(sig) = SignalTrapGuard::take_signal() {
-        return Err(GroveError::Operational(format!(
-            "npm workspace resolution interrupted by signal {sig}"
-        )));
+        return Ok(MapWorkspacesInvokeOutcome::Interrupted(sig));
     }
+    let start_now = Instant::now();
+    let effective_deadline = match deadline {
+        Some(d) => {
+            if start_now >= d {
+                return Ok(MapWorkspacesInvokeOutcome::TimedOut);
+            }
+            let remaining = d
+                .saturating_duration_since(start_now)
+                .min(NPM_MAP_WORKSPACES_TIMEOUT);
+            start_now + remaining
+        }
+        None => start_now + NPM_MAP_WORKSPACES_TIMEOUT,
+    };
+
     let cwd = canonicalize_best_effort(npm_root);
     let stdout_log = TempLogFile::create()?;
     let stderr_log = TempLogFile::create()?;
@@ -4037,7 +4195,6 @@ fn invoke_npm_map_workspaces(
     })?;
     let pgid = child.id();
     let leader_start = query_process_start_id(pgid).unwrap_or_default();
-    let deadline = Instant::now() + timeout;
 
     let status = loop {
         if let Some(status) = child.try_wait()? {
@@ -4046,21 +4203,22 @@ fn invoke_npm_map_workspaces(
         if let Some(sig) = SignalTrapGuard::take_signal() {
             let verified = verified_identities_for_unreaped_child(pgid, &leader_start);
             terminate_process_group(pgid, Some(&mut child), &verified);
-            return Err(GroveError::Operational(format!(
-                "npm workspace resolution interrupted by signal {sig}"
-            )));
+            return Ok(MapWorkspacesInvokeOutcome::Interrupted(sig));
         }
         let now = Instant::now();
-        if now >= deadline {
+        if now >= effective_deadline {
             let verified = verified_identities_for_unreaped_child(pgid, &leader_start);
             terminate_process_group(pgid, Some(&mut child), &verified);
+            if deadline.is_some_and(|d| now >= d) {
+                return Ok(MapWorkspacesInvokeOutcome::TimedOut);
+            }
             return Err(GroveError::Operational(format!(
                 "npm workspace resolution via {} timed out after {}s",
                 map_workspaces_dir.display(),
-                timeout.as_secs()
+                NPM_MAP_WORKSPACES_TIMEOUT.as_secs()
             )));
         }
-        let remaining = deadline.saturating_duration_since(now);
+        let remaining = effective_deadline.saturating_duration_since(now);
         std::thread::sleep(INSTALL_POLL_INTERVAL.min(remaining));
     };
 
@@ -4104,7 +4262,7 @@ fn invoke_npm_map_workspaces(
         }
         out.insert(normalized);
     }
-    Ok(out)
+    Ok(MapWorkspacesInvokeOutcome::Resolved(out))
 }
 
 fn resolve_npm_workspaces(
@@ -4113,10 +4271,20 @@ fn resolve_npm_workspaces(
     dir_rel: &Path,
     npm_bin: Option<&Path>,
     tool_env: Option<&SanitizedToolEnv>,
-) -> Result<ResolvedNpmWorkspaces, GroveError> {
+    deadline: Option<Instant>,
+) -> Result<NpmWorkspaceResolution, GroveError> {
+    if let Some(sig) = SignalTrapGuard::take_signal() {
+        return Ok(NpmWorkspaceResolution::Interrupted(sig));
+    }
+    if deadline.is_some_and(|d| Instant::now() >= d) {
+        return Ok(NpmWorkspaceResolution::TimedOut);
+    }
+
     let raw_patterns = read_npm_workspace_patterns(wt_root, dir_rel)?;
     if raw_patterns.iter().all(|p| p.trim().is_empty()) {
-        return Ok(ResolvedNpmWorkspaces::ExactSet(BTreeSet::new()));
+        return Ok(NpmWorkspaceResolution::Resolved(
+            ResolvedNpmWorkspaces::ExactSet(BTreeSet::new()),
+        ));
     }
 
     if let Some(bin) = npm_bin {
@@ -4133,21 +4301,28 @@ fn resolve_npm_workspaces(
             } else {
                 worktree_path.join(dir_rel)
             };
-            let exact = invoke_npm_map_workspaces(
+            return match invoke_npm_map_workspaces(
                 &node_bin,
                 &map_workspaces_dir,
                 &npm_root,
                 tool_env,
-                NPM_MAP_WORKSPACES_TIMEOUT,
-            )?;
-            return Ok(ResolvedNpmWorkspaces::ExactSet(exact));
+                deadline,
+            )? {
+                MapWorkspacesInvokeOutcome::Resolved(exact) => Ok(
+                    NpmWorkspaceResolution::Resolved(ResolvedNpmWorkspaces::ExactSet(exact)),
+                ),
+                MapWorkspacesInvokeOutcome::TimedOut => Ok(NpmWorkspaceResolution::TimedOut),
+                MapWorkspacesInvokeOutcome::Interrupted(sig) => {
+                    Ok(NpmWorkspaceResolution::Interrupted(sig))
+                }
+            };
         }
     }
 
     let pkg_rel = join_rel(dir_rel, "package.json");
     if has_ambiguous_or_extglob_workspace_patterns(&raw_patterns) {
         return Err(GroveError::Operational(format!(
-            "cannot safely resolve npm workspace patterns in {}: patterns use extended glob syntax or version-dependent exclusion overrides, and `@npmcli/map-workspaces` could not be located next to the selected `npm` executable",
+            "cannot safely resolve npm workspace patterns in {}: patterns use extended glob syntax, unsupported dot-directory glob syntax, or version-dependent exclusion overrides, and `@npmcli/map-workspaces` could not be located next to the selected `npm` executable",
             pkg_rel.display()
         )));
     }
@@ -4158,7 +4333,9 @@ fn resolve_npm_workspaces(
             pkg_rel.display()
         ))
     })?;
-    Ok(ResolvedNpmWorkspaces::Matcher(matcher))
+    Ok(NpmWorkspaceResolution::Resolved(
+        ResolvedNpmWorkspaces::Matcher(matcher),
+    ))
 }
 
 impl NpmWorkspaceMatcher {
@@ -4202,33 +4379,23 @@ impl NpmWorkspaceMatcher {
             if normalized.is_empty() {
                 continue;
             }
-            let matcher = GlobBuilder::new(&normalized)
-                .literal_separator(true)
-                .build()
-                .map_err(|err| format!("invalid workspace glob `{raw}`: {err}"))?
-                .compile_matcher();
+            let pat = WorkspacePattern::from_normalized(raw, normalized)?;
             if negated {
-                negated_patterns.push(WorkspacePattern {
-                    raw: normalized,
-                    matcher,
-                });
+                negated_patterns.push(pat);
             } else {
                 let mut i = 0;
                 while i < negated_patterns.len() {
-                    if negated_patterns[i].matcher.is_match(&normalized) {
+                    if negated_patterns[i].matches_path(&pat.raw, false) {
                         negated_patterns.remove(i);
                     }
                     i += 1;
                 }
-                patterns.push(WorkspacePattern {
-                    raw: normalized,
-                    matcher,
-                });
+                patterns.push(pat);
             }
         }
 
         for negated in &negated_patterns {
-            patterns.retain(|p| !negated.matcher.is_match(&p.raw));
+            patterns.retain(|p| !negated.matches_path(&p.raw, false));
         }
 
         Ok(Self {
@@ -4244,12 +4411,13 @@ impl NpmWorkspaceMatcher {
         let Some(rel_str) = sub_rel.to_str() else {
             return false;
         };
-        let with_slash = format!("{rel_str}/");
-        let matches_pattern = |pat: &WorkspacePattern| {
-            pat.matcher.is_match(rel_str) || pat.matcher.is_match(&with_slash)
-        };
-        self.patterns.iter().any(matches_pattern)
-            && !self.negated_patterns.iter().any(matches_pattern)
+        self.patterns
+            .iter()
+            .any(|pat| pat.matches_path(rel_str, true))
+            && !self
+                .negated_patterns
+                .iter()
+                .any(|pat| pat.matches_path(rel_str, false))
     }
 }
 
@@ -4346,35 +4514,31 @@ fn is_owned_js_node_modules(
     !is_inside_independent_nested_js_root(wt_root, dir_rel, nm_path, all_detected)
 }
 
-#[allow(clippy::too_many_arguments)]
+enum NodeModulesScan {
+    Found(Vec<String>),
+    TimedOut,
+}
+
 fn discover_existing_node_modules(
     wt_root: &SafeRoot,
-    worktree_path: &Path,
     dir_rel: &Path,
-    pm: PackageManager,
-    npm_bin: Option<&Path>,
-    tool_env: Option<&SanitizedToolEnv>,
+    npm_workspaces: Option<&ResolvedNpmWorkspaces>,
     recorded_installed_paths: Option<&[String]>,
     all_detected: &[DetectedEcosystem],
-) -> Result<Vec<String>, GroveError> {
-    let npm_workspaces = if pm == PackageManager::Npm {
-        Some(resolve_npm_workspaces(
-            wt_root,
-            worktree_path,
-            dir_rel,
-            npm_bin,
-            tool_env,
-        )?)
-    } else {
-        None
-    };
+    deadline: Option<Instant>,
+) -> Result<NodeModulesScan, GroveError> {
+    if deadline.is_some_and(|d| Instant::now() >= d) {
+        return Ok(NodeModulesScan::TimedOut);
+    }
     let mut found = BTreeSet::new();
 
     if let Some(recorded) = recorded_installed_paths {
         for raw in recorded {
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                return Ok(NodeModulesScan::TimedOut);
+            }
             let p = Path::new(raw);
-            if !is_owned_js_node_modules(wt_root, dir_rel, p, npm_workspaces.as_ref(), all_detected)
-            {
+            if !is_owned_js_node_modules(wt_root, dir_rel, p, npm_workspaces, all_detected) {
                 continue;
             }
             if let Ok(Some(meta)) = wt_root.lstat(p) {
@@ -4394,10 +4558,39 @@ fn discover_existing_node_modules(
         }
     }
 
+    // When npm resolved an exact set of workspace directories during preflight, check those
+    // directories directly without walking unrelated trees or re-reading manifests.
+    if let Some(ResolvedNpmWorkspaces::ExactSet(members)) = npm_workspaces {
+        for member in members {
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                return Ok(NodeModulesScan::TimedOut);
+            }
+            let member_dir = if dir_rel.as_os_str().is_empty() {
+                member.clone()
+            } else {
+                dir_rel.join(member)
+            };
+            let nm_path = join_rel(&member_dir, "node_modules");
+            if is_owned_js_node_modules(wt_root, dir_rel, &nm_path, npm_workspaces, all_detected) {
+                if let Ok(Some(meta)) = wt_root.lstat(&nm_path) {
+                    if meta.is_dir && !meta.is_symlink {
+                        if let Ok(key) = rel_path_key(&nm_path) {
+                            found.insert(key);
+                        }
+                    }
+                }
+            }
+        }
+        return Ok(NodeModulesScan::Found(found.into_iter().collect()));
+    }
+
     // Also scan for nested workspace `node_modules` directories (without descending into `node_modules`
     // or independent nested JS application roots that own their own JS lockfile / JS ecosystem root).
     let walked = wt_root.walk_files_with_kind(&|rel, is_dir| {
         if !is_dir {
+            return true;
+        }
+        if deadline.is_some_and(|d| Instant::now() >= d) {
             return true;
         }
         if !dir_rel.as_os_str().is_empty() && !rel.starts_with(dir_rel) && !dir_rel.starts_with(rel)
@@ -4418,31 +4611,16 @@ fn discover_existing_node_modules(
         {
             return true;
         }
-        if let Some(ResolvedNpmWorkspaces::ExactSet(members)) = npm_workspaces.as_ref() {
-            let rel_within_root = if dir_rel.as_os_str().is_empty() {
-                Some(rel)
-            } else {
-                rel.strip_prefix(dir_rel).ok()
-            };
-            if let Some(sub_rel) = rel_within_root {
-                if !sub_rel.as_os_str().is_empty() {
-                    let is_relevant = members.iter().any(|member| {
-                        member == sub_rel
-                            || member.starts_with(sub_rel)
-                            || sub_rel == member.join("node_modules")
-                    });
-                    if !is_relevant {
-                        return true;
-                    }
-                }
-            }
-        }
         // Do not descend *inside* a `node_modules` directory, but allow visiting `node_modules` itself.
         rel.parent().is_some_and(|p| {
             p.components()
                 .any(|c| c.as_os_str() == OsStr::new("node_modules"))
         })
     })?;
+
+    if deadline.is_some_and(|d| Instant::now() >= d) {
+        return Ok(NodeModulesScan::TimedOut);
+    }
 
     for entry in walked {
         if entry.is_dir
@@ -4451,7 +4629,7 @@ fn discover_existing_node_modules(
                 wt_root,
                 dir_rel,
                 &entry.rel_path,
-                npm_workspaces.as_ref(),
+                npm_workspaces,
                 all_detected,
             )
         {
@@ -4461,7 +4639,7 @@ fn discover_existing_node_modules(
         }
     }
 
-    Ok(found.into_iter().collect())
+    Ok(NodeModulesScan::Found(found.into_iter().collect()))
 }
 
 // ---------------------------------------------------------------------------
@@ -4474,6 +4652,11 @@ enum InstallOutcome {
     TimedOut,
     Interrupted(i32),
     HelpersSurvived,
+}
+
+struct EcosystemInstallResult {
+    outcome: InstallOutcome,
+    npm_workspaces: Option<ResolvedNpmWorkspaces>,
 }
 
 type ActiveRecordWriter<'a> = dyn FnMut(&Path, &ActiveInstallRecord) -> Result<(), GroveError> + 'a;
@@ -4489,7 +4672,7 @@ fn run_ecosystem_install(
     offline_only: bool,
     deadline: Instant,
     recorded_installed_paths: Option<&[String]>,
-) -> Result<InstallOutcome, GroveError> {
+) -> Result<EcosystemInstallResult, GroveError> {
     let mut default_writer =
         |path: &Path, record: &ActiveInstallRecord| write_json_atomic(path, record, 0o600);
     run_ecosystem_install_with_active_writer(
@@ -4518,7 +4701,7 @@ fn run_ecosystem_install_with_active_writer(
     deadline: Instant,
     recorded_installed_paths: Option<&[String]>,
     write_active_record: &mut ActiveRecordWriter<'_>,
-) -> Result<InstallOutcome, GroveError> {
+) -> Result<EcosystemInstallResult, GroveError> {
     let cwd = if target.dir_rel.as_os_str().is_empty() {
         wt.to_path_buf()
     } else {
@@ -4538,9 +4721,24 @@ fn run_ecosystem_install_with_active_writer(
             write_active_record,
         )?;
         match check_outcome {
-            InstallOutcome::Success => return Ok(InstallOutcome::Success),
-            InstallOutcome::TimedOut => return Ok(InstallOutcome::TimedOut),
-            InstallOutcome::Interrupted(sig) => return Ok(InstallOutcome::Interrupted(sig)),
+            InstallOutcome::Success => {
+                return Ok(EcosystemInstallResult {
+                    outcome: InstallOutcome::Success,
+                    npm_workspaces: None,
+                });
+            }
+            InstallOutcome::TimedOut => {
+                return Ok(EcosystemInstallResult {
+                    outcome: InstallOutcome::TimedOut,
+                    npm_workspaces: None,
+                });
+            }
+            InstallOutcome::Interrupted(sig) => {
+                return Ok(EcosystemInstallResult {
+                    outcome: InstallOutcome::Interrupted(sig),
+                    npm_workspaces: None,
+                });
+            }
             InstallOutcome::HelpersSurvived => {
                 return Err(GroveError::Operational(
                     "installer helper processes or installer lock remained active; preserving recovery state and backup"
@@ -4551,18 +4749,50 @@ fn run_ecosystem_install_with_active_writer(
         }
     }
 
-    let npm_backup = if target.pm == PackageManager::Npm {
-        ActiveNpmBackup::create(
+    let (npm_workspaces, npm_backup) = if target.pm == PackageManager::Npm {
+        let wt_root = SafeRoot::open(wt)?;
+        let resolved = match resolve_npm_workspaces(
+            &wt_root,
+            wt,
+            &target.dir_rel,
+            Some(pm_bin),
+            Some(tool_env),
+            Some(deadline),
+        )? {
+            NpmWorkspaceResolution::Resolved(ws) => ws,
+            NpmWorkspaceResolution::TimedOut => {
+                return Ok(EcosystemInstallResult {
+                    outcome: InstallOutcome::TimedOut,
+                    npm_workspaces: None,
+                });
+            }
+            NpmWorkspaceResolution::Interrupted(sig) => {
+                return Ok(EcosystemInstallResult {
+                    outcome: InstallOutcome::Interrupted(sig),
+                    npm_workspaces: None,
+                });
+            }
+        };
+        let backup = match ActiveNpmBackup::create(
             gitdir,
             wt,
             &target.dir_rel,
-            pm_bin,
-            tool_env,
+            &resolved,
             recorded_installed_paths,
             all_detected,
-        )?
+            Some(deadline),
+        )? {
+            NpmBackupCreateOutcome::Created(backup) => backup,
+            NpmBackupCreateOutcome::TimedOut => {
+                return Ok(EcosystemInstallResult {
+                    outcome: InstallOutcome::TimedOut,
+                    npm_workspaces: Some(resolved),
+                });
+            }
+        };
+        (Some(resolved), backup)
     } else {
-        None
+        (None, None)
     };
 
     let (args, extra_env): (Vec<&str>, Vec<(&str, &str)>) = match target.pm {
@@ -4666,7 +4896,10 @@ fn run_ecosystem_install_with_active_writer(
         (_, None) => {}
     }
 
-    Ok(outcome)
+    Ok(EcosystemInstallResult {
+        outcome,
+        npm_workspaces,
+    })
 }
 
 enum SubprocessOutcome {
@@ -5158,25 +5391,31 @@ impl Drop for TempLogFile {
 
 fn scan_installed_paths(
     wt_root: &SafeRoot,
-    worktree_path: &Path,
     target: &DetectedEcosystem,
-    pm_bin: &Path,
-    tool_env: &SanitizedToolEnv,
+    npm_workspaces: Option<&ResolvedNpmWorkspaces>,
     all_detected: &[DetectedEcosystem],
-) -> Result<Vec<String>, GroveError> {
+    deadline: Option<Instant>,
+) -> Result<Option<Vec<String>>, GroveError> {
+    if deadline.is_some_and(|d| Instant::now() >= d) {
+        return Ok(None);
+    }
     match target.ecosystem {
         Ecosystem::Js => {
-            let mut paths = discover_existing_node_modules(
+            let mut paths = match discover_existing_node_modules(
                 wt_root,
-                worktree_path,
                 &target.dir_rel,
-                target.pm,
-                Some(pm_bin),
-                Some(tool_env),
+                npm_workspaces,
                 None,
                 all_detected,
-            )?;
+                deadline,
+            )? {
+                NodeModulesScan::Found(paths) => paths,
+                NodeModulesScan::TimedOut => return Ok(None),
+            };
             for pnp in [".pnp.cjs", ".pnp.loader.mjs"] {
+                if deadline.is_some_and(|d| Instant::now() >= d) {
+                    return Ok(None);
+                }
                 let rel = join_rel(&target.dir_rel, pnp);
                 if file_exists_regular(wt_root, &rel) {
                     if let Ok(k) = rel_path_key(&rel) {
@@ -5186,27 +5425,74 @@ fn scan_installed_paths(
             }
             paths.sort();
             paths.dedup();
-            Ok(paths)
+            Ok(Some(paths))
         }
         Ecosystem::Python => {
             let venv = join_rel(&target.dir_rel, ".venv");
             if let Ok(Some(meta)) = wt_root.lstat(&venv) {
                 if meta.is_dir && !meta.is_symlink {
-                    return Ok(vec![rel_path_key(&venv)?]);
+                    return Ok(Some(vec![rel_path_key(&venv)?]));
                 }
             }
-            Ok(Vec::new())
+            Ok(Some(Vec::new()))
         }
         Ecosystem::Ruby => {
             let vendor = join_rel(&target.dir_rel, "vendor/bundle");
             if let Ok(Some(meta)) = wt_root.lstat(&vendor) {
                 if meta.is_dir && !meta.is_symlink {
-                    return Ok(vec![rel_path_key(&vendor)?]);
+                    return Ok(Some(vec![rel_path_key(&vendor)?]));
                 }
             }
-            Ok(Vec::new())
+            Ok(Some(Vec::new()))
         }
     }
+}
+
+fn fallback_installed_paths(wt_root: &SafeRoot, target: &DetectedEcosystem) -> Vec<String> {
+    let mut paths = Vec::new();
+    match target.ecosystem {
+        Ecosystem::Js => {
+            let root_nm = join_rel(&target.dir_rel, "node_modules");
+            if let Ok(Some(meta)) = wt_root.lstat(&root_nm) {
+                if meta.is_dir && !meta.is_symlink {
+                    if let Ok(k) = rel_path_key(&root_nm) {
+                        paths.push(k);
+                    }
+                }
+            }
+            for pnp in [".pnp.cjs", ".pnp.loader.mjs"] {
+                let rel = join_rel(&target.dir_rel, pnp);
+                if file_exists_regular(wt_root, &rel) {
+                    if let Ok(k) = rel_path_key(&rel) {
+                        paths.push(k);
+                    }
+                }
+            }
+        }
+        Ecosystem::Python => {
+            let venv = join_rel(&target.dir_rel, ".venv");
+            if let Ok(Some(meta)) = wt_root.lstat(&venv) {
+                if meta.is_dir && !meta.is_symlink {
+                    if let Ok(k) = rel_path_key(&venv) {
+                        paths.push(k);
+                    }
+                }
+            }
+        }
+        Ecosystem::Ruby => {
+            let vendor = join_rel(&target.dir_rel, "vendor/bundle");
+            if let Ok(Some(meta)) = wt_root.lstat(&vendor) {
+                if meta.is_dir && !meta.is_symlink {
+                    if let Ok(k) = rel_path_key(&vendor) {
+                        paths.push(k);
+                    }
+                }
+            }
+        }
+    }
+    paths.sort();
+    paths.dedup();
+    paths
 }
 
 fn is_ecosystem_up_to_date(
@@ -6021,16 +6307,51 @@ pub fn run_hydrate_with_io(
             recorded_paths,
         )?;
 
-        match install_res {
+        match install_res.outcome {
             InstallOutcome::Success => {
-                let installed_paths = scan_installed_paths(
+                if let Some(sig) = SignalTrapGuard::take_signal() {
+                    timed_out = true;
+                    warnings.push(format!(
+                        "hydration interrupted by signal {sig} after installing {key}; skipping marker update"
+                    ));
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    warnings.push(format!(
+                        "hydration timed out after installing {key}; skipping marker update"
+                    ));
+                    break;
+                }
+                let installed_paths = match scan_installed_paths(
                     &wt_root,
-                    &worktree_path,
                     target,
-                    &pm_bin,
-                    &tool_env,
+                    install_res.npm_workspaces.as_ref(),
                     &detected,
-                )?;
+                    Some(deadline),
+                ) {
+                    Ok(Some(paths)) => paths,
+                    Ok(None) => {
+                        timed_out = true;
+                        warnings.push(format!(
+                            "hydration timed out while scanning installed paths for {key}"
+                        ));
+                        break;
+                    }
+                    Err(err) => {
+                        warnings.push(format!(
+                            "post-install path scan for {key} failed ({err}); recording root install paths"
+                        ));
+                        fallback_installed_paths(&wt_root, target)
+                    }
+                };
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    warnings.push(format!(
+                        "hydration timed out before recording marker for {key}"
+                    ));
+                    break;
+                }
                 marker.installed_ecosystems.insert(key.clone());
                 if let Some(hash) = current_hashes.ecosystem_hashes.get(&key) {
                     if is_incomplete_ecosystem_hash(hash) {
@@ -6586,6 +6907,7 @@ mod tests {
             Path::new(""),
             Some(&npm_bin),
             Some(&tool_env),
+            None,
         )
         .err()
         .expect("located @npmcli/map-workspaces failure must fail closed without silent fallback");
@@ -7367,17 +7689,25 @@ mod tests {
             "packages/ui/node_modules".to_string(),
             "apps/independent/node_modules".to_string(),
         ];
-        let dirs = discover_existing_node_modules(
+        let resolved = match resolve_npm_workspaces(&wt_root, &wt, Path::new(""), None, None, None)
+            .expect("resolve_npm_workspaces with BOM manifest")
+        {
+            NpmWorkspaceResolution::Resolved(ws) => ws,
+            _ => panic!("expected resolved workspaces, got unexpected outcome"),
+        };
+        let dirs = match discover_existing_node_modules(
             &wt_root,
-            &wt,
             Path::new(""),
-            PackageManager::Npm,
-            None,
-            None,
+            Some(&resolved),
             Some(&recorded),
             &all_detected,
+            None,
         )
-        .expect("discover_existing_node_modules with BOM and workspace lockfile");
+        .expect("discover_existing_node_modules with BOM and workspace lockfile")
+        {
+            NodeModulesScan::Found(dirs) => dirs,
+            NodeModulesScan::TimedOut => panic!("unexpected timeout"),
+        };
 
         assert!(dirs.iter().any(|d| d == "node_modules"), "got: {dirs:?}");
         assert!(
@@ -7541,6 +7871,380 @@ mod tests {
         assert_eq!(
             fs::read_to_string(wt.join("node_modules/keep.txt")).unwrap(),
             "original-nm\n"
+        );
+    }
+
+    #[test]
+    fn resolve_npm_workspaces_node_resolver_accepts_utf8_bom_manifest() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tool_env = SanitizedToolEnv {
+            path: std::env::var_os("PATH").unwrap_or_else(|| OsString::from("/usr/bin:/bin")),
+            normalized_roots: Vec::new(),
+        };
+        if tool_env.resolve("node").is_none() {
+            return;
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let wt = tmp.path().join("wt");
+        fs::create_dir_all(wt.join("packages/ui")).unwrap();
+        fs::write(
+            wt.join("package.json"),
+            "\u{feff}{\"name\":\"bom-root\",\"workspaces\":[\"packages/*\"]}\n",
+        )
+        .unwrap();
+        fs::write(
+            wt.join("packages/ui/package.json"),
+            "{\"name\":\"@bom/ui\",\"version\":\"1.0.0\"}\n",
+        )
+        .unwrap();
+
+        let prefix = tmp.path().join("npm-prefix");
+        let npm_bin = prefix.join("bin/npm");
+        let mw_dir = prefix.join("lib/node_modules/npm/node_modules/@npmcli/map-workspaces");
+        fs::create_dir_all(npm_bin.parent().unwrap()).unwrap();
+        fs::create_dir_all(&mw_dir).unwrap();
+        fs::write(&npm_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&npm_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(
+            mw_dir.join("package.json"),
+            r#"{"name":"@npmcli/map-workspaces","main":"index.js"}"#,
+        )
+        .unwrap();
+        fs::write(
+            mw_dir.join("index.js"),
+            "const path = require('path');\nmodule.exports = async ({ cwd, pkg }) => {\n  if (!pkg || !Array.isArray(pkg.workspaces) || pkg.workspaces[0] !== 'packages/*') {\n    throw new Error('unexpected pkg payload');\n  }\n  return new Map([['@bom/ui', path.join(cwd, 'packages/ui')]]);\n};\n",
+        )
+        .unwrap();
+
+        let wt_root = SafeRoot::open(&wt).unwrap();
+        let resolved = resolve_npm_workspaces(
+            &wt_root,
+            &wt,
+            Path::new(""),
+            Some(&npm_bin),
+            Some(&tool_env),
+            None,
+        )
+        .expect("Node workspace resolver must accept a single leading UTF-8 BOM in package.json");
+        match resolved {
+            NpmWorkspaceResolution::Resolved(ResolvedNpmWorkspaces::ExactSet(set)) => {
+                assert!(
+                    set.contains(Path::new("packages/ui")),
+                    "expected packages/ui in resolved set, got: {set:?}"
+                );
+            }
+            _ => panic!("expected ExactSet from Node workspace resolver"),
+        }
+
+        // Double BOM must still be rejected as malformed JSON.
+        fs::write(
+            wt.join("package.json"),
+            "\u{feff}\u{feff}{\"name\":\"bom-root\",\"workspaces\":[\"packages/*\"]}\n",
+        )
+        .unwrap();
+        let err = resolve_npm_workspaces(
+            &wt_root,
+            &wt,
+            Path::new(""),
+            Some(&npm_bin),
+            Some(&tool_env),
+            None,
+        )
+        .err()
+        .expect("double BOM must remain invalid JSON");
+        assert!(
+            matches!(err, GroveError::Operational(_)),
+            "expected Operational malformed JSON error, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn npm_workspace_resolution_and_install_respect_expired_and_short_deadlines() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tool_env = SanitizedToolEnv {
+            path: std::env::var_os("PATH").unwrap_or_else(|| OsString::from("/usr/bin:/bin")),
+            normalized_roots: Vec::new(),
+        };
+        let has_node = tool_env.resolve("node").is_some();
+
+        let tmp = TempDir::new().unwrap();
+        let wt = tmp.path().join("wt");
+        let gitdir = tmp.path().join("gitdir");
+        fs::create_dir_all(wt.join("node_modules")).unwrap();
+        fs::create_dir_all(wt.join("packages/ui/node_modules")).unwrap();
+        fs::create_dir_all(&gitdir).unwrap();
+        fs::write(wt.join("node_modules/keep.txt"), "root-orig\n").unwrap();
+        fs::write(wt.join("packages/ui/node_modules/keep.txt"), "ui-orig\n").unwrap();
+        fs::write(
+            wt.join("package.json"),
+            r#"{"name":"dl-root","workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        fs::write(wt.join("package-lock.json"), "{}\n").unwrap();
+        fs::write(
+            wt.join("packages/ui/package.json"),
+            r#"{"name":"@dl/ui","version":"1.0.0"}"#,
+        )
+        .unwrap();
+
+        let prefix = tmp.path().join("npm-prefix");
+        let npm_bin = prefix.join("bin/npm");
+        let npm_invoked = tmp.path().join("npm-invoked.txt");
+        let mw_invoked = tmp.path().join("mw-invoked.txt");
+        let mw_dir = prefix.join("lib/node_modules/npm/node_modules/@npmcli/map-workspaces");
+        fs::create_dir_all(npm_bin.parent().unwrap()).unwrap();
+        fs::create_dir_all(&mw_dir).unwrap();
+        fs::write(
+            &npm_bin,
+            format!(
+                "#!/bin/sh\necho invoked > '{}'\nexit 0\n",
+                npm_invoked.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&npm_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(
+            mw_dir.join("package.json"),
+            r#"{"name":"@npmcli/map-workspaces","main":"index.js"}"#,
+        )
+        .unwrap();
+        fs::write(
+            mw_dir.join("index.js"),
+            format!(
+                "const fs = require('fs');\nmodule.exports = async () => {{\n  fs.writeFileSync({}, 'started');\n  await new Promise((r) => setTimeout(r, 30000));\n  return new Map();\n}};\n",
+                serde_json::to_string(&mw_invoked.to_string_lossy()).unwrap()
+            ),
+        )
+        .unwrap();
+
+        let wt_root = SafeRoot::open(&wt).unwrap();
+        let target = DetectedEcosystem {
+            dir_key: ".".to_string(),
+            dir_rel: PathBuf::new(),
+            ecosystem: Ecosystem::Js,
+            pm: PackageManager::Npm,
+        };
+        let all_detected = vec![target.clone()];
+
+        // 1. Expired deadline before workspace lookup returns TimedOut without spawning Node or npm.
+        let expired = Instant::now() - Duration::from_secs(1);
+        let res = resolve_npm_workspaces(
+            &wt_root,
+            &wt,
+            Path::new(""),
+            Some(&npm_bin),
+            Some(&tool_env),
+            Some(expired),
+        )
+        .expect("expired deadline must return Ok(TimedOut), not Operational error");
+        assert!(matches!(res, NpmWorkspaceResolution::TimedOut));
+        assert!(
+            !mw_invoked.exists(),
+            "Node resolver must not spawn when deadline is already expired"
+        );
+
+        let install_res = run_ecosystem_install(
+            &target,
+            &all_detected,
+            &npm_bin,
+            &wt,
+            &gitdir,
+            &tool_env,
+            true,
+            expired,
+            None,
+        )
+        .expect("expired deadline during pre-install lookup must return Ok(TimedOut)");
+        assert!(matches!(install_res.outcome, InstallOutcome::TimedOut));
+        assert!(!npm_invoked.exists());
+        assert_eq!(
+            fs::read_to_string(wt.join("node_modules/keep.txt")).unwrap(),
+            "root-orig\n"
+        );
+
+        // 2. Post-install scan stops immediately when deadline is already expired.
+        let scan_res = scan_installed_paths(
+            &wt_root,
+            &target,
+            Some(&ResolvedNpmWorkspaces::ExactSet(BTreeSet::new())),
+            &all_detected,
+            Some(expired),
+        )
+        .expect("expired scan_installed_paths returns Ok(None)");
+        assert!(scan_res.is_none());
+
+        // 3. Short deadline expiring DURING slow `@npmcli/map-workspaces` lookup bounds Node
+        //    to the remaining time and yields InstallOutcome::TimedOut (not Operational error).
+        if has_node {
+            let started = Instant::now();
+            let short_deadline = started + Duration::from_millis(200);
+            let install_res = run_ecosystem_install(
+                &target,
+                &all_detected,
+                &npm_bin,
+                &wt,
+                &gitdir,
+                &tool_env,
+                true,
+                short_deadline,
+                None,
+            )
+            .expect("deadline expiring during Node resolver must return Ok(TimedOut)");
+            let elapsed = started.elapsed();
+            assert!(
+                matches!(install_res.outcome, InstallOutcome::TimedOut),
+                "expected InstallOutcome::TimedOut"
+            );
+            assert!(
+                elapsed < Duration::from_secs(5),
+                "resolver must be bounded by remaining hydration deadline, not 10s cap (took {elapsed:?})"
+            );
+            assert!(!npm_invoked.exists());
+            assert_eq!(
+                fs::read_to_string(wt.join("node_modules/keep.txt")).unwrap(),
+                "root-orig\n"
+            );
+            assert_eq!(
+                fs::read_to_string(wt.join("packages/ui/node_modules/keep.txt")).unwrap(),
+                "ui-orig\n"
+            );
+        }
+    }
+
+    #[test]
+    fn npm_workspace_matcher_enforces_dot_directory_rule_and_refuses_unsupported_patterns() {
+        // Under `packages/*`: `packages/.local` must NOT match, `packages/ui` MUST match.
+        let star =
+            NpmWorkspaceMatcher::from_json_str(r#"{"name":"root","workspaces":["packages/*"]}"#)
+                .unwrap();
+        assert!(star.is_member(Path::new("packages/ui")));
+        assert!(!star.is_member(Path::new("packages/.local")));
+        assert!(!star.is_member(Path::new("packages/.hidden")));
+
+        // Under `packages/?ocal`: `?` must NOT match leading `.`.
+        let qmark = NpmWorkspaceMatcher::from_json_str(
+            r#"{"name":"root","workspaces":["packages/?ocal"]}"#,
+        )
+        .unwrap();
+        assert!(qmark.is_member(Path::new("packages/local")));
+        assert!(!qmark.is_member(Path::new("packages/.ocal")));
+
+        // Under `packages/**`: `**` must NOT match dot-prefixed segments.
+        let globstar =
+            NpmWorkspaceMatcher::from_json_str(r#"{"name":"root","workspaces":["packages/**"]}"#)
+                .unwrap();
+        assert!(globstar.is_member(Path::new("packages/ui")));
+        assert!(globstar.is_member(Path::new("packages/a/b")));
+        assert!(!globstar.is_member(Path::new("packages/.local")));
+        assert!(!globstar.is_member(Path::new("packages/.local/sub")));
+        assert!(!globstar.is_member(Path::new("packages/a/.hidden")));
+
+        // Explicit literal leading `.` in pattern segment DOES match `packages/.local`.
+        let explicit_dot = NpmWorkspaceMatcher::from_json_str(
+            r#"{"name":"root","workspaces":["packages/.local"]}"#,
+        )
+        .unwrap();
+        assert!(explicit_dot.is_member(Path::new("packages/.local")));
+        assert!(!explicit_dot.is_member(Path::new("packages/ui")));
+
+        // Pattern segment starting with literal `.` + wildcard (`.*`) matches dot directories.
+        let dot_star =
+            NpmWorkspaceMatcher::from_json_str(r#"{"name":"root","workspaces":["packages/.*"]}"#)
+                .unwrap();
+        assert!(dot_star.is_member(Path::new("packages/.local")));
+        assert!(!dot_star.is_member(Path::new("packages/ui")));
+
+        // Explicit dot parent with child wildcard: `.local/sub` matches, `.local/.sub` does not.
+        let nested_dot = NpmWorkspaceMatcher::from_json_str(
+            r#"{"name":"root","workspaces":["packages/.local/*"]}"#,
+        )
+        .unwrap();
+        assert!(nested_dot.is_member(Path::new("packages/.local/sub")));
+        assert!(!nested_dot.is_member(Path::new("packages/.local/.sub")));
+
+        // Negation matches dot directories too (matching npm's `glob` ignore semantics).
+        let negated_dot = NpmWorkspaceMatcher::from_json_str(
+            r#"{"name":"root","workspaces":["packages/.local","!packages/*"]}"#,
+        )
+        .unwrap();
+        assert!(!negated_dot.is_member(Path::new("packages/.local")));
+
+        // Simple non-dot brace alternation still works and excludes dot directories.
+        assert!(!has_ambiguous_or_extglob_workspace_patterns(&[
+            "packages/{ui,api}".to_string(),
+        ]));
+        let brace = NpmWorkspaceMatcher::from_json_str(
+            r#"{"name":"root","workspaces":["packages/{ui,api}"]}"#,
+        )
+        .unwrap();
+        assert!(brace.is_member(Path::new("packages/ui")));
+        assert!(brace.is_member(Path::new("packages/api")));
+        assert!(!brace.is_member(Path::new("packages/.local")));
+
+        // Patterns where the dot-directory rule cannot be applied cleanly MUST be refused
+        // for fallback in both `has_ambiguous_or_extglob_workspace_patterns` and `from_raw_patterns`.
+        for unsupported in [
+            "packages/[.]local",
+            "packages/[!a]*",
+            "packages/{.local,ui}",
+            "packages/{*,ui}",
+            "{packages/a,apps/b}",
+            r"packages/\.local",
+        ] {
+            assert!(
+                has_ambiguous_or_extglob_workspace_patterns(&[unsupported.to_string()]),
+                "pattern `{unsupported}` must be refused for fallback"
+            );
+            assert!(
+                NpmWorkspaceMatcher::from_raw_patterns(&[unsupported.to_string()]).is_err(),
+                "from_raw_patterns must also refuse `{unsupported}`"
+            );
+        }
+
+        // End-to-end discovery under `packages/*` must include `packages/ui/node_modules`
+        // and leave `packages/.local/node_modules` untouched.
+        let tmp = TempDir::new().unwrap();
+        let wt = tmp.path().join("wt");
+        fs::create_dir_all(wt.join("node_modules")).unwrap();
+        fs::create_dir_all(wt.join("packages/ui/node_modules")).unwrap();
+        fs::create_dir_all(wt.join("packages/.local/node_modules")).unwrap();
+        fs::write(
+            wt.join("package.json"),
+            r#"{"name":"root","workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        fs::write(wt.join("packages/ui/package.json"), r#"{"name":"@t/ui"}"#).unwrap();
+        fs::write(
+            wt.join("packages/.local/package.json"),
+            r#"{"name":"@t/local"}"#,
+        )
+        .unwrap();
+        let wt_root = SafeRoot::open(&wt).unwrap();
+        let resolved =
+            match resolve_npm_workspaces(&wt_root, &wt, Path::new(""), None, None, None).unwrap() {
+                NpmWorkspaceResolution::Resolved(ws) => ws,
+                _ => panic!("expected resolved fallback matcher"),
+            };
+        let dirs = match discover_existing_node_modules(
+            &wt_root,
+            Path::new(""),
+            Some(&resolved),
+            None,
+            &[],
+            None,
+        )
+        .unwrap()
+        {
+            NodeModulesScan::Found(dirs) => dirs,
+            NodeModulesScan::TimedOut => panic!("unexpected timeout"),
+        };
+        assert!(dirs.iter().any(|d| d == "packages/ui/node_modules"));
+        assert!(
+            !dirs.iter().any(|d| d == "packages/.local/node_modules"),
+            "fallback matcher must NOT treat packages/.local as a workspace under packages/*: {dirs:?}"
         );
     }
 }

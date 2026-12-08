@@ -508,7 +508,8 @@ fn hydrate_retry_accepts_completed_cleanup_and_reconciles_managed_targets_from_j
                 "cleanup": true
             }
         ],
-        "managed_targets": ["a/.env.local", "b/.env.local", "c/.env.local"]
+        "managed_targets": ["a/.env.local", "b/.env.local", "c/.env.local"],
+        "synthesized_managed_targets": ["c/.env.local"]
     });
     fs::write(
         &recovery_path,

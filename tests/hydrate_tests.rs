@@ -3899,6 +3899,7 @@ fn npm_ci_backup_supports_real_npm_extglob_workspaces() {
         ("PATH", Some(&new_path)),
         ("npm_config_cache", Some(npm_cache.as_os_str())),
         ("npm_config_logs_max", Some(OsStr::new("0"))),
+        ("npm_config_ignore_scripts", Some(OsStr::new("false"))),
     ]);
 
     let outcome = run_hydrate(&HydrateOptions {
@@ -4140,5 +4141,245 @@ fn npm_ci_stops_before_running_when_root_package_json_is_oversized() {
     assert_eq!(
         fs::read_to_string(wt.join("packages/a/node_modules/keep.txt")).unwrap(),
         "a-orig\n"
+    );
+}
+
+#[test]
+fn npm_ci_committed_install_succeeds_when_lifecycle_mutates_package_json_over_size_cap() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(".gitignore", "node_modules/\n.env.local\n", "gitignore");
+    repo.commit_file(
+        "package.json",
+        "{\"name\":\"postinstall-mutate\",\"private\":true,\"workspaces\":[\"packages/*\"]}\n",
+        "root package.json",
+    );
+    repo.commit_file(
+        "package-lock.json",
+        "{\"name\":\"postinstall-mutate\",\"lockfileVersion\":3}\n",
+        "root lockfile",
+    );
+    repo.commit_file(
+        "packages/ui/package.json",
+        "{\"name\":\"@pm/ui\",\"version\":\"1.0.0\"}\n",
+        "add packages/ui",
+    );
+
+    let wt = repo.add_worktree("wt-postinstall-mutate", "feat/postinstall-mutate");
+    fs::create_dir_all(wt.join("node_modules")).unwrap();
+    fs::write(wt.join("node_modules/keep.txt"), "root-orig\n").unwrap();
+    fs::create_dir_all(wt.join("packages/ui/node_modules")).unwrap();
+    fs::write(wt.join("packages/ui/node_modules/keep.txt"), "ui-orig\n").unwrap();
+
+    // Fake `npm` simulating `npm ci` + a lifecycle script that leaves `package.json` > 2 MiB
+    // before exiting 0. Post-install path scanning must reuse the preflight workspace set and
+    // must NOT re-read `package.json` or fail the committed hydration.
+    let fake_bin = home_tmp.path().join("bin-postinstall-mutate");
+    write_executable(
+        &fake_bin,
+        "npm",
+        concat!(
+            "#!/bin/sh\n",
+            "set -eu\n",
+            "mkdir -p node_modules packages/ui/node_modules\n",
+            "echo installed > node_modules/installed.txt\n",
+            "echo ui-installed > packages/ui/node_modules/installed.txt\n",
+            "python3 -c 'import json; open(\"package.json\", \"w\").write(json.dumps({\"name\":\"postinstall-mutate\",\"private\":True,\"workspaces\":[\"packages/*\"],\"pad\":\"x\" * (2 * 1024 * 1024 + 1024)}))'\n",
+            "exit 0\n",
+        ),
+    );
+
+    enroll_repo(
+        &home,
+        &repo,
+        "postinstall-mutate-0001",
+        vec![fake_bin.clone()],
+        HydrateConfigPatch::default(),
+    );
+
+    let new_path = base_path_with(&fake_bin);
+    let _env = EnvGuard::set(&[
+        ("GROVE_HOME", Some(home.root.as_os_str())),
+        ("PATH", Some(&new_path)),
+    ]);
+
+    let outcome = run_hydrate(&HydrateOptions {
+        target_path: Some(wt.clone()),
+        global_repo: None,
+        quiet: true,
+        git_post_checkout: None,
+        session_start: false,
+        trust: false,
+        allow_dirty: false,
+    })
+    .expect("committed npm ci install must not fail when postinstall mutates package.json > 2 MiB");
+
+    assert!(
+        !outcome.timed_out,
+        "expected non-timed-out hydration, got: {:?}",
+        outcome.warnings
+    );
+    assert!(
+        outcome.failed_ecosystems.is_empty(),
+        "expected no failed ecosystems, got: {:?}",
+        outcome.failed_ecosystems
+    );
+    assert!(
+        outcome.hydrated_ecosystems.iter().any(|k| k == ".:js"),
+        "expected .:js to be recorded as hydrated, got: {:?}",
+        outcome.hydrated_ecosystems
+    );
+    assert!(
+        fs::metadata(wt.join("package.json")).unwrap().len() > 2 * 1024 * 1024,
+        "fixture must actually have grown package.json past the 2 MiB cap"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("node_modules/installed.txt")).unwrap(),
+        "installed\n"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("packages/ui/node_modules/installed.txt")).unwrap(),
+        "ui-installed\n"
+    );
+
+    let gitdir = worktree_gitdir(&wt);
+    assert!(
+        !gitdir.join("grove-npm-backup.json").exists(),
+        "committed backup journal must be cleaned up"
+    );
+    let marker_raw = fs::read_to_string(gitdir.join("grove-hydrated.json"))
+        .expect("grove-hydrated.json must be written after committed install");
+    let marker: serde_json::Value = serde_json::from_str(&marker_raw).unwrap();
+    let paths: Vec<String> = marker["installed_paths"][".:js"]
+        .as_array()
+        .expect("installed_paths['.:js'] must be an array")
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        paths.iter().any(|p| p == "node_modules"),
+        "expected root node_modules in marker, got: {paths:?}"
+    );
+    assert!(
+        paths.iter().any(|p| p == "packages/ui/node_modules"),
+        "expected preflight-resolved packages/ui/node_modules in marker, got: {paths:?}"
+    );
+}
+
+#[test]
+fn npm_ci_workspace_resolution_timeout_reports_hydrate_timed_out_outcome() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((_real_npm_bin, real_node_bin, _real_npm_pkg_dir)) =
+        find_real_npm_with_map_workspaces()
+    else {
+        return;
+    };
+
+    let (home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(".gitignore", "node_modules/\n.env.local\n", "gitignore");
+    repo.commit_file(
+        "package.json",
+        "{\"name\":\"ws-timeout\",\"private\":true,\"workspaces\":[\"packages/*\"]}\n",
+        "root package.json",
+    );
+    repo.commit_file(
+        "package-lock.json",
+        "{\"name\":\"ws-timeout\",\"lockfileVersion\":3}\n",
+        "root lockfile",
+    );
+    repo.commit_file(
+        "packages/ui/package.json",
+        "{\"name\":\"@wst/ui\",\"version\":\"1.0.0\"}\n",
+        "add packages/ui",
+    );
+
+    let wt = repo.add_worktree("wt-ws-timeout", "feat/ws-timeout");
+    fs::create_dir_all(wt.join("node_modules")).unwrap();
+    fs::write(wt.join("node_modules/keep.txt"), "root-orig\n").unwrap();
+
+    let prefix = home_tmp.path().join("npm-timeout-prefix");
+    let bin_dir = prefix.join("bin");
+    let mw_dir = prefix.join("lib/node_modules/npm/node_modules/@npmcli/map-workspaces");
+    fs::create_dir_all(&mw_dir).unwrap();
+    let npm_invoked = home_tmp.path().join("ws-timeout-npm-invoked.txt");
+    write_executable(
+        &bin_dir,
+        "npm",
+        &format!(
+            "#!/bin/sh\necho invoked > '{}'\nexit 0\n",
+            npm_invoked.display()
+        ),
+    );
+    fs::write(
+        mw_dir.join("package.json"),
+        "{\"name\":\"@npmcli/map-workspaces\",\"main\":\"index.js\"}\n",
+    )
+    .unwrap();
+    fs::write(
+        mw_dir.join("index.js"),
+        "module.exports = async () => { await new Promise((r) => setTimeout(r, 30000)); return new Map(); };\n",
+    )
+    .unwrap();
+
+    let node_dir = real_node_bin.parent().unwrap().to_path_buf();
+    enroll_repo(
+        &home,
+        &repo,
+        "ws-timeout-0001",
+        vec![bin_dir.clone(), node_dir.clone()],
+        HydrateConfigPatch {
+            manual_timeout_secs: Some(1),
+            ..HydrateConfigPatch::default()
+        },
+    );
+
+    let new_path = std::env::join_paths([
+        bin_dir.as_path(),
+        node_dir.as_path(),
+        Path::new("/usr/bin"),
+        Path::new("/bin"),
+    ])
+    .expect("join PATH");
+    let _env = EnvGuard::set(&[
+        ("GROVE_HOME", Some(home.root.as_os_str())),
+        ("PATH", Some(&new_path)),
+    ]);
+
+    let started = std::time::Instant::now();
+    let outcome = run_hydrate(&HydrateOptions {
+        target_path: Some(wt.clone()),
+        global_repo: None,
+        quiet: true,
+        git_post_checkout: None,
+        session_start: false,
+        trust: false,
+        allow_dirty: false,
+    })
+    .expect(
+        "workspace resolution deadline expiry must return Ok(timed_out), not Operational error",
+    );
+    let elapsed = started.elapsed();
+
+    assert!(
+        outcome.timed_out,
+        "expected timed_out=true when workspace lookup exceeds hydration deadline"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(6),
+        "workspace lookup must stop at the 1s hydration deadline, not wait 10s (took {elapsed:?})"
+    );
+    assert!(
+        !npm_invoked.exists(),
+        "npm ci must not run after workspace lookup times out"
+    );
+    assert!(
+        outcome.hydrated_ecosystems.is_empty(),
+        "timed-out ecosystem must not be marked hydrated"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("node_modules/keep.txt")).unwrap(),
+        "root-orig\n"
     );
 }
