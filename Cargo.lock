@@ -199,6 +199,7 @@ version = "2.0.0-alpha.1"
 dependencies = [
  "assert_cmd",
  "clap",
+ "libc",
  "predicates",
  "tempfile",
  "thiserror",

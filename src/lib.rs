@@ -1,5 +1,6 @@
 pub mod cli;
 pub mod exit;
+pub mod safe_fs;
 
 use crate::cli::{Cli, Command};
 use crate::exit::{ExitCode, GroveError};
