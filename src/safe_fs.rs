@@ -568,6 +568,12 @@ impl SafeRoot {
                     if prune(&child_rel, false) {
                         continue;
                     }
+                    if st.st_dev as u64 != self.root_dev {
+                        return Err(GroveError::SafetyRefusal(format!(
+                            "refusing mount boundary crossing at {}",
+                            child_rel.display()
+                        )));
+                    }
                     results.push(SafeEntry {
                         rel_path: child_rel,
                         is_dir: false,
@@ -1088,9 +1094,9 @@ fn rename_noreplace_at(parent_fd: RawFd, tmp: &CStr, leaf: &CStr) -> Result<bool
         let rc = retry_syscall_eintr(|| unsafe {
             libc::syscall(
                 libc::SYS_renameat2,
-                parent_fd as libc::c_int,
+                parent_fd,
                 tmp.as_ptr(),
-                parent_fd as libc::c_int,
+                parent_fd,
                 leaf.as_ptr(),
                 libc::RENAME_NOREPLACE,
             )
@@ -1244,13 +1250,13 @@ enum Openat2Outcome {
 #[cfg(target_os = "linux")]
 unsafe fn openat2_beneath(dir_fd: RawFd, path: &CStr, flags: libc::c_int) -> Openat2Outcome {
     let mut how: libc::open_how = std::mem::zeroed();
-    how.flags = flags as u64;
+    how.flags = u64::from(flags as libc::c_uint);
     how.mode = 0;
     how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_NO_XDEV;
     let fd = retry_syscall_eintr(|| {
         libc::syscall(
             libc::SYS_openat2,
-            dir_fd as libc::c_int,
+            dir_fd,
             path.as_ptr(),
             &how as *const libc::open_how,
             std::mem::size_of::<libc::open_how>(),
@@ -1286,7 +1292,7 @@ fn query_mnt_id(fd: RawFd) -> Option<u64> {
     let rc = retry_syscall_eintr(|| unsafe {
         libc::syscall(
             libc::SYS_statx,
-            fd as libc::c_int,
+            fd,
             empty.as_ptr().cast::<libc::c_char>(),
             libc::AT_EMPTY_PATH,
             libc::STATX_MNT_ID,

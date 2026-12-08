@@ -378,7 +378,7 @@ pub fn sync_local_files(params: &EnvSyncParams) -> Result<EnvSyncReport, GroveEr
             src_mode & 0o755
         };
 
-        let src_norm_sha = normalized_sha256_hex(&src_bytes);
+        let src_norm_sha = normalized_sha256_hex(rel, &src_bytes);
         let rel_key = rel_path_key(rel)?;
 
         match target_root.lstat(rel)? {
@@ -461,7 +461,7 @@ fn handle_existing_target(
     report: &mut EnvSyncReport,
 ) -> Result<(), GroveError> {
     let target_bytes = target_root.read_capped(rel, MAX_ENV_FILE_BYTES)?;
-    let target_norm_sha = normalized_sha256_hex(&target_bytes);
+    let target_norm_sha = normalized_sha256_hex(rel, &target_bytes);
 
     match sums.files.get(rel_key).cloned() {
         Some(existing) => {
@@ -476,7 +476,7 @@ fn handle_existing_target(
 
             // Re-verify target checksum immediately before atomic replacement (§4.3, §6.4).
             let recheck_bytes = target_root.read_capped(rel, MAX_ENV_FILE_BYTES)?;
-            if normalized_sha256_hex(&recheck_bytes) != existing.normalized_sha256 {
+            if normalized_sha256_hex(rel, &recheck_bytes) != existing.normalized_sha256 {
                 report.kept_edited.push(rel.to_path_buf());
                 return Ok(());
             }
@@ -581,9 +581,13 @@ fn trim_eol(line: &[u8]) -> &[u8] {
     line.strip_suffix(b"\r").unwrap_or(line)
 }
 
-fn normalized_sha256_hex(bytes: &[u8]) -> String {
-    let normalized = normalize_env_bytes(bytes);
-    let digest = Sha256::digest(&normalized);
+fn normalized_sha256_hex(rel: &Path, bytes: &[u8]) -> String {
+    let digest = if is_dotenv_file(rel) {
+        let normalized = normalize_env_bytes(bytes);
+        Sha256::digest(&normalized)
+    } else {
+        Sha256::digest(bytes)
+    };
     let mut hex = String::with_capacity(digest.len() * 2);
     for byte in digest {
         use std::fmt::Write as _;

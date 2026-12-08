@@ -870,3 +870,75 @@ fn normalize_env_bytes_preserves_trailing_lines_on_unclosed_port_block_and_crlf(
         b"API_KEY=secret\r\nPORT=3000\r\n"
     );
 }
+
+#[test]
+fn sync_local_files_hashes_non_dotenv_files_verbatim_even_with_port_block_markers() {
+    use sha2::{Digest, Sha256};
+
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(".gitignore", "local-notes.txt\n", "ignore local-notes.txt");
+    repo.commit_file(
+        ".worktreeinclude",
+        "local-notes.txt\n",
+        "include local-notes.txt",
+    );
+
+    let raw_bytes =
+        b"# >>> grove managed ports >>>\nPORT=3001\n# <<< grove managed ports <<<\nbody=keep\n";
+    fs::write(repo.path.join("local-notes.txt"), raw_bytes).expect("write local-notes.txt");
+
+    let wt = repo.add_worktree("wt-verbatim-hash", "feat/verbatim-hash");
+    let gd = worktree_gitdir(&repo, &wt);
+
+    let params = EnvSyncParams {
+        git: GitRunner::new(),
+        trust_state: full_trust(),
+        env_source: Some(repo.path.clone()),
+        worktree_path: wt.clone(),
+        gitdir: gd.clone(),
+        env_config: EnvConfig::default(),
+    };
+    let report = sync_local_files(&params).expect("initial sync");
+    assert_eq!(report.copied, vec![PathBuf::from("local-notes.txt")]);
+
+    let digest = Sha256::digest(raw_bytes);
+    let mut expected_hex = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut expected_hex, "{b:02x}");
+    }
+    let normalized_digest = Sha256::digest(normalize_env_bytes(raw_bytes));
+    let mut normalized_hex = String::with_capacity(normalized_digest.len() * 2);
+    for b in normalized_digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut normalized_hex, "{b:02x}");
+    }
+    assert_ne!(
+        expected_hex, normalized_hex,
+        "test fixture must distinguish raw vs normalized hash"
+    );
+
+    let sums: LocalSums =
+        read_json(&gd.join("grove-local-sums.json")).expect("read grove-local-sums.json");
+    assert_eq!(
+        sums.files
+            .get("local-notes.txt")
+            .map(|e| e.normalized_sha256.as_str()),
+        Some(expected_hex.as_str()),
+        "non-.env* file must be hashed verbatim without normalize_env_bytes"
+    );
+
+    // Editing inside the marker lines in the target must be detected as user-edited (`kept_edited`),
+    // NOT silently overwritten when source changes.
+    let edited_target =
+        b"# >>> grove managed ports >>>\nPORT=9999\n# <<< grove managed ports <<<\nbody=keep\n";
+    fs::write(wt.join("local-notes.txt"), edited_target).expect("edit target local-notes.txt");
+    let updated_source =
+        b"# >>> grove managed ports >>>\nPORT=3001\n# <<< grove managed ports <<<\nbody=changed\n";
+    fs::write(repo.path.join("local-notes.txt"), updated_source)
+        .expect("update source local-notes.txt");
+
+    let report2 = sync_local_files(&params).expect("second sync");
+    assert_eq!(report2.kept_edited, vec![PathBuf::from("local-notes.txt")]);
+    assert_eq!(fs::read(wt.join("local-notes.txt")).unwrap(), edited_target);
+}

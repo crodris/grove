@@ -11,7 +11,7 @@ use crate::config::{
     CliOverrides, EffectiveConfig, GroveHome, RepoEnrollment, RepoGroveToml, UserConfig,
 };
 use crate::exit::GroveError;
-use crate::gate::{check_gate0_pure_rust, Gate0Result};
+use crate::gate::{check_gate0_pure_rust, check_remote_url_pin, Gate0Result, RemotePinStatus};
 use crate::git::{
     bare_primary_worktrees, list_worktrees, resolve_baseline, resolved_env_source, GitMode,
     GitRunner,
@@ -112,6 +112,20 @@ pub fn resolve_worktree_context(
     };
 
     let git = GitRunner::new();
+    match check_remote_url_pin(&git, &common_dir, &enrollment)? {
+        RemotePinStatus::Matched => {}
+        RemotePinStatus::AddedRemote { actual } => {
+            eprintln!(
+                "grove: notice: repository added baseline remote `{actual}`; re-run `grove init` to pin it"
+            );
+        }
+        RemotePinStatus::Changed { expected, actual } => {
+            return Err(GroveError::TrustRefusal(format!(
+                "baseline remote URL changed from `{expected}` to `{}`; re-run `grove init` to re-enroll",
+                actual.as_deref().unwrap_or("<none>")
+            )));
+        }
+    }
     let worktree_path = resolve_worktree_root(&git, &target_dir)?;
     let worktrees = list_worktrees(&git, &common_dir)?;
 
@@ -150,9 +164,9 @@ pub fn resolve_worktree_context(
     validate_ports_config(&effective_config.ports)?;
     validate_ports_files_against_env_config(&effective_config.ports, &effective_config.env)?;
 
-    let canon_cwd = canonicalize_best_effort(&caller_cwd);
+    let canon_target = canonicalize_best_effort(&target_dir);
     let canon_wt = canonicalize_best_effort(&worktree_path);
-    let caller_rel_dir = if let Ok(rel) = canon_cwd.strip_prefix(&canon_wt) {
+    let caller_rel_dir = if let Ok(rel) = canon_target.strip_prefix(&canon_wt) {
         rel.to_path_buf()
     } else {
         PathBuf::new()

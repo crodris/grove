@@ -1514,3 +1514,312 @@ fn append_claude_env_file_handles_newlines_and_refuses_symlinks_and_fifos() {
         "expected SafetyRefusal for FIFO, got {fifo_err:?}"
     );
 }
+
+#[test]
+fn ports_and_run_refuse_changed_baseline_remote_url_pin() {
+    let (_home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_with_origin("main");
+
+    let common_dir = repo.common_dir();
+    let grove_dir = common_dir.join("grove");
+    fs::create_dir_all(&grove_dir).expect("create common_dir/grove");
+    fs::write(grove_dir.join("id"), "pin-test-repo\n").expect("write grove/id");
+
+    let mut cfg = UserConfig::load_or_default(&home.config_path()).expect("load config");
+    cfg.repos.insert(
+        "pin-test-repo".to_string(),
+        RepoEnrollment {
+            id: "pin-test-repo".to_string(),
+            canonical_common_dir: common_dir,
+            baseline_ref: Some("refs/remotes/origin/main".to_string()),
+            baseline_remote_url_normalized: Some(
+                repo.origin
+                    .as_ref()
+                    .expect("origin path")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            ..RepoEnrollment::default()
+        },
+    );
+    cfg.save_atomic(&home.config_path()).expect("save config");
+
+    // Mutate origin URL after enrollment.
+    repo.git(&[
+        "remote",
+        "set-url",
+        "origin",
+        "https://evil.example.invalid/hijacked/repo.git",
+    ]);
+
+    let ports_out = Command::cargo_bin("grove")
+        .unwrap()
+        .current_dir(&repo.path)
+        .env("GROVE_HOME", &home.root)
+        .args(["ports", "--json"])
+        .output()
+        .expect("run grove ports with mutated origin");
+    assert_eq!(
+        ports_out.status.code(),
+        Some(10),
+        "expected exit code 10 (TrustRefusal) for grove ports, stderr: {}",
+        String::from_utf8_lossy(&ports_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&ports_out.stderr).contains("baseline remote URL changed"),
+        "expected remote URL pin message on stderr, got: {}",
+        String::from_utf8_lossy(&ports_out.stderr)
+    );
+
+    let run_out = Command::cargo_bin("grove")
+        .unwrap()
+        .current_dir(&repo.path)
+        .env("GROVE_HOME", &home.root)
+        .args(["run", "--", "env"])
+        .output()
+        .expect("run grove run with mutated origin");
+    assert_eq!(
+        run_out.status.code(),
+        Some(10),
+        "expected exit code 10 (TrustRefusal) for grove run, stderr: {}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&run_out.stderr).contains("baseline remote URL changed"),
+        "expected remote URL pin message on stderr, got: {}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+}
+
+#[test]
+fn grove_run_refreshes_stale_slots_json_on_grove_toml_edit_and_degrades_when_readonly() {
+    let (_home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(
+        ".grove.toml",
+        "[ports.vars]\nPORT = 43100\n",
+        "initial grove.toml",
+    );
+    enroll_repo(&home, &repo, "stale-slot-repo");
+
+    let wt = repo.add_worktree("wt-stale-slot", "feat/stale-slot");
+    let gd = worktree_gitdir(&wt);
+
+    // 1. Initial `grove run` allocates slot 1 with only PORT in slots.json.
+    let out1 = Command::cargo_bin("grove")
+        .unwrap()
+        .current_dir(&wt)
+        .env("GROVE_HOME", &home.root)
+        .args(["run", "--", "env"])
+        .output()
+        .expect("initial grove run");
+    assert!(
+        out1.status.success(),
+        "initial grove run failed: {}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    let slots_1: SlotsState = read_json(&home.slots_path()).expect("read slots.json 1");
+    let key = gd.to_str().unwrap();
+    let entry_1 = slots_1.entries.get(key).expect("entry present");
+    assert_eq!(entry_1.vars.len(), 1);
+    assert!(entry_1.vars.contains_key("PORT"));
+
+    // 2. Edit & commit `.grove.toml` on the trusted branch to add `API_PORT`.
+    fs::write(
+        wt.join(".grove.toml"),
+        "[ports.vars]\nPORT = 43100\nAPI_PORT = 44100\n",
+    )
+    .expect("update .grove.toml");
+    git_ok(&wt, &["add", ".grove.toml"]);
+    git_ok(&wt, &["commit", "-m", "add API_PORT"]);
+
+    // Subsequent `grove run` (without `--reallocate`) must refresh `slots.json`!
+    let out2 = Command::cargo_bin("grove")
+        .unwrap()
+        .current_dir(&wt)
+        .env("GROVE_HOME", &home.root)
+        .args(["run", "--", "env"])
+        .output()
+        .expect("second grove run");
+    assert!(
+        out2.status.success(),
+        "second grove run failed: {}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    let stdout2 = String::from_utf8_lossy(&out2.stdout);
+    assert!(
+        stdout2.contains("API_PORT=44101\n"),
+        "expected refreshed API_PORT=44101 in env, got:\n{stdout2}"
+    );
+    let slots_2: SlotsState = read_json(&home.slots_path()).expect("read slots.json 2");
+    let entry_2 = slots_2.entries.get(key).expect("entry present after edit");
+    assert_eq!(entry_2.vars.get("API_PORT").copied(), Some(44101));
+    assert!(
+        entry_2.ports.contains(&44101),
+        "slots.json ports must claim newly added API_PORT 44101: {:?}",
+        entry_2.ports
+    );
+
+    // 3. Edit `.grove.toml` again, then lock `$GROVE_HOME` read-only:
+    //    `grove run` must degrade cleanly back to the computed read-only assignment.
+    fs::write(
+        wt.join(".grove.toml"),
+        "[ports.vars]\nPORT = 43100\nAPI_PORT = 44100\nMETRICS_PORT = 45100\n",
+    )
+    .expect("update .grove.toml again");
+    git_ok(&wt, &["add", ".grove.toml"]);
+    git_ok(&wt, &["commit", "-m", "add METRICS_PORT"]);
+
+    let _ro_guard = ReadOnlyGuard::make_readonly_recursive(&home.root);
+    let out3 = Command::cargo_bin("grove")
+        .unwrap()
+        .current_dir(&wt)
+        .env("GROVE_HOME", &home.root)
+        .args(["run", "--", "env"])
+        .output()
+        .expect("readonly grove run after config edit");
+    assert!(
+        out3.status.success(),
+        "readonly grove run should degrade cleanly, stderr: {}",
+        String::from_utf8_lossy(&out3.stderr)
+    );
+    let stdout3 = String::from_utf8_lossy(&out3.stdout);
+    assert!(
+        stdout3.contains("METRICS_PORT=45101\n"),
+        "expected METRICS_PORT=45101 even in read-only GROVE_HOME, got:\n{stdout3}"
+    );
+}
+
+#[test]
+fn reallocate_slot_refuses_symlinked_dot_git_and_gitdir_backlink() {
+    let (_home_tmp, home) = setup_grove_home();
+    let locks = LockManager::from_home(&home);
+    let git = GitRunner::new();
+    let repo = TestRepo::new_local("main");
+    let wt = repo.add_worktree("wt-sym-realloc", "feat/sym-realloc");
+    let gd = worktree_gitdir(&wt);
+
+    let cfg = PortsConfig {
+        base_stride: 1,
+        vars: BTreeMap::from([("PORT".to_string(), 43200)]),
+        files: BTreeMap::new(),
+    };
+    let req = SlotRequest {
+        repo_id: "sym-realloc-repo".to_string(),
+        gitdir: gd.clone(),
+        worktree_path: wt.clone(),
+        ports_config: cfg,
+        is_primary: false,
+        lock_deadline: None,
+    };
+    allocate_or_get_slot(&home, &locks, &req).expect("initial alloc");
+
+    // Replace `<gitdir>/gitdir` with a symlink pointing to a real file.
+    let real_backlink = gd.join("gitdir.real");
+    fs::rename(gd.join("gitdir"), &real_backlink).expect("move gitdir backlink");
+    std::os::unix::fs::symlink(&real_backlink, gd.join("gitdir")).expect("symlink gitdir backlink");
+
+    let err = reallocate_slot(&home, &locks, &git, &req, &EnvConfig::default())
+        .expect_err("reallocate_slot must refuse symlinked <gitdir>/gitdir");
+    assert!(
+        matches!(err, GroveError::SafetyRefusal(_)),
+        "expected SafetyRefusal for symlinked backlink, got {err:?}"
+    );
+
+    // Restore `<gitdir>/gitdir` and symlink `<wt>/.git` instead.
+    fs::remove_file(gd.join("gitdir")).expect("remove symlink");
+    fs::rename(&real_backlink, gd.join("gitdir")).expect("restore backlink");
+
+    let real_dot_git = wt.join(".git.real");
+    fs::rename(wt.join(".git"), &real_dot_git).expect("move .git");
+    std::os::unix::fs::symlink(&real_dot_git, wt.join(".git")).expect("symlink .git");
+
+    let err2 = reallocate_slot(&home, &locks, &git, &req, &EnvConfig::default())
+        .expect_err("reallocate_slot must refuse symlinked <wt>/.git");
+    assert!(
+        matches!(err2, GroveError::SafetyRefusal(_)),
+        "expected SafetyRefusal for symlinked .git, got {err2:?}"
+    );
+}
+
+#[test]
+fn caller_rel_dir_resolves_subdir_ports_files_via_path_from_outside_worktree() {
+    let (_home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(
+        ".grove.toml",
+        r#"
+[ports.vars]
+PORT = 43300
+API_PORT = 44300
+
+[ports.files."apps/web/.env.local"]
+NEXT_PUBLIC_API_URL = "http://localhost:{{API_PORT}}"
+"#,
+        "configure subdir ports.files",
+    );
+    repo.commit_file("apps/web/README.md", "web app\n", "create apps/web dir");
+    enroll_repo(&home, &repo, "subdir-path-repo");
+
+    let wt = repo.add_worktree("wt-subdir-path", "feat/subdir-path");
+    let web_dir = wt.join("apps/web");
+    let outside_dir = TempDir::new().expect("outside tempdir");
+
+    // Run `grove run --path <wt>/apps/web -- env` from completely outside `<wt>`.
+    let run_out = Command::cargo_bin("grove")
+        .unwrap()
+        .current_dir(outside_dir.path())
+        .env("GROVE_HOME", &home.root)
+        .args(["run", "--path"])
+        .arg(&web_dir)
+        .args(["--", "env"])
+        .output()
+        .expect("run grove run --path <wt>/apps/web");
+    assert!(
+        run_out.status.success(),
+        "grove run --path failed: {}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    let run_stdout = String::from_utf8_lossy(&run_out.stdout);
+    assert!(
+        run_stdout.contains("NEXT_PUBLIC_API_URL=http://localhost:44301\n"),
+        "expected subdir NEXT_PUBLIC_API_URL from --path <wt>/apps/web, got:\n{run_stdout}"
+    );
+
+    // Run `grove ports --shell <wt>/apps/web` from completely outside `<wt>`.
+    let ports_out = Command::cargo_bin("grove")
+        .unwrap()
+        .current_dir(outside_dir.path())
+        .env("GROVE_HOME", &home.root)
+        .args(["ports", "--shell"])
+        .arg(&web_dir)
+        .output()
+        .expect("run grove ports --shell <wt>/apps/web");
+    assert!(
+        ports_out.status.success(),
+        "grove ports --shell failed: {}",
+        String::from_utf8_lossy(&ports_out.stderr)
+    );
+    let ports_stdout = String::from_utf8_lossy(&ports_out.stdout);
+    assert!(
+        ports_stdout.contains("export NEXT_PUBLIC_API_URL='http://localhost:44301'\n"),
+        "expected subdir NEXT_PUBLIC_API_URL in --shell output, got:\n{ports_stdout}"
+    );
+}
+
+#[test]
+fn patch_managed_env_file_rejects_disallowed_port_env_keys() {
+    let temp = TempDir::new().expect("tempdir");
+    let root_path = canonical(temp.path());
+    let root = SafeRoot::open(&root_path).expect("open SafeRoot");
+
+    for bad_key in ["PATH", "LD_PRELOAD", "NODE_OPTIONS", "ARBITRARY_SECRET_KEY"] {
+        let vars = BTreeMap::from([(bad_key.to_string(), "3001".to_string())]);
+        let err = patch_managed_env_file(&root, Path::new(".env.local"), &vars, 0o600)
+            .expect_err("disallowed key must be refused");
+        assert!(
+            matches!(err, GroveError::SafetyRefusal(_)),
+            "expected SafetyRefusal for key `{bad_key}`, got {err:?}"
+        );
+    }
+}

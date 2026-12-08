@@ -4048,15 +4048,33 @@ fn resolve_head_oid_pretrust(git: &GitRunner, gitdir: &Path) -> Result<Option<St
     Ok((!s.is_empty()).then_some(s))
 }
 
-fn verify_worktree_identity_locked(gitdir: &Path, worktree_path: &Path) -> Result<(), GroveError> {
+pub(crate) fn verify_worktree_identity_locked(
+    gitdir: &Path,
+    worktree_path: &Path,
+) -> Result<(), GroveError> {
     let meta = fs::symlink_metadata(gitdir)?;
-    if !meta.is_dir() {
+    if meta.file_type().is_symlink() || !meta.is_dir() {
         return Err(GroveError::SafetyRefusal(format!(
-            "worktree gitdir is no longer a directory: {}",
+            "worktree gitdir is no longer a regular directory: {}",
             gitdir.display()
         )));
     }
+    let dot_git = worktree_path.join(".git");
+    let dot_git_meta = fs::symlink_metadata(&dot_git)?;
+    if dot_git_meta.file_type().is_symlink() {
+        return Err(GroveError::SafetyRefusal(format!(
+            "refusing symlinked .git entry at {}",
+            dot_git.display()
+        )));
+    }
     let gitdir_backlink = gitdir.join("gitdir");
+    let backlink_meta = fs::symlink_metadata(&gitdir_backlink)?;
+    if backlink_meta.file_type().is_symlink() || !backlink_meta.is_file() {
+        return Err(GroveError::SafetyRefusal(format!(
+            "refusing symlinked or non-regular gitdir backlink at {}",
+            gitdir_backlink.display()
+        )));
+    }
     let raw = fs::read(&gitdir_backlink)?;
     let trimmed = trim_line_endings(&raw);
     let target = Path::new(OsStr::from_bytes(trimmed));
@@ -4065,7 +4083,14 @@ fn verify_worktree_identity_locked(gitdir: &Path, worktree_path: &Path) -> Resul
     } else {
         gitdir.join(target)
     };
-    let expected = canonicalize_best_effort(&worktree_path.join(".git"));
+    let resolved_meta = fs::symlink_metadata(&resolved)?;
+    if resolved_meta.file_type().is_symlink() {
+        return Err(GroveError::SafetyRefusal(format!(
+            "refusing symlinked gitdir backlink target at {}",
+            resolved.display()
+        )));
+    }
+    let expected = canonicalize_best_effort(&dot_git);
     if canonicalize_best_effort(&resolved) != expected {
         return Err(GroveError::SafetyRefusal(format!(
             "worktree identity changed while acquiring worktree.lock for {}",

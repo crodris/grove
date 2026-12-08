@@ -81,7 +81,7 @@ pub fn detect_filesystem_cow_readonly(path: &Path) -> Result<CowSupport, GroveEr
 
     #[cfg(target_os = "linux")]
     {
-        let magic = stat.f_type as u64;
+        let magic = u64::from(stat.f_type as u32);
         const BTRFS_MAGIC: u64 = 0x9123_683e;
         const XFS_MAGIC: u64 = 0x5846_5342;
         const BCACHEFS_MAGIC: u64 = 0xca45_1a4e;

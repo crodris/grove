@@ -1412,3 +1412,99 @@ fn git_post_checkout_preserves_exact_orig_exit_code_quietly() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn session_start_skips_git_for_unenrolled_dedups_blocked_downgrade_and_guards_shell_wrappers() {
+    // 1. Unenrolled SessionStart must NOT query `core.hooksPath` even when `common_dir` is set
+    //    to a Husky repo, returning `Ok(None)` silently.
+    let husky_repo = TestRepo::new_local("main");
+    husky_repo.git(&["config", "core.hooksPath", ".husky/_"]);
+    let unenrolled = HydrateOutcome {
+        trust_state: TrustState::Unenrolled,
+        slot: None,
+        warnings: Vec::new(),
+        is_pass_through_skip: true,
+        common_dir: Some(husky_repo.common_dir()),
+        gitdir: None,
+        worktree_root: None,
+        effective_config: None,
+        repo_id: None,
+        hydrated_ecosystems: Vec::new(),
+        skipped_ecosystems: Vec::new(),
+        failed_ecosystems: Vec::new(),
+        timed_out: false,
+    };
+    let unenrolled_json =
+        hooks::format_session_start_json(&unenrolled).expect("format unenrolled json");
+    assert!(
+        unenrolled_json.is_none(),
+        "Unenrolled SessionStart must emit None and skip core.hooksPath query; got: {unenrolled_json:?}"
+    );
+
+    // 2. BlockedTrustDowngrade with a matching warning in `outcome.warnings` must emit
+    //    `BLOCKED_TRUST_DOWNGRADE` exactly once (preserving the reason).
+    let blocked = HydrateOutcome {
+        trust_state: TrustState::BlockedTrustDowngrade {
+            reason: "unverified HEAD commit".to_string(),
+        },
+        slot: None,
+        warnings: vec![
+            "BLOCKED_TRUST_DOWNGRADE (unverified HEAD commit): existing .env* files remain on disk; review untrusted branches/PRs in a fresh secret-free worktree".to_string(),
+        ],
+        is_pass_through_skip: false,
+        common_dir: None,
+        gitdir: None,
+        worktree_root: None,
+        effective_config: None,
+        repo_id: None,
+        hydrated_ecosystems: Vec::new(),
+        skipped_ecosystems: Vec::new(),
+        failed_ecosystems: Vec::new(),
+        timed_out: false,
+    };
+    let rendered = hooks::format_session_start_json(&blocked)
+        .expect("format blocked json")
+        .expect("some json");
+    let val: serde_json::Value = serde_json::from_str(&rendered).expect("valid json");
+    let ctx = val["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        ctx.matches("BLOCKED_TRUST_DOWNGRADE").count(),
+        1,
+        "BLOCKED_TRUST_DOWNGRADE must not be duplicated in additionalContext: {ctx}"
+    );
+    assert!(
+        ctx.contains("unverified HEAD commit"),
+        "expected downgrade reason in additionalContext: {ctx}"
+    );
+
+    // 3. Installed SessionStart command & post-checkout wrapper guard with `[ -f ... ] && [ -x ... ]`.
+    let repo = TestRepo::new_with_origin("main");
+    let home_tmp = TempDir::new().unwrap();
+    let home_dir = canonical(home_tmp.path());
+    let grove_home = home_dir.join(".grove");
+
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+
+    let settings_text =
+        fs::read_to_string(home_dir.join(".claude/settings.json")).expect("read settings.json");
+    assert!(
+        settings_text.contains(r#"[ -f \"$g\" ] && [ -x \"$g\" ]"#),
+        "SessionStart command must guard with `[ -f \"$g\" ] && [ -x \"$g\" ]`, got:\n{settings_text}"
+    );
+
+    let wrapper_text = fs::read_to_string(repo.common_dir().join("hooks/post-checkout"))
+        .expect("read post-checkout wrapper");
+    assert!(
+        wrapper_text.contains(r#"if [ -f "$_grove_bin" ] && [ -x "$_grove_bin" ]; then"#),
+        "post-checkout wrapper must guard $_grove_bin with -f && -x, got:\n{wrapper_text}"
+    );
+    assert!(
+        wrapper_text.contains(r#"if [ -f "$_grove_orig" ] && [ -x "$_grove_orig" ]; then"#),
+        "post-checkout wrapper must guard $_grove_orig with -f && -x, got:\n{wrapper_text}"
+    );
+}

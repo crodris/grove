@@ -1345,12 +1345,28 @@ impl VersionedState for NpmBackupJournal {
 // Atomic JSON Read / Write Helpers (§5.2)
 // ---------------------------------------------------------------------------
 
+#[derive(Deserialize)]
+struct VersionEnvelope {
+    version: u32,
+}
+
 /// Reads and validates a versioned JSON state file at `path`.
 ///
 /// Rejects unsupported schema versions cleanly with [`GroveError::Operational`],
 /// and maps `EACCES`/`EROFS` to [`GroveError::Operational`] naming `path`.
 pub fn read_json<T: VersionedState>(path: &Path) -> Result<T, GroveError> {
     let bytes = read_file_bytes(path, MAX_STATE_JSON_BYTES)?;
+    if let Ok(env) = serde_json::from_slice::<VersionEnvelope>(&bytes) {
+        if env.version != T::EXPECTED_VERSION {
+            return Err(GroveError::Operational(format!(
+                "unsupported {} schema version {} at {} (expected {})",
+                T::SCHEMA_NAME,
+                env.version,
+                path.display(),
+                T::EXPECTED_VERSION
+            )));
+        }
+    }
     let value: T = serde_json::from_slice(&bytes).map_err(|err| {
         GroveError::Operational(format!(
             "invalid {} JSON at {}: {err}",

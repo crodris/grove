@@ -689,3 +689,41 @@ fn lock_manager_dry_run_out_of_order_drop_and_security_guards() {
         Err(GroveError::SafetyRefusal(_))
     ));
 }
+
+#[test]
+fn read_json_reports_unsupported_schema_version_on_breaking_future_shape() {
+    let tmp = TempDir::new().expect("tempdir");
+    let future_path = tmp.path().join("future-state.json");
+    std::fs::write(&future_path, r#"{"version": 99, "new_field": true}"#)
+        .expect("write future json");
+
+    let err_start = read_json::<StartMarker>(&future_path).expect_err("future StartMarker");
+    assert!(
+        matches!(
+            err_start,
+            GroveError::Operational(ref msg)
+                if msg.contains("unsupported grove-start.json schema version 99")
+        ),
+        "expected unsupported schema version error, got {err_start:?}"
+    );
+
+    let err_receipt = read_json::<TrustedReceipt>(&future_path).expect_err("future TrustedReceipt");
+    assert!(
+        matches!(
+            err_receipt,
+            GroveError::Operational(ref msg)
+                if msg.contains("unsupported grove-trusted.json schema version 99")
+        ),
+        "expected unsupported schema version error, got {err_receipt:?}"
+    );
+
+    let err_install = read_json::<ActiveInstall>(&future_path).expect_err("future ActiveInstall");
+    assert!(
+        matches!(
+            err_install,
+            GroveError::Operational(ref msg)
+                if msg.contains("unsupported grove-active-install.json schema version 99")
+        ),
+        "expected unsupported schema version error, got {err_install:?}"
+    );
+}

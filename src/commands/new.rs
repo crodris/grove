@@ -569,8 +569,11 @@ fn is_ancestor(
 }
 
 fn uses_git_lfs(wt_path: &Path) -> bool {
-    let attrs = wt_path.join(".gitattributes");
-    fs::read_to_string(attrs)
-        .map(|s| s.contains("filter=lfs"))
-        .unwrap_or(false)
+    let Ok(root) = SafeRoot::open(wt_path) else {
+        return false;
+    };
+    match root.read_capped(Path::new(".gitattributes"), 2 * 1024 * 1024) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).contains("filter=lfs"),
+        Err(_) => false,
+    }
 }

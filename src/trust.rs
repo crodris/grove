@@ -1529,7 +1529,8 @@ fn collect_worktree_gitdirs(common_dir: &Path, target_gitdir: &Path) -> Vec<Path
     if let Ok(entries) = fs::read_dir(&wt_admin_root) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.is_dir() {
+            if fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+            {
                 let canon = fs::canonicalize(&path).unwrap_or(path);
                 seen.insert(canon);
             }

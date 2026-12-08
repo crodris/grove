@@ -486,27 +486,35 @@ pub fn format_session_start_json(outcome: &HydrateOutcome) -> Result<Option<Stri
         TrustState::Unverified { .. } => {
             parts.push("unverified checkout; skipping secrets and auto-install.".to_string());
         }
-        TrustState::BlockedTrustDowngrade { .. } => {
-            parts.push(
-                "BLOCKED_TRUST_DOWNGRADE: existing .env* files remain on disk; review untrusted branches/PRs in a fresh secret-free worktree."
-                    .to_string(),
-            );
+        TrustState::BlockedTrustDowngrade { reason } => {
+            if reason.is_empty() {
+                parts.push(
+                    "BLOCKED_TRUST_DOWNGRADE: existing .env* files remain on disk; review untrusted branches/PRs in a fresh secret-free worktree."
+                        .to_string(),
+                );
+            } else {
+                parts.push(format!(
+                    "BLOCKED_TRUST_DOWNGRADE ({reason}): existing .env* files remain on disk; review untrusted branches/PRs in a fresh secret-free worktree."
+                ));
+            }
         }
         TrustState::FullTrust { .. } | TrustState::Unenrolled => {}
     }
 
     // Surface Husky / custom `core.hooksPath` notice in SessionStart (§6.1).
-    if let Some(ref common_dir) = outcome.common_dir {
-        if let Ok(Some(hooks_path)) = query_core_hooks_path(&GitRunner::new(), common_dir) {
-            let lower = hooks_path.to_ascii_lowercase();
-            if lower.contains("husky") {
-                parts.push(format!(
-                    "Husky detected (core.hooksPath={hooks_path}); Git post-checkout hook skipped. Claude SessionStart + grove skill handle hydration (T3/Fathom worktrees should run `grove hydrate --quiet`)."
-                ));
-            } else {
-                parts.push(format!(
-                    "Custom core.hooksPath={hooks_path}; Git post-checkout hook skipped. Claude SessionStart + grove skill handle hydration."
-                ));
+    if !matches!(outcome.trust_state, TrustState::Unenrolled) {
+        if let Some(ref common_dir) = outcome.common_dir {
+            if let Ok(Some(hooks_path)) = query_core_hooks_path(&GitRunner::new(), common_dir) {
+                let lower = hooks_path.to_ascii_lowercase();
+                if lower.contains("husky") {
+                    parts.push(format!(
+                        "Husky detected (core.hooksPath={hooks_path}); Git post-checkout hook skipped. Claude SessionStart + grove skill handle hydration (T3/Fathom worktrees should run `grove hydrate --quiet`)."
+                    ));
+                } else {
+                    parts.push(format!(
+                        "Custom core.hooksPath={hooks_path}; Git post-checkout hook skipped. Claude SessionStart + grove skill handle hydration."
+                    ));
+                }
             }
         }
     }
@@ -517,7 +525,12 @@ pub fn format_session_start_json(outcome: &HydrateOutcome) -> Result<Option<Stri
             continue;
         }
         // Avoid duplicating the trust summary already added above.
-        if parts.iter().any(|existing| existing.contains(&cleaned)) {
+        if parts.iter().any(|existing| existing.contains(&cleaned))
+            || (matches!(
+                outcome.trust_state,
+                TrustState::BlockedTrustDowngrade { .. }
+            ) && cleaned.starts_with("BLOCKED_TRUST_DOWNGRADE"))
+        {
             continue;
         }
         parts.push(cleaned);
@@ -725,7 +738,7 @@ fn build_launcher_probe_list(home: &GroveHome) -> Result<Vec<String>, GroveError
 fn build_session_start_entry(home: &GroveHome) -> Result<Value, GroveError> {
     let candidates = build_launcher_probe_list(home)?;
     let cmd = format!(
-        "for g in {}; do [ -x \"$g\" ] && exec \"$g\" --grove-v2 hydrate --quiet --session-start; done; exit 0",
+        "for g in {}; do [ -f \"$g\" ] && [ -x \"$g\" ] && exec \"$g\" --grove-v2 hydrate --quiet --session-start; done; exit 0",
         candidates.join(" ")
     );
     Ok(json!({
@@ -753,12 +766,12 @@ fn build_post_checkout_wrapper(home: &GroveHome) -> Result<String, GroveError> {
         out.push_str(c);
     }
     out.push_str("; do\n");
-    out.push_str("  if [ -x \"$_grove_bin\" ]; then\n");
+    out.push_str("  if [ -f \"$_grove_bin\" ] && [ -x \"$_grove_bin\" ]; then\n");
     out.push_str("    exec \"$_grove_bin\" --grove-v2 hydrate --quiet --git-post-checkout \"$1\" \"$2\" \"$3\"\n");
     out.push_str("  fi\n");
     out.push_str("done\n");
     out.push_str("_grove_orig=\"$(dirname \"$0\")/post-checkout.grove-orig\"\n");
-    out.push_str("if [ -x \"$_grove_orig\" ]; then\n");
+    out.push_str("if [ -f \"$_grove_orig\" ] && [ -x \"$_grove_orig\" ]; then\n");
     out.push_str("  exec \"$_grove_orig\" \"$1\" \"$2\" \"$3\"\n");
     out.push_str("fi\n");
     out.push_str("exit 0\n");

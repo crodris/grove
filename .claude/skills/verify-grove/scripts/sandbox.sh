@@ -327,5 +327,5 @@ case ${1:-} in
   env) shift; cmd_env "$@" ;;
   doctor) shift; cmd_doctor "$@" ;;
   cleanup | clean) shift; cmd_cleanup "$@" ;;
-  *) sed -n '2,18p' "$0" >&2; exit 2 ;;
+  *) sed -n '2,17p' "$0" >&2; exit 2 ;;
 esac

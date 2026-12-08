@@ -903,8 +903,7 @@ fn is_port_listener_in_worktree(port: u16, wt_canon: &Path) -> ListenerOwnership
                     }
                 }
                 Err(err) if is_sandbox_eperm(&err) => {
-                    saw_fd_eperm = true;
-                    all_in_worktree = false;
+                    return ListenerOwnership::UnavailableSandbox;
                 }
                 Err(_) => all_in_worktree = false,
             }
@@ -1016,26 +1015,34 @@ fn is_port_listener_in_worktree(port: u16, wt_canon: &Path) -> ListenerOwnership
 // Slot Allocator & Reallocator (§6.5)
 // ---------------------------------------------------------------------------
 
-/// Reads an existing slot assignment strictly read-only (zero writes, zero lockfile creation).
-///
-/// Primary checkouts always resolve to slot `0` with base ports without consulting `slots.json`.
-/// Linked worktrees return `Ok(Some(assignment))` if already recorded in `$GROVE_HOME/slots.json`,
-/// or `Ok(None)` if no slot has been assigned yet.
-pub fn get_existing_slot_readonly(
+/// Result of a read-only slot lookup, indicating whether the persisted `slots.json`
+/// entry still matches the currently computed `[ports.vars]` / derived `ports`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadonlySlotLookup {
+    pub assignment: SlotAssignment,
+    pub stored_vars_match: bool,
+}
+
+/// Reads an existing slot assignment strictly read-only (zero writes, zero lockfile creation),
+/// also reporting whether the stored `slots.json` `vars`/`ports` match `req.ports_config`.
+pub fn lookup_existing_slot_readonly(
     home: &GroveHome,
     req: &SlotRequest,
-) -> Result<Option<SlotAssignment>, GroveError> {
+) -> Result<Option<ReadonlySlotLookup>, GroveError> {
     validate_ports_config(&req.ports_config)?;
     let canon_gitdir = canonicalize_best_effort(&req.gitdir);
     let canon_wt = canonicalize_best_effort(&req.worktree_path);
 
     if req.is_primary {
-        return Ok(Some(build_primary_assignment(
-            &req.repo_id,
-            &canon_gitdir,
-            &canon_wt,
-            &req.ports_config,
-        )?));
+        return Ok(Some(ReadonlySlotLookup {
+            assignment: build_primary_assignment(
+                &req.repo_id,
+                &canon_gitdir,
+                &canon_wt,
+                &req.ports_config,
+            )?,
+            stored_vars_match: true,
+        }));
     }
 
     let gitdir_key = path_to_utf8_key(&canon_gitdir)?;
@@ -1052,7 +1059,23 @@ pub fn get_existing_slot_readonly(
         &req.ports_config,
         entry.previous_ports.clone(),
     )?;
-    Ok(Some(assignment))
+    let stored_vars_match = entry.vars == assignment.vars && entry.ports == assignment.ports;
+    Ok(Some(ReadonlySlotLookup {
+        assignment,
+        stored_vars_match,
+    }))
+}
+
+/// Reads an existing slot assignment strictly read-only (zero writes, zero lockfile creation).
+///
+/// Primary checkouts always resolve to slot `0` with base ports without consulting `slots.json`.
+/// Linked worktrees return `Ok(Some(assignment))` if already recorded in `$GROVE_HOME/slots.json`,
+/// or `Ok(None)` if no slot has been assigned yet.
+pub fn get_existing_slot_readonly(
+    home: &GroveHome,
+    req: &SlotRequest,
+) -> Result<Option<SlotAssignment>, GroveError> {
+    Ok(lookup_existing_slot_readonly(home, req)?.map(|found| found.assignment))
 }
 
 /// Allocates a deterministic positive slot (`1..=999`) for a linked worktree (or returns
@@ -1213,6 +1236,8 @@ pub fn reallocate_slot(
 
     // Canonical lock order (§5.3): Rank 2 (Worktree) -> Rank 6 (Slots).
     let _wt_lock = locks.acquire_worktree_path(&canon_gitdir, req.lock_deadline)?;
+    // Re-verify `<gitdir>` and worktree identity inside `worktree.lock` (§5.3).
+    crate::hydrate::verify_worktree_identity_locked(&canon_gitdir, &canon_wt)?;
 
     let assignment = {
         let _slots_lock = locks.acquire_slots(req.lock_deadline)?;
@@ -1525,15 +1550,7 @@ pub fn patch_managed_env_file(
     secret_mode: u32,
 ) -> Result<PatchOutcome, GroveError> {
     for (k, v) in vars {
-        if k.is_empty()
-            || !k
-                .bytes()
-                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
-        {
-            return Err(GroveError::SafetyRefusal(format!(
-                "invalid managed env key '{k}'"
-            )));
-        }
+        validate_port_env_key(k)?;
         if v.bytes().any(|b| b == b'\n' || b == b'\r' || b == 0) {
             return Err(GroveError::SafetyRefusal(format!(
                 "managed env value for '{k}' contains newline or NUL byte"

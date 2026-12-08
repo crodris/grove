@@ -4,8 +4,9 @@ use crate::exit::GroveError;
 use crate::git::GitRunner;
 use crate::locks::LockManager;
 use crate::ports::{
-    allocate_or_get_slot, check_external_conflicts, get_existing_slot_readonly, reallocate_slot,
-    substitute_argv_placeholders, validate_port_env_key, ConflictsReport,
+    allocate_or_get_slot, check_external_conflicts, lookup_existing_slot_readonly, reallocate_slot,
+    substitute_argv_placeholders, validate_port_env_key, ConflictsReport, SlotAssignment,
+    SlotRequest,
 };
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -45,12 +46,16 @@ pub fn prepare_run_command(
         let locks = LockManager::from_home(&ctx.home);
         let git = GitRunner::new();
         reallocate_slot(&ctx.home, &locks, &git, &req, &ctx.effective_config.env)?
-    } else if let Some(existing) = get_existing_slot_readonly(&ctx.home, &req)? {
-        existing
     } else {
-        let writable_home = GroveHome::ensure_initialized()?;
-        let locks = LockManager::from_home(&writable_home);
-        allocate_or_get_slot(&writable_home, &locks, &req)?
+        match lookup_existing_slot_readonly(&ctx.home, &req)? {
+            Some(found) if found.stored_vars_match => found.assignment,
+            Some(found) => match allocate_slot_writable(&req) {
+                Ok(updated) => updated,
+                Err(err) if is_readonly_grove_home_error(&err) => found.assignment,
+                Err(err) => return Err(err),
+            },
+            None => allocate_slot_writable(&req)?,
+        }
     };
 
     let conflicts = check_external_conflicts(&assignment);
@@ -150,4 +155,31 @@ pub fn exec(
         "failed to exec `{}`: {err}",
         prepared.program.to_string_lossy()
     )))
+}
+
+fn allocate_slot_writable(req: &SlotRequest) -> Result<SlotAssignment, GroveError> {
+    let writable_home = GroveHome::ensure_initialized()?;
+    let locks = LockManager::from_home(&writable_home);
+    allocate_or_get_slot(&writable_home, &locks, req)
+}
+
+fn is_readonly_grove_home_error(err: &GroveError) -> bool {
+    match err {
+        GroveError::Io(io_err) => {
+            io_err.kind() == std::io::ErrorKind::PermissionDenied
+                || matches!(
+                    io_err.raw_os_error(),
+                    Some(libc::EACCES | libc::EPERM | libc::EROFS)
+                )
+        }
+        GroveError::Operational(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            lower.contains("permission denied")
+                || lower.contains("read-only file system")
+                || lower.contains("operation not permitted")
+                || lower.contains("eacces")
+                || lower.contains("erofs")
+        }
+        _ => false,
+    }
 }
