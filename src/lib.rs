@@ -5,6 +5,7 @@ pub mod env_sync;
 pub mod exit;
 pub mod gate;
 pub mod git;
+pub mod hydrate;
 pub mod locks;
 pub mod ports;
 pub mod safe_fs;
@@ -101,8 +102,23 @@ fn dispatch(cli: Cli) -> Result<(), GroveError> {
             reallocate,
             &cmd,
         ),
+        Command::Hydrate {
+            path,
+            quiet,
+            git_post_checkout,
+            session_start,
+            trust,
+            allow_dirty,
+        } => commands::hydrate::exec(
+            global_repo,
+            path.as_deref(),
+            quiet,
+            git_post_checkout.as_deref(),
+            session_start,
+            trust,
+            allow_dirty,
+        ),
         Command::Init { .. }
-        | Command::Hydrate { .. }
         | Command::New { .. }
         | Command::Doctor { .. }
         | Command::Uninstall { .. } => Err(GroveError::Operational("not yet implemented".into())),

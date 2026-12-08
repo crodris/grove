@@ -1,3 +1,4 @@
+pub mod hydrate;
 pub mod ports;
 pub mod run;
 
@@ -129,6 +130,8 @@ pub fn resolve_worktree_context(
         &common_dir,
         &worktree_path,
         &gitdir,
+        &user_config,
+        &repo_id,
         &prelim_effective.trust,
         baseline_res.as_ref().ok(),
     )?;
@@ -185,17 +188,29 @@ fn resolve_worktree_root(git: &GitRunner, target_dir: &Path) -> Result<PathBuf, 
     Ok(canonicalize_best_effort(target_dir))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_trust_aware_grove_toml(
     git: &GitRunner,
     common_dir: &Path,
     worktree_path: &Path,
     gitdir: &Path,
+    user_config: &UserConfig,
+    repo_id: &str,
     trust_config: &crate::config::TrustConfig,
     baseline: Option<&crate::git::ResolvedBaseline>,
 ) -> Result<Option<RepoGroveToml>, GroveError> {
     let Some(baseline) = baseline else {
         return Ok(None);
     };
+
+    let hashes = crate::hydrate::compute_trust_hashes_for_head(
+        git,
+        gitdir,
+        worktree_path,
+        user_config,
+        Some(repo_id),
+    )
+    .ok();
 
     let trust_state = evaluate_trust(&TrustContext {
         git: git.clone(),
@@ -206,9 +221,9 @@ fn load_trust_aware_grove_toml(
         trust_config: trust_config.clone(),
         baseline: baseline.clone(),
         target_head_oid: None,
-        current_manifest_hash: None,
-        current_grove_toml_hash: None,
-        current_worktreeinclude_hash: None,
+        current_manifest_hash: hashes.as_ref().map(|h| h.manifest_hash.clone()),
+        current_grove_toml_hash: hashes.as_ref().and_then(|h| h.grove_toml_hash.clone()),
+        current_worktreeinclude_hash: hashes.as_ref().and_then(|h| h.worktreeinclude_hash.clone()),
     })?;
 
     let rev_spec = match trust_state {
