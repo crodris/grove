@@ -5,6 +5,7 @@ pub mod env_sync;
 pub mod exit;
 pub mod gate;
 pub mod git;
+pub mod hooks;
 pub mod hydrate;
 pub mod locks;
 pub mod ports;
@@ -80,10 +81,26 @@ fn warn_on_legacy_asif() {
 fn dispatch(cli: Cli) -> Result<(), GroveError> {
     let global_repo = cli.repo.as_deref();
     match cli.command {
-        Command::Skill => {
-            println!("grove v2 skill (placeholder)");
-            Ok(())
-        }
+        Command::Skill => commands::skill::exec(),
+        Command::Init { yes } => commands::init::exec(global_repo, yes),
+        Command::New {
+            branch,
+            base,
+            trust,
+        } => commands::new::exec(global_repo, &branch, base.as_deref(), trust),
+        Command::Doctor { scan } => commands::doctor::exec(global_repo, scan),
+        Command::Uninstall {
+            target_repo,
+            with_worktrees,
+            purge_saved,
+            global,
+        } => commands::uninstall::exec(
+            global_repo,
+            target_repo.as_deref(),
+            with_worktrees,
+            purge_saved,
+            global,
+        ),
         Command::Ports {
             path,
             json,
@@ -118,10 +135,6 @@ fn dispatch(cli: Cli) -> Result<(), GroveError> {
             trust,
             allow_dirty,
         ),
-        Command::Init { .. }
-        | Command::New { .. }
-        | Command::Doctor { .. }
-        | Command::Uninstall { .. } => Err(GroveError::Operational("not yet implemented".into())),
     }
 }
 

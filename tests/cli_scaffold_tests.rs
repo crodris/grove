@@ -28,7 +28,12 @@ fn exit_codes_match_spec_contract() {
 
     Command::cargo_bin("grove")
         .unwrap()
-        .args(["doctor", "--scan"])
+        .args([
+            "--repo",
+            "/nonexistent/grove-exit-code-test",
+            "doctor",
+            "--scan",
+        ])
         .assert()
         .code(1);
 

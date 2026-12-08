@@ -1,0 +1,957 @@
+mod support;
+
+use assert_cmd::Command as AssertCommand;
+use grove::config::{GroveHome, StartMarker, UserConfig};
+use grove::hooks::{self, HookInstallOutcome, GROVE_HOOK_SENTINEL, MAX_ADDITIONAL_CONTEXT_BYTES};
+use grove::hydrate::HydrateOutcome;
+use grove::trust::TrustState;
+use std::fs;
+use std::os::unix::fs::{symlink, PermissionsExt};
+use std::path::{Path, PathBuf};
+use support::{canonical, git_ok, ReadOnlyGuard, TestRepo};
+use tempfile::TempDir;
+
+fn grove_cmd(home_dir: &Path, grove_home: &Path, cwd: &Path) -> AssertCommand {
+    let mut cmd = AssertCommand::cargo_bin("grove").expect("grove bin");
+    cmd.current_dir(cwd)
+        .env("HOME", home_dir)
+        .env("GROVE_HOME", grove_home)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1");
+    cmd
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) {
+    fs::create_dir_all(dst).expect("create dst dir");
+    for entry in fs::read_dir(src).expect("read src dir") {
+        let entry = entry.expect("dir entry");
+        let ty = entry.file_type().expect("file type");
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_recursive(&src_path, &dst_path);
+        } else if ty.is_symlink() {
+            let target = fs::read_link(&src_path).expect("read link");
+            symlink(&target, &dst_path).expect("recreate symlink");
+        } else {
+            fs::copy(&src_path, &dst_path).expect("copy file");
+            let perms = fs::metadata(&src_path).expect("meta").permissions();
+            fs::set_permissions(&dst_path, perms).expect("set perms");
+        }
+    }
+}
+
+#[test]
+fn init_enrolls_repo_wires_hooks_and_cp_r_gets_fresh_uuid() {
+    let repo = TestRepo::new_with_origin("main");
+    let home_tmp = TempDir::new().expect("home temp");
+    let home_dir = canonical(home_tmp.path());
+    let grove_home = home_dir.join(".grove-custom");
+
+    // Pre-create a symlinked ~/.claude/settings.json pointing to a dotfiles target with an existing hook.
+    let dotfiles_dir = home_dir.join("dotfiles");
+    fs::create_dir_all(&dotfiles_dir).expect("dotfiles dir");
+    let real_settings = dotfiles_dir.join("claude-settings.json");
+    fs::write(
+        &real_settings,
+        r#"{
+  "theme": "dark",
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup",
+        "hooks": [
+          { "type": "command", "command": "/usr/bin/true" }
+        ]
+      }
+    ]
+  }
+}
+"#,
+    )
+    .expect("write real settings");
+    let claude_dir = home_dir.join(".claude");
+    fs::create_dir_all(&claude_dir).expect("claude dir");
+    let settings_link = claude_dir.join("settings.json");
+    symlink(&real_settings, &settings_link).expect("symlink settings.json");
+
+    // Run `grove init --yes` in original repo.
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+
+    // Verify <common-dir>/grove/id, launcher, post-checkout wrapper, skill, and symlinked settings.json.
+    let id_path = repo.common_dir().join("grove").join("id");
+    assert!(id_path.is_file(), "expected <common-dir>/grove/id");
+    let orig_id = fs::read_to_string(&id_path)
+        .expect("read grove/id")
+        .trim()
+        .to_string();
+    assert!(!orig_id.is_empty());
+
+    let launcher = grove_home.join("bin").join("grove");
+    assert!(launcher.is_file(), "expected $GROVE_HOME/bin/grove");
+    let launcher_mode = fs::metadata(&launcher).unwrap().permissions().mode() & 0o777;
+    assert_eq!(launcher_mode, 0o700, "launcher must be mode 0700");
+
+    let hook_path = repo.common_dir().join("hooks").join("post-checkout");
+    let hook_body = fs::read_to_string(&hook_path).expect("read post-checkout");
+    assert!(hook_body.contains(GROVE_HOOK_SENTINEL));
+    assert!(hook_body.contains("--grove-v2"));
+    assert!(hook_body.contains("${GROVE_HOME:-$HOME/.grove}/bin/grove"));
+    let hook_mode = fs::metadata(&hook_path).unwrap().permissions().mode() & 0o111;
+    assert_ne!(hook_mode, 0, "post-checkout must be executable");
+
+    // Verify symlink preserved at ~/.claude/settings.json and SessionStart hook wired cleanly.
+    assert!(
+        fs::symlink_metadata(&settings_link)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "~/.claude/settings.json symlink must be preserved"
+    );
+    assert_eq!(
+        fs::read_link(&settings_link).unwrap(),
+        real_settings,
+        "symlink target must remain intact"
+    );
+    let settings_val: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&real_settings).unwrap()).unwrap();
+    assert_eq!(settings_val["theme"], "dark");
+    let session_hooks = settings_val["hooks"]["SessionStart"]
+        .as_array()
+        .expect("SessionStart array");
+    assert_eq!(
+        session_hooks.len(),
+        2,
+        "must preserve existing SessionStart hook and add Grove hook"
+    );
+    let grove_entry = session_hooks
+        .iter()
+        .find(|entry| {
+            entry["hooks"].as_array().is_some_and(|arr| {
+                arr.iter().any(|h| {
+                    h["command"]
+                        .as_str()
+                        .is_some_and(|c| c.contains("--grove-v2") && c.contains("--session-start"))
+                })
+            })
+        })
+        .expect("grove SessionStart entry");
+    assert_eq!(grove_entry["matcher"], "startup|resume|clear|compact");
+    let grove_hook_cmd = grove_entry["hooks"][0]["command"].as_str().unwrap();
+    assert!(
+        grove_hook_cmd.contains("${GROVE_HOME:-$HOME/.grove}/bin/grove"),
+        "SessionStart command must probe GROVE_HOME launcher first"
+    );
+    assert_eq!(grove_entry["hooks"][0]["timeout"], 300);
+
+    // Skill installed.
+    let skill_path = home_dir.join(".claude/skills/grove/SKILL.md");
+    assert!(skill_path.is_file(), "expected installed SKILL.md");
+
+    // Repeated `grove init --yes` is idempotent (still 2 SessionStart entries, same UUID).
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+    let settings_after: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&real_settings).unwrap()).unwrap();
+    assert_eq!(
+        settings_after["hooks"]["SessionStart"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2,
+        "repeated grove init must not duplicate SessionStart entries"
+    );
+    assert_eq!(
+        fs::read_to_string(&id_path).unwrap().trim(),
+        orig_id,
+        "repeated grove init in same repo must preserve UUID"
+    );
+
+    // Simulate `cp -R repo repo_copy` and run `grove init --yes` in repo_copy.
+    let repo_copy = repo.root.join("repo_copy");
+    copy_dir_recursive(&repo.path, &repo_copy);
+    grove_cmd(&home_dir, &grove_home, &repo_copy)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+
+    let copy_id = fs::read_to_string(repo_copy.join(".git/grove/id"))
+        .expect("read copy grove/id")
+        .trim()
+        .to_string();
+    assert_ne!(
+        copy_id, orig_id,
+        "cp -R copy must get a fresh UUID instead of stealing original enrollment"
+    );
+
+    let cfg = UserConfig::load(&grove_home.join("config.toml")).expect("load config.toml");
+    assert_eq!(
+        cfg.repos.len(),
+        2,
+        "both original and cp -R copy must remain enrolled separately"
+    );
+    let orig_enrollment = cfg
+        .repos
+        .values()
+        .find(|e| e.id == orig_id)
+        .expect("original enrollment must still exist");
+    assert_eq!(orig_enrollment.canonical_common_dir, repo.common_dir());
+}
+
+#[test]
+fn post_checkout_chaining_runs_orig_on_full_trust_and_passthrough_but_blocks_untrusted_pr() {
+    let repo = TestRepo::new_with_origin("main");
+    let home_tmp = TempDir::new().expect("home temp");
+    let home_dir = canonical(home_tmp.path());
+    let grove_home = home_dir.join(".grove");
+    let marker = repo.root.join("orig-hook-marker.log");
+
+    // Install pre-existing post-checkout hook before `grove init`.
+    let hooks_dir = repo.common_dir().join("hooks");
+    fs::create_dir_all(&hooks_dir).expect("hooks dir");
+    let hook_path = hooks_dir.join("post-checkout");
+    let orig_script = format!("#!/bin/sh\necho \"$1 $2 $3\" >> '{}'\n", marker.display());
+    fs::write(&hook_path, &orig_script).expect("write prior post-checkout");
+    fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755)).expect("chmod hook");
+
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+
+    let orig_backup = hooks_dir.join("post-checkout.grove-orig");
+    assert!(
+        orig_backup.is_file(),
+        "prior post-checkout must be moved to post-checkout.grove-orig"
+    );
+    assert_eq!(fs::read_to_string(&orig_backup).unwrap(), orig_script);
+
+    // Refuses to clobber .grove-orig if a third-party tool overwrites post-checkout.
+    let gh = GroveHome::ensure_initialized_at(grove_home.clone()).unwrap();
+    let saved_wrapper = fs::read_to_string(&hook_path).unwrap();
+    fs::write(&hook_path, "#!/bin/sh\necho third-party\n").unwrap();
+    let outcome = hooks::install_post_checkout_hook(&repo.common_dir(), &gh).unwrap();
+    assert!(
+        matches!(outcome, HookInstallOutcome::RefusedOrigExists { .. }),
+        "must refuse to clobber existing post-checkout.grove-orig; got {outcome:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(&orig_backup).unwrap(),
+        orig_script,
+        "post-checkout.grove-orig must remain untouched"
+    );
+    // Restore grove wrapper for the chaining checks.
+    fs::write(&hook_path, &saved_wrapper).unwrap();
+    fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 1. Full-Trust linked worktree branch checkout (flag=1) -> orig runs!
+    let wt_trusted = repo.add_worktree("wt-trusted", "feat/trusted");
+    let head = repo.head_oid();
+    let zeros = "0000000000000000000000000000000000000000";
+    grove_cmd(&home_dir, &grove_home, &wt_trusted)
+        .args([
+            "--grove-v2",
+            "hydrate",
+            "--quiet",
+            "--git-post-checkout",
+            zeros,
+            &head,
+            "1",
+        ])
+        .assert()
+        .success();
+    let marker_after_full = fs::read_to_string(&marker).expect("marker written on FullTrust");
+    assert!(marker_after_full.contains(&format!("{zeros} {head} 1")));
+
+    // 2. Pass-through file checkout (flag=0) -> orig runs!
+    fs::remove_file(&marker).unwrap();
+    grove_cmd(&home_dir, &grove_home, &wt_trusted)
+        .args([
+            "--grove-v2",
+            "hydrate",
+            "--quiet",
+            "--git-post-checkout",
+            &head,
+            &head,
+            "0",
+        ])
+        .assert()
+        .success();
+    let marker_after_flag0 = fs::read_to_string(&marker).expect("marker written on flag=0");
+    assert!(marker_after_flag0.contains(&format!("{head} {head} 0")));
+
+    // 3. Untrusted PR checkout -> orig MUST NOT run by default!
+    // Create an untrusted PR commit on origin at refs/remotes/origin/pr/42 (not ancestor of main).
+    let pr_wt = repo.add_worktree("wt-pr", "pr-42-local");
+    fs::write(pr_wt.join("pr.txt"), "fork pr change\n").unwrap();
+    git_ok(&pr_wt, &["add", "pr.txt"]);
+    git_ok(&pr_wt, &["commit", "-m", "fork pr commit"]);
+    let pr_oid = git_ok(&pr_wt, &["rev-parse", "HEAD"]);
+    // Mark as PR ref and wipe local reflog so it's strictly an untrusted PR commit.
+    repo.git(&["update-ref", "refs/remotes/origin/pr/42", &pr_oid]);
+    let wt_pr_review = repo.add_worktree_detached("wt-pr-review", &pr_oid);
+
+    fs::remove_file(&marker).unwrap();
+    grove_cmd(&home_dir, &grove_home, &wt_pr_review)
+        .args([
+            "--grove-v2",
+            "hydrate",
+            "--quiet",
+            "--git-post-checkout",
+            zeros,
+            &pr_oid,
+            "1",
+        ])
+        .assert()
+        .success();
+    assert!(
+        !marker.exists(),
+        "post-checkout.grove-orig MUST NOT run on UntrustedPr when chain_untrusted_orig = false"
+    );
+
+    // 4. Enable `hooks.chain_untrusted_orig = true` -> orig runs on UntrustedPr.
+    let mut cfg = UserConfig::load(&grove_home.join("config.toml")).unwrap();
+    for entry in cfg.repos.values_mut() {
+        entry.hooks.chain_untrusted_orig = Some(true);
+    }
+    cfg.save_atomic(&grove_home.join("config.toml")).unwrap();
+
+    grove_cmd(&home_dir, &grove_home, &wt_pr_review)
+        .args([
+            "--grove-v2",
+            "hydrate",
+            "--quiet",
+            "--git-post-checkout",
+            zeros,
+            &pr_oid,
+            "1",
+        ])
+        .assert()
+        .success();
+    assert!(
+        marker.exists(),
+        "post-checkout.grove-orig must run when hooks.chain_untrusted_orig = true"
+    );
+}
+
+#[test]
+fn grove_new_on_untrusted_pr_disables_hooks_and_filters_and_exits_zero() {
+    let repo = TestRepo::new_with_origin("main");
+    let home_tmp = TempDir::new().expect("home temp");
+    let home_dir = canonical(home_tmp.path());
+    let grove_home = home_dir.join(".grove");
+
+    // Set up gitignored `.env.local` in main with a secret.
+    repo.commit_file(".gitignore", ".env*\n", "ignore env files");
+    fs::write(
+        repo.path.join(".env.local"),
+        "API_SECRET=super-secret-value\n",
+    )
+    .unwrap();
+    repo.git(&["push", "origin", "main"]);
+
+    // Enroll repo first.
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+
+    // Create a fork PR commit in an external clone (so it has no local reflog lineage in `repo`)
+    // and push it to `origin` under `refs/pull/99/head`, then fetch into `refs/remotes/origin/pr/99`.
+    let fork_dir = repo.root.join("fork");
+    git_ok(
+        &repo.root,
+        &[
+            "clone",
+            repo.origin.as_ref().unwrap().to_str().unwrap(),
+            fork_dir.to_str().unwrap(),
+        ],
+    );
+    git_ok(&fork_dir, &["config", "user.name", "Fork Author"]);
+    git_ok(&fork_dir, &["config", "user.email", "fork@example.com"]);
+    git_ok(&fork_dir, &["config", "commit.gpgsign", "false"]);
+    fs::write(fork_dir.join(".gitattributes"), "*.filtered filter=evil\n").unwrap();
+    fs::write(fork_dir.join("payload.filtered"), "raw-payload-bytes\n").unwrap();
+    git_ok(&fork_dir, &["add", ".gitattributes", "payload.filtered"]);
+    git_ok(&fork_dir, &["commit", "-m", "untrusted fork PR"]);
+    git_ok(&fork_dir, &["push", "origin", "HEAD:refs/pull/99/head"]);
+
+    repo.git(&[
+        "fetch",
+        "origin",
+        "+refs/pull/99/head:refs/remotes/origin/pr/99",
+    ]);
+
+    // Configure BOTH a relative `core.hooksPath` hook AND a custom smudge filter in `repo`
+    // that write marker files if executed!
+    let hook_marker = repo.root.join("evil-hook-ran");
+    let filter_marker = repo.root.join("evil-filter-ran");
+
+    let githooks_dir = repo.path.join(".githooks");
+    fs::create_dir_all(&githooks_dir).unwrap();
+    let evil_hook = githooks_dir.join("post-checkout");
+    fs::write(
+        &evil_hook,
+        format!("#!/bin/sh\ntouch '{}'\n", hook_marker.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&evil_hook, fs::Permissions::from_mode(0o755)).unwrap();
+    repo.git(&["config", "core.hooksPath", ".githooks"]);
+
+    let evil_filter = repo.root.join("evil-smudge.sh");
+    fs::write(
+        &evil_filter,
+        format!("#!/bin/sh\ntouch '{}'\ncat\n", filter_marker.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&evil_filter, fs::Permissions::from_mode(0o755)).unwrap();
+    repo.git(&[
+        "config",
+        "filter.evil.smudge",
+        evil_filter.to_str().unwrap(),
+    ]);
+    repo.git(&["config", "filter.evil.clean", "cat"]);
+
+    // Run `grove new pr-review origin/pr/99`.
+    let output = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["new", "pr-review", "origin/pr/99"])
+        .output()
+        .expect("run grove new");
+
+    assert!(
+        output.status.success(),
+        "grove new on untrusted PR must exit 0; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let stdout_str = String::from_utf8(output.stdout).expect("utf-8 stdout");
+    let lines: Vec<&str> = stdout_str.lines().collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "stdout must contain ONLY the checkout path; got: {stdout_str:?}"
+    );
+    let wt_path = PathBuf::from(lines[0]);
+    assert!(wt_path.is_dir(), "created worktree must exist on disk");
+    assert!(
+        wt_path.join("payload.filtered").is_file(),
+        "worktree files must be checked out"
+    );
+
+    // Neither hook nor custom smudge filter may have executed!
+    assert!(
+        !hook_marker.exists(),
+        "relative core.hooksPath hook MUST NOT execute during grove new"
+    );
+    assert!(
+        !filter_marker.exists(),
+        "custom smudge filter MUST NOT execute during untrusted PR grove new"
+    );
+
+    // Main's `.env.local` secret MUST NOT be copied!
+    let env_in_wt = wt_path.join(".env.local");
+    if env_in_wt.exists() {
+        let env_contents = fs::read_to_string(&env_in_wt).unwrap();
+        assert!(
+            !env_contents.contains("API_SECRET"),
+            "main .env.local secrets must NOT be copied into untrusted PR worktree"
+        );
+    }
+
+    // Verify grove-origin and grove-start.json written under wt gitdir.
+    let dot_git = fs::read_to_string(wt_path.join(".git")).unwrap();
+    let wt_gitdir = PathBuf::from(dot_git.trim().strip_prefix("gitdir:").unwrap().trim());
+    assert_eq!(
+        fs::read_to_string(wt_gitdir.join("grove-origin"))
+            .unwrap()
+            .trim(),
+        "grove"
+    );
+    let start: StartMarker = grove::config::read_json(&wt_gitdir.join("grove-start.json")).unwrap();
+    assert!(!start.start_trusted);
+
+    // Also verify Full-Trust `grove new feat-trusted` copies secrets and prints ONLY path on stdout.
+    repo.git(&["config", "--unset", "core.hooksPath"]);
+    let ok_out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["new", "feat-trusted"])
+        .output()
+        .expect("run grove new feat-trusted");
+    assert!(
+        ok_out.status.success(),
+        "grove new feat-trusted failed: {}",
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    let ok_stdout = String::from_utf8(ok_out.stdout).unwrap();
+    let ok_lines: Vec<&str> = ok_stdout.lines().collect();
+    assert_eq!(ok_lines.len(), 1);
+    let trusted_wt = PathBuf::from(ok_lines[0]);
+    let trusted_env = fs::read_to_string(trusted_wt.join(".env.local")).unwrap();
+    assert!(
+        trusted_env.contains("API_SECRET=super-secret-value"),
+        "FullTrust grove new must copy main .env.local secrets"
+    );
+}
+
+#[test]
+fn session_start_writes_claude_env_file_and_valid_json_without_trust_hints() {
+    let repo = TestRepo::new_with_origin("main");
+    let home_tmp = TempDir::new().expect("home temp");
+    let home_dir = canonical(home_tmp.path());
+    let grove_home = home_dir.join(".grove");
+
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+
+    // 1. FullTrust linked worktree.
+    let wt_trusted = repo.add_worktree("wt-ss-trusted", "feat/ss-trusted");
+    let env_file = home_dir.join("claude.env");
+
+    let out = grove_cmd(&home_dir, &grove_home, &wt_trusted)
+        .env("CLAUDE_ENV_FILE", &env_file)
+        .args(["--grove-v2", "hydrate", "--quiet", "--session-start"])
+        .output()
+        .expect("run session-start");
+    assert!(
+        out.status.success(),
+        "session-start failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let env_body = fs::read_to_string(&env_file).expect("CLAUDE_ENV_FILE written");
+    assert!(env_body.contains("export GROVE_WORKTREE="));
+    assert!(env_body.contains("export GROVE_EXPORTED_KEYS="));
+    assert!(env_body.contains("export GROVE_SLOT="));
+    assert!(env_body.contains("export PORT="));
+
+    let stdout_text = String::from_utf8(out.stdout).unwrap();
+    let parsed: serde_json::Value =
+        serde_json::from_str(stdout_text.trim()).expect("stdout must be valid JSON");
+    assert_eq!(
+        parsed["hookSpecificOutput"]["hookEventName"],
+        "SessionStart"
+    );
+    let ctx = parsed["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .expect("additionalContext string");
+    assert!(ctx.len() <= MAX_ADDITIONAL_CONTEXT_BYTES);
+    assert!(ctx.contains("GROVE_SLOT="));
+    assert!(ctx.contains("PORT="));
+    assert!(!ctx.contains("--trust"));
+
+    // 2. UntrustedPr worktree: stdout JSON MUST NOT contain "--trust".
+    let fork_dir = repo.root.join("fork-ss");
+    git_ok(
+        &repo.root,
+        &[
+            "clone",
+            repo.origin.as_ref().unwrap().to_str().unwrap(),
+            fork_dir.to_str().unwrap(),
+        ],
+    );
+    git_ok(&fork_dir, &["config", "user.name", "Fork Author"]);
+    git_ok(&fork_dir, &["config", "user.email", "fork@example.com"]);
+    git_ok(&fork_dir, &["config", "commit.gpgsign", "false"]);
+    fs::write(fork_dir.join("fork.txt"), "hello\n").unwrap();
+    git_ok(&fork_dir, &["add", "fork.txt"]);
+    git_ok(&fork_dir, &["commit", "-m", "fork commit"]);
+    git_ok(&fork_dir, &["push", "origin", "HEAD:refs/pull/77/head"]);
+    repo.git(&[
+        "fetch",
+        "origin",
+        "+refs/pull/77/head:refs/remotes/origin/pr/77",
+    ]);
+
+    let wt_pr = repo.add_worktree_detached("wt-ss-pr", "refs/remotes/origin/pr/77");
+    let pr_env_file = home_dir.join("claude-pr.env");
+    let pr_out = grove_cmd(&home_dir, &grove_home, &wt_pr)
+        .env("CLAUDE_ENV_FILE", &pr_env_file)
+        .args(["--grove-v2", "hydrate", "--quiet", "--session-start"])
+        .output()
+        .expect("run session-start on PR");
+    assert!(pr_out.status.success());
+
+    let pr_json: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&pr_out.stdout).trim())
+            .expect("PR stdout valid JSON");
+    assert_eq!(
+        pr_json["hookSpecificOutput"]["hookEventName"],
+        "SessionStart"
+    );
+    let pr_ctx = pr_json["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(pr_ctx.len() <= MAX_ADDITIONAL_CONTEXT_BYTES);
+    assert!(
+        !pr_ctx.contains("--trust"),
+        "SessionStart additionalContext MUST NEVER contain --trust; got: {pr_ctx}"
+    );
+
+    // 3. Unverified local branch (fetched from pull/77 without pr/* ref name) -> ALSO no "--trust".
+    repo.git(&[
+        "fetch",
+        "origin",
+        "+refs/pull/77/head:refs/heads/local-pr-77",
+    ]);
+    repo.git(&["update-ref", "-d", "refs/remotes/origin/pr/77"]);
+    let wt_unverified = repo.root.join("wt-ss-unverified");
+    repo.git(&[
+        "worktree",
+        "add",
+        wt_unverified.to_str().unwrap(),
+        "local-pr-77",
+    ]);
+    let unv_out = grove_cmd(&home_dir, &grove_home, &wt_unverified)
+        .args(["--grove-v2", "hydrate", "--quiet", "--session-start"])
+        .output()
+        .expect("run session-start on unverified");
+    assert!(unv_out.status.success());
+    let unv_json: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&unv_out.stdout).trim())
+            .expect("Unverified stdout valid JSON");
+    let unv_ctx = unv_json["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(unv_ctx.len() <= MAX_ADDITIONAL_CONTEXT_BYTES);
+    assert!(
+        !unv_ctx.contains("--trust"),
+        "SessionStart additionalContext on Unverified MUST NEVER contain --trust; got: {unv_ctx}"
+    );
+
+    // 4. Direct unit check on UTF-8-safe 2 KiB cap + `--trust` stripping.
+    let huge_outcome = HydrateOutcome {
+        trust_state: TrustState::Unverified {
+            reason: "test --trust injection".into(),
+        },
+        slot: None,
+        warnings: vec!["🚀 ".repeat(1200) + " do not run --trust"],
+        is_pass_through_skip: false,
+        common_dir: None,
+        gitdir: None,
+        worktree_root: None,
+        effective_config: None,
+        repo_id: None,
+        hydrated_ecosystems: Vec::new(),
+        skipped_ecosystems: Vec::new(),
+        failed_ecosystems: Vec::new(),
+        timed_out: false,
+    };
+    let rendered = hooks::format_session_start_json(&huge_outcome)
+        .expect("format json")
+        .expect("some json");
+    let val: serde_json::Value = serde_json::from_str(&rendered).expect("valid json");
+    let cap_ctx = val["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(cap_ctx.len() <= MAX_ADDITIONAL_CONTEXT_BYTES);
+    assert!(!cap_ctx.contains("--trust"));
+}
+
+#[test]
+fn doctor_scan_is_strictly_readonly_and_detects_husky_nextjs_vite_and_blocked_envs() {
+    let repo = TestRepo::new_with_origin("main");
+    let home_tmp = TempDir::new().expect("home temp");
+    let home_dir = canonical(home_tmp.path());
+    let grove_home = home_dir.join(".grove");
+
+    repo.commit_file(".gitignore", ".env*\n.husky/_\n", "ignore env and husky");
+    repo.commit_file("next.config.mjs", "export default {};\n", "add next config");
+    repo.commit_file("vite.config.ts", "export default {};\n", "add vite config");
+    repo.git(&["config", "core.hooksPath", ".husky/_"]);
+
+    fs::write(
+        repo.path.join(".env.local"),
+        "DEV_SECRET=local-only-secret\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.path.join(".env.prod.local"),
+        "PROD_SECRET=NEVER_PRINT_THIS_VALUE\n",
+    )
+    .unwrap();
+
+    // Enroll first so $GROVE_HOME exists, then lock BOTH $GROVE_HOME and .git strictly read-only.
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+
+    let _ro_grove = ReadOnlyGuard::make_readonly_recursive(&grove_home);
+    let _ro_git = ReadOnlyGuard::make_readonly_recursive(&repo.common_dir());
+
+    let out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["doctor", "--scan"])
+        .output()
+        .expect("run doctor --scan");
+
+    assert!(
+        out.status.success(),
+        "doctor --scan must succeed in read-only sandbox; stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let lower = stdout.to_ascii_lowercase();
+    assert!(
+        lower.contains("husky") && stdout.contains(".husky/_"),
+        "doctor --scan must flag Husky / core.hooksPath=.husky/_; got:\n{stdout}"
+    );
+    assert!(
+        lower.contains("next.js") || lower.contains("nextjs"),
+        "doctor --scan must detect Next.js; got:\n{stdout}"
+    );
+    assert!(
+        lower.contains("vite") && stdout.contains("grove run") && stdout.contains("{{VITE_PORT}}"),
+        "doctor --scan must detect Vite and recommend grove run / {{{{VITE_PORT}}}}; got:\n{stdout}"
+    );
+    assert!(
+        stdout.contains(".env.prod.local") && stdout.contains("BLOCKED"),
+        "doctor --scan must flag .env.prod.local as BLOCKED; got:\n{stdout}"
+    );
+    assert!(
+        stdout.contains(".env.local") && stdout.contains("COPY"),
+        "doctor --scan must preview .env.local as COPY; got:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("NEVER_PRINT_THIS_VALUE") && !stdout.contains("local-only-secret"),
+        "doctor --scan must NEVER leak secret values; got:\n{stdout}"
+    );
+}
+
+#[test]
+fn uninstall_restores_orig_hook_only_with_sentinel_and_removes_enrollment() {
+    let repo = TestRepo::new_with_origin("main");
+    let home_tmp = TempDir::new().expect("home temp");
+    let home_dir = canonical(home_tmp.path());
+    let grove_home = home_dir.join(".grove");
+
+    // Pre-existing post-checkout hook.
+    let hooks_dir = repo.common_dir().join("hooks");
+    fs::create_dir_all(&hooks_dir).unwrap();
+    let hook_path = hooks_dir.join("post-checkout");
+    let orig_hook = "#!/bin/sh\necho original-user-hook\n";
+    fs::write(&hook_path, orig_hook).unwrap();
+    fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Symlinked ~/.claude/settings.json with existing user hook.
+    let dotfiles = home_dir.join("dotfiles");
+    fs::create_dir_all(&dotfiles).unwrap();
+    let real_settings = dotfiles.join("settings.json");
+    fs::write(
+        &real_settings,
+        r#"{"keepMe":true,"hooks":{"SessionStart":[{"matcher":"startup","hooks":[{"type":"command","command":"/bin/true"}]}]}}"#,
+    )
+    .unwrap();
+    fs::create_dir_all(home_dir.join(".claude")).unwrap();
+    let settings_link = home_dir.join(".claude/settings.json");
+    symlink(&real_settings, &settings_link).unwrap();
+
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+
+    // Create a saved snapshot under $GROVE_HOME/saved/ to prove uninstall preserves it.
+    let saved_file = grove_home.join("saved/test-repo/snap-1/manifest.json");
+    fs::create_dir_all(saved_file.parent().unwrap()).unwrap();
+    fs::write(&saved_file, r#"{"version":1}"#).unwrap();
+
+    // 1. Uninstall repo while grove sentinel is present -> restores orig hook, removes grove/id & enrollment.
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .arg("uninstall")
+        .assert()
+        .success();
+
+    assert!(
+        !repo.common_dir().join("grove/id").exists(),
+        "grove/id must be deleted"
+    );
+    assert_eq!(
+        fs::read_to_string(&hook_path).unwrap(),
+        orig_hook,
+        "post-checkout.grove-orig must be restored when sentinel is present"
+    );
+    assert!(
+        !hooks_dir.join("post-checkout.grove-orig").exists(),
+        "post-checkout.grove-orig should be moved back"
+    );
+    assert!(
+        saved_file.is_file(),
+        "$GROVE_HOME/saved/ must remain intact on uninstall"
+    );
+    let cfg = UserConfig::load(&grove_home.join("config.toml")).unwrap();
+    assert!(cfg.repos.is_empty(), "enrollment must be removed");
+
+    // 2. Re-init, then overwrite post-checkout WITHOUT sentinel -> uninstall must NOT overwrite it.
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+    let custom_hook = "#!/bin/sh\necho custom-replacement-without-sentinel\n";
+    fs::write(&hook_path, custom_hook).unwrap();
+
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .arg("uninstall")
+        .assert()
+        .success();
+
+    assert!(
+        !repo.common_dir().join("grove/id").exists(),
+        "grove/id must still be deleted"
+    );
+    assert_eq!(
+        fs::read_to_string(&hook_path).unwrap(),
+        custom_hook,
+        "uninstall MUST NOT overwrite a post-checkout hook lacking # grove-managed-hook-v2"
+    );
+
+    // 3. `grove uninstall --global` removes SessionStart hook, SKILL.md, and launcher while preserving symlink & saved/.
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["uninstall", "--global"])
+        .assert()
+        .success();
+
+    assert!(
+        fs::symlink_metadata(&settings_link)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "settings.json symlink must remain preserved after global uninstall"
+    );
+    let settings_after: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&real_settings).unwrap()).unwrap();
+    assert_eq!(settings_after["keepMe"], true);
+    let remaining = settings_after["hooks"]["SessionStart"].as_array().unwrap();
+    assert_eq!(
+        remaining.len(),
+        1,
+        "Grove SessionStart entry must be removed while keeping other hooks"
+    );
+    assert!(!home_dir.join(".claude/skills/grove/SKILL.md").exists());
+    assert!(!grove_home.join("bin/grove").exists());
+    assert!(
+        saved_file.is_file(),
+        "$GROVE_HOME/saved/ must remain intact"
+    );
+}
+
+#[test]
+fn skill_command_prints_deterministic_rules() {
+    let temp = TempDir::new().unwrap();
+    let out = grove_cmd(temp.path(), &temp.path().join(".grove"), temp.path())
+        .arg("skill")
+        .output()
+        .expect("run grove skill");
+    assert!(out.status.success());
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("grove run --"));
+    assert!(text.contains("{{VITE_PORT}}"));
+    assert!(text.contains("--allow-dirty"));
+    assert!(text.contains("10"));
+    assert!(text.contains("Husky"));
+    assert!(text.contains("grove hydrate"));
+    assert!(text.contains("--trust"));
+}
+
+#[test]
+fn moved_repo_preserves_repo_id_and_relative_symlink_hook_chains_and_restores() {
+    let repo = TestRepo::new_with_origin("main");
+    let home_tmp = TempDir::new().expect("home temp");
+    let home_dir = canonical(home_tmp.path());
+    let grove_home = home_dir.join(".grove");
+
+    // Create a relative symlink post-checkout -> ./real-hook.sh
+    let hooks_dir = repo.common_dir().join("hooks");
+    fs::create_dir_all(&hooks_dir).unwrap();
+    let marker = repo.root.join("symlink-hook-marker");
+    let real_hook = hooks_dir.join("real-hook.sh");
+    fs::write(
+        &real_hook,
+        format!("#!/bin/sh\necho ok > '{}'\n", marker.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&real_hook, fs::Permissions::from_mode(0o755)).unwrap();
+    let hook_link = hooks_dir.join("post-checkout");
+    symlink("real-hook.sh", &hook_link).unwrap();
+
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+
+    let orig_link = hooks_dir.join("post-checkout.grove-orig");
+    assert!(
+        fs::symlink_metadata(&orig_link)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "post-checkout.grove-orig must preserve relative symlink"
+    );
+
+    let cfg_before = UserConfig::load(&grove_home.join("config.toml")).unwrap();
+    assert_eq!(cfg_before.repos.len(), 1);
+    let (orig_repo_id, orig_entry) = cfg_before.repos.iter().next().unwrap();
+    let orig_repo_id = orig_repo_id.clone();
+    let orig_uuid = orig_entry.id.clone();
+
+    // Chain on FullTrust -> relative symlink executes!
+    let wt = repo.add_worktree("wt-symlink", "feat/symlink");
+    let head = repo.head_oid();
+    grove_cmd(&home_dir, &grove_home, &wt)
+        .args([
+            "--grove-v2",
+            "hydrate",
+            "--quiet",
+            "--git-post-checkout",
+            "0000000000000000000000000000000000000000",
+            &head,
+            "1",
+        ])
+        .assert()
+        .success();
+    assert!(
+        marker.is_file(),
+        "relative symlink post-checkout.grove-orig must execute when chained"
+    );
+
+    // Move repo directory and re-run `grove init --yes` -> preserves repo_id & UUID!
+    let moved_repo = repo.root.join("repo-moved");
+    fs::rename(&repo.path, &moved_repo).unwrap();
+    grove_cmd(&home_dir, &grove_home, &moved_repo)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+
+    let cfg_after = UserConfig::load(&grove_home.join("config.toml")).unwrap();
+    assert_eq!(cfg_after.repos.len(), 1);
+    let entry_after = cfg_after
+        .repos
+        .get(&orig_repo_id)
+        .expect("moved repo must keep its original repo_id");
+    assert_eq!(entry_after.id, orig_uuid);
+    assert_eq!(
+        entry_after.canonical_common_dir,
+        canonical(&moved_repo.join(".git"))
+    );
+
+    // Uninstall restores relative symlink post-checkout cleanly.
+    grove_cmd(&home_dir, &grove_home, &moved_repo)
+        .arg("uninstall")
+        .assert()
+        .success();
+    let restored_hook = moved_repo.join(".git/hooks/post-checkout");
+    assert!(fs::symlink_metadata(&restored_hook)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert_eq!(
+        fs::read_link(&restored_hook).unwrap(),
+        PathBuf::from("real-hook.sh")
+    );
+}

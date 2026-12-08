@@ -1,6 +1,11 @@
+pub mod doctor;
 pub mod hydrate;
+pub mod init;
+pub mod new;
 pub mod ports;
 pub mod run;
+pub mod skill;
+pub mod uninstall;
 
 use crate::config::{
     CliOverrides, EffectiveConfig, GroveHome, RepoEnrollment, RepoGroveToml, UserConfig,

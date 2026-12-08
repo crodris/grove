@@ -1,0 +1,962 @@
+use crate::commands::skill::BUNDLED_SKILL_MD;
+use crate::config::GroveHome;
+use crate::exit::GroveError;
+use crate::git::{GitMode, GitRunner};
+use crate::hydrate::HydrateOutcome;
+use crate::ports::{append_claude_env_file, posix_single_quote};
+use crate::trust::TrustState;
+use serde_json::{json, Map, Value};
+use std::ffi::OsStr;
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::io::{self, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Sentinel line embedded in every Grove v2-managed Git `post-checkout` hook (§6.1).
+pub const GROVE_HOOK_SENTINEL: &str = "# grove-managed-hook-v2";
+
+/// Claude Code `SessionStart` hook matcher installed by `grove init` (§6.1).
+pub const SESSION_START_MATCHER: &str = "startup|resume|clear|compact";
+
+/// Claude Code `SessionStart` hook timeout in seconds (§6.1).
+pub const SESSION_START_TIMEOUT: u64 = 300;
+
+/// Hard upper bound in UTF-8 bytes for `SessionStart` `additionalContext` (§6.1).
+pub const MAX_ADDITIONAL_CONTEXT_BYTES: usize = 2048;
+
+static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Result of attempting to install or update `<common-dir>/hooks/post-checkout` (§6.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HookInstallOutcome {
+    /// Installed fresh Grove-managed `post-checkout` hook.
+    Installed,
+    /// Updated an existing Grove-managed `post-checkout` hook in place.
+    Updated,
+    /// Moved a pre-existing non-Grove `post-checkout` hook once to `post-checkout.grove-orig`
+    /// and installed the Grove-managed wrapper.
+    InstalledWithBackup { orig_path: PathBuf },
+    /// Skipped installation because `core.hooksPath` is configured (e.g., Husky v9 `.husky/_`).
+    SkippedCustomHooksPath { hooks_path: String },
+    /// Refused to clobber an already-existing `post-checkout.grove-orig` because a third-party
+    /// tool replaced `post-checkout` without the Grove sentinel.
+    RefusedOrigExists {
+        hook_path: PathBuf,
+        orig_path: PathBuf,
+    },
+}
+
+/// Result of uninstalling `<common-dir>/hooks/post-checkout` (§6.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HookUninstallOutcome {
+    /// No `post-checkout` hook existed.
+    NotPresent,
+    /// Removed Grove-managed `post-checkout` hook (no `.grove-orig` existed).
+    RemovedManaged,
+    /// Restored `post-checkout.grove-orig` back to `post-checkout`.
+    RestoredOrig,
+    /// Left `post-checkout` untouched because it does not contain [`GROVE_HOOK_SENTINEL`].
+    SkippedUserHook,
+}
+
+/// Installs or atomically updates the user-owned launcher at `$GROVE_HOME/bin/grove` (`0700`, §4.4, §6.1).
+///
+/// The launcher invokes the canonical `current_exe()` binary and exports the initialized
+/// `GROVE_HOME` if the calling GUI harness did not inherit it.
+pub fn install_launcher(home: &GroveHome) -> Result<PathBuf, GroveError> {
+    let home = GroveHome::ensure_initialized_at(home.root.clone())?;
+    let exe = std::env::current_exe().map_err(|err| {
+        GroveError::Operational(format!("failed to locate current grove executable: {err}"))
+    })?;
+    let canon_exe = fs::canonicalize(&exe).unwrap_or(exe);
+    let canon_home = fs::canonicalize(&home.root).unwrap_or_else(|_| home.root.clone());
+
+    let exe_str = path_to_utf8(&canon_exe)?;
+    let home_str = path_to_utf8(&canon_home)?;
+
+    let script = format!(
+        "#!/bin/sh\n# grove-launcher-v2\nif [ -z \"${{GROVE_HOME:-}}\" ]; then\n  export GROVE_HOME={}\nfi\nexec {} \"$@\"\n",
+        posix_single_quote(home_str),
+        posix_single_quote(exe_str),
+    );
+
+    let launcher_path = home.bin_dir().join("grove");
+    write_file_atomic_direct(&launcher_path, script.as_bytes(), 0o700, true)?;
+    Ok(launcher_path)
+}
+
+/// Installs or updates Grove's Claude Code `SessionStart` hook in `settings_path` (§6.1).
+///
+/// - Preserves symlinked `settings.json` by resolving the symlink chain and atomically
+///   replacing the resolved target in its own parent directory.
+/// - Sets matcher `"startup|resume|clear|compact"` and timeout `300`.
+/// - Probes `"${GROVE_HOME:-$HOME/.grove}/bin/grove"` FIRST with `--grove-v2` (never `$PATH`).
+/// - Idempotent on repeated invocations and preserves all other settings and hooks.
+pub fn install_claude_session_start(
+    settings_path: &Path,
+    home: &GroveHome,
+) -> Result<(), GroveError> {
+    let target_path = resolve_symlink_target(settings_path)?;
+    let existing_mode = existing_file_mode(&target_path).unwrap_or(0o644);
+
+    let mut root_val = read_json_object_or_empty(&target_path)?;
+    let root_obj = root_val.as_object_mut().ok_or_else(|| {
+        GroveError::Operational(format!("expected JSON object in {}", target_path.display()))
+    })?;
+
+    let hooks_val = root_obj
+        .entry("hooks".to_string())
+        .or_insert_with(|| Value::Object(Map::new()));
+    let hooks_obj = hooks_val.as_object_mut().ok_or_else(|| {
+        GroveError::Operational(format!(
+            "expected `hooks` to be a JSON object in {}",
+            target_path.display()
+        ))
+    })?;
+
+    let session_start_val = hooks_obj
+        .entry("SessionStart".to_string())
+        .or_insert_with(|| Value::Array(Vec::new()));
+    let session_start_arr = session_start_val.as_array_mut().ok_or_else(|| {
+        GroveError::Operational(format!(
+            "expected `hooks.SessionStart` to be a JSON array in {}",
+            target_path.display()
+        ))
+    })?;
+
+    let new_entry = build_session_start_entry(home)?;
+
+    let mut replaced = false;
+    let mut updated = Vec::with_capacity(session_start_arr.len() + 1);
+    for entry in session_start_arr.drain(..) {
+        if is_grove_session_start_entry(&entry) {
+            if !replaced {
+                updated.push(new_entry.clone());
+                replaced = true;
+            }
+            // Drop duplicate Grove entries if any existed.
+        } else {
+            updated.push(entry);
+        }
+    }
+    if !replaced {
+        updated.push(new_entry);
+    }
+    *session_start_arr = updated;
+
+    if let Some(parent) = target_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+
+    let mut bytes = serde_json::to_vec_pretty(&root_val).map_err(|err| {
+        GroveError::Operational(format!(
+            "failed to serialize {}: {err}",
+            target_path.display()
+        ))
+    })?;
+    bytes.push(b'\n');
+
+    write_file_atomic_direct(&target_path, &bytes, existing_mode, false)?;
+    Ok(())
+}
+
+/// Removes Grove's `SessionStart` hook entry from `settings_path`, preserving symlinks
+/// and all other user settings and hooks (§6.2).
+///
+/// Returns `Ok(true)` if an entry was removed, `Ok(false)` if none existed.
+pub fn remove_claude_session_start(settings_path: &Path) -> Result<bool, GroveError> {
+    if fs::symlink_metadata(settings_path).is_err() {
+        return Ok(false);
+    }
+    let target_path = resolve_symlink_target(settings_path)?;
+    if fs::symlink_metadata(&target_path).is_err() {
+        return Ok(false);
+    }
+    let existing_mode = existing_file_mode(&target_path).unwrap_or(0o644);
+
+    let mut root_val = read_json_object_or_empty(&target_path)?;
+    let Some(root_obj) = root_val.as_object_mut() else {
+        return Ok(false);
+    };
+    let Some(hooks_obj) = root_obj.get_mut("hooks").and_then(Value::as_object_mut) else {
+        return Ok(false);
+    };
+    let Some(session_arr) = hooks_obj
+        .get_mut("SessionStart")
+        .and_then(Value::as_array_mut)
+    else {
+        return Ok(false);
+    };
+
+    let mut changed = false;
+    let mut kept = Vec::with_capacity(session_arr.len());
+    for mut entry in session_arr.drain(..) {
+        if is_grove_session_start_entry(&entry) {
+            // If the matcher entry only contains Grove hooks, drop the whole entry;
+            // otherwise strip only the Grove command(s) inside `entry.hooks`.
+            if let Some(inner) = entry.get_mut("hooks").and_then(Value::as_array_mut) {
+                let before = inner.len();
+                inner.retain(|h| !is_grove_session_start_hook(h));
+                if inner.len() != before {
+                    changed = true;
+                }
+                if !inner.is_empty() {
+                    kept.push(entry);
+                }
+            } else {
+                changed = true;
+            }
+        } else {
+            kept.push(entry);
+        }
+    }
+
+    if !changed {
+        return Ok(false);
+    }
+
+    *session_arr = kept;
+
+    let mut bytes = serde_json::to_vec_pretty(&root_val).map_err(|err| {
+        GroveError::Operational(format!(
+            "failed to serialize {}: {err}",
+            target_path.display()
+        ))
+    })?;
+    bytes.push(b'\n');
+    write_file_atomic_direct(&target_path, &bytes, existing_mode, false)?;
+    Ok(true)
+}
+
+/// Returns `true` (strictly read-only) if `settings_path` currently has a Grove v2
+/// `SessionStart` hook installed.
+pub fn has_claude_session_start(settings_path: &Path) -> bool {
+    let Ok(target) = resolve_symlink_target(settings_path) else {
+        return false;
+    };
+    let Ok(val) = read_json_object_or_empty(&target) else {
+        return false;
+    };
+    val.get("hooks")
+        .and_then(|h| h.get("SessionStart"))
+        .and_then(Value::as_array)
+        .is_some_and(|arr| arr.iter().any(is_grove_session_start_entry))
+}
+
+/// Returns `true` (strictly read-only) if `settings_path` references legacy `worktree-setup/setup.sh`.
+pub fn detect_legacy_worktree_setup(settings_path: &Path) -> bool {
+    let Ok(target) = resolve_symlink_target(settings_path) else {
+        return false;
+    };
+    fs::read_to_string(&target)
+        .map(|s| s.contains("worktree-setup/setup.sh"))
+        .unwrap_or(false)
+}
+
+/// Queries the effective `core.hooksPath` for `common_dir` strictly read-only without
+/// passing `-c core.hooksPath=/dev/null` (so real repo/global config is visible).
+pub fn query_core_hooks_path(
+    git: &GitRunner,
+    common_dir: &Path,
+) -> Result<Option<String>, GroveError> {
+    let out = git.run(
+        GitMode::ReadOnly,
+        common_dir,
+        &[
+            OsStr::new("--git-dir"),
+            common_dir.as_os_str(),
+            OsStr::new("config"),
+            OsStr::new("--get"),
+            OsStr::new("core.hooksPath"),
+        ],
+    )?;
+    if !out.status.success() {
+        return Ok(None);
+    }
+    let val = out.stdout_lossy().trim().to_string();
+    Ok((!val.is_empty()).then_some(val))
+}
+
+/// Installs the Grove-managed `post-checkout` wrapper under `<common_dir>/hooks/post-checkout` (§6.1).
+///
+/// - Respects `core.hooksPath` (never modifies `.husky/`, `.githooks/`, or global config).
+/// - Moves a pre-existing non-Grove `post-checkout` hook ONCE to `post-checkout.grove-orig`
+///   in the same directory (preserving relative symlinks and `dirname "$0"`).
+/// - Refuses to clobber `post-checkout.grove-orig` if it already exists while `post-checkout`
+///   lacks the `# grove-managed-hook-v2` sentinel.
+pub fn install_post_checkout_hook(
+    common_dir: &Path,
+    home: &GroveHome,
+) -> Result<HookInstallOutcome, GroveError> {
+    let git = GitRunner::new();
+    if let Some(hooks_path) = query_core_hooks_path(&git, common_dir)? {
+        return Ok(HookInstallOutcome::SkippedCustomHooksPath { hooks_path });
+    }
+
+    let hooks_dir = common_dir.join("hooks");
+    fs::create_dir_all(&hooks_dir)?;
+
+    let hook_path = hooks_dir.join("post-checkout");
+    let orig_path = hooks_dir.join("post-checkout.grove-orig");
+    let wrapper = build_post_checkout_wrapper(home)?;
+
+    match fs::symlink_metadata(&hook_path) {
+        Ok(meta) => {
+            let is_grove_managed = !meta.file_type().is_symlink()
+                && meta.is_file()
+                && fs::read_to_string(&hook_path)
+                    .map(|body| body.contains(GROVE_HOOK_SENTINEL))
+                    .unwrap_or(false);
+
+            if is_grove_managed {
+                write_file_atomic_direct(&hook_path, wrapper.as_bytes(), 0o755, false)?;
+                return Ok(HookInstallOutcome::Updated);
+            }
+
+            // Pre-existing non-Grove hook (regular file or symlink).
+            if fs::symlink_metadata(&orig_path).is_ok() {
+                return Ok(HookInstallOutcome::RefusedOrigExists {
+                    hook_path,
+                    orig_path,
+                });
+            }
+
+            fs::rename(&hook_path, &orig_path)?;
+            write_file_atomic_direct(&hook_path, wrapper.as_bytes(), 0o755, false)?;
+            Ok(HookInstallOutcome::InstalledWithBackup { orig_path })
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            write_file_atomic_direct(&hook_path, wrapper.as_bytes(), 0o755, false)?;
+            Ok(HookInstallOutcome::Installed)
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Restores `post-checkout.grove-orig` or removes the Grove-managed `post-checkout` hook,
+/// strictly verifying [`GROVE_HOOK_SENTINEL`] first so a user-replaced hook is NEVER overwritten (§6.2).
+pub fn restore_or_remove_post_checkout_hook(
+    common_dir: &Path,
+) -> Result<HookUninstallOutcome, GroveError> {
+    let hooks_dir = common_dir.join("hooks");
+    let hook_path = hooks_dir.join("post-checkout");
+    let orig_path = hooks_dir.join("post-checkout.grove-orig");
+
+    let meta = match fs::symlink_metadata(&hook_path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Ok(HookUninstallOutcome::NotPresent);
+        }
+        Err(err) => return Err(err.into()),
+    };
+
+    let is_grove_managed = !meta.file_type().is_symlink()
+        && meta.is_file()
+        && fs::read_to_string(&hook_path)
+            .map(|body| body.contains(GROVE_HOOK_SENTINEL))
+            .unwrap_or(false);
+
+    if !is_grove_managed {
+        return Ok(HookUninstallOutcome::SkippedUserHook);
+    }
+
+    if fs::symlink_metadata(&orig_path).is_ok() {
+        fs::rename(&orig_path, &hook_path)?;
+        Ok(HookUninstallOutcome::RestoredOrig)
+    } else {
+        fs::remove_file(&hook_path)?;
+        Ok(HookUninstallOutcome::RemovedManaged)
+    }
+}
+
+/// Grove-owned chaining decision for `<common-dir>/hooks/post-checkout.grove-orig` (§6.1).
+///
+/// Chains ONLY when:
+/// - `is_pass_through == true` (e.g., `flag=0` file checkout, unenrolled repo, in-progress Git op, trusted main checkout), OR
+/// - `trust` is [`TrustState::FullTrust`], OR
+/// - `chain_untrusted == true` (`[repos.<id>.hooks] chain_untrusted_orig = true`).
+///
+/// Blocks chaining on `UntrustedPr`, `Unverified`, and `BlockedTrustDowngrade` unless `chain_untrusted == true`.
+/// Returns the child's exit code (or `0` when skipped / not present).
+pub fn maybe_chain_orig_post_checkout(
+    common_dir: &Path,
+    trust: &TrustState,
+    is_pass_through: bool,
+    chain_untrusted: bool,
+    args: &[String; 3],
+) -> Result<i32, GroveError> {
+    maybe_chain_orig_post_checkout_in_dir(
+        common_dir,
+        None,
+        trust,
+        is_pass_through,
+        chain_untrusted,
+        args,
+    )
+}
+
+/// Variant of [`maybe_chain_orig_post_checkout`] running `post-checkout.grove-orig` in `cwd`
+/// when provided (used by `grove new` to execute in the newly created worktree directory).
+pub fn maybe_chain_orig_post_checkout_in_dir(
+    common_dir: &Path,
+    cwd: Option<&Path>,
+    trust: &TrustState,
+    is_pass_through: bool,
+    chain_untrusted: bool,
+    args: &[String; 3],
+) -> Result<i32, GroveError> {
+    let allow_chain =
+        is_pass_through || matches!(trust, TrustState::FullTrust { .. }) || chain_untrusted;
+    if !allow_chain {
+        return Ok(0);
+    }
+
+    let orig_path = common_dir.join("hooks").join("post-checkout.grove-orig");
+    let meta = match fs::metadata(&orig_path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(err.into()),
+    };
+    if !meta.is_file() || (meta.permissions().mode() & 0o111) == 0 {
+        return Ok(0);
+    }
+
+    let mut cmd = Command::new(&orig_path);
+    cmd.args(args);
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    let status = cmd.status().map_err(|err| {
+        GroveError::Operational(format!(
+            "failed to execute chained hook {}: {err}",
+            orig_path.display()
+        ))
+    })?;
+
+    Ok(status.code().unwrap_or(1))
+}
+
+/// Formats the Claude Code `SessionStart` JSON envelope (`hookSpecificOutput`) for `outcome` (§6.1).
+///
+/// Returns `Ok(None)` for silent unenrolled pass-throughs (no slot and no notices).
+/// Guarantees `additionalContext` is properly JSON-escaped, capped at `<= 2048` UTF-8 bytes,
+/// and NEVER contains `--trust`.
+pub fn format_session_start_json(outcome: &HydrateOutcome) -> Result<Option<String>, GroveError> {
+    let mut parts: Vec<String> = Vec::new();
+
+    if let Some(ref slot) = outcome.slot {
+        let mut var_bits: Vec<String> = Vec::with_capacity(slot.vars.len() + 1);
+        var_bits.push(format!("GROVE_SLOT={}", slot.slot));
+        for (k, v) in &slot.vars {
+            var_bits.push(format!("{k}={v}"));
+        }
+        parts.push(format!(
+            "Grove ports: {}. Start servers with `grove run -- <cmd>`.",
+            var_bits.join(" ")
+        ));
+    }
+
+    match &outcome.trust_state {
+        TrustState::UntrustedPr { .. } => {
+            parts.push("untrusted PR checkout; skipping secrets and auto-install.".to_string());
+        }
+        TrustState::Unverified { .. } => {
+            parts.push("unverified checkout; skipping secrets and auto-install.".to_string());
+        }
+        TrustState::BlockedTrustDowngrade { .. } => {
+            parts.push(
+                "BLOCKED_TRUST_DOWNGRADE: existing .env* files remain on disk; review untrusted branches/PRs in a fresh secret-free worktree."
+                    .to_string(),
+            );
+        }
+        TrustState::FullTrust { .. } | TrustState::Unenrolled => {}
+    }
+
+    // Surface Husky / custom `core.hooksPath` notice in SessionStart (§6.1).
+    if let Some(ref common_dir) = outcome.common_dir {
+        if let Ok(Some(hooks_path)) = query_core_hooks_path(&GitRunner::new(), common_dir) {
+            let lower = hooks_path.to_ascii_lowercase();
+            if lower.contains("husky") {
+                parts.push(format!(
+                    "Husky detected (core.hooksPath={hooks_path}); Git post-checkout hook skipped. Claude SessionStart + grove skill handle hydration (T3/Fathom worktrees should run `grove hydrate --quiet`)."
+                ));
+            } else {
+                parts.push(format!(
+                    "Custom core.hooksPath={hooks_path}; Git post-checkout hook skipped. Claude SessionStart + grove skill handle hydration."
+                ));
+            }
+        }
+    }
+
+    for warning in &outcome.warnings {
+        let cleaned = sanitize_context_piece(warning);
+        if cleaned.is_empty() {
+            continue;
+        }
+        // Avoid duplicating the trust summary already added above.
+        if parts.iter().any(|existing| existing.contains(&cleaned)) {
+            continue;
+        }
+        parts.push(cleaned);
+    }
+
+    if parts.is_empty() {
+        return Ok(None);
+    }
+
+    let joined = parts.join(" ");
+    let sanitized = strip_trust_flag_hints(&sanitize_context_piece(&joined));
+    let capped = truncate_utf8_bytes(&sanitized, MAX_ADDITIONAL_CONTEXT_BYTES);
+
+    let payload = json!({
+        "hookSpecificOutput": {
+            "hookEventName": "SessionStart",
+            "additionalContext": capped,
+        }
+    });
+
+    let serialized = serde_json::to_string(&payload).map_err(|err| {
+        GroveError::Operational(format!("failed to serialize SessionStart JSON: {err}"))
+    })?;
+    Ok(Some(serialized))
+}
+
+/// Handles Claude Code `SessionStart` outputs (§6.1):
+/// 1. Appends validated POSIX single-quoted port exports to `claude_env_file` when a slot is assigned.
+/// 2. Emits strictly valid `hookSpecificOutput` JSON to stdout (capped at `<= 2 KiB`, zero `--trust` hints).
+pub fn emit_session_start_output(
+    outcome: &HydrateOutcome,
+    claude_env_file: Option<&Path>,
+) -> Result<(), GroveError> {
+    if let (Some(ref slot), Some(env_file)) = (&outcome.slot, claude_env_file) {
+        if !env_file.as_os_str().is_empty() {
+            let caller_rel_dir = std::env::current_dir()
+                .ok()
+                .and_then(|cwd| {
+                    let canon_cwd = fs::canonicalize(&cwd).unwrap_or(cwd);
+                    let canon_wt = fs::canonicalize(&slot.worktree_path)
+                        .unwrap_or_else(|_| slot.worktree_path.clone());
+                    canon_cwd
+                        .strip_prefix(&canon_wt)
+                        .ok()
+                        .map(Path::to_path_buf)
+                })
+                .unwrap_or_default();
+            let vars = slot.shell_export_vars(&caller_rel_dir);
+            append_claude_env_file(env_file, &slot.worktree_path, &vars)?;
+        }
+    }
+
+    if let Some(json_line) = format_session_start_json(outcome)? {
+        println!("{json_line}");
+    }
+    Ok(())
+}
+
+/// Installs the bundled `SKILL.md` into detected global skill directories (§6.1):
+/// always `~/.claude/skills/grove/SKILL.md`, and `~/.agents/skills/grove/SKILL.md` when `~/.agents` exists.
+pub fn install_skill_files(home_dir: &Path) -> Result<Vec<PathBuf>, GroveError> {
+    let mut targets = vec![home_dir.join(".claude/skills/grove/SKILL.md")];
+    let agents_dir = home_dir.join(".agents");
+    if agents_dir.is_dir() {
+        targets.push(agents_dir.join("skills/grove/SKILL.md"));
+    }
+
+    let mut installed = Vec::with_capacity(targets.len());
+    for target in targets {
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        write_file_atomic_direct(&target, BUNDLED_SKILL_MD.as_bytes(), 0o644, false)?;
+        installed.push(target);
+    }
+    Ok(installed)
+}
+
+/// Removes Grove's installed global `SKILL.md` files from `~/.claude/skills/grove/SKILL.md`
+/// and `~/.agents/skills/grove/SKILL.md` (§6.2).
+pub fn remove_skill_files(home_dir: &Path) -> Result<Vec<PathBuf>, GroveError> {
+    let candidates = [
+        home_dir.join(".claude/skills/grove/SKILL.md"),
+        home_dir.join(".agents/skills/grove/SKILL.md"),
+    ];
+    let mut removed = Vec::new();
+    for path in candidates {
+        match fs::symlink_metadata(&path) {
+            Ok(_) => {
+                fs::remove_file(&path)?;
+                removed.push(path.clone());
+                if let Some(parent) = path.parent() {
+                    let _ = fs::remove_dir(parent);
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(removed)
+}
+
+/// Pure-Rust best-effort `<git-common-dir>` discovery for unenrolled `--git-post-checkout`
+/// pass-through chaining without spawning `git`.
+pub fn discover_common_dir_best_effort(cwd: &Path) -> Option<PathBuf> {
+    let start = fs::canonicalize(cwd).ok()?;
+    let mut cur = if start.is_dir() {
+        Some(start.as_path())
+    } else {
+        start.parent()
+    };
+
+    while let Some(dir) = cur {
+        let dot_git = dir.join(".git");
+        if let Ok(meta) = fs::symlink_metadata(&dot_git) {
+            if meta.is_dir() && !meta.file_type().is_symlink() {
+                return fs::canonicalize(&dot_git).ok();
+            }
+            if meta.is_file() && !meta.file_type().is_symlink() {
+                let raw = fs::read(&dot_git).ok()?;
+                let first_line = raw.split(|&b| b == b'\n').next()?;
+                let trimmed = trim_crlf(first_line);
+                let rest = trimmed.strip_prefix(b"gitdir:")?;
+                let mut i = 0;
+                while i < rest.len() && (rest[i] == b' ' || rest[i] == b'\t') {
+                    i += 1;
+                }
+                let gitdir_rel = Path::new(OsStr::from_bytes(&rest[i..]));
+                let gitdir = if gitdir_rel.is_absolute() {
+                    gitdir_rel.to_path_buf()
+                } else {
+                    dir.join(gitdir_rel)
+                };
+                let canon_gitdir = fs::canonicalize(&gitdir).ok()?;
+                let commondir_file = canon_gitdir.join("commondir");
+                if let Ok(cd_bytes) = fs::read(&commondir_file) {
+                    let cd_path = Path::new(OsStr::from_bytes(trim_crlf(&cd_bytes)));
+                    let resolved = if cd_path.is_absolute() {
+                        cd_path.to_path_buf()
+                    } else {
+                        canon_gitdir.join(cd_path)
+                    };
+                    return fs::canonicalize(&resolved).ok();
+                }
+                return Some(canon_gitdir);
+            }
+        } else if dir.join("HEAD").is_file()
+            && dir.join("objects").is_dir()
+            && dir.join("config").is_file()
+        {
+            return fs::canonicalize(dir).ok();
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+fn build_launcher_probe_list(home: &GroveHome) -> Result<Vec<String>, GroveError> {
+    let mut candidates = Vec::new();
+    // 1. User-owned launcher under $GROVE_HOME/bin/grove FIRST (§4.4).
+    candidates.push("\"${GROVE_HOME:-$HOME/.grove}/bin/grove\"".to_string());
+
+    let canon_home = fs::canonicalize(&home.root).unwrap_or_else(|_| home.root.clone());
+    let explicit_launcher = canon_home.join("bin").join("grove");
+    let default_grove_home = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(|h| PathBuf::from(h).join(".grove"))
+        .map(|p| fs::canonicalize(&p).unwrap_or(p));
+    if default_grove_home.as_deref() != Some(canon_home.as_path()) {
+        candidates.push(posix_single_quote(path_to_utf8(&explicit_launcher)?));
+    }
+
+    // 2. Standard absolute bin dirs (never raw $PATH).
+    candidates.push("/opt/homebrew/bin/grove".to_string());
+    candidates.push("/usr/local/bin/grove".to_string());
+    candidates.push("\"$HOME/.local/bin/grove\"".to_string());
+    candidates.push("\"$HOME/.cargo/bin/grove\"".to_string());
+
+    // 3. Recorded absolute `current_exe()` from `grove init`.
+    if let Ok(exe) = std::env::current_exe() {
+        let canon_exe = fs::canonicalize(&exe).unwrap_or(exe);
+        if let Ok(s) = path_to_utf8(&canon_exe) {
+            let quoted = posix_single_quote(s);
+            if !candidates.contains(&quoted) {
+                candidates.push(quoted);
+            }
+        }
+    }
+
+    Ok(candidates)
+}
+
+fn build_session_start_entry(home: &GroveHome) -> Result<Value, GroveError> {
+    let candidates = build_launcher_probe_list(home)?;
+    let cmd = format!(
+        "for g in {}; do [ -x \"$g\" ] && exec \"$g\" --grove-v2 hydrate --quiet --session-start; done; exit 0",
+        candidates.join(" ")
+    );
+    Ok(json!({
+        "matcher": SESSION_START_MATCHER,
+        "hooks": [
+            {
+                "type": "command",
+                "command": cmd,
+                "timeout": SESSION_START_TIMEOUT
+            }
+        ]
+    }))
+}
+
+fn build_post_checkout_wrapper(home: &GroveHome) -> Result<String, GroveError> {
+    let candidates = build_launcher_probe_list(home)?;
+    let mut out = String::new();
+    out.push_str("#!/bin/sh\n");
+    out.push_str(GROVE_HOOK_SENTINEL);
+    out.push('\n');
+    out.push_str("# Installed by Grove v2. Keep the sentinel line above so `grove uninstall` can safely restore post-checkout.grove-orig.\n");
+    out.push_str("for _grove_bin in");
+    for c in &candidates {
+        out.push_str(" \\\n  ");
+        out.push_str(c);
+    }
+    out.push_str("; do\n");
+    out.push_str("  if [ -x \"$_grove_bin\" ]; then\n");
+    out.push_str("    exec \"$_grove_bin\" --grove-v2 hydrate --quiet --git-post-checkout \"$1\" \"$2\" \"$3\"\n");
+    out.push_str("  fi\n");
+    out.push_str("done\n");
+    out.push_str("_grove_orig=\"$(dirname \"$0\")/post-checkout.grove-orig\"\n");
+    out.push_str("if [ -x \"$_grove_orig\" ]; then\n");
+    out.push_str("  exec \"$_grove_orig\" \"$1\" \"$2\" \"$3\"\n");
+    out.push_str("fi\n");
+    out.push_str("exit 0\n");
+    Ok(out)
+}
+
+fn is_grove_session_start_hook(hook: &Value) -> bool {
+    hook.get("command")
+        .and_then(Value::as_str)
+        .is_some_and(|cmd| cmd.contains("--grove-v2") && cmd.contains("--session-start"))
+}
+
+fn is_grove_session_start_entry(entry: &Value) -> bool {
+    entry
+        .get("hooks")
+        .and_then(Value::as_array)
+        .is_some_and(|hooks| hooks.iter().any(is_grove_session_start_hook))
+}
+
+/// Resolves a symlink chain (even if the final target does not exist yet) without
+/// clobbering the symlink itself on atomic replacement.
+fn resolve_symlink_target(path: &Path) -> Result<PathBuf, GroveError> {
+    let mut current = path.to_path_buf();
+    for _ in 0..40 {
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let link_target = fs::read_link(&current)?;
+                current = if link_target.is_absolute() {
+                    link_target
+                } else {
+                    current
+                        .parent()
+                        .unwrap_or_else(|| Path::new("."))
+                        .join(link_target)
+                };
+            }
+            Ok(_) => return Ok(current),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(current),
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Err(GroveError::SafetyRefusal(format!(
+        "symlink loop while resolving {}",
+        path.display()
+    )))
+}
+
+fn existing_file_mode(path: &Path) -> Option<u32> {
+    fs::symlink_metadata(path)
+        .ok()
+        .filter(|m| m.is_file())
+        .map(|m| m.permissions().mode() & 0o777)
+}
+
+fn read_json_object_or_empty(path: &Path) -> Result<Value, GroveError> {
+    match fs::read_to_string(path) {
+        Ok(text) => {
+            if text.trim().is_empty() {
+                return Ok(Value::Object(Map::new()));
+            }
+            serde_json::from_str(&text).map_err(|err| {
+                GroveError::Operational(format!("invalid JSON in {}: {err}", path.display()))
+            })
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Value::Object(Map::new())),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Atomically writes `bytes` to `target_path` via a sibling temp file + `fchmod` + `fsync` + `rename`
+/// and fsyncs the parent directory.
+fn write_file_atomic_direct(
+    target_path: &Path,
+    bytes: &[u8],
+    mode: u32,
+    enforce_private: bool,
+) -> Result<(), GroveError> {
+    let parent = target_path.parent().ok_or_else(|| {
+        GroveError::Operational(format!(
+            "target path has no parent directory: {}",
+            target_path.display()
+        ))
+    })?;
+    let file_name = target_path.file_name().ok_or_else(|| {
+        GroveError::Operational(format!(
+            "target path has no file name: {}",
+            target_path.display()
+        ))
+    })?;
+
+    if !parent.exists() {
+        if enforce_private {
+            DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)?;
+        } else {
+            fs::create_dir_all(parent)?;
+        }
+    }
+
+    let pid = std::process::id();
+    let mut last_err: Option<io::Error> = None;
+    for _ in 0..32 {
+        let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!(".{}.grove-tmp-{pid}-{seq}", file_name.to_string_lossy());
+        let tmp_path = parent.join(tmp_name);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&tmp_path)
+        {
+            Ok(mut file) => {
+                let write_res = (|| -> io::Result<()> {
+                    file.write_all(bytes)?;
+                    let rc = unsafe { libc::fchmod(file.as_raw_fd(), mode as libc::mode_t) };
+                    if rc < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    file.sync_all()?;
+                    Ok(())
+                })();
+                drop(file);
+                if let Err(err) = write_res {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(err.into());
+                }
+                if let Err(err) = fs::rename(&tmp_path, target_path) {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(err.into());
+                }
+                if let Ok(dir) = fs::File::open(parent) {
+                    let _ = dir.sync_all();
+                }
+                return Ok(());
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                last_err = Some(err);
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+
+    Err(GroveError::Io(last_err.unwrap_or_else(|| {
+        io::Error::new(io::ErrorKind::AlreadyExists, "failed to create temp file")
+    })))
+}
+
+fn path_to_utf8(path: &Path) -> Result<&str, GroveError> {
+    path.to_str()
+        .ok_or_else(|| GroveError::SafetyRefusal(format!("non-UTF-8 path: {}", path.display())))
+}
+
+fn trim_crlf(mut bytes: &[u8]) -> &[u8] {
+    while let Some(&last) = bytes.last() {
+        if last == b'\n' || last == b'\r' {
+            bytes = &bytes[..bytes.len() - 1];
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+fn sanitize_context_piece(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_space = false;
+    for ch in s.chars() {
+        if ch.is_control() || ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Belt-and-suspenders filter guaranteeing `SessionStart` `additionalContext`
+/// NEVER emits `--trust` hints (§6.1, §6.4).
+fn strip_trust_flag_hints(s: &str) -> String {
+    if !s.to_ascii_lowercase().contains("--trust") {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let lower = s.to_ascii_lowercase();
+    let lower_bytes = lower.as_bytes();
+    let needle = b"--trust";
+    let mut i = 0;
+    while i < bytes.len() {
+        if i + needle.len() <= lower_bytes.len() && &lower_bytes[i..i + needle.len()] == needle {
+            out.push_str("[redacted]");
+            i += needle.len();
+        } else {
+            let ch = s[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let ellipsis = "...";
+    if max_bytes <= ellipsis.len() {
+        return String::new();
+    }
+    let limit = max_bytes - ellipsis.len();
+    let mut end = limit;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end + ellipsis.len());
+    out.push_str(&s[..end]);
+    out.push_str(ellipsis);
+    out
+}

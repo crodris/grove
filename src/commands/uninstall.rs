@@ -1,0 +1,346 @@
+use crate::commands::canonicalize_best_effort;
+use crate::config::{read_json, write_json_atomic, GroveHome, SlotsState, UserConfig};
+use crate::exit::GroveError;
+use crate::git::{list_worktrees, GitMode, GitRunner};
+use crate::hooks::{
+    discover_common_dir_best_effort, remove_claude_session_start, remove_skill_files,
+    restore_or_remove_post_checkout_hook, HookUninstallOutcome,
+};
+use crate::locks::LockManager;
+use crate::safe_fs::SafeRoot;
+use fs2::FileExt;
+use std::collections::HashSet;
+use std::ffi::OsStr;
+use std::fs::{self, OpenOptions};
+use std::io;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+
+const MAX_GROVE_ID_BYTES: u64 = 4096;
+
+/// Executes `grove uninstall [repo] [--with-worktrees] [--purge-saved] [--global]` (§5.3, §6.2).
+pub fn exec(
+    global_repo: Option<&Path>,
+    target_repo: Option<&Path>,
+    with_worktrees: bool,
+    purge_saved: bool,
+    global: bool,
+) -> Result<(), GroveError> {
+    if global {
+        uninstall_global()?;
+        if target_repo.is_none() && global_repo.is_none() {
+            return Ok(());
+        }
+    }
+
+    let caller_cwd = std::env::current_dir()?;
+    let explicit = target_repo.or(global_repo);
+    let target_dir = match explicit {
+        Some(p) if p.is_absolute() => p.to_path_buf(),
+        Some(p) => caller_cwd.join(p),
+        None => caller_cwd,
+    };
+
+    let common_dir = resolve_common_dir_for_uninstall(&target_dir)?;
+
+    if with_worktrees {
+        let git = GitRunner::new();
+        let worktrees = list_worktrees(&git, &common_dir).unwrap_or_default();
+        let has_grove_linked = worktrees.iter().skip(1).any(|wt| {
+            !wt.is_bare
+                && fs::read_to_string(wt.gitdir.join("grove-origin"))
+                    .map(|s| s.trim() == "grove")
+                    .unwrap_or(false)
+        });
+        if has_grove_linked {
+            return Err(GroveError::Operational(
+                "`grove uninstall --with-worktrees` requires Slice 2 `grove rm`; remove linked worktrees first or omit `--with-worktrees`"
+                    .into(),
+            ));
+        }
+    }
+
+    let home = GroveHome::ensure_initialized()?;
+    let locks = LockManager::from_home(&home);
+
+    // Canonical lock ordering (§5.3): Rank 1 (`config`) -> Rank 5 (`saved`) -> Rank 6 (`slots`).
+    let _config_lock = locks.acquire_config(None)?;
+    let mut user_config = UserConfig::load_or_default(&home.config_path())?;
+
+    let existing_nonce = read_existing_grove_id(&common_dir)?;
+    let removed_repo_id =
+        find_repo_id_to_remove(&user_config, &common_dir, existing_nonce.as_deref());
+
+    if let Some(ref rid) = removed_repo_id {
+        user_config.repos.remove(rid);
+        user_config.save_atomic(&home.config_path())?;
+    }
+
+    // Delete `<common-dir>/grove/id` (and empty `grove/` dir if empty).
+    let common_root = SafeRoot::open(&common_dir)?;
+    if common_root.lstat(Path::new("grove/id"))?.is_some() {
+        common_root.unlink_file_beneath(Path::new("grove/id"))?;
+        let _ = fs::remove_dir(common_dir.join("grove"));
+    }
+
+    // Restore `post-checkout.grove-orig` ONLY if `# grove-managed-hook-v2` sentinel is present.
+    let hook_res = restore_or_remove_post_checkout_hook(&common_dir)?;
+    match hook_res {
+        HookUninstallOutcome::RestoredOrig => {
+            eprintln!("grove: restored original post-checkout hook from post-checkout.grove-orig");
+        }
+        HookUninstallOutcome::RemovedManaged => {
+            eprintln!("grove: removed Grove-managed post-checkout hook");
+        }
+        HookUninstallOutcome::SkippedUserHook => {
+            eprintln!(
+                "grove: notice: post-checkout hook lacks `# grove-managed-hook-v2` sentinel; leaving user hook untouched"
+            );
+        }
+        HookUninstallOutcome::NotPresent => {}
+    }
+
+    if let Some(ref rid) = removed_repo_id {
+        if purge_saved {
+            let _saved_lock = locks.acquire_saved(rid, None)?;
+            purge_saved_snapshots(&home, rid)?;
+        }
+
+        let _slots_lock = locks.acquire_slots(None)?;
+        prune_repo_slots(&home, rid)?;
+        prune_orphaned_worktree_locks(&home, &user_config);
+
+        eprintln!("grove: unenrolled repository `{rid}`");
+    } else {
+        eprintln!(
+            "grove: cleaned up local Grove metadata at {}",
+            common_dir.display()
+        );
+    }
+
+    Ok(())
+}
+
+fn uninstall_global() -> Result<(), GroveError> {
+    if let Some(home_dir) = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+    {
+        let settings_path = home_dir.join(".claude/settings.json");
+        if remove_claude_session_start(&settings_path)? {
+            eprintln!(
+                "grove: removed Claude Code SessionStart hook from {}",
+                settings_path.display()
+            );
+        }
+        let removed_skills = remove_skill_files(&home_dir)?;
+        for skill in removed_skills {
+            eprintln!("grove: removed {}", skill.display());
+        }
+    }
+
+    let home_ro = GroveHome::resolve_readonly()?;
+    let launcher = home_ro.bin_dir().join("grove");
+    match fs::symlink_metadata(&launcher) {
+        Ok(_) => {
+            fs::remove_file(&launcher)?;
+            eprintln!("grove: removed launcher {}", launcher.display());
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
+
+    Ok(())
+}
+
+fn resolve_common_dir_for_uninstall(target_dir: &Path) -> Result<PathBuf, GroveError> {
+    if let Some(cd) = discover_common_dir_best_effort(target_dir) {
+        return Ok(cd);
+    }
+    let git = GitRunner::new();
+    let out = git.run(
+        GitMode::PreTrust,
+        target_dir,
+        &[
+            OsStr::new("rev-parse"),
+            OsStr::new("--path-format=absolute"),
+            OsStr::new("--git-common-dir"),
+        ],
+    )?;
+    if !out.status.success() {
+        return Err(GroveError::Operational(format!(
+            "not inside a Git repository: {}",
+            target_dir.display()
+        )));
+    }
+    let raw = out.stdout_lossy();
+    let trimmed = raw.trim_end_matches(['\r', '\n']);
+    Ok(canonicalize_best_effort(Path::new(trimmed)))
+}
+
+fn read_existing_grove_id(common_dir: &Path) -> Result<Option<String>, GroveError> {
+    let root = SafeRoot::open(common_dir)?;
+    match root.read_capped(Path::new("grove/id"), MAX_GROVE_ID_BYTES) {
+        Ok(bytes) => {
+            let trimmed = String::from_utf8_lossy(&bytes).trim().to_string();
+            Ok((!trimmed.is_empty()).then_some(trimmed))
+        }
+        Err(GroveError::Io(err)) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+fn find_repo_id_to_remove(
+    user_config: &UserConfig,
+    common_dir: &Path,
+    existing_nonce: Option<&str>,
+) -> Option<String> {
+    if let Some(nonce) = existing_nonce {
+        if let Some((k, _)) = user_config.repos.get_key_value(nonce) {
+            return Some(k.clone());
+        }
+        if let Some((k, _)) = user_config
+            .repos
+            .iter()
+            .find(|(_, v)| !v.id.is_empty() && v.id == nonce)
+        {
+            return Some(k.clone());
+        }
+    }
+
+    user_config
+        .repos
+        .iter()
+        .find(|(_, v)| canonicalize_best_effort(&v.canonical_common_dir) == common_dir)
+        .map(|(k, _)| k.clone())
+}
+
+fn prune_repo_slots(home: &GroveHome, repo_id: &str) -> Result<(), GroveError> {
+    let slots_path = home.slots_path();
+    let mut state = match fs::symlink_metadata(&slots_path) {
+        Ok(_) => read_json::<SlotsState>(&slots_path)?,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err.into()),
+    };
+    let before = state.entries.len();
+    state.entries.retain(|_, entry| entry.repo_id != repo_id);
+    if state.entries.len() != before {
+        write_json_atomic(&slots_path, &state, 0o600)?;
+    }
+    Ok(())
+}
+
+fn purge_saved_snapshots(home: &GroveHome, repo_id: &str) -> Result<(), GroveError> {
+    let repo_saved_dir = home.saved_dir().join(repo_id);
+    if fs::symlink_metadata(&repo_saved_dir).is_err() {
+        return Ok(());
+    }
+
+    // Protect any `snapshot_id` referenced by an active `$GROVE_HOME/quarantine/<repo-id>/` record (§6.6).
+    let protected = collect_quarantine_referenced_snapshots(home, repo_id);
+    if protected.is_empty() {
+        let saved_root = SafeRoot::open(&home.saved_dir())?;
+        saved_root.remove_dir_all_beneath(Path::new(repo_id))?;
+        return Ok(());
+    }
+
+    let repo_root = SafeRoot::open(&repo_saved_dir)?;
+    if let Ok(branch_dirs) = fs::read_dir(&repo_saved_dir) {
+        for branch_entry in branch_dirs.flatten() {
+            let branch_name = branch_entry.file_name();
+            let branch_path = branch_entry.path();
+            if !branch_path.is_dir() {
+                continue;
+            }
+            if let Ok(snaps) = fs::read_dir(&branch_path) {
+                for snap in snaps.flatten() {
+                    let snap_name = snap.file_name();
+                    let snap_id = snap_name.to_string_lossy();
+                    if protected.contains(snap_id.as_ref()) {
+                        continue;
+                    }
+                    let rel = Path::new(&branch_name).join(&snap_name);
+                    if snap.path().is_dir() {
+                        repo_root.remove_dir_all_beneath(&rel)?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn prune_orphaned_worktree_locks(home: &GroveHome, remaining_config: &UserConfig) {
+    let git = GitRunner::new();
+    let mut live_ids: HashSet<(u64, u64)> = HashSet::new();
+    for enrollment in remaining_config.repos.values() {
+        if let Ok(wts) = list_worktrees(&git, &enrollment.canonical_common_dir) {
+            for wt in wts {
+                if let Ok(meta) = fs::metadata(&wt.gitdir) {
+                    live_ids.insert((meta.dev(), meta.ino()));
+                }
+            }
+        }
+    }
+
+    let Ok(entries) = fs::read_dir(home.locks_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(rest) = name_str
+            .strip_prefix("worktree-")
+            .and_then(|s| s.strip_suffix(".lock"))
+        else {
+            continue;
+        };
+        let Some((dev_s, ino_s)) = rest.split_once('-') else {
+            continue;
+        };
+        let (Ok(dev), Ok(ino)) = (dev_s.parse::<u64>(), ino_s.parse::<u64>()) else {
+            continue;
+        };
+        if live_ids.contains(&(dev, ino)) {
+            continue;
+        }
+        let path = entry.path();
+        if let Ok(file) = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+            .open(&path)
+        {
+            if file.try_lock_exclusive().is_ok() {
+                let _ = fs::remove_file(&path);
+                let _ = file.unlock();
+            }
+        }
+    }
+}
+
+fn collect_quarantine_referenced_snapshots(home: &GroveHome, repo_id: &str) -> HashSet<String> {
+    let mut protected = HashSet::new();
+    let q_dir = home.quarantine_dir().join(repo_id);
+    let Ok(entries) = fs::read_dir(&q_dir) else {
+        return protected;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        if let Ok(text) = fs::read_to_string(&p) {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
+                if let Some(sid) = val.get("snapshot_id").and_then(|v| v.as_str()) {
+                    if !sid.is_empty() {
+                        protected.insert(sid.to_string());
+                    }
+                }
+            }
+        }
+    }
+    protected
+}

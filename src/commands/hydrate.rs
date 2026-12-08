@@ -1,7 +1,8 @@
 use crate::exit::GroveError;
+use crate::hooks;
 use crate::hydrate::{run_hydrate, HydrateOptions};
 use crate::trust::TrustState;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Executes `grove hydrate [path] [--quiet] [--git-post-checkout <prev> <new> <flag>] [--session-start] [--trust] [--allow-dirty]` (§6.2, §6.3).
 pub fn exec(
@@ -27,7 +28,7 @@ pub fn exec(
         target_path: path.map(Path::to_path_buf),
         global_repo: global_repo.map(Path::to_path_buf),
         quiet,
-        git_post_checkout: parsed_post_checkout,
+        git_post_checkout: parsed_post_checkout.clone(),
         session_start,
         trust,
         allow_dirty,
@@ -45,10 +46,54 @@ pub fn exec(
         Err(err) => return Err(err),
     };
 
-    if hook_mode {
+    if session_start {
+        let claude_env_file = std::env::var_os("CLAUDE_ENV_FILE")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        if let Err(err) = hooks::emit_session_start_output(&outcome, claude_env_file.as_deref()) {
+            if !quiet {
+                eprintln!("grove: warning: failed to emit SessionStart output: {err}");
+            }
+        }
+        return Ok(());
+    }
+
+    if let Some((prev, new_oid, flag)) = parsed_post_checkout {
         if !quiet {
             for warning in &outcome.warnings {
                 eprintln!("grove: {warning}");
+            }
+        }
+        let target_dir = resolve_target_dir(path, global_repo);
+        let common_dir = outcome.common_dir.clone().or_else(|| {
+            target_dir
+                .as_deref()
+                .and_then(hooks::discover_common_dir_best_effort)
+        });
+        if let Some(common_dir) = common_dir {
+            let chain_untrusted = outcome
+                .effective_config
+                .as_ref()
+                .is_some_and(|c| c.hooks.chain_untrusted_orig);
+            let args = [prev, new_oid, flag];
+            match hooks::maybe_chain_orig_post_checkout(
+                &common_dir,
+                &outcome.trust_state,
+                outcome.is_pass_through_skip,
+                chain_untrusted,
+                &args,
+            ) {
+                Ok(0) => {}
+                Ok(code) => {
+                    return Err(GroveError::Operational(format!(
+                        "post-checkout.grove-orig exited with code {code}"
+                    )));
+                }
+                Err(err) => {
+                    if !quiet {
+                        eprintln!("grove: warning: {err}");
+                    }
+                }
             }
         }
         return Ok(());
@@ -133,4 +178,14 @@ pub fn exec(
     }
 
     Ok(())
+}
+
+fn resolve_target_dir(path: Option<&Path>, global_repo: Option<&Path>) -> Option<PathBuf> {
+    let cwd = std::env::current_dir().ok()?;
+    let explicit = path.or(global_repo);
+    Some(match explicit {
+        Some(p) if p.is_absolute() => p.to_path_buf(),
+        Some(p) => cwd.join(p),
+        None => cwd,
+    })
 }
