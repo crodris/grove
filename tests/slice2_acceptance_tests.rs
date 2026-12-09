@@ -6,6 +6,8 @@ use grove::config::{
     SyncThrottleState, UserConfig, STATE_SCHEMA_VERSION,
 };
 use grove::git::{list_worktrees, GitRunner};
+use grove::locks::LockManager;
+use grove::proc_scan::{scan_open_processes_under, ProcScanResult};
 use grove::quarantine::{advance_quarantine_phase, enter_quarantine, worktree_quarantine_hash};
 use grove::SCRUBBED_GIT_ENV_VARS;
 use serde_json::Value;
@@ -89,6 +91,48 @@ fn grove_cmd(home_dir: &Path, grove_home: &Path, tool_bin: &Path, cwd: &Path) ->
         .env("GIT_COMMITTER_EMAIL", "acceptance@example.com")
         .env("GIT_TERMINAL_PROMPT", "0");
     cmd
+}
+
+fn grove_cmd_with_bg_sync(
+    home_dir: &Path,
+    grove_home: &Path,
+    tool_bin: &Path,
+    cwd: &Path,
+) -> AssertCommand {
+    let mut cmd = grove_cmd(home_dir, grove_home, tool_bin, cwd);
+    cmd.env_remove("GROVE_DISABLE_BG_SYNC")
+        .env_remove("GROVE_AUTO_SYNC")
+        .env_remove("GROVE_SYNC_BACKGROUND");
+    cmd
+}
+
+/// Polls until no same-UID process holds a cwd, exe, or open FD under any
+/// sandbox directory, proving detached background workers have exited before
+/// assertions or `TempDir` teardown proceed.
+fn wait_until_sandbox_idle(dirs: &[&Path], timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let mut busy = Vec::new();
+        for dir in dirs {
+            match scan_open_processes_under(dir) {
+                ProcScanResult::Clear => {}
+                ProcScanResult::Busy(hits) => {
+                    busy.push(format!("{}: {hits:?}", dir.display()));
+                }
+                ProcScanResult::SameUidPermissionDenied(msg) => {
+                    busy.push(format!("{}: permission denied: {msg}", dir.display()));
+                }
+            }
+        }
+        if busy.is_empty() {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for detached background worker to exit: {busy:?}"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
 }
 
 fn git_grove_cmd(home_dir: &Path, grove_home: &Path, tool_bin: &Path, cwd: &Path) -> AssertCommand {
@@ -1240,24 +1284,13 @@ fn slice2_background_sync_throttle_and_quarantine_recovery_cli() {
         .sync_throttle_path(&repo_id)
         .expect("sync throttle path");
 
-    // 1. Run `grove new` WITH background sync enabled (remove `GROVE_DISABLE_BG_SYNC`)
+    // 1. Run `grove new` WITH background sync enabled (through `grove_cmd_with_bg_sync`,
+    //    preserving full env scrubbing including `T3_WORKTREES_DIR` and `PATH`)
     //    and verify the throttle timestamp is persisted and does not block the command.
-    let mut bg_cmd = AssertCommand::new(grove_bin_path());
-    for var in SCRUBBED_GIT_ENV_VARS {
-        bg_cmd.env_remove(var);
-    }
-    bg_cmd
-        .current_dir(&repo.path)
-        .env("HOME", &home_dir)
-        .env("GROVE_HOME", &grove_home)
-        .env_remove("GROVE_DISABLE_BG_SYNC")
-        .env_remove("GROVE_AUTO_SYNC")
-        .env_remove("GROVE_SYNC_BACKGROUND")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .args(["new", "feat/bg-trigger"]);
-    let bg_out = bg_cmd.output().expect("run grove new with bg sync");
+    let bg_out = grove_cmd_with_bg_sync(&home_dir, &grove_home, &tool_bin, &repo.path)
+        .args(["new", "feat/bg-trigger"])
+        .output()
+        .expect("run grove new with bg sync");
     assert!(
         bg_out.status.success(),
         "grove new with background sync failed: {}",
@@ -1271,18 +1304,22 @@ fn slice2_background_sync_throttle_and_quarantine_recovery_cli() {
     let first_epoch = throttle_state.last_run_epoch_secs;
     assert!(first_epoch > 0);
 
-    // Wait briefly for the detached background sync worker to finish any lock activity.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline {
-        if grove_cmd(&home_dir, &grove_home, &tool_bin, &repo.path)
-            .args(["ls", "--json"])
-            .output()
-            .is_ok_and(|o| o.status.success())
-        {
-            break;
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
+    // Wait until the detached `grove --repo <common-dir> sync --background` worker
+    // has genuinely exited (zero open FDs/cwd under both `repo.root` and `home_dir`,
+    // and worktree lock is acquirable) so it cannot race later steps or `TempDir` drop.
+    wait_until_sandbox_idle(&[&repo.root, &home_dir], Duration::from_secs(10));
+    let git = GitRunner::new();
+    let wt_bg_gitdir = list_worktrees(&git, &repo.path)
+        .expect("list worktrees after bg sync")
+        .into_iter()
+        .find(|w| w.path == wt_bg)
+        .expect("find wt_bg")
+        .gitdir;
+    let locks = LockManager::from_home(&home);
+    let _wt_bg_lock = locks
+        .acquire_worktree_path(&wt_bg_gitdir, Some(Instant::now() + Duration::from_secs(5)))
+        .expect("wt_bg worktree lock must be free after background sync exits");
+    drop(_wt_bg_lock);
 
     // Verify throttle suppression: pinning `last_run_epoch_secs` to the current window
     // prevents a second `grove new` from updating the timestamp or re-spawning.
@@ -1296,22 +1333,16 @@ fn slice2_background_sync_throttle_and_quarantine_recovery_cli() {
         0o600,
     )
     .expect("pin throttle state");
-    let mut bg_cmd2 = AssertCommand::new(grove_bin_path());
-    for var in SCRUBBED_GIT_ENV_VARS {
-        bg_cmd2.env_remove(var);
-    }
-    bg_cmd2
-        .current_dir(&repo.path)
-        .env("HOME", &home_dir)
-        .env("GROVE_HOME", &grove_home)
-        .env_remove("GROVE_DISABLE_BG_SYNC")
-        .env_remove("GROVE_AUTO_SYNC")
-        .env_remove("GROVE_SYNC_BACKGROUND")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .args(["new", "feat/bg-throttled"]);
-    assert!(bg_cmd2.output().expect("second grove new").status.success());
+    let bg_out2 = grove_cmd_with_bg_sync(&home_dir, &grove_home, &tool_bin, &repo.path)
+        .args(["new", "feat/bg-throttled"])
+        .output()
+        .expect("second grove new");
+    assert!(
+        bg_out2.status.success(),
+        "second grove new failed: {}",
+        String::from_utf8_lossy(&bg_out2.stderr)
+    );
+    wait_until_sandbox_idle(&[&repo.root, &home_dir], Duration::from_secs(10));
     let throttle_after_second: SyncThrottleState =
         read_json(&throttle_path).expect("read throttle after second grove new");
     assert_eq!(
@@ -1323,7 +1354,6 @@ fn slice2_background_sync_throttle_and_quarantine_recovery_cli() {
     //    a durable saved snapshot; verify `--prune-older-than 0d` protects that snapshot
     //    and `--recover-quarantine <hash> --rollback` restores the worktree cleanly.
     let wt_q = repo.add_worktree("wt-quarantined", "feat/quarantined");
-    let git = GitRunner::new();
     let wt_q_gitdir = list_worktrees(&git, &repo.path)
         .expect("list worktrees")
         .into_iter()
