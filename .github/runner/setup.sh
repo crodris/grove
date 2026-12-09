@@ -95,10 +95,10 @@ UNIT=gha-runner-$NAME.service
 # Two owners' repos with one name share $D; never reuse another repo's runner.
 [ ! -f "$D/.runner" ] || grep -qiF "github.com/$REPO\"" "$D/.runner" || { echo "$D belongs to another repo"; exit 1; }
 
-# Hosted runner images ship unzip, libatomic1, and jq, and a minimal Ubuntu such
-# as WSL's lacks the last two. The pnpm binary that pnpm/action-setup installs
-# links libatomic, and CI scripts/tooling expect jq.
-dpkg -s unzip libatomic1 jq >/dev/null 2>&1 || { apt-get update && apt-get install -y unzip libatomic1 jq; }
+# Hosted runner images ship unzip, libatomic1, jq, and build-essential, while a
+# minimal Ubuntu such as WSL's lacks them. The pnpm binary that pnpm/action-setup
+# installs links libatomic, CI scripts expect jq, and Rust builds need cc/ld.
+dpkg -s unzip libatomic1 jq build-essential >/dev/null 2>&1 || { apt-get update && apt-get install -y unzip libatomic1 jq build-essential; }
 
 # WSL sets its clock from Windows. systemd-timesyncd stepping it as well made
 # the clock jump about every 30 s on Chris-PC. Ubuntu's
