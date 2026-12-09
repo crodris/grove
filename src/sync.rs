@@ -431,6 +431,7 @@ where
             HarnessOrigin::Grove => {}
             HarnessOrigin::T3
             | HarnessOrigin::Claude
+            | HarnessOrigin::Cursor
             | HarnessOrigin::Codex
             | HarnessOrigin::Fathom => {
                 if !effective_cfg.sync.cross_harness {
@@ -2856,6 +2857,7 @@ fn origin_in_scope(origin: HarnessOrigin, sync_cfg: &SyncConfig) -> bool {
         HarnessOrigin::Grove => true,
         HarnessOrigin::T3
         | HarnessOrigin::Claude
+        | HarnessOrigin::Cursor
         | HarnessOrigin::Codex
         | HarnessOrigin::Fathom => sync_cfg.cross_harness,
         HarnessOrigin::Manual => sync_cfg.include_manual,
@@ -2879,6 +2881,7 @@ fn required_idle_duration(
                 HarnessOrigin::Grove => sync_cfg.background_idle_minutes.saturating_mul(60),
                 HarnessOrigin::T3
                 | HarnessOrigin::Claude
+                | HarnessOrigin::Cursor
                 | HarnessOrigin::Codex
                 | HarnessOrigin::Fathom
                 | HarnessOrigin::Manual => sync_cfg.harness_idle_hours.saturating_mul(3600),
@@ -2893,6 +2896,7 @@ fn required_idle_duration(
             HarnessOrigin::Grove => sync_cfg.background_idle_minutes.saturating_mul(60),
             HarnessOrigin::T3
             | HarnessOrigin::Claude
+            | HarnessOrigin::Cursor
             | HarnessOrigin::Codex
             | HarnessOrigin::Fathom
             | HarnessOrigin::Manual => sync_cfg.harness_idle_hours.saturating_mul(3600),
