@@ -788,27 +788,45 @@ fn scan_open_processes_under_canonical(canonical_target: &Path) -> ProcScanResul
 // ---------------------------------------------------------------------------
 
 #[cfg(any(target_os = "linux", test))]
-fn parse_linux_proc_stat_state_bytes(stat: &[u8]) -> Option<char> {
+const LINUX_PF_EXITING: u64 = 0x0000_0004;
+
+#[cfg(any(target_os = "linux", test))]
+const LINUX_EXITING_WAIT_ATTEMPTS: usize = 25;
+
+#[cfg(any(target_os = "linux", test))]
+const LINUX_EXITING_WAIT_STEP: std::time::Duration = std::time::Duration::from_millis(2);
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_linux_proc_stat_info_bytes(stat: &[u8]) -> Option<(char, Option<u64>)> {
     // Linux `/proc/<pid>/stat` encloses `comm` in `(...)`, and `comm` can contain
     // spaces, parentheses, and arbitrary non-UTF-8 bytes. Find the LAST `')'` so
-    // any embedded parens inside `comm` are skipped, then read the state field after it.
+    // any embedded parens inside `comm` are skipped, then read:
+    //   field 3 (index 0): state
+    //   field 4..8 (indices 1..=5): ppid, pgrp, session, tty_nr, tpgid
+    //   field 9 (index 6): flags (bitmask including PF_EXITING = 0x4)
     let close_paren = stat.iter().rposition(|&b| b == b')')?;
     let after_paren = &stat[close_paren + 1..];
     if !after_paren.first().is_some_and(u8::is_ascii_whitespace) {
         return None;
     }
-    let start = after_paren.iter().position(|b| !b.is_ascii_whitespace())?;
-    let tail = &after_paren[start..];
-    let end = tail
-        .iter()
-        .position(|b| b.is_ascii_whitespace())
-        .unwrap_or(tail.len());
-    let token = &tail[..end];
-    if token.len() == 1 && token[0].is_ascii_alphabetic() {
-        Some(token[0] as char)
-    } else {
-        None
+    let mut fields = after_paren
+        .split(u8::is_ascii_whitespace)
+        .filter(|tok| !tok.is_empty());
+    let state_tok = fields.next()?;
+    if state_tok.len() != 1 || !state_tok[0].is_ascii_alphabetic() {
+        return None;
     }
+    let state = state_tok[0] as char;
+    let flags = fields
+        .nth(5)
+        .and_then(|tok| std::str::from_utf8(tok).ok())
+        .and_then(|s| s.parse::<u64>().ok());
+    Some((state, flags))
+}
+
+#[cfg(test)]
+fn parse_linux_proc_stat_state_bytes(stat: &[u8]) -> Option<char> {
+    parse_linux_proc_stat_info_bytes(stat).map(|(state, _)| state)
 }
 
 #[cfg(test)]
@@ -824,6 +842,7 @@ fn is_linux_zombie_or_dead_state(state: char) -> bool {
 #[cfg(any(target_os = "linux", test))]
 enum LinuxStatRead {
     DeadOrZombie,
+    Exiting,
     Live,
     NotFound,
     Error(io::Error),
@@ -832,13 +851,47 @@ enum LinuxStatRead {
 #[cfg(any(target_os = "linux", test))]
 fn read_linux_stat_state(stat_path: &Path) -> LinuxStatRead {
     match fs::read(stat_path) {
-        Ok(bytes) => match parse_linux_proc_stat_state_bytes(&bytes) {
-            Some(state) if is_linux_zombie_or_dead_state(state) => LinuxStatRead::DeadOrZombie,
+        Ok(bytes) => match parse_linux_proc_stat_info_bytes(&bytes) {
+            Some((state, _)) if is_linux_zombie_or_dead_state(state) => LinuxStatRead::DeadOrZombie,
+            Some((_, Some(flags))) if (flags & LINUX_PF_EXITING) != 0 => LinuxStatRead::Exiting,
             // Fail closed on unparseable stat contents by treating as live.
             Some(_) | None => LinuxStatRead::Live,
         },
         Err(err) if is_not_found_or_esrch(&err) => LinuxStatRead::NotFound,
         Err(err) => LinuxStatRead::Error(err),
+    }
+}
+
+/// If a task is mid-`do_exit()` (`PF_EXITING` set, where `exit_mm()` has already
+/// cleared `mm = NULL` so `/proc/<pid>/fd` is owned by root and returns `EACCES`,
+/// while `exit_notify()` has not yet marked the state `'Z'`), wait briefly for
+/// `exit_files()` + `exit_notify()` to complete so we only treat the task as dead
+/// once the kernel confirms `DeadOrZombie` or `NotFound`.
+#[cfg(any(target_os = "linux", test))]
+fn wait_if_linux_stat_exiting(stat_path: &Path) -> LinuxStatRead {
+    let mut state = read_linux_stat_state(stat_path);
+    if !matches!(state, LinuxStatRead::Exiting) {
+        return state;
+    }
+    for _ in 0..LINUX_EXITING_WAIT_ATTEMPTS {
+        std::thread::sleep(LINUX_EXITING_WAIT_STEP);
+        state = read_linux_stat_state(stat_path);
+        if !matches!(state, LinuxStatRead::Exiting) {
+            return state;
+        }
+    }
+    state
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_stat_diag_suffix(stat_path: &Path) -> String {
+    match fs::read(stat_path) {
+        Ok(bytes) => match parse_linux_proc_stat_info_bytes(&bytes) {
+            Some((state, Some(flags))) => format!(" [stat state={state} flags=0x{flags:x}]"),
+            Some((state, None)) => format!(" [stat state={state}]"),
+            None => " [stat unparseable]".to_string(),
+        },
+        Err(err) => format!(" [stat err={err}]"),
     }
 }
 
@@ -877,9 +930,9 @@ fn record_linux_perm_if_same_uid(
 
 #[cfg(any(target_os = "linux", test))]
 fn confirm_linux_task_live_same_uid(proc_dir: &Path, task_dir: &Path, euid: u32) -> bool {
-    match read_linux_stat_state(&task_dir.join("stat")) {
+    match wait_if_linux_stat_exiting(&task_dir.join("stat")) {
         LinuxStatRead::DeadOrZombie | LinuxStatRead::NotFound => false,
-        LinuxStatRead::Live | LinuxStatRead::Error(_) => {
+        LinuxStatRead::Live | LinuxStatRead::Exiting | LinuxStatRead::Error(_) => {
             confirm_same_uid_linux(task_dir, euid) || confirm_same_uid_linux(proc_dir, euid)
         }
     }
@@ -970,7 +1023,7 @@ fn record_missing_or_empty_tasks_fallback(
     }
     if let LeaderFallbackReason::PermissionDenied { what, err } = fallback_reason {
         if !matches!(
-            read_linux_stat_state(&target.proc_dir.join("stat")),
+            wait_if_linux_stat_exiting(&target.proc_dir.join("stat")),
             LinuxStatRead::DeadOrZombie
         ) {
             record_linux_perm_if_same_uid(
@@ -1054,7 +1107,7 @@ fn inspect_linux_live_task(
     let euid = target.euid;
     match read_linux_stat_state(&task_dir.join("stat")) {
         LinuxStatRead::DeadOrZombie | LinuxStatRead::NotFound => return,
-        LinuxStatRead::Live => {}
+        LinuxStatRead::Live | LinuxStatRead::Exiting => {}
         LinuxStatRead::Error(err) => {
             if is_permission_denied(&err) {
                 if confirm_same_uid_linux(task_dir, euid)
@@ -1138,8 +1191,9 @@ fn inspect_linux_live_task(
         LinuxFdCheckOutcome::Done | LinuxFdCheckOutcome::NotFound => {}
         LinuxFdCheckOutcome::PermissionDenied(err) => {
             if confirm_linux_task_live_same_uid(target.proc_dir, task_dir, euid) {
+                let diag = linux_stat_diag_suffix(&task_dir.join("stat"));
                 collector.record_permission_denied(format!(
-                    "permission denied reading /proc/{pid}/task/{tid}/fd for same-UID process: {err}"
+                    "permission denied reading /proc/{pid}/task/{tid}/fd for same-UID process: {err}{diag}"
                 ));
             }
         }
@@ -1330,7 +1384,7 @@ fn inspect_linux_proc_dir(
             }
             return;
         }
-        LinuxStatRead::Live | LinuxStatRead::NotFound => {}
+        LinuxStatRead::Live | LinuxStatRead::Exiting | LinuxStatRead::NotFound => {}
     }
 
     let exe = match fs::read_link(proc_dir.join("exe")) {
@@ -2146,6 +2200,68 @@ mod tests {
             &mut exited_collector,
         );
         assert_eq!(exited_collector.finish(), ProcScanResult::Clear);
+    }
+
+    #[test]
+    fn synthetic_linux_pf_exiting_waits_for_exit_completion_and_fails_closed_when_stuck() {
+        let euid: u32 = unsafe { libc::geteuid() };
+        if euid == 0 {
+            return;
+        }
+        assert_eq!(
+            parse_linux_proc_stat_info_bytes(b"42 (git (helper)) R 1 2 3 0 -1 4194308 0 0"),
+            Some(('R', Some(4_194_308)))
+        );
+        assert_ne!(4_194_308 & LINUX_PF_EXITING, 0);
+
+        let temp = TempDir::new().expect("tempdir");
+        let proc_root = temp.path().join("proc");
+        let target = temp.path().join("wt");
+        fs::create_dir_all(&proc_root).expect("proc_root");
+        fs::create_dir_all(&target).expect("target");
+        let canonical_target = fs::canonicalize(&target).expect("canonical target");
+
+        // 1. Mid-do_exit() process: PF_EXITING set (0x4), state still 'R', fd returns EACCES,
+        //    and transitions to 'Z' shortly after -> must return Clear without false EACCES.
+        let pid_dir = proc_root.join("950");
+        let task_dir = pid_dir.join("task/950");
+        let leader_fd = pid_dir.join("fd");
+        let task_fd = task_dir.join("fd");
+        fs::create_dir_all(&leader_fd).expect("leader fd");
+        fs::create_dir_all(&task_fd).expect("task fd");
+        let exiting_stat = b"950 (git) R 1 2 3 0 -1 4194308 0 0\n";
+        fs::write(pid_dir.join("stat"), exiting_stat).expect("leader stat");
+        fs::write(task_dir.join("stat"), exiting_stat).expect("task stat");
+        fs::set_permissions(&leader_fd, fs::Permissions::from_mode(0o000)).expect("chmod leader");
+        fs::set_permissions(&task_fd, fs::Permissions::from_mode(0o000)).expect("chmod task");
+        let _restore_leader = ChmodRestore(leader_fd);
+        let _restore_task = ChmodRestore(task_fd);
+
+        let task_stat_path = task_dir.join("stat");
+        let leader_stat_path = pid_dir.join("stat");
+        let updater = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(8));
+            let zombie_stat = b"950 (git) Z 1 2 3 0 -1 4194308 0 0\n";
+            let _ = fs::write(&task_stat_path, zombie_stat);
+            let _ = fs::write(&leader_stat_path, zombie_stat);
+        });
+        let res = scan_linux_proc_root(&proc_root, euid, 100, &canonical_target);
+        updater.join().expect("join updater");
+        assert_eq!(
+            res,
+            ProcScanResult::Clear,
+            "mid-do_exit() PF_EXITING task that finishes exiting must return Clear"
+        );
+
+        // 2. Stuck PF_EXITING process (never transitions to Z/NotFound) must fail closed.
+        let stuck_stat = b"950 (git) D 1 2 3 0 -1 4194308 0 0\n";
+        fs::write(pid_dir.join("stat"), stuck_stat).expect("stuck leader stat");
+        fs::write(task_dir.join("stat"), stuck_stat).expect("stuck task stat");
+        let res_stuck = scan_linux_proc_root(&proc_root, euid, 100, &canonical_target);
+        assert!(
+            matches!(res_stuck, ProcScanResult::SameUidPermissionDenied(_)),
+            "stuck PF_EXITING task must fail closed, got {res_stuck:?}"
+        );
     }
 
     #[cfg(target_os = "macos")]
