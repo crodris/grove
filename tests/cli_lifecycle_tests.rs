@@ -919,8 +919,13 @@ fn init_installs_and_global_uninstall_removes_cursor_and_codex_skills() {
         .expect("run grove init");
     assert!(init_out.status.success(), "init failed: {init_out:?}");
 
+    let agents_skill = home_dir.join(".agents/skills/grove/SKILL.md");
     let cursor_skill = home_dir.join(".cursor/skills/grove/SKILL.md");
     let codex_skill = home_dir.join(".codex/skills/grove/SKILL.md");
+    assert!(
+        agents_skill.is_file(),
+        "expected unconditional ~/.agents/skills/grove/SKILL.md"
+    );
     assert!(cursor_skill.is_file(), "expected Cursor SKILL.md");
     assert!(codex_skill.is_file(), "expected Codex SKILL.md");
 
@@ -932,8 +937,64 @@ fn init_installs_and_global_uninstall_removes_cursor_and_codex_skills() {
         uninstall_out.status.success(),
         "uninstall --global failed: {uninstall_out:?}"
     );
+    assert!(
+        !agents_skill.exists(),
+        "expected ~/.agents SKILL.md removed"
+    );
     assert!(!cursor_skill.exists(), "expected Cursor SKILL.md removed");
     assert!(!codex_skill.exists(), "expected Codex SKILL.md removed");
+}
+
+#[test]
+fn skill_fork_pr_fetch_recipe_enters_untrusted_secret_free_mode() {
+    let repo = TestRepo::new_with_origin("main");
+    let home_tmp = TempDir::new().expect("home temp");
+    let home_dir = canonical(home_tmp.path());
+    let grove_home = home_dir.join(".grove");
+
+    // Seed a local secret in the main checkout and enroll the repo.
+    fs::write(repo.path.join(".env.local"), "SECRET_TOKEN=super-secret\n").unwrap();
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+
+    // Publish a simulated GitHub pull/99/head ref on origin with an untrusted commit.
+    let origin_dir = repo.origin.as_ref().expect("origin bare repo");
+    let pr_clone = repo.root.join("pr-author");
+    git_ok(
+        &repo.root,
+        &[
+            "clone",
+            origin_dir.to_str().unwrap(),
+            pr_clone.to_str().unwrap(),
+        ],
+    );
+    git_ok(&pr_clone, &["config", "user.email", "fork@example.com"]);
+    git_ok(&pr_clone, &["config", "user.name", "Fork Author"]);
+    fs::write(pr_clone.join("fork-change.txt"), "from fork\n").unwrap();
+    git_ok(&pr_clone, &["add", "fork-change.txt"]);
+    git_ok(&pr_clone, &["commit", "-m", "fork pr 99"]);
+    git_ok(&pr_clone, &["push", "origin", "HEAD:refs/pull/99/head"]);
+
+    // Run the exact two-step recipe documented in assets/SKILL.md.
+    git_ok(
+        &repo.path,
+        &["fetch", "origin", "pull/99/head:refs/remotes/origin/pr/99"],
+    );
+    let new_out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["new", "pr-99", "origin/pr/99"])
+        .output()
+        .expect("run grove new pr-99");
+    assert!(new_out.status.success(), "grove new failed: {new_out:?}");
+
+    let wt_path = PathBuf::from(String::from_utf8_lossy(&new_out.stdout).trim());
+    assert!(wt_path.join("fork-change.txt").is_file());
+    let env_local = fs::read_to_string(wt_path.join(".env.local")).unwrap_or_default();
+    assert!(
+        !env_local.contains("SECRET_TOKEN"),
+        "untrusted fork PR must not copy main checkout secrets; got: {env_local}"
+    );
 }
 
 #[test]

@@ -864,7 +864,7 @@ pub fn emit_session_start_output(
     Ok(())
 }
 
-/// Installs the bundled `SKILL.md` into detected global skill directories (§6.1):
+/// Persisted content digests for Grove-installed global `SKILL.md` files (`$GROVE_HOME/installed-skills.json`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct InstalledSkillsReceipt {
     version: u32,
@@ -932,13 +932,24 @@ pub fn install_skill_files_for_home(
     install_skill_files_inner(home_dir, Some(grove_home))
 }
 
+/// All global `SKILL.md` locations Grove may manage across supported agent harnesses.
+pub fn skill_candidate_paths(home_dir: &Path) -> [PathBuf; 4] {
+    [
+        home_dir.join(".claude/skills/grove/SKILL.md"),
+        home_dir.join(".agents/skills/grove/SKILL.md"),
+        home_dir.join(".cursor/skills/grove/SKILL.md"),
+        home_dir.join(".codex/skills/grove/SKILL.md"),
+    ]
+}
+
 fn skill_install_targets(home_dir: &Path) -> Vec<PathBuf> {
-    let mut targets = vec![home_dir.join(".claude/skills/grove/SKILL.md")];
-    for dir in [".agents", ".cursor", ".codex"] {
-        let root = home_dir.join(dir);
-        if root.is_dir() {
-            targets.push(root.join("skills/grove/SKILL.md"));
-        }
+    let [claude, agents, cursor, codex] = skill_candidate_paths(home_dir);
+    let mut targets = vec![claude, agents];
+    if home_dir.join(".cursor").is_dir() {
+        targets.push(cursor);
+    }
+    if home_dir.join(".codex").is_dir() {
+        targets.push(codex);
     }
     targets
 }
@@ -1026,12 +1037,7 @@ fn remove_skill_files_inner(
     home_dir: &Path,
     grove_home: Option<&GroveHome>,
 ) -> Result<Vec<PathBuf>, GroveError> {
-    let candidates = [
-        home_dir.join(".claude/skills/grove/SKILL.md"),
-        home_dir.join(".agents/skills/grove/SKILL.md"),
-        home_dir.join(".cursor/skills/grove/SKILL.md"),
-        home_dir.join(".codex/skills/grove/SKILL.md"),
-    ];
+    let candidates = skill_candidate_paths(home_dir);
     let mut receipt = grove_home
         .map(load_installed_skills_receipt)
         .unwrap_or_else(|| InstalledSkillsReceipt {

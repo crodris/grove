@@ -189,9 +189,10 @@ pub fn run_doctor_to_writer(
             )?;
         }
 
-        let claude_skill = home_dir.join(".claude/skills/grove/SKILL.md");
-        let agents_skill = home_dir.join(".agents/skills/grove/SKILL.md");
-        if claude_skill.is_file() || agents_skill.is_file() {
+        let skill_installed = crate::hooks::skill_candidate_paths(&home_dir)
+            .iter()
+            .any(|path| path.is_file());
+        if skill_installed {
             writeln!(out, "Agent Skill (SKILL.md): INSTALLED")?;
         } else {
             writeln!(out, "Agent Skill (SKILL.md): NOT INSTALLED")?;

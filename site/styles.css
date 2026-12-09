@@ -146,6 +146,18 @@ kbd {
   font-family: var(--font-mono);
 }
 
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
 .wrap {
   width: 100%;
   max-width: calc(var(--container) + var(--gutter) * 2);
@@ -377,7 +389,6 @@ kbd {
   border: 1px solid rgba(50, 182, 122, 0.24);
   box-shadow: var(--stage-shadow);
   overflow: hidden;
-  transition: opacity 420ms cubic-bezier(0.16, 1, 0.3, 1), transform 420ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 
 .stage-top {
@@ -416,23 +427,32 @@ kbd {
 
 .tabs {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 6px;
   padding: 10px 14px;
   background-color: rgba(244, 242, 234, 0.03);
   border-bottom: 1px solid var(--forest-rule);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.tabs::-webkit-scrollbar {
+  display: none;
 }
 
 .tab-btn {
   appearance: none;
+  flex: 0 0 auto;
   border: 1px solid transparent;
   background: transparent;
   color: var(--forest-muted);
   font-family: var(--font-mono);
-  font-size: 0.78rem;
+  font-size: 0.8rem;
   font-weight: 500;
-  padding: 6px 10px;
+  padding: 7px 12px;
+  min-height: 34px;
   border-radius: 6px;
+  white-space: nowrap;
   cursor: pointer;
   transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
 }
@@ -449,11 +469,11 @@ kbd {
 }
 
 .terminal {
-  padding: 18px 18px 22px;
-  min-height: 292px;
+  padding: 18px 18px 20px;
+  min-height: 224px;
   font-family: var(--font-mono);
-  font-size: 0.78rem;
-  line-height: 1.68;
+  font-size: 0.77rem;
+  line-height: 1.66;
   font-variant-numeric: tabular-nums;
   overflow-x: auto;
 }
@@ -501,6 +521,12 @@ kbd {
   grid-template-columns: minmax(0, 0.42fr) minmax(0, 0.58fr);
   gap: clamp(32px, 5vw, 72px);
   align-items: start;
+}
+
+.section-split > *,
+.forest-grid > * {
+  min-width: 0;
+  max-width: 100%;
 }
 
 .section-heading {
@@ -628,11 +654,51 @@ kbd {
   color: var(--accent-soft);
 }
 
+.autopilot-panel,
 .config-panel {
   background-color: var(--forest-deep);
   border: 1px solid var(--forest-rule);
   border-radius: var(--radius-md);
   overflow: hidden;
+}
+
+.config-disclosure {
+  margin-top: 18px;
+}
+
+.config-disclosure summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--forest-rule);
+  background-color: var(--forest-surface);
+  color: var(--forest-ink);
+  font-size: 0.88rem;
+  font-weight: 600;
+  cursor: pointer;
+  list-style: none;
+}
+
+.config-disclosure summary::-webkit-details-marker {
+  display: none;
+}
+
+.config-disclosure summary::before {
+  content: "+";
+  flex: 0 0 auto;
+  font-family: var(--font-mono);
+  color: var(--accent-bright);
+  font-weight: 700;
+}
+
+.config-disclosure[open] summary::before {
+  content: "-";
+}
+
+.config-disclosure .config-panel {
+  margin-top: 12px;
 }
 
 .config-head {
@@ -735,7 +801,7 @@ kbd {
 
 .cmd-disclosure summary {
   display: inline-flex;
-  align-items: center;
+  align-items: baseline;
   gap: 8px;
   padding: 10px 14px;
   border-radius: var(--radius-sm);
@@ -755,21 +821,28 @@ kbd {
 
 .cmd-disclosure summary::before {
   content: "+";
+  flex: 0 0 auto;
   font-family: var(--font-mono);
   color: var(--accent);
   font-weight: 700;
 }
 
 .cmd-disclosure[open] summary::before {
-  content: "−";
+  content: "-";
 }
 
 .cmd-disclosure summary:hover {
   background-color: var(--bg-subtle);
 }
 
+.disclosure-note {
+  margin: 16px 0 0;
+  font-size: 0.92rem;
+  color: var(--ink-muted);
+}
+
 .cmd-table-full {
-  margin-top: 16px;
+  margin-top: 14px;
 }
 
 .safety-grid {
@@ -849,7 +922,13 @@ kbd {
     grid-template-columns: 1fr;
   }
 
-  .section-heading {
+  .section-split > *,
+.forest-grid > * {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.section-heading {
     position: static;
   }
 
@@ -877,9 +956,50 @@ kbd {
     font-size: 2.15rem;
   }
 
+  .install-box {
+    flex-direction: column;
+  }
+
+  .install-code {
+    white-space: normal;
+    overflow-wrap: anywhere;
+    font-size: 0.78rem;
+    padding: 12px 14px;
+  }
+
+  .copy-btn {
+    border-left: 0;
+    border-top: 1px solid var(--rule);
+    justify-content: center;
+    padding: 11px 14px;
+  }
+
   .terminal {
     font-size: 0.72rem;
-    padding: 14px 14px 18px;
+    padding: 14px 14px 16px;
+    min-height: 204px;
+  }
+
+  .term-line {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  .config-body {
+    font-size: 0.72rem;
+    padding: 14px;
+  }
+
+  .harness-table {
+    font-size: 0.82rem;
+  }
+
+  .harness-table td code {
+    font-size: 0.74rem;
+  }
+
+  .harness-table td:first-child {
+    white-space: nowrap;
   }
 
   .cmd-table td:first-child {

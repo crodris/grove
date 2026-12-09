@@ -6,15 +6,15 @@
     <meta name="page-type" content="software" />
     <meta name="site-kind" content="software" />
     <meta name="theme-color" content="#f5f7f5" />
-    <title>grove — Git worktrees ready for parallel coding agents</title>
+    <title>grove: Git worktrees ready for parallel coding agents</title>
     <meta
       name="description"
-      content="Cross-platform Rust CLI for macOS and Linux that hydrates dependencies, syncs safe .env files, isolates dev-server ports, and safely cleans up Git worktrees across coding agents."
+      content="Rust CLI for macOS and Linux that hydrates dependencies, syncs safe .env files, isolates dev-server ports, and safely cleans up Git worktrees across coding agents."
     />
-    <meta property="og:title" content="grove — Git worktrees ready for parallel coding agents" />
+    <meta property="og:title" content="grove: Git worktrees ready for parallel coding agents" />
     <meta
       property="og:description"
-      content="One Rust binary for macOS and Linux. Hydrate dependencies, isolate ports, and safely prune worktrees across Claude Code, Cursor, Codex, and T3 Code."
+      content="Set up once with grove init --yes. Your coding agents handle dependencies, isolated ports, fork PR isolation, and safe worktree cleanup automatically."
     />
     <link rel="icon" type="image/svg+xml" href="grove.svg" />
     <link rel="icon" type="image/png" sizes="32x32" href="favicon-32.png" />
@@ -40,9 +40,9 @@
           <span>grove</span>
         </a>
         <nav class="nav" aria-label="Primary">
-          <a href="#workflow">Workflow</a>
+          <a href="#start">Commands</a>
+          <a href="#workflow">Features</a>
           <a href="#harnesses">Harnesses</a>
-          <a href="#commands">Commands</a>
           <a href="https://github.com/crodris/grove">GitHub</a>
           <button
             id="theme-toggle"
@@ -92,13 +92,12 @@
             <h1>Git worktrees that stay ready for parallel agents.</h1>
             <p class="hero-lead">
               Run <code>grove init --yes</code> once. Grove hooks Git and installs a concise agent
-              skill across Claude Code, Cursor, Codex, and T3 Code so your agents hydrate
-              dependencies, isolate ports, stay safe on fork PRs, and clean up worktrees
-              automatically.
+              skill so your coding agents handle dependencies, safe <code>.env</code> files,
+              ports, and cleanup automatically.
             </p>
 
             <div class="install-box">
-              <div class="install-code" aria-label="Install command">
+              <div id="install-code" class="install-code">
                 <span class="install-prompt" aria-hidden="true">$</span
                 ><code>cargo install --git https://github.com/crodris/grove --locked</code>
               </div>
@@ -107,7 +106,6 @@
                 class="copy-btn"
                 type="button"
                 data-copied="false"
-                aria-label="Copy install command"
               >
                 <svg
                   width="15"
@@ -126,15 +124,16 @@
                 <span id="copy-label">Copy</span>
               </button>
             </div>
+            <span id="copy-status" class="sr-only" role="status" aria-live="polite"></span>
 
             <div class="hero-meta">
               <span>Ships <code>grove</code> and <code>git grove</code></span>
-              <span>macOS &amp; Linux</span>
-              <a href="https://github.com/crodris/grove#quick-start">Read the docs</a>
+              <span>macOS &amp; Linux · Git 2.38+</span>
+              <a href="https://github.com/crodris/grove#setup">Read the docs</a>
             </div>
           </div>
 
-          <div class="stage" aria-label="Interactive Grove CLI walkthrough">
+          <div class="stage" role="region" aria-label="Example Grove CLI sessions">
             <div class="stage-top">
               <div class="bus-diagram">
                 <svg class="bus-svg" viewBox="0 0 128 48" fill="none" aria-hidden="true">
@@ -149,22 +148,57 @@
                   <polygon class="bus-tree" points="64,1 75.5,19 52.5,19" fill="#32b67a" opacity="0.35" />
                   <polygon class="bus-tree" points="98.75,10 109,26 88.5,26" fill="#32b67a" opacity="0.35" />
                 </svg>
-                <span id="bus-caption" class="bus-caption">slot 1 active  :3001 / :5174</span>
+                <span id="bus-caption" class="bus-caption" aria-live="polite">example output · slot 1 (PORT=3001)</span>
               </div>
             </div>
 
             <div class="tabs" role="tablist" aria-label="CLI workflow examples">
-              <button class="tab-btn" role="tab" type="button" aria-selected="true" data-scene="new">
-                grove new
+              <button
+                id="tab-new"
+                class="tab-btn"
+                role="tab"
+                type="button"
+                aria-selected="true"
+                aria-controls="terminal-output"
+                data-scene="new"
+              >
+                new
               </button>
-              <button class="tab-btn" role="tab" type="button" aria-selected="false" tabindex="-1" data-scene="ls">
-                grove ls
+              <button
+                id="tab-ls"
+                class="tab-btn"
+                role="tab"
+                type="button"
+                aria-selected="false"
+                aria-controls="terminal-output"
+                tabindex="-1"
+                data-scene="ls"
+              >
+                ls
               </button>
-              <button class="tab-btn" role="tab" type="button" aria-selected="false" tabindex="-1" data-scene="rm">
-                grove rm
+              <button
+                id="tab-rm"
+                class="tab-btn"
+                role="tab"
+                type="button"
+                aria-selected="false"
+                aria-controls="terminal-output"
+                tabindex="-1"
+                data-scene="rm"
+              >
+                rm
               </button>
-              <button class="tab-btn" role="tab" type="button" aria-selected="false" tabindex="-1" data-scene="pr">
-                untrusted PR
+              <button
+                id="tab-pr"
+                class="tab-btn"
+                role="tab"
+                type="button"
+                aria-selected="false"
+                aria-controls="terminal-output"
+                tabindex="-1"
+                data-scene="pr"
+              >
+                fork PR
               </button>
             </div>
 
@@ -172,29 +206,112 @@
               id="terminal-output"
               class="terminal"
               role="tabpanel"
-              aria-live="polite"
-            ></div>
+              tabindex="0"
+              aria-labelledby="tab-new"
+            >
+              <span class="term-line t-cmd"><span class="t-prompt">$</span>wt="$(grove new feat/login)" &amp;&amp; cd "$wt"</span>
+              <span class="term-line t-dim"># quiet on success: prints only the worktree path</span>
+              <span class="term-line t-cmd"><span class="t-prompt">$</span>grove ports</span>
+              <span class="term-line t-ok">GROVE_SLOT=1</span>
+              <span class="term-line t-ok">PORT=3001</span>
+              <span class="term-line t-dim"> </span>
+              <span class="term-line t-cmd"><span class="t-prompt">$</span>grove run -- pnpm dev</span>
+              <span class="term-line t-path">Ready on http://localhost:3001</span>
+            </div>
           </div>
+        </div>
+      </section>
+
+      <section id="start" class="section">
+        <div class="wrap">
+          <div class="commands-header">
+            <h2>Set up once. Hand off to your agent.</h2>
+            <p>Install, run <code>grove init --yes</code> in your repo, and let your agent drive the rest.</p>
+          </div>
+
+          <table class="cmd-table">
+            <tbody>
+              <tr>
+                <td>grove init --yes</td>
+                <td>Enroll the repository once, wire hooks, and install Grove's agent skill into every detected harness.</td>
+              </tr>
+              <tr>
+                <td>wt="$(grove new &lt;branch&gt;)" &amp;&amp; cd "$wt"</td>
+                <td>Create a hydrated, port-isolated worktree and switch into it only if creation succeeds.</td>
+              </tr>
+              <tr>
+                <td>grove run -- &lt;cmd...&gt;</td>
+                <td>Launch dev servers or test runners with the worktree's <code>PORT</code> injected (and <code>{{PORT}}</code> substitution for Vite).</td>
+              </tr>
+              <tr>
+                <td>grove ls --pr</td>
+                <td>List every linked worktree across harnesses with origin, status, assigned port slot, and GitHub PR state.</td>
+              </tr>
+            </tbody>
+          </table>
+
+          <details class="cmd-disclosure">
+            <summary><span>All 12 commands</span></summary>
+            <p class="disclosure-note">
+              Every command works as <code>grove &lt;cmd&gt;</code> or <code>git grove &lt;cmd&gt;</code>.
+              Hooks and the installed <code>SKILL.md</code> run these automatically when needed.
+            </p>
+            <table class="cmd-table cmd-table-full">
+              <tbody>
+                <tr>
+                  <td>grove hydrate [path]</td>
+                  <td>Hydrate dependencies, safe <code>.env*</code> files, and ports on a worktree created by an external harness or Husky repo.</td>
+                </tr>
+                <tr>
+                  <td>grove ports [--json | --shell]</td>
+                  <td>Inspect assigned ports read-only, or reallocate on conflict with <code>--reallocate</code>.</td>
+                </tr>
+                <tr>
+                  <td>grove sync [--dry-run]</td>
+                  <td>Preview or prune merged and idle worktrees across harnesses after open-process scans and private rescue capture.</td>
+                </tr>
+                <tr>
+                  <td>grove rm &lt;branch-or-path&gt;</td>
+                  <td>Remove one worktree safely after saving a verified private rescue snapshot under <code>~/.grove</code>.</td>
+                </tr>
+                <tr>
+                  <td>grove restore [branch]</td>
+                  <td>List saved rescue snapshots, restore with <code>--apply &lt;id&gt;</code>, or recover an interrupted cleanup.</td>
+                </tr>
+                <tr>
+                  <td>grove doctor --scan</td>
+                  <td>Read-only check for Git version, Husky hooks, copy-on-write support, unignored nested worktrees, and secret denylist coverage.</td>
+                </tr>
+                <tr>
+                  <td>grove skill</td>
+                  <td>Print the bundled agent operating rules (<code>SKILL.md</code>) for any harness without global skill discovery.</td>
+                </tr>
+                <tr>
+                  <td>grove uninstall [--global]</td>
+                  <td>Unenroll a repo and restore wrapped hooks, or remove global hooks and unmodified skills.</td>
+                </tr>
+              </tbody>
+            </table>
+          </details>
         </div>
       </section>
 
       <section id="workflow" class="section">
         <div class="wrap section-split">
           <div class="section-heading">
-            <h2>Every worktree starts runnable and leaves clean.</h2>
+            <h2>What Grove handles behind the scenes.</h2>
             <p>
-              Plain <code>git worktree add</code> stops at checking out files. Grove finishes the
-              workspace setup and owns teardown without trusting unverified branches.
+              Plain <code>git worktree add</code> stops at checking out files. Grove finishes setup
+              and guards teardown without trusting unverified branches.
             </p>
           </div>
 
           <ul class="spec-list">
             <li class="spec-item">
-              <h3>Non-interactive dependency hydration</h3>
+              <h3>Dependencies install themselves</h3>
               <p>
-                Detects the repo's exact lockfile and package manager, enforces Clean-Tree Guard
-                and runtime-pin ABI checks, tears down stalled installs cleanly by process group,
-                and rolls back failed <code>npm ci</code> runs without leaving broken directories.
+                Runs the package manager your lockfile names, skips cleanly when your tree has
+                uncommitted edits, and rolls back failed installs.
               </p>
               <div class="spec-tags">
                 <span class="spec-tag">pnpm</span>
@@ -207,33 +324,34 @@
             </li>
 
             <li class="spec-item">
-              <h3>Safe .env and local file sync</h3>
+              <h3>Safe local .env sync</h3>
               <p>
-                Copies allowed gitignored <code>.env*</code> files, local HTTPS certificates,
-                <code>.claude/settings.local.json</code>, and <code>.worktreeinclude</code> entries
-                with <code>0600</code> permissions and drift refresh. An immutable denylist blocks
-                <code>.env.prod*</code>, <code>.env.production</code>, <code>.envrc*</code>,
-                <code>.env.me</code>, and <code>.env.sentry-build-plugin</code>.
+                Copies allowed gitignored <code>.env*</code> files and local certs with private file
+                permissions while permanently blocking production and credential files.
               </p>
             </li>
 
             <li class="spec-item">
-              <h3>Deterministic port isolation</h3>
+              <h3>Isolated ports per worktree</h3>
               <p>
-                Allocates a dedicated port slot per worktree, patches managed blocks into
-                <code>.env*</code>, exports to <code>CLAUDE_ENV_FILE</code>, and runs servers via
-                <code>grove run -- &lt;cmd&gt;</code> with <code>{{VITE_PORT}}</code> substitution
-                so Next.js and Vite never collide on localhost.
+                Assigns each worktree its own <code>PORT</code> slot and warns if an external
+                process already holds it, with one-flag reallocation via <code>--reallocate</code>.
               </p>
             </li>
 
             <li class="spec-item">
-              <h3>Quarantine-backed cleanup and rescue</h3>
+              <h3>Untrusted fork PRs stay isolated</h3>
               <p>
-                Before <code>grove rm</code> or <code>grove sync</code> deletes a directory, Grove
-                checks for active processes, writes a verified private rescue snapshot of dirty,
-                untracked, and safe ignored files under <code>~/.grove</code>, and recovers them
-                anytime with <code>grove restore</code>.
+                Fetched fork PR checkouts disable repo hooks, skip secrets, and skip package
+                installs. Granting trust requires an interactive human terminal.
+              </p>
+            </li>
+
+            <li class="spec-item">
+              <h3>Private rescue before deletion</h3>
+              <p>
+                Active processes block removal, and dirty or untracked files are saved privately
+                under <code>~/.grove</code> before any checkout is deleted.
               </p>
             </li>
           </ul>
@@ -243,55 +361,86 @@
       <section id="harnesses" class="section band-forest">
         <div class="wrap forest-grid">
           <div>
-            <h2>One control plane for scattered agent worktrees.</h2>
+            <h2>Works across every agent harness.</h2>
             <p class="lead">
-              Different coding tools drop worktrees in different folders. Grove discovers and tags
-              every linked checkout on the repository so you can hydrate, inspect ports, and prune
-              merged branches in one place.
+              Grove discovers linked worktrees wherever your tools create them and tags each origin
+              in <code>grove ls</code> and <code>grove sync</code>.
             </p>
 
             <div class="table-scroll">
-            <table class="harness-table">
-              <thead>
-                <tr>
-                  <th>Harness</th>
-                  <th>Detected path pattern</th>
-                  <th>Origin tag</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr>
-                  <td>Claude Code</td>
-                  <td><code>.claude/worktrees/*</code></td>
-                  <td><code>claude</code></td>
-                </tr>
-                <tr>
-                  <td>Cursor</td>
-                  <td><code>.cursor/worktrees/*</code></td>
-                  <td><code>cursor</code></td>
-                </tr>
-                <tr>
-                  <td>T3 Code</td>
-                  <td><code>~/.t3/worktrees/*</code></td>
-                  <td><code>t3</code></td>
-                </tr>
-                <tr>
-                  <td>Grove &amp; manual</td>
-                  <td><code>&lt;repo&gt;-worktrees/*</code> or custom path</td>
-                  <td><code>grove</code> / <code>manual</code></td>
-                </tr>
-              </tbody>
-            </table>
+              <table class="harness-table">
+                <thead>
+                  <tr>
+                    <th>Harness</th>
+                    <th>Detected worktree path</th>
+                    <th>Origin tag</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td>Claude Code</td>
+                    <td><code>.claude/worktrees/*</code></td>
+                    <td><code>claude</code></td>
+                  </tr>
+                  <tr>
+                    <td>Cursor</td>
+                    <td><code>.cursor/worktrees/*</code></td>
+                    <td><code>cursor</code></td>
+                  </tr>
+                  <tr>
+                    <td>Codex</td>
+                    <td><code>~/.codex/worktrees/*</code></td>
+                    <td><code>codex</code></td>
+                  </tr>
+                  <tr>
+                    <td>T3 Code</td>
+                    <td><code>~/.t3/worktrees/*</code></td>
+                    <td><code>t3</code></td>
+                  </tr>
+                  <tr>
+                    <td>Fathom</td>
+                    <td><code>.fathom/worktrees/*</code></td>
+                    <td><code>fathom</code></td>
+                  </tr>
+                  <tr>
+                    <td>Grove &amp; manual</td>
+                    <td><code>&lt;repo&gt;-worktrees/*</code> or custom path</td>
+                    <td><code>grove</code> / <code>manual</code></td>
+                  </tr>
+                </tbody>
+              </table>
             </div>
           </div>
 
-          <div>
-            <div class="config-panel">
+          <div class="autopilot-col">
+            <div class="autopilot-panel">
               <div class="config-head">
-                <span>.grove.toml</span>
-                <span>optional repo config</span>
+                <span>grove init --yes</span>
+                <span>what gets wired once</span>
               </div>
-              <pre class="config-body"><code>version = <span class="c-num">1</span>
+              <pre class="config-body"><code><span class="c-sec">Git hook</span>
+  .git/hooks/post-checkout   (skipped if Husky)
+
+<span class="c-sec">Agent skills (SKILL.md)</span>
+  ~/.claude/skills/grove/    (always)
+  ~/.agents/skills/grove/    (always)
+  ~/.cursor/skills/grove/    (if ~/.cursor)
+  ~/.codex/skills/grove/     (if ~/.codex)
+
+<span class="c-sec">Claude Code hook</span>
+  ~/.claude/settings.json    (SessionStart)</code></pre>
+            </div>
+
+            <p class="config-note">
+              In Husky or custom <code>core.hooksPath</code> repos, Grove leaves your tracked hooks
+              untouched and relies on <code>SessionStart</code> plus the installed skill
+              (<code>grove hydrate</code>).
+            </p>
+
+            <details class="config-disclosure">
+              <summary><span>Optional .grove.toml for extra ports</span></summary>
+              <div class="config-panel">
+                <pre class="config-body"><code>version = <span class="c-num">1</span>
 
 <span class="c-sec">[ports.vars]</span>
 PORT = <span class="c-num">3000</span>
@@ -300,104 +449,8 @@ VITE_PORT = <span class="c-num">5173</span>
 <span class="c-sec">[ports.files.".env.local"]</span>
 PORT = <span class="c-val">"{{PORT}}"</span>
 APP_URL = <span class="c-val">"http://localhost:{{PORT}}"</span></code></pre>
-            </div>
-            <p class="config-note">
-              Run <code>grove init --yes</code> once per repo to wire Git hooks and install Grove's
-              bundled <code>SKILL.md</code> into every detected agent directory
-              (<code>~/.claude</code>, <code>~/.agents</code>, <code>~/.cursor</code>,
-              <code>~/.codex</code>). Agents follow one short Situation → Action table and fall
-              back to <code>grove &lt;cmd&gt; --help</code> for rare flags.
-            </p>
-          </div>
-        </div>
-      </section>
-
-      <section id="commands" class="section">
-        <div class="wrap">
-          <div class="commands-header">
-            <h2>Four commands for humans. Autopilot for agents.</h2>
-            <p>Hooks and the installed <code>SKILL.md</code> handle the rest automatically.</p>
-          </div>
-
-          <table class="cmd-table">
-            <tbody>
-              <tr>
-                <td>grove init --yes</td>
-                <td>Enroll the repository once, wire Git hooks, and install Grove's agent skill into Claude Code, Cursor, Codex, and <code>~/.agents</code>.</td>
-              </tr>
-              <tr>
-                <td>grove new &lt;branch&gt;</td>
-                <td>Create a hydrated, port-isolated worktree and print only its checkout path. Fork PRs stay secret-free automatically.</td>
-              </tr>
-              <tr>
-                <td>grove run -- &lt;cmd...&gt;</td>
-                <td>Launch dev servers or tests with isolated port variables injected and <code>{{VITE_PORT}}</code> substitution applied.</td>
-              </tr>
-              <tr>
-                <td>grove ls / grove sync</td>
-                <td>See every linked worktree across harnesses with origin, ports, and PR status, or prune merged checkouts after private rescue.</td>
-              </tr>
-            </tbody>
-          </table>
-
-          <details class="cmd-disclosure">
-            <summary>More commands (all 12 work as <code>grove</code> or <code>git grove</code>)</summary>
-            <table class="cmd-table cmd-table-full">
-              <tbody>
-                <tr>
-                  <td>grove hydrate [path]</td>
-                  <td>Sync allowed <code>.env*</code> files, allocate ports, and hydrate dependencies on a worktree created by an external harness.</td>
-                </tr>
-                <tr>
-                  <td>grove ports [--json | --shell]</td>
-                  <td>Inspect deterministic port assignments read-only, or reallocate on external listener conflict with <code>--reallocate</code>.</td>
-                </tr>
-                <tr>
-                  <td>grove rm &lt;branch-or-path&gt;</td>
-                  <td>Remove one worktree through atomic quarantine after saving a verified private rescue snapshot.</td>
-                </tr>
-                <tr>
-                  <td>grove restore [branch]</td>
-                  <td>List saved rescue snapshots, materialize one into a fresh worktree or in place, or recover an interrupted quarantine.</td>
-                </tr>
-                <tr>
-                  <td>grove doctor --scan</td>
-                  <td>Strictly read-only diagnostics for Git version, Husky hooks, CoW filesystem support, unignored nested worktrees, and <code>.env*</code> risk.</td>
-                </tr>
-                <tr>
-                  <td>grove skill</td>
-                  <td>Print the bundled deterministic agent operating rules (<code>SKILL.md</code>) for any harness.</td>
-                </tr>
-                <tr>
-                  <td>grove uninstall [--global]</td>
-                  <td>Unenroll a repo and restore wrapped hooks, optionally remove worktrees or saves, or remove global hooks and unmodified skills.</td>
-                </tr>
-              </tbody>
-            </table>
-          </details>
-
-          <div class="safety-grid">
-            <div class="safety-item">
-              <h3>Untrusted PR boundary</h3>
-              <p>
-                Fork PR checkouts run with hooks, <code>core.fsmonitor</code>, and smudge filters
-                disabled. Non-TTY <code>--trust</code> is always refused so agents cannot bypass it.
-              </p>
-            </div>
-            <div class="safety-item">
-              <h3>No silent data loss</h3>
-              <p>
-                Open file descriptors block cleanup unless forced. Dirty edits, untracked files,
-                and safe ignored files are rescued privately before any delete commits.
-              </p>
-            </div>
-            <div class="safety-item">
-              <h3>Immutable secret denylist</h3>
-              <p>
-                Production env files, direnv scripts, Sentry tokens, and backup env files are never
-                propagated across worktrees, even if listed in include rules.
-              </p>
-            </div>
+              </div>
+            </details>
           </div>
         </div>
       </section>
@@ -411,7 +464,7 @@ APP_URL = <span class="c-val">"http://localhost:{{PORT}}"</span></code></pre>
         </div>
         <div class="footer-links">
           <a href="https://github.com/crodris/grove">Repository</a>
-          <a href="https://github.com/crodris/grove#commands">Documentation</a>
+          <a href="https://github.com/crodris/grove#everyday-commands">Documentation</a>
           <a href="https://github.com/crodris/grove/tree/archive/v1-asif">v1 archive</a>
         </div>
       </div>

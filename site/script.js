@@ -1,60 +1,54 @@
 const SCENES = {
   new: {
-    caption: "slot 1 active  :3001 / :5174",
+    caption: "example output · slot 1 (PORT=3001)",
     activeNode: 0,
     lines: [
-      { cls: "t-cmd", prompt: true, text: 'cd "$(grove new feat/login)"' },
-      { cls: "t-dim", text: "grove: pre-trust checkout clean (hooks isolated)" },
-      { cls: "t-ok", text: "grove: env sync  .env.local (0600); blocked .env.prod" },
-      { cls: "t-ok", text: "grove: ports     slot 1 -> PORT=3001 VITE_PORT=5174" },
-      { cls: "t-ok", text: "grove: hydrate   pnpm install --offline (1.4s)" },
-      { cls: "t-path", text: "~/code/my-app-worktrees/feat-login" },
+      { cls: "t-cmd", prompt: true, text: 'wt="$(grove new feat/login)" && cd "$wt"' },
+      { cls: "t-dim", text: "# quiet on success: prints only the worktree path" },
+      { cls: "t-cmd", prompt: true, text: "grove ports" },
+      { cls: "t-ok", text: "GROVE_SLOT=1" },
+      { cls: "t-ok", text: "PORT=3001" },
       { cls: "t-dim", text: "" },
       { cls: "t-cmd", prompt: true, text: "grove run -- pnpm dev" },
-      { cls: "t-ok", text: "  VITE ready in 210 ms -> http://localhost:5174/" },
+      { cls: "t-path", text: "Ready on http://localhost:3001" },
     ],
   },
   ls: {
-    caption: "3 active worktrees across 3 harnesses",
+    caption: "example output · 3 linked worktrees",
     activeNode: 1,
     lines: [
       { cls: "t-cmd", prompt: true, text: "grove ls --size --pr" },
-      { cls: "t-dim", text: "BRANCH         ORIGIN  STATE  PORTS      PR     SIZE" },
-      { cls: "t-ok", text: "main           main    clean  3000/5173  -      412M" },
-      { cls: "t-path", text: "feat/login     claude  dirty  3001/5174  #42    184M" },
-      { cls: "t-path", text: "fix/oauth      cursor  clean  3002/5175  merged 179M" },
-      { cls: "t-path", text: "feat/billing   t3      clean  3003/5176  #45    191M" },
+      { cls: "t-dim", text: "BRANCH      ORIGIN  STATUS SLOT PORTS     SIZE    PR" },
+      { cls: "t-ok", text: "main        manual  clean  0    PORT=3000 412 MiB -" },
+      { cls: "t-path", text: "feat/login  claude  dirty  1    PORT=3001 184 MiB #42 (OPEN)" },
+      { cls: "t-path", text: "fix/oauth   cursor  clean  2    PORT=3002 179 MiB #43 (MERGED)" },
       { cls: "t-dim", text: "" },
       { cls: "t-cmd", prompt: true, text: "grove sync --dry-run" },
-      { cls: "t-ok", text: "would prune: fix/oauth (merged, idle 4h, 0 procs)" },
+      { cls: "t-ok", text: "would remove: ~/code/my-app/.cursor/worktrees/fix-oauth (merged)" },
     ],
   },
   rm: {
-    caption: "rescue verified before deletion",
+    caption: "example output · rescue saved before removal",
     activeNode: 2,
     lines: [
       { cls: "t-cmd", prompt: true, text: "grove rm feat/login" },
-      { cls: "t-dim", text: "grove: proc scan   0 open processes inside worktree" },
-      { cls: "t-ok", text: "grove: rescue      saved 2026-12-09_feat-login_9f3a" },
-      { cls: "t-dim", text: "grove: quarantine  staged atomically, removed tree" },
-      { cls: "t-ok", text: "grove: ports       released slot 1 (:3001 / :5174)" },
+      { cls: "t-ok", text: "Removed worktree ~/code/my-app-worktrees/feat-login" },
+      { cls: "t-ok", text: "Saved rescue snapshot: 20261209T224601Z-2476-a0783e" },
       { cls: "t-dim", text: "" },
-      { cls: "t-cmd", prompt: true, text: "grove restore --apply 2026-12-09_feat-login_9f3a" },
-      { cls: "t-path", text: "restored -> ~/code/my-app-worktrees/feat-login-rec" },
+      { cls: "t-cmd", prompt: true, text: "grove restore --apply 20261209T224601Z-2476-a0783e" },
+      { cls: "t-path", text: "Restored snapshot to ~/code/my-app-worktrees/feat-login" },
     ],
   },
   pr: {
-    caption: "untrusted fork PR  secret-free slot",
+    caption: "example output · untrusted fork PR (no secrets)",
     activeNode: 1,
     lines: [
-      { cls: "t-cmd", prompt: true, text: 'cd "$(grove new pr-99 origin/pr/99)"' },
-      { cls: "t-warn", text: "grove: untrusted  disabled hooks, fsmonitor, filters" },
-      { cls: "t-warn", text: "grove: env sync   skipped all secret files" },
-      { cls: "t-warn", text: "grove: hydrate    skipped auto-install pre-trust" },
-      { cls: "t-ok", text: "grove: ports      slot 4 -> PORT=3004 VITE_PORT=5177" },
-      { cls: "t-path", text: "~/code/my-app-worktrees/pr-99" },
-      { cls: "t-dim", text: "" },
-      { cls: "t-dim", text: "# non-TTY --trust is always refused" },
+      { cls: "t-cmd", prompt: true, text: "git fetch origin pull/99/head:refs/remotes/origin/pr/99" },
+      { cls: "t-cmd", prompt: true, text: 'wt="$(grove new pr-99 origin/pr/99)" && cd "$wt"' },
+      { cls: "t-warn", text: "# hooks disabled, secrets skipped, auto-install skipped" },
+      { cls: "t-cmd", prompt: true, text: "grove ports" },
+      { cls: "t-ok", text: "GROVE_SLOT=2" },
+      { cls: "t-ok", text: "PORT=3002" },
     ],
   },
 };
@@ -97,7 +91,8 @@ function renderScene(key) {
 
 function initTabs() {
   const tabs = Array.from(document.querySelectorAll('[role="tab"]'));
-  if (!tabs.length) return;
+  const panel = document.getElementById("terminal-output");
+  if (!tabs.length || !panel) return;
 
   function selectTab(tab) {
     tabs.forEach((t) => {
@@ -105,22 +100,23 @@ function initTabs() {
       t.setAttribute("aria-selected", String(isSelected));
       t.tabIndex = isSelected ? 0 : -1;
     });
+    panel.setAttribute("aria-labelledby", tab.id);
     renderScene(tab.dataset.scene);
   }
 
   tabs.forEach((tab, index) => {
     tab.addEventListener("click", () => selectTab(tab));
     tab.addEventListener("keydown", (event) => {
-      if (event.key === "ArrowRight") {
+      let nextIndex = null;
+      if (event.key === "ArrowRight") nextIndex = (index + 1) % tabs.length;
+      else if (event.key === "ArrowLeft") nextIndex = (index - 1 + tabs.length) % tabs.length;
+      else if (event.key === "Home") nextIndex = 0;
+      else if (event.key === "End") nextIndex = tabs.length - 1;
+
+      if (nextIndex !== null) {
         event.preventDefault();
-        const next = tabs[(index + 1) % tabs.length];
-        next.focus();
-        selectTab(next);
-      } else if (event.key === "ArrowLeft") {
-        event.preventDefault();
-        const prev = tabs[(index - 1 + tabs.length) % tabs.length];
-        prev.focus();
-        selectTab(prev);
+        tabs[nextIndex].focus();
+        selectTab(tabs[nextIndex]);
       }
     });
   });
@@ -131,6 +127,8 @@ function initTabs() {
 function initCopy() {
   const btn = document.getElementById("copy-install");
   const label = document.getElementById("copy-label");
+  const status = document.getElementById("copy-status");
+  const codeEl = document.querySelector("#install-code code");
   const cmd = "cargo install --git https://github.com/crodris/grove --locked";
   if (!btn || !label) return;
 
@@ -140,13 +138,22 @@ function initCopy() {
       await navigator.clipboard.writeText(cmd);
       btn.dataset.copied = "true";
       label.textContent = "Copied";
+      if (status) status.textContent = "Install command copied to clipboard.";
       clearTimeout(timer);
       timer = setTimeout(() => {
         btn.dataset.copied = "false";
         label.textContent = "Copy";
       }, 1800);
     } catch {
-      label.textContent = "Select command";
+      if (codeEl && window.getSelection) {
+        const range = document.createRange();
+        range.selectNodeContents(codeEl);
+        const sel = window.getSelection();
+        sel.removeAllRanges();
+        sel.addRange(range);
+      }
+      label.textContent = "Selected";
+      if (status) status.textContent = "Install command selected. Press Copy to copy it.";
     }
   });
 }
@@ -162,9 +169,10 @@ function applyTheme(theme, persist) {
 
   const btn = document.getElementById("theme-toggle");
   if (btn) {
-    const nextLabel = theme === "dark" ? "Switch to light mode" : "Switch to dark mode";
-    btn.setAttribute("aria-label", nextLabel);
-    btn.setAttribute("aria-pressed", String(theme === "dark"));
+    btn.setAttribute(
+      "aria-label",
+      theme === "dark" ? "Switch to light mode" : "Switch to dark mode"
+    );
   }
 
   if (persist) {
