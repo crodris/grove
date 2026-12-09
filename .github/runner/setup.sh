@@ -97,7 +97,7 @@ UNIT=gha-runner-$NAME.service
 
 # Hosted runner images ship unzip, libatomic1, and jq, and a minimal Ubuntu such
 # as WSL's lacks the last two. The pnpm binary that pnpm/action-setup installs
-# links libatomic, and pick-runner.test.sh runs jq.
+# links libatomic, and CI scripts/tooling expect jq.
 dpkg -s unzip libatomic1 jq >/dev/null 2>&1 || { apt-get update && apt-get install -y unzip libatomic1 jq; }
 
 # WSL sets its clock from Windows. systemd-timesyncd stepping it as well made

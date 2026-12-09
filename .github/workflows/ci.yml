@@ -19,10 +19,11 @@ env:
 jobs:
   # Picks the runner for PR gates. Later jobs follow `needs.changes.outputs.runner`.
   # Uses a self-hosted runner (setup and sandbox: .github/runner/setup.sh) only when all hold:
-  # the repo variable PR_RUNNER names its label (`pc` for Chris-PC, `box` for the box),
-  # the PR comes from a branch of this repo, and its author has write access (OWNER, MEMBER,
-  # or COLLABORATOR). Pushes to main, workflow_dispatch, and PRs from outsiders (such as
-  # Dependabot or forks) skip or fall back to `ubuntu-latest`.
+  # the repo variable PR_RUNNER (maintained by the central gha-pick-runner timer) names its
+  # label (`pc` for Chris-PC, `box` for the box), the PR comes from a branch of this repo, and
+  # its author has write access (OWNER, MEMBER, or COLLABORATOR). Pushes to main,
+  # workflow_dispatch, and PRs from outsiders (such as Dependabot or forks) skip or fall back
+  # to `ubuntu-latest`.
   changes:
     name: Pick CI Runner
     if: github.event_name == 'pull_request'
@@ -54,14 +55,6 @@ jobs:
           echo "CI_TIMER_FILE=$timer_file" >> "$GITHUB_ENV"
 
       - uses: actions/checkout@v4
-
-      - name: Runner picker test
-        shell: bash
-        run: |
-          set -euo pipefail
-          t0=$(date +%s)
-          bash .github/runner/pick-runner.test.sh
-          echo -e "pick-runner.test.sh\t$(($(date +%s) - t0))" >> "$CI_TIMER_FILE"
 
       - name: Verify Git >= 2.38
         shell: bash
