@@ -1386,3 +1386,177 @@ fn rescue_handles_skip_worktree_sync_archive_only_shallow_clone_and_admin_backup
         b"lfs-binary-payload"
     );
 }
+
+#[test]
+fn rescue_handles_partial_promisor_clone_with_lfs_objects_and_missing_blob() {
+    let (_home_tmp, home, locks) = init_test_home();
+    let git = GitRunner::new();
+    let cleanup = CleanupConfig::default();
+
+    let tmp = TempDir::new().expect("partial tempdir");
+    let root = canonical(tmp.path());
+    let srv = root.join("srv.git");
+    let seed = root.join("seed");
+    let partial = root.join("partial");
+    fs::create_dir_all(&srv).expect("mkdir srv");
+    fs::create_dir_all(&seed).expect("mkdir seed");
+
+    git_ok(&srv, &["init", "--bare", "-b", "main"]);
+    git_ok(&srv, &["config", "uploadpack.allowFilter", "true"]);
+
+    git_ok(&seed, &["init", "-b", "main"]);
+    git_ok(&seed, &["config", "user.name", "Grove Test"]);
+    git_ok(&seed, &["config", "user.email", "grove-test@example.com"]);
+    git_ok(&seed, &["config", "commit.gpgsign", "false"]);
+    fs::create_dir_all(seed.join("dir1")).expect("mkdir dir1");
+    fs::create_dir_all(seed.join("dir2")).expect("mkdir dir2");
+    fs::write(seed.join("dir1/keep.txt"), "keep\n").expect("write keep.txt");
+    fs::write(
+        seed.join("dir2/unfetched.txt"),
+        "promisor missing blob payload\n",
+    )
+    .expect("write unfetched.txt");
+    git_ok(&seed, &["add", "."]);
+    git_ok(&seed, &["commit", "-m", "c0"]);
+    let missing_blob_oid = git_ok(&seed, &["rev-parse", "HEAD:dir2/unfetched.txt"]);
+    git_ok(
+        &seed,
+        &["push", srv.to_str().unwrap(), "HEAD:refs/heads/main"],
+    );
+
+    let srv_url = format!("file://{}", srv.display());
+    git_ok(
+        &root,
+        &[
+            "clone",
+            "--filter=blob:none",
+            "--sparse",
+            &srv_url,
+            partial.to_str().unwrap(),
+        ],
+    );
+    git_ok(&partial, &["config", "user.name", "Grove Test"]);
+    git_ok(
+        &partial,
+        &["config", "user.email", "grove-test@example.com"],
+    );
+    git_ok(&partial, &["config", "commit.gpgsign", "false"]);
+    git_ok(&partial, &["sparse-checkout", "set", "dir1"]);
+
+    // Add a linked worktree checked out sparsely to `dir1`, then delete `srv.git`
+    // so `dir2/unfetched.txt` remains an unfetchable missing promisor blob.
+    let wt_partial = root.join("wt-partial");
+    git_ok(
+        &partial,
+        &[
+            "worktree",
+            "add",
+            "--no-checkout",
+            "-b",
+            "feat/partial",
+            wt_partial.to_str().unwrap(),
+        ],
+    );
+    git_ok(
+        &wt_partial,
+        &["config", "extensions.worktreeConfig", "true"],
+    );
+    git_ok(&wt_partial, &["sparse-checkout", "set", "dir1"]);
+    git_ok(&wt_partial, &["checkout"]);
+    fs::remove_dir_all(&srv).expect("remove srv.git");
+
+    assert!(
+        !git_cmd(&partial, &["cat-file", "-e", &missing_blob_oid])
+            .status
+            .success(),
+        "promisor blob {missing_blob_oid} must be absent locally"
+    );
+
+    let partial_common = canonical(&partial.join(".git"));
+    let gd_partial = find_worktree_gitdir(&git, &partial, &wt_partial);
+    let baseline = resolve_baseline(&git, &partial_common, None).expect("resolve baseline");
+
+    // Stage a local LFS pointer file + corresponding object in `<common_dir>/lfs/objects/`,
+    // plus an unstaged edit in `dir1/keep.txt`.
+    let lfs_oid = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+    let lfs_obj_dir = partial_common
+        .join("lfs/objects")
+        .join(&lfs_oid[..2])
+        .join(&lfs_oid[2..4]);
+    fs::create_dir_all(&lfs_obj_dir).expect("mkdir lfs/objects");
+    fs::write(lfs_obj_dir.join(lfs_oid), b"partial-lfs-bytes").expect("write lfs obj");
+
+    fs::write(
+        wt_partial.join("dir1/model.bin"),
+        format!("version https://git-lfs.github.com/spec/v1\noid sha256:{lfs_oid}\nsize 17\n"),
+    )
+    .expect("write model.bin");
+    git_ok(&wt_partial, &["add", "dir1/model.bin"]);
+    fs::write(wt_partial.join("dir1/keep.txt"), "modified in partial wt\n")
+        .expect("modify dir1/keep.txt");
+
+    let reg_partial = vec![partial.clone(), wt_partial.clone()];
+    let snap = create_and_verify_snapshot(&RescueRequest {
+        home: &home,
+        locks: &locks,
+        git: &git,
+        repo_id: "demo-partial",
+        common_dir: &partial_common,
+        baseline: &baseline,
+        baseline_remote_url_normalized: None,
+        gitdir: &gd_partial,
+        admin_backup_dir: None,
+        work_tree: Some(&wt_partial),
+        branch: Some("feat/partial"),
+        cleanup: &cleanup,
+        secret_mode: 0o600,
+        allow_large_rescue: false,
+        skip_special_files: false,
+        registered_worktree_paths: &reg_partial,
+        classified: None,
+        flagged: None,
+        sync_archive_only: false,
+    })
+    .expect("partial clone rescue must succeed")
+    .expect("partial clone snapshot must publish");
+
+    assert!(snap.manifest.has_git_bundle);
+    assert_eq!(snap.manifest.lfs_objects, vec![lfs_oid.to_string()]);
+    assert_eq!(
+        fs::read(
+            snap.snapshot_dir
+                .join("lfs")
+                .join(&lfs_oid[..2])
+                .join(&lfs_oid[2..4])
+                .join(lfs_oid)
+        )
+        .expect("read rescued lfs object"),
+        b"partial-lfs-bytes"
+    );
+
+    let bundle_path = snap.snapshot_dir.join("git-snapshot.bundle");
+    // Exercise `verify_bundle_deep` walking through `c0` onto the missing promisor blob (`?oid`).
+    verify_bundle_deep(
+        &git,
+        &partial_common,
+        &bundle_path,
+        &snap.manifest.bundle_refs,
+        &[],
+        false,
+    )
+    .expect("verify_bundle_deep must skip missing promisor blob on partial clone");
+
+    // Flip `remote.origin.promisor` off -> `verify_bundle_deep` without prerequisites MUST fail
+    // because missing blobs are only allowed on partial/promisor clones.
+    git_ok(&partial, &["config", "--unset", "remote.origin.promisor"]);
+    let non_partial_err = verify_bundle_deep(
+        &git,
+        &partial_common,
+        &bundle_path,
+        &snap.manifest.bundle_refs,
+        &[],
+        false,
+    )
+    .expect_err("non-partial repo must reject missing blob");
+    assert_eq!(non_partial_err.exit_code(), ExitCode::Operational);
+}

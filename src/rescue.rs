@@ -189,6 +189,7 @@ pub fn create_and_verify_snapshot(
     create_private_dir_exclusive(&tmp_work_dir)?;
 
     let object_format = query_object_format(req.git, &common_dir)?;
+    let is_partial = query_is_partial_clone(req.git, &common_dir)?;
     init_bare_repo(req.git, &tmp_bare_dir, &object_format)?;
     configure_alternates(&tmp_bare_dir, &common_objects_dir)?;
 
@@ -423,6 +424,7 @@ pub fn create_and_verify_snapshot(
                 &lfs_src_dir,
                 &filtered_refs,
                 &prerequisite_oids,
+                is_partial,
                 &staging_root,
                 &mut lfs_objects,
             )?;
@@ -2270,16 +2272,17 @@ fn create_bundle_from_bare(
 // LFS Object Copy
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn copy_bundle_lfs_objects(
     git: &GitRunner,
     bare_dir: &Path,
     lfs_src_dir: &Path,
     refs: &BTreeMap<String, String>,
     prerequisite_oids: &[String],
+    is_partial: bool,
     staging_root: &SafeRoot,
     out_lfs_objects: &mut Vec<String>,
 ) -> Result<(), GroveError> {
-    let is_partial = query_is_partial_clone(git, bare_dir)?;
     let mut rev_args: Vec<OsString> = vec![
         OsStr::new("--no-replace-objects").to_os_string(),
         OsStr::new("--git-dir").to_os_string(),
@@ -3726,5 +3729,117 @@ mod tests {
             Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
         );
         assert_eq!(extract_lfs_pointer_sha256("not an lfs pointer\n"), None);
+    }
+
+    #[test]
+    fn copy_bundle_lfs_objects_skips_missing_promisor_blobs_only_when_partial() {
+        let tmp = PrivateTempDir::new("grove-rescue-lfs-partial").expect("tempdir");
+        let git = GitRunner::new();
+
+        let seed = tmp.path().join("seed");
+        create_private_dir_exclusive(&seed).expect("mkdir seed");
+        git.run_strs(GitMode::Mutating, &seed, &["init", "-b", "main"])
+            .expect("init seed");
+        git.run_strs(GitMode::Mutating, &seed, &["config", "user.name", "Test"])
+            .expect("user.name");
+        git.run_strs(
+            GitMode::Mutating,
+            &seed,
+            &["config", "user.email", "test@example.com"],
+        )
+        .expect("user.email");
+
+        let lfs_oid = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+        let ptr_body =
+            format!("version https://git-lfs.github.com/spec/v1\noid sha256:{lfs_oid}\nsize 7\n");
+        fs::write(seed.join("model.bin"), ptr_body).expect("write model.bin");
+        fs::write(seed.join("missing.txt"), "promisor missing blob\n").expect("write missing.txt");
+        git.run_strs(GitMode::Mutating, &seed, &["add", "."])
+            .expect("add");
+        git.run_strs(GitMode::Mutating, &seed, &["commit", "-m", "c0"])
+            .expect("commit");
+
+        let head_oid = git
+            .run_checked(
+                GitMode::ReadOnly,
+                &seed,
+                &[OsStr::new("rev-parse"), OsStr::new("HEAD")],
+            )
+            .expect("rev-parse HEAD")
+            .stdout_lossy()
+            .trim()
+            .to_string();
+        let missing_blob = git
+            .run_checked(
+                GitMode::ReadOnly,
+                &seed,
+                &[OsStr::new("rev-parse"), OsStr::new("HEAD:missing.txt")],
+            )
+            .expect("rev-parse missing.txt")
+            .stdout_lossy()
+            .trim()
+            .to_string();
+
+        // Remove `missing.txt` loose blob so `rev-list --objects` hits a missing blob.
+        let loose_missing = seed
+            .join(".git/objects")
+            .join(&missing_blob[..2])
+            .join(&missing_blob[2..]);
+        fs::remove_file(&loose_missing).expect("remove loose blob");
+
+        let bare = tmp.path().join("bare.git");
+        create_private_dir_exclusive(&bare).expect("mkdir bare");
+        init_bare_repo(&git, &bare, "sha1").expect("init bare");
+        configure_alternates(&bare, &seed.join(".git/objects")).expect("alternates");
+        let refs = BTreeMap::from([("refs/grove/head".to_string(), head_oid)]);
+        write_refs_in_bare_repo(&git, &bare, &refs).expect("write refs");
+
+        let lfs_src_dir = seed.join(".git/lfs/objects");
+        let lfs_leaf_dir = lfs_src_dir.join(&lfs_oid[..2]).join(&lfs_oid[2..4]);
+        fs::create_dir_all(&lfs_leaf_dir).expect("mkdir lfs");
+        fs::write(lfs_leaf_dir.join(lfs_oid), b"payload").expect("write lfs payload");
+
+        let staging = tmp.path().join("staging");
+        create_private_dir_exclusive(&staging).expect("mkdir staging");
+        let staging_root = SafeRoot::open(&staging).expect("open staging");
+
+        let mut out_non_partial = Vec::new();
+        let err = copy_bundle_lfs_objects(
+            &git,
+            &bare,
+            &lfs_src_dir,
+            &refs,
+            &[],
+            false,
+            &staging_root,
+            &mut out_non_partial,
+        )
+        .expect_err("non-partial must fail on missing blob");
+        assert!(matches!(err, GroveError::Operational(_)));
+
+        let mut out_partial = Vec::new();
+        copy_bundle_lfs_objects(
+            &git,
+            &bare,
+            &lfs_src_dir,
+            &refs,
+            &[],
+            true,
+            &staging_root,
+            &mut out_partial,
+        )
+        .expect("partial mode must skip missing promisor blob and copy LFS object");
+        assert_eq!(out_partial, vec![lfs_oid.to_string()]);
+        assert_eq!(
+            fs::read(
+                staging
+                    .join("lfs")
+                    .join(&lfs_oid[..2])
+                    .join(&lfs_oid[2..4])
+                    .join(lfs_oid)
+            )
+            .expect("read rescued lfs"),
+            b"payload"
+        );
     }
 }
