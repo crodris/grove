@@ -1,12 +1,24 @@
-use crate::config::{read_json_optional, write_json_atomic, GroveHome, SlotsState, UserConfig};
+use crate::classifier::{has_grove_origin_marker, is_protected_worktree};
+use crate::config::{
+    read_json, read_json_optional, write_json_atomic, GroveHome, QuarantinePhase, SavedManifest,
+    SlotsState, UserConfig,
+};
 use crate::exit::GroveError;
 use crate::gate::{find_enrollment_by_id, read_grove_id};
-use crate::git::{discover_repo_pretrust, list_worktrees, GitRunner};
+use crate::git::{
+    bare_primary_worktrees, discover_repo_pretrust, list_worktrees, resolve_baseline,
+    resolved_env_source, GitRunner, WorktreeInfo,
+};
 use crate::hooks::{
     discover_common_dir_best_effort, is_grove_launcher_script, remove_claude_session_start,
     remove_skill_files_for_home, restore_or_remove_post_checkout_hook, HookUninstallOutcome,
 };
 use crate::locks::LockManager;
+use crate::proc_scan::is_pid_start_alive;
+use crate::quarantine::{
+    list_quarantine_records, lstat_optional, try_locked_dead_quarantine_rollback,
+};
+use crate::rm::{run_rm, RmOptions};
 use crate::safe_fs::SafeRoot;
 use crate::{canonicalize_best_effort, home_dir, resolve_target_dir};
 use fs2::FileExt;
@@ -35,22 +47,11 @@ pub fn exec(
 
     let common_dir = resolve_common_dir_for_uninstall(&target_dir)?;
 
-    if with_worktrees {
-        let git = GitRunner::new();
-        let worktrees = list_worktrees(&git, &common_dir).unwrap_or_default();
-        let has_grove_linked = worktrees.iter().skip(1).any(|wt| {
-            !wt.is_bare
-                && fs::read_to_string(wt.gitdir.join("grove-origin"))
-                    .map(|s| s.trim() == "grove")
-                    .unwrap_or(false)
-        });
-        if has_grove_linked {
-            return Err(GroveError::Operational(
-                "`grove uninstall --with-worktrees` requires Slice 2 `grove rm`; remove linked worktrees first or omit `--with-worktrees`"
-                    .into(),
-            ));
-        }
-    }
+    let rescued_in_this_run = if with_worktrees {
+        remove_grove_linked_worktrees_before_config_lock(&common_dir)?
+    } else {
+        Vec::new()
+    };
 
     let home = GroveHome::ensure_initialized()?;
     let locks = LockManager::from_home(&home);
@@ -63,12 +64,20 @@ pub fn exec(
     let removed_repo_id =
         find_repo_id_to_remove(&user_config, &common_dir, existing_nonce.as_deref())?;
 
-    // Run fallible snapshot purge and slot pruning BEFORE mutating enrollment or local
-    // repo metadata so a failed `--purge-saved` or slot prune remains retryable.
+    // Run fallible snapshot purge and active-quarantine checks BEFORE mutating slots,
+    // enrollment, or local repo metadata so failures remain safely retryable.
     if let Some(ref rid) = removed_repo_id {
         if purge_saved {
             let _saved_lock = locks.acquire_saved(rid, None)?;
-            purge_saved_snapshots(&home, rid)?;
+            purge_saved_snapshots(&home, rid, &rescued_in_this_run)?;
+        }
+
+        let remaining_quarantines = list_quarantine_records(&home, Some(rid))?;
+        if !remaining_quarantines.is_empty() {
+            return Err(GroveError::SafetyRefusal(format!(
+                "refusing uninstall for `{rid}`: {} active quarantine record(s) remain (resolve with `grove restore --recover-quarantine`)",
+                remaining_quarantines.len()
+            )));
         }
 
         let _slots_lock = locks.acquire_slots(None)?;
@@ -220,56 +229,164 @@ fn prune_repo_slots(home: &GroveHome, repo_id: &str) -> Result<(), GroveError> {
     Ok(())
 }
 
-fn purge_saved_snapshots(home: &GroveHome, repo_id: &str) -> Result<(), GroveError> {
+fn purge_saved_snapshots(
+    home: &GroveHome,
+    repo_id: &str,
+    extra_protected_snapshots: &[String],
+) -> Result<(), GroveError> {
     let repo_saved_dir = home.saved_dir().join(repo_id);
-    if fs::symlink_metadata(&repo_saved_dir).is_err() {
+    let Some(repo_meta) = lstat_optional(&repo_saved_dir)? else {
         return Ok(());
+    };
+    if repo_meta.file_type().is_symlink() || !repo_meta.is_dir() {
+        return Err(GroveError::SafetyRefusal(format!(
+            "saved repository path is a symlink or non-directory: {}",
+            repo_saved_dir.display()
+        )));
     }
 
-    // Protect any `snapshot_id` referenced by an active `$GROVE_HOME/quarantine/<repo-id>/` record (§6.6).
+    // Protect any `snapshot_id` referenced by an active `$GROVE_HOME/quarantine/<repo-id>/` record (§6.6)
+    // as well as rescue snapshots created during `--with-worktrees` in this same invocation.
     // Fail closed if any quarantine record cannot be read or parsed before deleting any saved snapshot.
-    let protected = collect_quarantine_referenced_snapshots(home, repo_id)?;
-    if protected.is_empty() {
-        let saved_root = SafeRoot::open(&home.saved_dir())?;
-        saved_root.remove_dir_all_beneath(Path::new(repo_id))?;
-        return Ok(());
-    }
+    // Never use a blind `remove_dir_all` fast path so concurrent `.staging-...` directories are preserved.
+    let quarantine_protected = collect_quarantine_referenced_snapshots(home, repo_id)?;
+    let freshly_rescued: HashSet<&str> = extra_protected_snapshots
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let mut protected = quarantine_protected.clone();
+    protected.extend(extra_protected_snapshots.iter().cloned());
 
-    let repo_root = SafeRoot::open(&repo_saved_dir)?;
-    if let Ok(branch_dirs) = fs::read_dir(&repo_saved_dir) {
-        for branch_entry in branch_dirs.flatten() {
-            let branch_name = branch_entry.file_name();
-            let branch_path = branch_entry.path();
-            if !branch_path.is_dir() {
+    for branch_entry in fs::read_dir(&repo_saved_dir)? {
+        let branch_entry = branch_entry?;
+        let branch_name_os = branch_entry.file_name();
+        let Some(branch_name) = branch_name_os.to_str() else {
+            continue;
+        };
+        if branch_name.starts_with(".staging-") {
+            continue;
+        }
+        let branch_path = branch_entry.path();
+        let branch_meta = fs::symlink_metadata(&branch_path)?;
+        if branch_meta.file_type().is_symlink() {
+            return Err(GroveError::SafetyRefusal(format!(
+                "refusing symlink inside saved store: {}",
+                branch_path.display()
+            )));
+        }
+        if !branch_meta.is_dir() {
+            continue;
+        }
+
+        let branch_root = SafeRoot::open(&branch_path)?;
+        for snap_entry in fs::read_dir(&branch_path)? {
+            let snap_entry = snap_entry?;
+            let snap_name_os = snap_entry.file_name();
+            let Some(snap_name) = snap_name_os.to_str() else {
+                continue;
+            };
+            if snap_name.starts_with(".staging-") {
                 continue;
             }
-            if let Ok(snaps) = fs::read_dir(&branch_path) {
-                for snap in snaps.flatten() {
-                    let snap_name = snap.file_name();
-                    let snap_id = snap_name.to_string_lossy();
-                    if protected.contains(snap_id.as_ref()) {
-                        continue;
-                    }
-                    let rel = Path::new(&branch_name).join(&snap_name);
-                    if snap.path().is_dir() {
-                        repo_root.remove_dir_all_beneath(&rel)?;
-                    }
-                }
+            let snap_path = snap_entry.path();
+            let snap_meta = fs::symlink_metadata(&snap_path)?;
+            if snap_meta.file_type().is_symlink() {
+                return Err(GroveError::SafetyRefusal(format!(
+                    "refusing symlink inside saved store: {}",
+                    snap_path.display()
+                )));
             }
+            if !snap_meta.is_dir() {
+                continue;
+            }
+
+            let manifest_path = snap_path.join("manifest.json");
+            let parsed_manifest = match lstat_optional(&manifest_path)? {
+                Some(m) if !m.file_type().is_symlink() && m.is_file() => {
+                    read_json::<SavedManifest>(&manifest_path).ok()
+                }
+                _ => None,
+            };
+            let manifest_sid = parsed_manifest.as_ref().map(|m| m.snapshot_id.as_str());
+            if protected.contains(snap_name)
+                || manifest_sid.is_some_and(|sid| protected.contains(sid))
+            {
+                let preserved_id = manifest_sid.unwrap_or(snap_name);
+                let is_fresh_only = (freshly_rescued.contains(snap_name)
+                    || manifest_sid.is_some_and(|sid| freshly_rescued.contains(sid)))
+                    && !quarantine_protected.contains(preserved_id);
+                if is_fresh_only {
+                    eprintln!(
+                        "grove: preserved rescue snapshot {preserved_id} created during this uninstall"
+                    );
+                } else {
+                    eprintln!("grove: preserved quarantine-referenced snapshot {preserved_id}");
+                }
+                continue;
+            }
+
+            branch_root.remove_dir_all_beneath(Path::new(snap_name))?;
         }
+
+        if fs::read_dir(&branch_path)
+            .map(|mut rd| rd.next().is_none())
+            .unwrap_or(false)
+        {
+            let _ = fs::remove_dir(&branch_path);
+        }
+    }
+
+    if fs::read_dir(&repo_saved_dir)
+        .map(|mut rd| rd.next().is_none())
+        .unwrap_or(false)
+    {
+        let _ = fs::remove_dir(&repo_saved_dir);
     }
     Ok(())
 }
 
+fn is_worktree_lock_filename(name: &str) -> bool {
+    let Some(rest) = name
+        .strip_prefix("worktree-")
+        .and_then(|s| s.strip_suffix(".lock"))
+    else {
+        return false;
+    };
+    if let Some(hex) = rest.strip_prefix("id-") {
+        return hex.len() == 32 && hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    let Some((dev_s, ino_s)) = rest.split_once('-') else {
+        return false;
+    };
+    dev_s.parse::<u64>().is_ok() && ino_s.parse::<u64>().is_ok()
+}
+
 fn prune_orphaned_worktree_locks(home: &GroveHome, remaining_config: &UserConfig) {
     let git = GitRunner::new();
-    let mut live_ids: HashSet<(u64, u64)> = HashSet::new();
+    let locks = LockManager::from_home(home);
+    let mut live_lock_names: HashSet<String> = HashSet::new();
     for enrollment in remaining_config.repos.values() {
-        if let Ok(wts) = list_worktrees(&git, &enrollment.canonical_common_dir) {
-            for wt in wts {
-                if let Ok(meta) = fs::metadata(&wt.gitdir) {
-                    live_ids.insert((meta.dev(), meta.ino()));
+        let Ok(wts) = list_worktrees(&git, &enrollment.canonical_common_dir) else {
+            // Skip pruning altogether if any remaining enrolled repository cannot be listed so
+            // its live worktree locks are never treated as orphaned.
+            return;
+        };
+        for wt in wts {
+            if let Ok(meta) = fs::metadata(&wt.gitdir) {
+                if let Some(name) = locks
+                    .worktree_lock_path(meta.dev(), meta.ino())
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                {
+                    live_lock_names.insert(name.to_string());
                 }
+            }
+            let Ok(stable_path) = locks.worktree_lock_path_for_gitdir(&wt.gitdir) else {
+                // Fail closed if any listed worktree's stable lock path cannot be resolved.
+                return;
+            };
+            if let Some(name) = stable_path.file_name().and_then(|n| n.to_str()) {
+                live_lock_names.insert(name.to_string());
             }
         }
     }
@@ -282,19 +399,7 @@ fn prune_orphaned_worktree_locks(home: &GroveHome, remaining_config: &UserConfig
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        let Some(rest) = name_str
-            .strip_prefix("worktree-")
-            .and_then(|s| s.strip_suffix(".lock"))
-        else {
-            continue;
-        };
-        let Some((dev_s, ino_s)) = rest.split_once('-') else {
-            continue;
-        };
-        let (Ok(dev), Ok(ino)) = (dev_s.parse::<u64>(), ino_s.parse::<u64>()) else {
-            continue;
-        };
-        if live_ids.contains(&(dev, ino)) {
+        if !is_worktree_lock_filename(name_str) || live_lock_names.contains(name_str) {
             continue;
         }
         let path = entry.path();
@@ -305,7 +410,18 @@ fn prune_orphaned_worktree_locks(home: &GroveHome, remaining_config: &UserConfig
             .open(&path)
         {
             if file.try_lock_exclusive().is_ok() {
-                let _ = fs::remove_file(&path);
+                let same_inode = match (file.metadata(), fs::symlink_metadata(&path)) {
+                    (Ok(fd_meta), Ok(path_meta)) => {
+                        !path_meta.file_type().is_symlink()
+                            && path_meta.is_file()
+                            && fd_meta.dev() == path_meta.dev()
+                            && fd_meta.ino() == path_meta.ino()
+                    }
+                    _ => false,
+                };
+                if same_inode {
+                    let _ = fs::remove_file(&path);
+                }
                 let _ = file.unlock();
             }
         }
@@ -317,17 +433,24 @@ fn collect_quarantine_referenced_snapshots(
     repo_id: &str,
 ) -> Result<HashSet<String>, GroveError> {
     let mut protected = HashSet::new();
-    let q_dir = home.quarantine_dir().join(repo_id);
-    let entries = match fs::read_dir(&q_dir) {
-        Ok(entries) => entries,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(protected),
-        Err(err) => {
-            return Err(GroveError::Operational(format!(
-                "refusing to purge saved snapshots: cannot read quarantine directory {}: {err}",
-                q_dir.display()
-            )));
+    let q_dir = home.quarantine_repo_dir(repo_id)?;
+    match lstat_optional(&q_dir)? {
+        None => return Ok(protected),
+        Some(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(GroveError::Operational(format!(
+                    "refusing to purge saved snapshots: quarantine path is a symlink or not a directory {}",
+                    q_dir.display()
+                )));
+            }
         }
-    };
+    }
+    let entries = fs::read_dir(&q_dir).map_err(|err| {
+        GroveError::Operational(format!(
+            "refusing to purge saved snapshots: cannot read quarantine directory {}: {err}",
+            q_dir.display()
+        ))
+    })?;
     for entry in entries {
         let entry = entry.map_err(|err| {
             GroveError::Operational(format!(
@@ -373,14 +496,43 @@ fn collect_quarantine_referenced_snapshots(
                 p.display()
             ))
         })?;
-        match val.get("snapshot_id") {
-            Some(serde_json::Value::Null) => {
+        if let Some(ver) = val.get("version") {
+            if ver.as_u64() != Some(u64::from(crate::config::STATE_SCHEMA_VERSION)) {
+                return Err(GroveError::Operational(format!(
+                    "refusing to purge saved snapshots: quarantine record {} has unsupported version {ver}",
+                    p.display()
+                )));
+            }
+        }
+        let record: crate::config::QuarantineRecord =
+            serde_json::from_value(val).map_err(|err| {
+                GroveError::Operational(format!(
+                    "refusing to purge saved snapshots: quarantine record {} does not match the record schema: {err}",
+                    p.display()
+                ))
+            })?;
+        if record.version != crate::config::STATE_SCHEMA_VERSION {
+            return Err(GroveError::Operational(format!(
+                "refusing to purge saved snapshots: quarantine record {} has unsupported version {}",
+                p.display(),
+                record.version
+            )));
+        }
+        match record.snapshot_id {
+            None => {
                 // `pre_rename` phase records legitimately have `snapshot_id: null` (§6.6).
             }
-            Some(serde_json::Value::String(sid)) if !sid.is_empty() => {
-                protected.insert(sid.clone());
+            Some(sid)
+                if !sid.is_empty()
+                    && sid != "."
+                    && sid != ".."
+                    && !sid.contains('/')
+                    && !sid.contains('\\')
+                    && !sid.contains('\0') =>
+            {
+                protected.insert(sid);
             }
-            _ => {
+            Some(_) => {
                 return Err(GroveError::Operational(format!(
                     "refusing to purge saved snapshots: quarantine record {} has invalid snapshot_id",
                     p.display()
@@ -389,4 +541,121 @@ fn collect_quarantine_referenced_snapshots(
         }
     }
     Ok(protected)
+}
+
+fn remove_grove_linked_worktrees_before_config_lock(
+    common_dir: &Path,
+) -> Result<Vec<String>, GroveError> {
+    let git = GitRunner::new();
+    let home_ro = GroveHome::resolve_readonly()?;
+    let user_config = UserConfig::load_or_default(&home_ro.config_path())?;
+    let existing_nonce = read_grove_id(common_dir)?;
+    let matched_repo_id =
+        find_repo_id_to_remove(&user_config, common_dir, existing_nonce.as_deref())?;
+    let matched_enrollment = matched_repo_id
+        .as_deref()
+        .and_then(|rid| user_config.repos.get(rid));
+
+    if let Some(ref rid) = matched_repo_id {
+        let records = list_quarantine_records(&home_ro, Some(rid))?;
+        let dead_records: Vec<_> = records
+            .into_iter()
+            .filter(|aq| {
+                matches!(
+                    aq.record.phase,
+                    QuarantinePhase::PreRename | QuarantinePhase::Quarantined
+                ) && !is_pid_start_alive(aq.record.pid, &aq.record.started_at_os)
+            })
+            .collect();
+        if !dead_records.is_empty() {
+            let home = GroveHome::ensure_initialized()?;
+            let locks = LockManager::from_home(&home);
+            for aq in dead_records {
+                if try_locked_dead_quarantine_rollback(&home, &locks, &git, &aq, false)? {
+                    eprintln!(
+                        "grove: rolled back interrupted dead-PID quarantine for {}",
+                        aq.record.original_path
+                    );
+                }
+            }
+        }
+    }
+
+    let worktrees = list_worktrees(&git, common_dir)?;
+
+    let env_source = resolved_env_source(
+        &worktrees,
+        matched_enrollment.and_then(|e| e.env_source.as_deref()),
+    );
+    let bare_primaries = match resolve_baseline(
+        &git,
+        common_dir,
+        matched_enrollment.and_then(|e| e.default_branch.as_deref()),
+    ) {
+        Ok(baseline) => bare_primary_worktrees(
+            &worktrees,
+            &baseline,
+            matched_enrollment.and_then(|e| e.env_source.as_deref()),
+        ),
+        Err(_) => Vec::new(),
+    };
+
+    let grove_linked: Vec<WorktreeInfo> = worktrees
+        .iter()
+        .filter(|wt| {
+            !wt.is_bare
+                && !is_protected_worktree(wt, &worktrees, env_source.as_deref(), &bare_primaries)
+                && has_grove_origin_marker(&wt.gitdir)
+        })
+        .cloned()
+        .collect();
+
+    if grove_linked.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let home = GroveHome::ensure_initialized()?;
+    let locks = LockManager::from_home(&home);
+    let mut rescued_snapshots = Vec::new();
+
+    for (idx, wt) in grove_linked.iter().enumerate() {
+        let rm_opts = RmOptions {
+            target: wt.path.to_string_lossy().into_owned(),
+            force: false,
+            allow_large_rescue: false,
+            skip_special_files: false,
+        };
+        match run_rm(&home, &locks, &git, common_dir, &rm_opts) {
+            Ok(outcome) => {
+                if let Some(sid) = outcome.snapshot_id {
+                    eprintln!(
+                        "grove: removed worktree {} (rescued snapshot {sid})",
+                        wt.path.display()
+                    );
+                    rescued_snapshots.push(sid);
+                } else {
+                    eprintln!("grove: removed worktree {}", wt.path.display());
+                }
+            }
+            Err(err) => {
+                let remaining: Vec<String> = grove_linked[idx..]
+                    .iter()
+                    .map(|w| w.path.display().to_string())
+                    .collect();
+                let msg = format!(
+                    "failed to remove Grove worktree {}: {err}; remaining Grove worktree(s): {}",
+                    wt.path.display(),
+                    remaining.join(", ")
+                );
+                return Err(match err {
+                    GroveError::SafetyRefusal(_) => GroveError::SafetyRefusal(msg),
+                    GroveError::TrustRefusal(_) => GroveError::TrustRefusal(msg),
+                    GroveError::Usage(_) => GroveError::Usage(msg),
+                    _ => GroveError::Operational(msg),
+                });
+            }
+        }
+    }
+
+    Ok(rescued_snapshots)
 }

@@ -277,3 +277,210 @@ fn cli_parses_all_slice_1_subcommands() {
     .expect("uninstall should parse");
     assert!(matches!(parsed.command, GroveCommand::Uninstall { .. }));
 }
+
+#[test]
+fn cli_parses_all_slice_2_subcommands() {
+    use clap::CommandFactory;
+    use clap::Parser;
+
+    Cli::command().debug_assert();
+
+    // grove ls --all --json --pr --size
+    let parsed = Cli::try_parse_from(["grove", "ls", "--all", "--json", "--pr", "--size"])
+        .expect("ls should parse");
+    assert!(matches!(
+        parsed.command,
+        GroveCommand::Ls {
+            all: true,
+            json: true,
+            pr: true,
+            size: true,
+        }
+    ));
+
+    // grove sync with all non-conflicting flags
+    let parsed = Cli::try_parse_from([
+        "grove",
+        "sync",
+        "--dry-run",
+        "--no-fetch",
+        "--background",
+        "--now",
+        "--no-orphans",
+        "--include-manual",
+        "--stale-empty-hours",
+        "48",
+        "--orphan-idle-hours",
+        "12",
+    ])
+    .expect("sync with --dry-run --no-fetch should parse");
+    assert!(matches!(
+        parsed.command,
+        GroveCommand::Sync {
+            dry_run: true,
+            fetch: false,
+            no_fetch: true,
+            background: true,
+            now: true,
+            no_orphans: true,
+            include_manual: true,
+            stale_empty_hours: Some(48),
+            orphan_idle_hours: Some(12),
+        }
+    ));
+
+    // grove sync --fetch
+    let parsed = Cli::try_parse_from(["grove", "sync", "--fetch"]).expect("sync --fetch");
+    assert!(matches!(
+        parsed.command,
+        GroveCommand::Sync {
+            dry_run: false,
+            fetch: true,
+            no_fetch: false,
+            ..
+        }
+    ));
+
+    // --fetch conflicts with --no-fetch and --dry-run (§5.2, §6.2)
+    assert!(Cli::try_parse_from(["grove", "sync", "--fetch", "--no-fetch"]).is_err());
+    assert!(Cli::try_parse_from(["grove", "sync", "--dry-run", "--fetch"]).is_err());
+    Command::cargo_bin("grove")
+        .unwrap()
+        .args(["sync", "--dry-run", "--fetch"])
+        .assert()
+        .code(2);
+
+    // grove rm feat/x --force --allow-large-rescue --skip-special-files
+    let parsed = Cli::try_parse_from([
+        "grove",
+        "rm",
+        "feat/x",
+        "--force",
+        "--allow-large-rescue",
+        "--skip-special-files",
+    ])
+    .expect("rm should parse");
+    assert!(matches!(
+        parsed.command,
+        GroveCommand::Rm {
+            ref target,
+            force: true,
+            allow_large_rescue: true,
+            skip_special_files: true,
+        } if target == "feat/x"
+    ));
+
+    // grove restore listing with branch filter and --repo-id / --all-repos
+    let parsed = Cli::try_parse_from(["grove", "restore", "feat/x", "--repo-id", "r1"])
+        .expect("restore list should parse");
+    assert!(matches!(
+        parsed.command,
+        GroveCommand::Restore {
+            ref branch_filter,
+            ref repo_id,
+            all_repos: false,
+            ..
+        } if branch_filter.as_deref() == Some("feat/x") && repo_id.as_deref() == Some("r1")
+    ));
+
+    let parsed =
+        Cli::try_parse_from(["grove", "restore", "--all-repos"]).expect("restore --all-repos");
+    assert!(matches!(
+        parsed.command,
+        GroveCommand::Restore {
+            all_repos: true,
+            ..
+        }
+    ));
+
+    // grove restore --apply with all apply flags
+    let parsed = Cli::try_parse_from([
+        "grove",
+        "restore",
+        "--repo-id",
+        "r1",
+        "--apply",
+        "snap1",
+        "--path",
+        "/tmp/r",
+        "--branch",
+        "rec",
+        "--in-place",
+        "--force",
+        "--overwrite",
+        "--with-nested",
+    ])
+    .expect("restore --apply should parse");
+    assert!(matches!(
+        parsed.command,
+        GroveCommand::Restore {
+            ref repo_id,
+            ref apply,
+            ref path,
+            ref target_branch,
+            in_place: true,
+            force: true,
+            overwrite: true,
+            with_nested: true,
+            ..
+        } if repo_id.as_deref() == Some("r1")
+            && apply.as_deref() == Some("snap1")
+            && path.as_deref() == Some(std::path::Path::new("/tmp/r"))
+            && target_branch.as_deref() == Some("rec")
+    ));
+
+    // grove restore --recover-quarantine with explicit id and --rollback
+    let parsed = Cli::try_parse_from([
+        "grove",
+        "restore",
+        "--recover-quarantine",
+        "abc",
+        "--rollback",
+    ])
+    .expect("restore --recover-quarantine abc --rollback should parse");
+    assert!(matches!(
+        parsed.command,
+        GroveCommand::Restore {
+            recover_quarantine: Some(Some(ref id)),
+            rollback: true,
+            finish: false,
+            ..
+        } if id == "abc"
+    ));
+
+    // grove restore --recover-quarantine without id and --finish
+    let parsed = Cli::try_parse_from(["grove", "restore", "--recover-quarantine", "--finish"])
+        .expect("restore --recover-quarantine --finish should parse");
+    assert!(matches!(
+        parsed.command,
+        GroveCommand::Restore {
+            recover_quarantine: Some(None),
+            rollback: false,
+            finish: true,
+            ..
+        }
+    ));
+
+    // grove restore --prune-older-than 14d
+    let parsed = Cli::try_parse_from(["grove", "restore", "--prune-older-than", "14d"])
+        .expect("restore --prune-older-than should parse");
+    assert!(matches!(
+        parsed.command,
+        GroveCommand::Restore {
+            prune_older_than: Some(ref dur),
+            ..
+        } if dur == "14d"
+    ));
+
+    // Conflicting restore flags
+    assert!(Cli::try_parse_from([
+        "grove",
+        "restore",
+        "--recover-quarantine",
+        "abc",
+        "--rollback",
+        "--finish",
+    ])
+    .is_err());
+    assert!(Cli::try_parse_from(["grove", "restore", "--repo-id", "r1", "--all-repos"]).is_err());
+}

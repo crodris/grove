@@ -16,6 +16,19 @@ pub enum WriteOutcome {
     AlreadyExists,
 }
 
+/// File type classification returned by [`SafeRoot::lstat_kind`] and
+/// [`SafeRoot::walk_subtree_with_kind`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SafeFileType {
+    Regular,
+    Dir,
+    Symlink,
+    Fifo,
+    Socket,
+    Device,
+    Other,
+}
+
 /// Metadata for a single entry returned by [`SafeRoot::walk_files`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SafeEntry {
@@ -273,6 +286,205 @@ impl SafeRoot {
         }
     }
 
+    /// Streams a regular file from `src_root/src_rel` into `self/dst_rel` via a staged temp
+    /// file + `fsync` + `renameat`, enforcing `cap_bytes` incrementally as bytes are read so
+    /// oversized/growing files fail fast without loading the payload into memory.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stream_copy_from_root(
+        &self,
+        dst_rel: &Path,
+        src_root: &SafeRoot,
+        src_rel: &Path,
+        mode: u32,
+        is_secret: bool,
+        running_total: &mut u64,
+        cap_bytes: Option<u64>,
+        cap_description: &str,
+    ) -> Result<u64, GroveError> {
+        let mut src_file = src_root.open_regular_file(src_rel)?;
+        let effective_mode = validate_write_mode(mode, is_secret)?;
+        let components = validate_non_empty_rel_path(dst_rel)?;
+        let (parents, leaf) = split_parent_leaf(&components);
+        let parent_fd = self.ensure_parent_dirs(parents, dst_rel)?;
+        let leaf_cstr = os_str_to_cstr(leaf)?;
+
+        match lstat_at(parent_fd.as_raw_fd(), &leaf_cstr) {
+            Ok(st) => ensure_regular_lstat(&st, dst_rel, "replace")?,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+
+        let (tmp_cstr, copied, mut guard) = self.stream_to_staged_temp(
+            parent_fd.as_raw_fd(),
+            &mut src_file,
+            effective_mode,
+            is_secret,
+            running_total,
+            cap_bytes,
+            cap_description,
+        )?;
+
+        let rc = unsafe {
+            libc::renameat(
+                parent_fd.as_raw_fd(),
+                tmp_cstr.as_ptr(),
+                parent_fd.as_raw_fd(),
+                leaf_cstr.as_ptr(),
+            )
+        };
+        if rc < 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        guard.disarm();
+        fsync_dir_fd(parent_fd.as_raw_fd())?;
+        Ok(copied)
+    }
+
+    /// Streams a regular file from `src_root/src_rel` into `self/dst_rel` via an `O_CREAT | O_EXCL`
+    /// staged temp file + `fsync` + atomic no-replace rename without overwriting existing entries.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stream_copy_from_root_noreplace(
+        &self,
+        dst_rel: &Path,
+        src_root: &SafeRoot,
+        src_rel: &Path,
+        mode: u32,
+        is_secret: bool,
+        running_total: &mut u64,
+        cap_bytes: Option<u64>,
+        cap_description: &str,
+    ) -> Result<WriteOutcome, GroveError> {
+        let mut src_file = src_root.open_regular_file(src_rel)?;
+        let effective_mode = validate_write_mode(mode, is_secret)?;
+        let components = validate_non_empty_rel_path(dst_rel)?;
+        let (parents, leaf) = split_parent_leaf(&components);
+        let parent_fd = self.ensure_parent_dirs(parents, dst_rel)?;
+        let leaf_cstr = os_str_to_cstr(leaf)?;
+
+        match lstat_at(parent_fd.as_raw_fd(), &leaf_cstr) {
+            Ok(st) => {
+                ensure_regular_lstat(&st, dst_rel, "replace")?;
+                return Ok(WriteOutcome::AlreadyExists);
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+
+        let (tmp_cstr, _copied, mut guard) = self.stream_to_staged_temp(
+            parent_fd.as_raw_fd(),
+            &mut src_file,
+            effective_mode,
+            is_secret,
+            running_total,
+            cap_bytes,
+            cap_description,
+        )?;
+
+        if rename_noreplace_at(parent_fd.as_raw_fd(), &tmp_cstr, &leaf_cstr)? {
+            guard.disarm();
+            fsync_dir_fd(parent_fd.as_raw_fd())?;
+            return Ok(WriteOutcome::Created);
+        }
+
+        drop(guard);
+        match lstat_at(parent_fd.as_raw_fd(), &leaf_cstr) {
+            Ok(st) => {
+                ensure_regular_lstat(&st, dst_rel, "replace")?;
+                Ok(WriteOutcome::AlreadyExists)
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(WriteOutcome::AlreadyExists),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stream_to_staged_temp(
+        &self,
+        parent_fd: RawFd,
+        src_file: &mut File,
+        effective_mode: u32,
+        is_secret: bool,
+        running_total: &mut u64,
+        cap_bytes: Option<u64>,
+        cap_description: &str,
+    ) -> Result<(CString, u64, TempFileGuard), GroveError> {
+        let (tmp_cstr, mut dst_file, guard) =
+            self.open_staged_temp_writer(parent_fd, effective_mode, is_secret)?;
+        let mut buf = [0u8; 64 * 1024];
+        let mut copied = 0u64;
+        loop {
+            let n = src_file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            let chunk_len = n as u64;
+            *running_total = running_total.saturating_add(chunk_len);
+            if let Some(cap) = cap_bytes {
+                if *running_total > cap {
+                    return Err(GroveError::SafetyRefusal(format!(
+                        "{cap_description} ({} exceeds limit of {cap} bytes); re-run with --allow-large-rescue",
+                        *running_total
+                    )));
+                }
+            }
+            dst_file.write_all(&buf[..n])?;
+            copied = copied.saturating_add(chunk_len);
+        }
+
+        fsync_file_fd(dst_file.as_raw_fd())?;
+        drop(dst_file);
+        Ok((tmp_cstr, copied, guard))
+    }
+
+    /// Calls `fsync()` on a regular file beneath the root without following symlinks.
+    pub fn fsync_regular_file(&self, rel: &Path) -> Result<(), GroveError> {
+        let file = self.open_regular_file(rel)?;
+        fsync_file_fd(file.as_raw_fd())?;
+        Ok(())
+    }
+
+    /// Recursively `fsync()`s all subdirectories beneath the root (bottom-up) and the root itself.
+    pub fn fsync_dir_tree(&self) -> Result<(), GroveError> {
+        self.fsync_dir_recursive(self.dir_fd.as_raw_fd(), Path::new(""))
+    }
+
+    fn fsync_dir_recursive(&self, dir_fd: RawFd, rel_dir: &Path) -> Result<(), GroveError> {
+        let mut subdirs = Vec::new();
+        {
+            let stream = DirStream::open_reopened(dir_fd)?;
+            for entry_res in stream {
+                let (name_cstr, d_type) = entry_res?;
+                if is_dot_or_dotdot(&name_cstr) {
+                    continue;
+                }
+                let is_dir = match d_type {
+                    libc::DT_DIR => true,
+                    libc::DT_UNKNOWN => {
+                        let st = lstat_at(dir_fd, &name_cstr)?;
+                        (st.st_mode & libc::S_IFMT) == libc::S_IFDIR
+                    }
+                    _ => false,
+                };
+                if is_dir {
+                    subdirs.push(name_cstr);
+                }
+            }
+        }
+        subdirs.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+        for name_cstr in subdirs {
+            let name_os = OsStr::from_bytes(name_cstr.as_bytes());
+            let child_rel = if rel_dir.as_os_str().is_empty() {
+                PathBuf::from(name_os)
+            } else {
+                rel_dir.join(name_os)
+            };
+            let child_fd = self.open_child_dir(dir_fd, &name_cstr, false, &child_rel)?;
+            self.fsync_dir_recursive(child_fd.as_raw_fd(), &child_rel)?;
+        }
+        fsync_dir_fd(dir_fd)?;
+        Ok(())
+    }
+
     /// Recursively removes a directory tree beneath `rel` without following symlinks
     /// or crossing mount boundaries.
     ///
@@ -494,6 +706,14 @@ impl SafeRoot {
     ///
     /// Returns `Ok(None)` if the entry (or a missing intermediate directory) does not exist.
     pub fn lstat(&self, rel: &Path) -> Result<Option<SafeEntry>, GroveError> {
+        Ok(self.lstat_kind(rel)?.map(|(entry, _)| entry))
+    }
+
+    /// Inspects metadata and exact POSIX file type of an entry beneath the root without
+    /// following a leaf symlink or opening special files.
+    ///
+    /// Returns `Ok(None)` if the entry (or a missing intermediate directory) does not exist.
+    pub fn lstat_kind(&self, rel: &Path) -> Result<Option<(SafeEntry, SafeFileType)>, GroveError> {
         let components = validate_non_empty_rel_path(rel)?;
         let (parents, leaf) = split_parent_leaf(&components);
         let parent_fd = match self.traverse_dirs(parents, false, rel) {
@@ -504,18 +724,160 @@ impl SafeRoot {
         let leaf_cstr = os_str_to_cstr(leaf)?;
         match lstat_at(parent_fd.as_raw_fd(), &leaf_cstr) {
             Ok(st) => {
-                let kind = st.st_mode & libc::S_IFMT;
-                Ok(Some(SafeEntry {
+                let file_type = stat_file_type(&st);
+                let entry = SafeEntry {
                     rel_path: rel.to_path_buf(),
-                    is_dir: kind == libc::S_IFDIR,
-                    is_symlink: kind == libc::S_IFLNK,
+                    is_dir: file_type == SafeFileType::Dir,
+                    is_symlink: file_type == SafeFileType::Symlink,
                     mode: stat_mode_u32(&st) & 0o7777,
                     size: st.st_size as u64,
-                }))
+                };
+                Ok(Some((entry, file_type)))
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(err) => Err(err.into()),
         }
+    }
+
+    /// Walks all entries (including regular files, directories, symlinks, and special files
+    /// such as FIFOs, sockets, and devices) beneath `rel_dir` without following symlinks,
+    /// opening special files, or crossing mount boundaries.
+    pub fn walk_subtree_with_kind<F>(
+        &self,
+        rel_dir: &Path,
+        mut prune: F,
+    ) -> Result<Vec<(SafeEntry, SafeFileType)>, GroveError>
+    where
+        F: FnMut(&Path, SafeFileType) -> Result<bool, GroveError>,
+    {
+        let components = validate_rel_path(rel_dir)?;
+        let mut results = Vec::new();
+        if components.is_empty() {
+            self.walk_dir_typed(
+                self.dir_fd.as_raw_fd(),
+                Path::new(""),
+                &mut prune,
+                &mut results,
+            )?;
+        } else {
+            let start_fd = self.traverse_dirs(&components, false, rel_dir)?;
+            let mut normalized_rel = PathBuf::new();
+            for comp in &components {
+                normalized_rel.push(comp);
+            }
+            self.walk_dir_typed(
+                start_fd.as_raw_fd(),
+                &normalized_rel,
+                &mut prune,
+                &mut results,
+            )?;
+        }
+        Ok(results)
+    }
+
+    fn walk_dir_typed<F>(
+        &self,
+        dir_fd: RawFd,
+        rel_dir: &Path,
+        prune: &mut F,
+        results: &mut Vec<(SafeEntry, SafeFileType)>,
+    ) -> Result<(), GroveError>
+    where
+        F: FnMut(&Path, SafeFileType) -> Result<bool, GroveError>,
+    {
+        let mut names = Vec::new();
+        {
+            let stream = DirStream::open_reopened(dir_fd)?;
+            for entry_res in stream {
+                let (name_cstr, _d_type) = entry_res?;
+                if is_dot_or_dotdot(&name_cstr) {
+                    continue;
+                }
+                names.push(name_cstr);
+            }
+        }
+        names.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+
+        for name_cstr in names {
+            let name_os = OsStr::from_bytes(name_cstr.as_bytes());
+            let child_rel = if rel_dir.as_os_str().is_empty() {
+                PathBuf::from(name_os)
+            } else {
+                rel_dir.join(name_os)
+            };
+
+            let st = match lstat_at(dir_fd, &name_cstr) {
+                Ok(st) => st,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err.into()),
+            };
+
+            let file_type = stat_file_type(&st);
+            let mode = stat_mode_u32(&st) & 0o7777;
+            let size = st.st_size as u64;
+
+            if prune(&child_rel, file_type)? {
+                continue;
+            }
+
+            match file_type {
+                SafeFileType::Dir => {
+                    if stat_dev_u64(&st) != self.root_dev {
+                        return Err(GroveError::SafetyRefusal(format!(
+                            "refusing mount boundary crossing at {}",
+                            child_rel.display()
+                        )));
+                    }
+                    let child_fd = self.open_child_dir(dir_fd, &name_cstr, false, &child_rel)?;
+                    results.push((
+                        SafeEntry {
+                            rel_path: child_rel.clone(),
+                            is_dir: true,
+                            is_symlink: false,
+                            mode,
+                            size,
+                        },
+                        SafeFileType::Dir,
+                    ));
+                    self.walk_dir_typed(child_fd.as_raw_fd(), &child_rel, prune, results)?;
+                }
+                SafeFileType::Regular => {
+                    if stat_dev_u64(&st) != self.root_dev {
+                        return Err(GroveError::SafetyRefusal(format!(
+                            "refusing mount boundary crossing at {}",
+                            child_rel.display()
+                        )));
+                    }
+                    results.push((
+                        SafeEntry {
+                            rel_path: child_rel,
+                            is_dir: false,
+                            is_symlink: false,
+                            mode,
+                            size,
+                        },
+                        SafeFileType::Regular,
+                    ));
+                }
+                SafeFileType::Symlink
+                | SafeFileType::Fifo
+                | SafeFileType::Socket
+                | SafeFileType::Device
+                | SafeFileType::Other => {
+                    results.push((
+                        SafeEntry {
+                            rel_path: child_rel,
+                            is_dir: false,
+                            is_symlink: file_type == SafeFileType::Symlink,
+                            mode,
+                            size,
+                        },
+                        file_type,
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Walks all regular files, symlinks, and non-pruned directories beneath the root,
@@ -821,13 +1183,12 @@ impl SafeRoot {
         Ok(())
     }
 
-    fn write_staged_temp(
+    fn open_staged_temp_writer(
         &self,
         parent_fd: RawFd,
-        bytes: &[u8],
         effective_mode: u32,
         is_secret: bool,
-    ) -> Result<(CString, TempFileGuard), GroveError> {
+    ) -> Result<(CString, File, TempFileGuard), GroveError> {
         let pid = std::process::id();
         for _ in 0..64 {
             let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -868,16 +1229,27 @@ impl SafeRoot {
                 }
             }
 
-            let mut file = File::from(owned);
-            file.write_all(bytes)?;
-            fsync_file_fd(file.as_raw_fd())?;
-            drop(file);
-            return Ok((tmp_cstr, guard));
+            return Ok((tmp_cstr, File::from(owned), guard));
         }
 
         Err(GroveError::Operational(
             "failed to allocate unique temp filename after 64 attempts".into(),
         ))
+    }
+
+    fn write_staged_temp(
+        &self,
+        parent_fd: RawFd,
+        bytes: &[u8],
+        effective_mode: u32,
+        is_secret: bool,
+    ) -> Result<(CString, TempFileGuard), GroveError> {
+        let (tmp_cstr, mut file, guard) =
+            self.open_staged_temp_writer(parent_fd, effective_mode, is_secret)?;
+        file.write_all(bytes)?;
+        fsync_file_fd(file.as_raw_fd())?;
+        drop(file);
+        Ok((tmp_cstr, guard))
     }
 }
 
@@ -938,6 +1310,23 @@ fn validate_non_empty_rel_path(rel: &Path) -> Result<Vec<OsString>, GroveError> 
         )));
     }
     Ok(components)
+}
+
+fn ensure_regular_lstat(st: &libc::stat, rel: &Path, verb: &str) -> Result<(), GroveError> {
+    let kind = st.st_mode & libc::S_IFMT;
+    if kind == libc::S_IFLNK {
+        return Err(GroveError::SafetyRefusal(format!(
+            "refusing to {verb} symlink at {}",
+            rel.display()
+        )));
+    }
+    if kind != libc::S_IFREG {
+        return Err(GroveError::SafetyRefusal(format!(
+            "refusing to {verb} non-regular entry at {}",
+            rel.display()
+        )));
+    }
+    Ok(())
 }
 
 fn validate_write_mode(mode: u32, is_secret: bool) -> Result<u32, GroveError> {
@@ -1269,6 +1658,18 @@ impl Drop for DirStream {
         unsafe {
             libc::closedir(self.ptr);
         }
+    }
+}
+
+fn stat_file_type(st: &libc::stat) -> SafeFileType {
+    match st.st_mode & libc::S_IFMT {
+        libc::S_IFREG => SafeFileType::Regular,
+        libc::S_IFDIR => SafeFileType::Dir,
+        libc::S_IFLNK => SafeFileType::Symlink,
+        libc::S_IFIFO => SafeFileType::Fifo,
+        libc::S_IFSOCK => SafeFileType::Socket,
+        libc::S_IFBLK | libc::S_IFCHR => SafeFileType::Device,
+        _ => SafeFileType::Other,
     }
 }
 

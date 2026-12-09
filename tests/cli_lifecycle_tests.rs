@@ -1,12 +1,20 @@
 mod support;
 
 use assert_cmd::Command as AssertCommand;
-use grove::config::{GroveHome, StartMarker, UserConfig};
+use grove::config::{
+    write_json_atomic, GroveHome, QuarantineMode, QuarantinePhase, QuarantineRecord, SavedManifest,
+    StartMarker, UserConfig, STATE_SCHEMA_VERSION,
+};
+use grove::git::GitRunner;
 use grove::hooks::{self, HookInstallOutcome, GROVE_HOOK_SENTINEL, MAX_ADDITIONAL_CONTEXT_BYTES};
 use grove::hydrate::HydrateOutcome;
+use grove::locks::LockManager;
+use grove::quarantine::enter_quarantine;
+use grove::restore::list_snapshots;
 use grove::trust::TrustState;
-use std::fs;
-use std::os::unix::fs::{symlink, PermissionsExt};
+use std::collections::BTreeMap;
+use std::fs::{self, DirBuilder};
+use std::os::unix::fs::{symlink, DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use support::{canonical, git_ok, ReadOnlyGuard, TestRepo};
 use tempfile::TempDir;
@@ -1766,8 +1774,58 @@ fn uninstall_purge_saved_failure_preserves_enrollment_and_succeeds_on_retry() {
     assert!(saved_keep.is_file());
     assert!(saved_drop.is_file());
 
-    // Repair malformed quarantine JSON to reference snap-1 and retry uninstall --purge-saved.
-    fs::write(&q_file, r#"{"snapshot_id":"snap-1"}"#).unwrap();
+    // Repair malformed quarantine JSON to a valid QuarantineRecord referencing snap-1:
+    // `--purge-saved` must purge unreferenced snap-2, preserve snap-1, AND fail closed
+    // with exit 3 (`SafetyRefusal`) so the active quarantine & snap-1 are never stranded.
+    let valid_q = QuarantineRecord {
+        version: STATE_SCHEMA_VERSION,
+        repo_id: repo_id.clone(),
+        original_path: repo.root.join("missing-wt").to_string_lossy().into_owned(),
+        quarantine_path: repo
+            .root
+            .join(".grove-q-missing")
+            .to_string_lossy()
+            .into_owned(),
+        gitdir: repo
+            .common_dir()
+            .join("worktrees/missing")
+            .to_string_lossy()
+            .into_owned(),
+        admin_backup_dir: q_file
+            .parent()
+            .unwrap()
+            .join("corrupt-admin")
+            .to_string_lossy()
+            .into_owned(),
+        was_already_locked: false,
+        mode: QuarantineMode::Rm,
+        phase: QuarantinePhase::Deleting,
+        snapshot_id: Some("snap-1".to_string()),
+        pid: 42,
+        started_at_os: "1:1".to_string(),
+    };
+    write_json_atomic(&q_file, &valid_q, 0o600).unwrap();
+
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["uninstall", "--purge-saved"])
+        .assert()
+        .code(3);
+
+    assert!(
+        repo.common_dir().join("grove/id").is_file(),
+        "grove/id must remain intact while quarantine record exists"
+    );
+    assert!(
+        saved_keep.is_file(),
+        "quarantine-referenced snap-1 must be preserved"
+    );
+    assert!(
+        !saved_drop.exists(),
+        "unreferenced snap-2 must be purged even while snap-1 is preserved"
+    );
+
+    // Resolve/clear quarantine record, then retry `uninstall --purge-saved` -> succeeds cleanly.
+    fs::remove_file(&q_file).unwrap();
     grove_cmd(&home_dir, &grove_home, &repo.path)
         .args(["uninstall", "--purge-saved"])
         .assert()
@@ -1780,12 +1838,8 @@ fn uninstall_purge_saved_failure_preserves_enrollment_and_succeeds_on_retry() {
         "enrollment must be removed after retry succeeds"
     );
     assert!(
-        saved_keep.is_file(),
-        "quarantine-referenced snap-1 must be preserved on successful purge"
-    );
-    assert!(
-        !saved_drop.exists(),
-        "unreferenced snap-2 must be purged on successful retry"
+        !saved_keep.exists(),
+        "remaining saved snapshots must be purged once quarantine is resolved"
     );
 }
 
@@ -1884,4 +1938,594 @@ fn uninstall_in_cp_r_copy_fails_closed_when_original_grove_id_is_unreadable() {
         "unreadable original grove/id must NEVER be misclassified as a moved repo and unenrolled"
     );
     assert!(orig_id_path.is_file());
+}
+
+#[test]
+fn uninstall_refuses_active_quarantine_protects_symlinks_matches_manifest_id_and_recovers_pruned_dead_quarantine(
+) {
+    let repo = TestRepo::new_with_origin("main");
+    let home_tmp = TempDir::new().unwrap();
+    let home_dir = canonical(home_tmp.path());
+    let grove_home = home_dir.join(".grove");
+
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+
+    let cfg = UserConfig::load(&grove_home.join("config.toml")).expect("load config");
+    let repo_id = cfg.repos.keys().next().expect("enrolled repo id").clone();
+    let home = GroveHome::ensure_initialized_at(grove_home.clone()).unwrap();
+    let locks = LockManager::from_home(&home);
+    let git = GitRunner::new();
+
+    // 1. Live active quarantine record refuses plain `grove uninstall` with exit 3,
+    //    preserving `config.toml`, `slots.json`, `worktree-*.lock`, and `<common-dir>/grove/id`.
+    let wt_out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["new", "feat/uninst-quar"])
+        .output()
+        .expect("grove new");
+    assert!(wt_out.status.success());
+    let wt_path = canonical(Path::new(String::from_utf8_lossy(&wt_out.stdout).trim()));
+    let gd_out = git_ok(
+        &wt_path,
+        &["rev-parse", "--path-format=absolute", "--git-dir"],
+    );
+    let wt_gd = canonical(Path::new(gd_out.trim()));
+
+    let mut aq = {
+        let _lk = locks.acquire_worktree_path(&wt_gd, None).unwrap();
+        enter_quarantine(
+            &home,
+            &git,
+            &repo_id,
+            &wt_path,
+            &wt_gd,
+            QuarantineMode::Rm,
+            true,
+        )
+        .expect("enter quarantine")
+    };
+    let q_dir = PathBuf::from(&aq.record.quarantine_path);
+
+    // Active (current PID) quarantine must cause `grove uninstall` to fail closed with exit 3.
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .arg("uninstall")
+        .assert()
+        .code(3);
+    assert!(repo.common_dir().join("grove/id").is_file());
+    assert!(UserConfig::load(&grove_home.join("config.toml"))
+        .unwrap()
+        .repos
+        .contains_key(&repo_id));
+
+    // 2. `--purge-saved` matches `manifest.snapshot_id` even when directory name differs,
+    //    and refuses symlinks inside `$GROVE_HOME/saved/` without following them.
+    let prot_sid = "20261209T010101Z-42-prot99";
+    let alias_snap_dir = grove_home
+        .join("saved")
+        .join(&repo_id)
+        .join("feat-uninst-quar")
+        .join("dir-name-alias");
+    let drop_snap_dir = grove_home
+        .join("saved")
+        .join(&repo_id)
+        .join("feat-uninst-quar")
+        .join("drop-unprotected");
+    DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&alias_snap_dir)
+        .unwrap();
+    DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&drop_snap_dir)
+        .unwrap();
+    let prot_manifest = SavedManifest {
+        version: STATE_SCHEMA_VERSION,
+        snapshot_id: prot_sid.to_string(),
+        repo_id: repo_id.clone(),
+        baseline_remote_url_normalized: None,
+        branch: Some("feat/uninst-quar".to_string()),
+        head_sha: None,
+        unborn_head: false,
+        was_detached: false,
+        created_at: "2026-12-09T01:01:01Z".to_string(),
+        snapshot_encoding: "git-canonical".to_string(),
+        has_git_bundle: false,
+        prerequisite_oids: Vec::new(),
+        bundle_refs: BTreeMap::new(),
+        intent_to_add_paths: Vec::new(),
+        lfs_objects: Vec::new(),
+        raw_filtered_files: Vec::new(),
+        rescued_files: vec!["keep.txt".to_string()],
+        rescued_symlinks: Vec::new(),
+        rescued_nested_repos: Vec::new(),
+    };
+    write_json_atomic(&alias_snap_dir.join("manifest.json"), &prot_manifest, 0o600).unwrap();
+    fs::write(
+        alias_snap_dir.join("keep.txt"),
+        "protected-by-manifest-id\n",
+    )
+    .unwrap();
+    fs::write(drop_snap_dir.join("drop.txt"), "drop-me\n").unwrap();
+
+    // Place a symlinked branch directory pointing to an external directory with a canary file.
+    let external_dir = home_dir.join("external-victim");
+    fs::create_dir_all(&external_dir).unwrap();
+    let external_canary = external_dir.join("canary.txt");
+    fs::write(&external_canary, "do not touch\n").unwrap();
+    let sym_branch = grove_home.join("saved").join(&repo_id).join("sym-branch");
+    symlink(&external_dir, &sym_branch).unwrap();
+
+    // Point a second quarantine record at `prot_sid` so `protected` is non-empty.
+    let q2_path = home
+        .quarantine_record_path(&repo_id, "feedface01234567")
+        .unwrap();
+    let q2 = QuarantineRecord {
+        version: STATE_SCHEMA_VERSION,
+        repo_id: repo_id.clone(),
+        original_path: repo
+            .root
+            .join("other-missing")
+            .to_string_lossy()
+            .into_owned(),
+        quarantine_path: repo
+            .root
+            .join(".grove-q-other")
+            .to_string_lossy()
+            .into_owned(),
+        gitdir: repo
+            .common_dir()
+            .join("worktrees/other")
+            .to_string_lossy()
+            .into_owned(),
+        admin_backup_dir: q2_path
+            .parent()
+            .unwrap()
+            .join("feedface-admin")
+            .to_string_lossy()
+            .into_owned(),
+        was_already_locked: false,
+        mode: QuarantineMode::Rm,
+        phase: QuarantinePhase::Deleting,
+        snapshot_id: Some(prot_sid.to_string()),
+        pid: std::process::id(),
+        started_at_os: aq.record.started_at_os.clone(),
+    };
+    write_json_atomic(&q2_path, &q2, 0o600).unwrap();
+
+    // `--purge-saved` must refuse the symlink with exit 3 and NEVER touch `external_canary`.
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["uninstall", "--purge-saved"])
+        .assert()
+        .code(3);
+    assert_eq!(
+        fs::read_to_string(&external_canary).unwrap(),
+        "do not touch\n"
+    );
+
+    // Remove the symlink; now `--purge-saved` preserves `dir-name-alias` (matched via
+    // `manifest.snapshot_id`), deletes `drop-unprotected`, and refuses exit 3 for active quarantine.
+    fs::remove_file(&sym_branch).unwrap();
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["uninstall", "--purge-saved"])
+        .assert()
+        .code(3);
+    assert!(
+        alias_snap_dir.join("keep.txt").is_file(),
+        "snapshot matched by manifest.snapshot_id must be preserved"
+    );
+    assert!(
+        !drop_snap_dir.exists(),
+        "unprotected snapshot must be purged"
+    );
+
+    // 3. `uninstall --with-worktrees` rolls back an externally-pruned dead-PID quarantine BEFORE
+    //    `list_worktrees`, discovering and removing the recovered Grove worktree cleanly!
+    fs::remove_file(&q2_path).unwrap();
+    aq.record.pid = 999_993;
+    aq.record.started_at_os = "1:0".to_string();
+    write_json_atomic(&aq.record_path, &aq.record, 0o600).unwrap();
+    // Externally prune `<gitdir>` so `git worktree list` would NOT know about `wt_path` without rollback!
+    fs::remove_dir_all(&wt_gd).unwrap();
+
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["uninstall", "--with-worktrees", "--purge-saved"])
+        .assert()
+        .success();
+
+    assert!(
+        !wt_path.exists(),
+        "recovered Grove worktree must be removed"
+    );
+    assert!(!q_dir.exists(), "quarantine dir must be removed");
+    assert!(!repo.common_dir().join("grove/id").exists());
+    assert!(!UserConfig::load(&grove_home.join("config.toml"))
+        .unwrap()
+        .repos
+        .contains_key(&repo_id));
+}
+
+#[test]
+fn uninstall_purge_saved_preserves_staging_when_no_quarantine_protections() {
+    let repo = TestRepo::new_with_origin("main");
+    let home_tmp = TempDir::new().unwrap();
+    let home_dir = canonical(home_tmp.path());
+    let grove_home = home_dir.join(".grove");
+
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+
+    let cfg = UserConfig::load(&grove_home.join("config.toml")).expect("load config");
+    let repo_id = cfg.repos.keys().next().expect("enrolled repo id").clone();
+
+    let saved_repo_dir = grove_home.join("saved").join(&repo_id);
+    let normal_snap = saved_repo_dir.join("feat-old/snap-1/data.txt");
+    let staging_top = saved_repo_dir.join(".staging-active/staged.tmp");
+    let staging_nested = saved_repo_dir.join("feat-branch/.staging-branch/staged2.tmp");
+    fs::create_dir_all(normal_snap.parent().unwrap()).unwrap();
+    fs::create_dir_all(staging_top.parent().unwrap()).unwrap();
+    fs::create_dir_all(staging_nested.parent().unwrap()).unwrap();
+    fs::write(&normal_snap, "old-snapshot\n").unwrap();
+    fs::write(&staging_top, "in-progress-top\n").unwrap();
+    fs::write(&staging_nested, "in-progress-nested\n").unwrap();
+
+    // No quarantine records exist at all: `--purge-saved` must still traverse instead of
+    // blind `remove_dir_all`, purging normal snapshots while preserving `.staging-*` & repo dir.
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["uninstall", "--purge-saved"])
+        .assert()
+        .success();
+
+    assert!(
+        !saved_repo_dir.join("feat-old").exists(),
+        "normal unreferenced snapshot and its now-empty branch dir must be purged"
+    );
+    assert!(
+        saved_repo_dir.is_dir(),
+        "saved repo dir must remain intact while staging directories exist"
+    );
+    assert_eq!(
+        fs::read_to_string(&staging_top).unwrap(),
+        "in-progress-top\n"
+    );
+    assert_eq!(
+        fs::read_to_string(&staging_nested).unwrap(),
+        "in-progress-nested\n"
+    );
+}
+
+#[test]
+fn uninstall_purge_saved_rejects_schema_invalid_json_quarantine_record_before_purge() {
+    let repo = TestRepo::new_with_origin("main");
+    let home_tmp = TempDir::new().unwrap();
+    let home_dir = canonical(home_tmp.path());
+    let grove_home = home_dir.join(".grove");
+
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+
+    let cfg = UserConfig::load(&grove_home.join("config.toml")).expect("load config");
+    let repo_id = cfg.repos.keys().next().expect("enrolled repo id").clone();
+
+    let saved_file = grove_home
+        .join("saved")
+        .join(&repo_id)
+        .join("feat-a")
+        .join("snap-1")
+        .join("keep.txt");
+    fs::create_dir_all(saved_file.parent().unwrap()).unwrap();
+    fs::write(&saved_file, "must-survive\n").unwrap();
+
+    // Valid JSON `{}` that lacks required QuarantineRecord fields (`version`, `phase`, etc.).
+    let q_file = grove_home
+        .join("quarantine")
+        .join(&repo_id)
+        .join("missing-fields.json");
+    fs::create_dir_all(q_file.parent().unwrap()).unwrap();
+    fs::write(&q_file, "{}").unwrap();
+
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["uninstall", "--purge-saved"])
+        .assert()
+        .failure();
+
+    assert!(
+        saved_file.is_file(),
+        "saved snapshot MUST remain intact when quarantine record fails schema validation"
+    );
+    assert_eq!(fs::read_to_string(&saved_file).unwrap(), "must-survive\n");
+    assert!(
+        repo.common_dir().join("grove/id").is_file(),
+        "enrollment metadata must remain intact on failed uninstall"
+    );
+}
+
+#[test]
+fn uninstall_with_worktrees_and_purge_saved_preserves_same_run_rescue_snapshots() {
+    let repo = TestRepo::new_with_origin("main");
+    let home_tmp = TempDir::new().unwrap();
+    let home_dir = canonical(home_tmp.path());
+    let grove_home = home_dir.join(".grove");
+    let home = GroveHome::ensure_initialized_at(grove_home.clone()).unwrap();
+    let git = GitRunner::new();
+
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+
+    let cfg = UserConfig::load(&grove_home.join("config.toml")).expect("load config");
+    let repo_id = cfg.repos.keys().next().expect("enrolled repo id").clone();
+
+    // Create an old saved snapshot that SHOULD be purged by `--purge-saved`.
+    let old_snap_dir = grove_home
+        .join("saved")
+        .join(&repo_id)
+        .join("feat-ancient")
+        .join("20260101T000000Z-1-aaaaaa");
+    DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&old_snap_dir)
+        .unwrap();
+    fs::write(old_snap_dir.join("stale.txt"), "stale snapshot\n").unwrap();
+
+    // Create a dirty Grove-linked worktree AND a clean Grove-linked worktree.
+    let dirty_out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["new", "feat/dirty-uninstall"])
+        .output()
+        .expect("grove new feat/dirty-uninstall");
+    assert!(dirty_out.status.success());
+    let wt_dirty = canonical(Path::new(String::from_utf8_lossy(&dirty_out.stdout).trim()));
+    fs::write(
+        wt_dirty.join("unsaved-important.txt"),
+        "precious untracked data\n",
+    )
+    .unwrap();
+
+    let clean_out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["new", "feat/clean-uninstall"])
+        .output()
+        .expect("grove new feat/clean-uninstall");
+    assert!(clean_out.status.success());
+    let wt_clean = canonical(Path::new(String::from_utf8_lossy(&clean_out.stdout).trim()));
+
+    let uninst_out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["uninstall", "--with-worktrees", "--purge-saved"])
+        .output()
+        .expect("grove uninstall --with-worktrees --purge-saved");
+    assert!(
+        uninst_out.status.success(),
+        "uninstall --with-worktrees --purge-saved failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&uninst_out.stdout),
+        String::from_utf8_lossy(&uninst_out.stderr)
+    );
+    let stderr_str = String::from_utf8_lossy(&uninst_out.stderr);
+
+    assert!(!wt_dirty.exists(), "dirty worktree must be removed");
+    assert!(!wt_clean.exists(), "clean worktree must be removed");
+    assert!(
+        !old_snap_dir.exists(),
+        "old saved snapshot must be purged by --purge-saved"
+    );
+    assert!(
+        !repo.common_dir().join("grove/id").exists(),
+        "grove/id must be removed after uninstall"
+    );
+
+    // The rescue snapshot created during this invocation MUST survive purge and remain restorable!
+    let surviving_snaps =
+        list_snapshots(&home, &git, None, Some(&repo_id), false, None).expect("list_snapshots");
+    assert_eq!(
+        surviving_snaps.len(),
+        1,
+        "expected exactly the fresh dirty-worktree rescue snapshot to survive; found {surviving_snaps:?}"
+    );
+    let rescue_sid = &surviving_snaps[0].manifest.snapshot_id;
+    assert!(
+        stderr_str.contains(rescue_sid) && stderr_str.contains("preserved rescue snapshot"),
+        "uninstall stderr must report preserving {rescue_sid}; got:\n{stderr_str}"
+    );
+
+    // Restore the surviving rescue snapshot via CLI `--repo-id <repo_id> --apply <sid> --path ...`
+    // and verify the untracked worktree data is completely intact!
+    let restore_dir = repo.root.join("restored-after-uninstall");
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args([
+            "restore",
+            "--repo-id",
+            &repo_id,
+            "--apply",
+            rescue_sid,
+            "--path",
+            restore_dir.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+
+    assert_eq!(
+        fs::read_to_string(restore_dir.join("unsaved-important.txt")).unwrap(),
+        "precious untracked data\n"
+    );
+}
+
+#[test]
+fn uninstall_prunes_orphaned_stable_and_legacy_worktree_locks_preserving_live_ones() {
+    let repo_a = TestRepo::new_with_origin("main");
+    let repo_b = TestRepo::new_with_origin("main");
+    let home_tmp = TempDir::new().unwrap();
+    let home_dir = canonical(home_tmp.path());
+    let grove_home = home_dir.join(".grove");
+
+    grove_cmd(&home_dir, &grove_home, &repo_a.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+    grove_cmd(&home_dir, &grove_home, &repo_b.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+
+    let wt_a_out = grove_cmd(&home_dir, &grove_home, &repo_a.path)
+        .args(["new", "feat/repo-a-wt"])
+        .output()
+        .unwrap();
+    assert!(wt_a_out.status.success());
+    let wt_a = canonical(Path::new(String::from_utf8_lossy(&wt_a_out.stdout).trim()));
+
+    let wt_b_out = grove_cmd(&home_dir, &grove_home, &repo_b.path)
+        .args(["new", "feat/repo-b-wt"])
+        .output()
+        .unwrap();
+    assert!(wt_b_out.status.success());
+    let wt_b = canonical(Path::new(String::from_utf8_lossy(&wt_b_out.stdout).trim()));
+
+    let home = GroveHome::ensure_initialized_at(grove_home.clone()).unwrap();
+    let locks = LockManager::from_home(&home);
+
+    let wt_a_gd = canonical(Path::new(
+        git_ok(&wt_a, &["rev-parse", "--path-format=absolute", "--git-dir"]).trim(),
+    ));
+    let wt_b_gd = canonical(Path::new(
+        git_ok(&wt_b, &["rev-parse", "--path-format=absolute", "--git-dir"]).trim(),
+    ));
+
+    // Ensure both stable `worktree-id-<32hex>.lock` and legacy `worktree-<dev>-<ino>.lock`
+    // exist for repo_a's worktree, repo_b's worktree, and dead orphans.
+    let meta_a = fs::metadata(&wt_a_gd).unwrap();
+    let meta_b = fs::metadata(&wt_b_gd).unwrap();
+
+    let wt_a_stable = locks.worktree_lock_path_for_gitdir(&wt_a_gd).unwrap();
+    let wt_a_legacy = locks.worktree_lock_path(meta_a.dev(), meta_a.ino());
+    let wt_b_stable = locks.worktree_lock_path_for_gitdir(&wt_b_gd).unwrap();
+    let wt_b_legacy = locks.worktree_lock_path(meta_b.dev(), meta_b.ino());
+    let orphan_stable = home
+        .locks_dir()
+        .join("worktree-id-0123456789abcdef0123456789abcdef.lock");
+    let orphan_legacy = locks.worktree_lock_path(999_999, 888_888);
+
+    // Touch / acquire-and-drop each lockfile.
+    drop(locks.acquire_worktree_path(&wt_a_gd, None).unwrap());
+    drop(
+        locks
+            .acquire_worktree(meta_a.dev(), meta_a.ino(), None)
+            .unwrap(),
+    );
+    drop(locks.acquire_worktree_path(&wt_b_gd, None).unwrap());
+    drop(
+        locks
+            .acquire_worktree(meta_b.dev(), meta_b.ino(), None)
+            .unwrap(),
+    );
+    fs::write(&orphan_stable, b"").unwrap();
+    fs::write(&orphan_legacy, b"").unwrap();
+
+    // Uninstall repo_a with `--with-worktrees`: prunes repo_a's and orphan stable+legacy locks,
+    // while preserving repo_b's live stable+legacy locks!
+    grove_cmd(&home_dir, &grove_home, &repo_a.path)
+        .args(["uninstall", "--with-worktrees"])
+        .assert()
+        .success();
+
+    assert!(
+        !wt_a_stable.exists(),
+        "uninstalled repo's stable worktree-id lockfile must be pruned"
+    );
+    assert!(
+        !wt_a_legacy.exists(),
+        "uninstalled repo's legacy worktree lockfile must be pruned"
+    );
+    assert!(
+        !orphan_stable.exists(),
+        "orphaned stable worktree-id lockfile must be pruned"
+    );
+    assert!(
+        !orphan_legacy.exists(),
+        "orphaned legacy worktree lockfile must be pruned"
+    );
+    assert!(
+        wt_b_stable.is_file(),
+        "remaining enrolled repo's live stable worktree-id lockfile must be preserved"
+    );
+    assert!(
+        wt_b_legacy.is_file(),
+        "remaining enrolled repo's live legacy worktree lockfile must be preserved"
+    );
+}
+
+#[test]
+fn uninstall_skips_pruning_worktree_locks_when_remaining_repo_worktrees_cannot_be_listed() {
+    let repo_a = TestRepo::new_with_origin("main");
+    let repo_b = TestRepo::new_with_origin("main");
+    let home_tmp = TempDir::new().unwrap();
+    let home_dir = canonical(home_tmp.path());
+    let grove_home = home_dir.join(".grove");
+
+    grove_cmd(&home_dir, &grove_home, &repo_a.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+    grove_cmd(&home_dir, &grove_home, &repo_b.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+
+    let wt_b_out = grove_cmd(&home_dir, &grove_home, &repo_b.path)
+        .args(["new", "feat/repo-b-unlistable"])
+        .output()
+        .unwrap();
+    assert!(wt_b_out.status.success());
+    let wt_b = canonical(Path::new(String::from_utf8_lossy(&wt_b_out.stdout).trim()));
+    let wt_b_gd = canonical(Path::new(
+        git_ok(&wt_b, &["rev-parse", "--path-format=absolute", "--git-dir"]).trim(),
+    ));
+
+    let home = GroveHome::ensure_initialized_at(grove_home.clone()).unwrap();
+    let locks = LockManager::from_home(&home);
+    let meta_b = fs::metadata(&wt_b_gd).unwrap();
+    let wt_b_stable = locks.worktree_lock_path_for_gitdir(&wt_b_gd).unwrap();
+    let wt_b_legacy = locks.worktree_lock_path(meta_b.dev(), meta_b.ino());
+    let orphan_stable = home
+        .locks_dir()
+        .join("worktree-id-fedcba9876543210fedcba9876543210.lock");
+
+    drop(locks.acquire_worktree_path(&wt_b_gd, None).unwrap());
+    drop(
+        locks
+            .acquire_worktree(meta_b.dev(), meta_b.ino(), None)
+            .unwrap(),
+    );
+    fs::write(&orphan_stable, b"").unwrap();
+
+    // Make remaining enrolled `repo_b` un-listable by `git worktree list` (e.g., offline/moved disk).
+    let repo_b_hidden = repo_b.root.join("repo-b-temporarily-unavailable");
+    fs::rename(&repo_b.path, &repo_b_hidden).expect("temporarily hide repo_b");
+
+    grove_cmd(&home_dir, &grove_home, &repo_a.path)
+        .args(["uninstall", "--with-worktrees"])
+        .assert()
+        .success();
+
+    // Restore `repo_b` path before assertions / TempDir cleanup.
+    fs::rename(&repo_b_hidden, &repo_b.path).expect("restore repo_b");
+
+    assert!(
+        wt_b_stable.is_file(),
+        "remaining un-listable repo's stable lockfile must NOT be pruned"
+    );
+    assert!(
+        wt_b_legacy.is_file(),
+        "remaining un-listable repo's legacy lockfile must NOT be pruned"
+    );
+    assert!(
+        orphan_stable.is_file(),
+        "lock pruning must be skipped altogether when a remaining repo fails list_worktrees"
+    );
 }

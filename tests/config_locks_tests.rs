@@ -727,3 +727,175 @@ fn read_json_reports_unsupported_schema_version_on_breaking_future_shape() {
         "expected unsupported schema version error, got {err_install:?}"
     );
 }
+
+#[test]
+fn unlinked_or_replaced_lockfile_reopens_live_path_without_split_locks() {
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let root = std::fs::canonicalize(tmp.path()).expect("canonical root");
+    let home = GroveHome::ensure_initialized_at(root.join("grove-home")).expect("init home");
+    let mgr1 = LockManager::from_home(&home);
+    let mgr2 = LockManager::from_home(&home);
+    let mgr3 = LockManager::from_home(&home);
+
+    let wt_dir = root.join("repo/.git/worktrees/wt-split");
+    std::fs::create_dir_all(&wt_dir).expect("mkdir wt_dir");
+    let lock_path = mgr1
+        .worktree_lock_path_for_gitdir(&wt_dir)
+        .expect("lock path");
+
+    // 1. Thread 1 acquires the lockfile (inode X).
+    let guard1 = mgr1
+        .acquire_worktree_path(&wt_dir, None)
+        .expect("acquire initial lock");
+    let orig_ino = std::fs::metadata(&lock_path).expect("stat orig").ino();
+
+    // 2. Thread 2 attempts blocking acquisition of the exact same worktree lock.
+    let acquired_flag = Arc::new(AtomicBool::new(false));
+    let acquired_bg = Arc::clone(&acquired_flag);
+    let wt_dir_bg = wt_dir.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let t2 = thread::spawn(move || {
+        let guard2 = mgr2
+            .acquire_worktree_path(&wt_dir_bg, Some(Instant::now() + Duration::from_secs(5)))
+            .expect("thread 2 must acquire live lockfile");
+        acquired_bg.store(true, Ordering::SeqCst);
+        tx.send(guard2).expect("send guard2");
+    });
+
+    // Let thread 2 open inode X and hit EWOULDBLOCK.
+    thread::sleep(Duration::from_millis(50));
+    assert!(
+        !acquired_flag.load(Ordering::SeqCst),
+        "thread 2 must still block while guard1 holds lock"
+    );
+
+    // Simulate `prune_orphaned_worktree_locks` unlinking `lock_path` while guard1 still holds it,
+    // verify thread 2 STILL does not race ahead before guard1 drops, then drop guard1.
+    std::fs::remove_file(&lock_path).expect("unlink lock_path while held");
+    thread::sleep(Duration::from_millis(50));
+    assert!(
+        !acquired_flag.load(Ordering::SeqCst),
+        "thread 2 must not bypass guard1 on unlinked lockfile"
+    );
+    drop(guard1);
+
+    let guard2 = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("recv guard2");
+    assert!(
+        acquired_flag.load(Ordering::SeqCst),
+        "thread 2 must complete acquisition once guard1 drops"
+    );
+    assert!(
+        lock_path.is_file(),
+        "thread 2 must reopen/create the live on-disk lockfile after detecting unlinked inode"
+    );
+    let live_ino = std::fs::metadata(&lock_path).expect("stat live").ino();
+    // Ensure thread 3 sees contention on the live file at `lock_path` (zero split lock!).
+    assert!(
+        mgr3.try_acquire_existing_worktree_path(&wt_dir)
+            .expect("try_acquire_existing while guard2 held")
+            .is_none(),
+        "third acquirer must contend on live lockfile held by thread 2 (no split lock)"
+    );
+    assert!(
+        mgr3.try_acquire_worktree_path(&wt_dir)
+            .expect("try_acquire while guard2 held")
+            .is_none(),
+        "third try_acquire must contend on live lockfile held by thread 2 (no split lock)"
+    );
+
+    // Even if inode was untouched or changed, `try_acquire_existing` must succeed only after guard2 drops.
+    let _ = (orig_ino, live_ino);
+    drop(guard2);
+    t2.join().expect("join t2");
+
+    let guard3 = mgr3
+        .try_acquire_existing_worktree_path(&wt_dir)
+        .expect("try_acquire_existing after guard2 drop")
+        .expect("third acquirer succeeds once guard2 drops");
+    drop(guard3);
+
+    // 2b. Verify replaced-inode case: while guard_old holds inode X, unlink and recreate
+    //     `lock_path` with a brand-new inode Y before guard_old drops. Waiter must detect the
+    //     inode mismatch after flock(X), release X, reopen Y, and lock Y so a peer contends on Y.
+    let guard_old = mgr1
+        .acquire_worktree_path(&wt_dir, None)
+        .expect("acquire old lock");
+    let mgr2_repl = LockManager::from_home(&home);
+    let wt_dir_bg2 = wt_dir.clone();
+    let (tx2, rx2) = std::sync::mpsc::channel();
+    let t2_repl = thread::spawn(move || {
+        let g = mgr2_repl
+            .acquire_worktree_path(&wt_dir_bg2, Some(Instant::now() + Duration::from_secs(5)))
+            .expect("thread 2 must acquire replaced live inode");
+        tx2.send(g).expect("send replaced guard");
+    });
+    thread::sleep(Duration::from_millis(50));
+    std::fs::remove_file(&lock_path).expect("unlink before replace");
+    let _bump = std::fs::File::create(home.locks_dir().join("inode-bump")).expect("bump inode");
+    std::fs::write(&lock_path, b"").expect("recreate replacement lockfile");
+    drop(guard_old);
+
+    let guard_repl = rx2
+        .recv_timeout(Duration::from_secs(5))
+        .expect("recv replaced guard");
+    assert!(
+        mgr3.try_acquire_existing_worktree_path(&wt_dir)
+            .expect("try_acquire_existing on replaced inode")
+            .is_none(),
+        "peer must contend on replacement live inode locked by waiter"
+    );
+    drop(guard_repl);
+    t2_repl.join().expect("join t2_repl");
+
+    // 3. Verify `try_acquire_existing` also checks post-flock identity when a lockfile is unlinked
+    //    or replaced right around locking (using raw OpenOptions fd vs LockManager).
+    let direct_path = mgr1.slots_lock_path();
+    std::fs::write(&direct_path, b"").expect("create slots.lock");
+    let raw_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(&direct_path)
+        .expect("open direct");
+    fs2::FileExt::try_lock_exclusive(&raw_file).expect("flock raw");
+    std::fs::remove_file(&direct_path).expect("unlink slots.lock");
+    drop(raw_file);
+    assert!(
+        mgr3.try_acquire_existing(LockRank::Slots, &direct_path, None)
+            .expect("try_acquire_existing after unlink")
+            .is_none(),
+        "unlinked non-create lockfile must return Ok(None)"
+    );
+
+    // 4. Verify QuarantinePrune (Rank 7) obeys canonical lock order.
+    let wt_lock = mgr3
+        .acquire_worktree_path(&wt_dir, None)
+        .expect("acquire wt rank 2");
+    let slots_lock = mgr3.acquire_slots(None).expect("acquire slots rank 6");
+    let qp_lock = mgr3
+        .acquire_quarantine_prune(None)
+        .expect("Slots (6) -> QuarantinePrune (7) must succeed");
+    assert_eq!(qp_lock.rank(), LockRank::QuarantinePrune);
+    drop(qp_lock);
+    drop(slots_lock);
+    drop(wt_lock);
+
+    let qp_held = mgr3
+        .acquire_quarantine_prune(None)
+        .expect("acquire quarantine prune");
+    let inv_err = mgr3
+        .acquire_slots(None)
+        .expect_err("Slots (6) after QuarantinePrune (7) must fail");
+    assert!(matches!(
+        inv_err,
+        GroveError::Operational(ref msg) if msg.contains("lock order violation")
+    ));
+    drop(qp_held);
+}

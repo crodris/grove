@@ -1,3 +1,4 @@
+pub mod classifier;
 pub mod cli;
 pub mod commands;
 pub mod config;
@@ -9,7 +10,13 @@ pub mod hooks;
 pub mod hydrate;
 pub mod locks;
 pub mod ports;
+pub mod proc_scan;
+pub mod quarantine;
+pub mod rescue;
+pub mod restore;
+pub mod rm;
 pub mod safe_fs;
+pub mod sync;
 pub mod trust;
 
 use crate::cli::{Cli, Command};
@@ -210,6 +217,86 @@ fn dispatch(cli: Cli) -> Result<(), GroveError> {
             shell,
             reallocate,
         } => commands::ports::exec(global_repo, path.as_deref(), json, shell, reallocate),
+        Command::Ls {
+            all,
+            json,
+            pr,
+            size,
+        } => commands::ls::exec(global_repo, all, json, pr, size),
+        Command::Sync {
+            dry_run,
+            fetch,
+            no_fetch,
+            background,
+            now,
+            no_orphans,
+            include_manual,
+            stale_empty_hours,
+            orphan_idle_hours,
+        } => {
+            let fetch_mode = if fetch {
+                Some(true)
+            } else if no_fetch {
+                Some(false)
+            } else {
+                None
+            };
+            commands::sync::exec(
+                global_repo,
+                dry_run,
+                fetch_mode,
+                background,
+                now,
+                no_orphans,
+                include_manual,
+                stale_empty_hours,
+                orphan_idle_hours,
+            )
+        }
+        Command::Rm {
+            target,
+            force,
+            allow_large_rescue,
+            skip_special_files,
+        } => commands::rm::exec(
+            global_repo,
+            &target,
+            force,
+            allow_large_rescue,
+            skip_special_files,
+        ),
+        Command::Restore {
+            branch_filter,
+            repo_id,
+            all_repos,
+            apply,
+            path,
+            target_branch,
+            in_place,
+            force,
+            overwrite,
+            with_nested,
+            recover_quarantine,
+            rollback,
+            finish,
+            prune_older_than,
+        } => commands::restore::exec(
+            global_repo,
+            branch_filter.as_deref(),
+            repo_id.as_deref(),
+            all_repos,
+            apply.as_deref(),
+            path.as_deref(),
+            target_branch.as_deref(),
+            in_place,
+            force,
+            overwrite,
+            with_nested,
+            recover_quarantine.as_ref().map(|opt| opt.as_deref()),
+            rollback,
+            finish,
+            prune_older_than.as_deref(),
+        ),
         Command::Run {
             path,
             env_file,

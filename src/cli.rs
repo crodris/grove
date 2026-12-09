@@ -17,7 +17,7 @@ pub struct Cli {
     pub command: Command,
 }
 
-/// Slice 1 CLI subcommands (§6.2).
+/// Grove v2 CLI subcommands (§6.2).
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Enroll repository, wire hooks and agent skill, and run a compatibility scan.
@@ -105,6 +105,142 @@ pub enum Command {
         /// Claim a fresh port slot for this worktree.
         #[arg(long)]
         reallocate: bool,
+    },
+
+    /// Unified cross-harness worktree view.
+    Ls {
+        /// List worktrees across all enrolled repositories.
+        #[arg(long)]
+        all: bool,
+
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+
+        /// Query GitHub PR status for worktree branches (requires network / gh).
+        #[arg(long)]
+        pr: bool,
+
+        /// Compute and display on-disk size for each worktree.
+        #[arg(long)]
+        size: bool,
+    },
+
+    /// Safe cross-harness worktree garbage collection.
+    Sync {
+        /// Preview removals without modifying disk, locks, or network state.
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Force fetching the baseline remote before evaluation.
+        #[arg(long, conflicts_with_all = ["no_fetch", "dry_run"])]
+        fetch: bool,
+
+        /// Skip fetching the baseline remote before evaluation.
+        #[arg(long = "no-fetch", conflicts_with = "fetch")]
+        no_fetch: bool,
+
+        /// Run in non-interactive background auto-sync mode.
+        #[arg(long)]
+        background: bool,
+
+        /// Ignore the manual idle floor (sets manual idle window to 0m).
+        #[arg(long)]
+        now: bool,
+
+        /// Skip cleaning detached orphan worktrees.
+        #[arg(long = "no-orphans")]
+        no_orphans: bool,
+
+        /// Include manually created worktrees in cleanup candidates.
+        #[arg(long)]
+        include_manual: bool,
+
+        /// Override stale empty branch idle threshold in hours.
+        #[arg(long, value_name = "N")]
+        stale_empty_hours: Option<u64>,
+
+        /// Override detached orphan idle threshold in hours.
+        #[arg(long, value_name = "N")]
+        orphan_idle_hours: Option<u64>,
+    },
+
+    /// Remove one worktree with verified private rescue.
+    Rm {
+        /// Branch name or worktree path to remove.
+        #[arg(value_name = "BRANCH_OR_PATH")]
+        target: String,
+
+        /// Override overridable safety refusals (locked worktree, open processes).
+        #[arg(long)]
+        force: bool,
+
+        /// Allow rescuing ignored files exceeding the default size cap.
+        #[arg(long)]
+        allow_large_rescue: bool,
+
+        /// Skip Bucket-4 special files (FIFOs, sockets, devices) instead of refusing removal.
+        #[arg(long)]
+        skip_special_files: bool,
+    },
+
+    /// Inspect saved snapshots, restore rescued worktrees, recover quarantines, or prune old saves.
+    Restore {
+        /// Optional branch name filter when listing saved snapshots.
+        #[arg(value_name = "BRANCH")]
+        branch_filter: Option<String>,
+
+        /// Target a specific repository ID instead of the current repository.
+        #[arg(long, value_name = "ID", conflicts_with = "all_repos")]
+        repo_id: Option<String>,
+
+        /// List saved snapshots across all repositories.
+        #[arg(long, conflicts_with = "repo_id")]
+        all_repos: bool,
+
+        /// Apply and materialize a saved snapshot by ID.
+        #[arg(long, value_name = "SNAPSHOT_ID")]
+        apply: Option<String>,
+
+        /// Destination directory for a fresh recovery worktree.
+        #[arg(long, value_name = "DIR")]
+        path: Option<PathBuf>,
+
+        /// Attach or create a named branch instead of a detached recovery worktree.
+        #[arg(long = "branch", value_name = "NAME")]
+        target_branch: Option<String>,
+
+        /// Restore a snapshot into the current worktree in place.
+        #[arg(long)]
+        in_place: bool,
+
+        /// Override overridable restore safety checks (such as dirty in-place targets).
+        #[arg(long)]
+        force: bool,
+
+        /// Overwrite conflicting files instead of writing `.grove-restored.<n>` sidecars.
+        #[arg(long)]
+        overwrite: bool,
+
+        /// Also restore rescued nested repositories and submodule bundles.
+        #[arg(long)]
+        with_nested: bool,
+
+        /// Recover an interrupted quarantine record (optionally naming its worktree hash).
+        #[arg(long, value_name = "ID", num_args = 0..=1)]
+        recover_quarantine: Option<Option<String>>,
+
+        /// Roll back the selected quarantine record to its original path.
+        #[arg(long, conflicts_with = "finish")]
+        rollback: bool,
+
+        /// Finish deleting a quarantine record whose rescue snapshot is already durable.
+        #[arg(long, conflicts_with = "rollback")]
+        finish: bool,
+
+        /// Prune saved snapshots older than the given duration (e.g. `14d`).
+        #[arg(long, value_name = "DURATION")]
+        prune_older_than: Option<String>,
     },
 
     /// Read-only diagnostics and repository compatibility scanner.

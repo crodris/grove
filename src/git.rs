@@ -202,36 +202,26 @@ impl GitRunner {
         args: &[&OsStr],
         stdin_bytes: &[u8],
     ) -> Result<GitOutput, GroveError> {
-        let mut cmd = self.build_command(mode, cwd, args)?;
-        cmd.stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        let cmd = self.build_command(mode, cwd, args)?;
+        spawn_with_stdin(cmd, stdin_bytes)
+    }
 
-        let mut child = cmd.spawn()?;
-        let mut stdin_pipe = child.stdin.take();
-        let output = std::thread::scope(|s| -> std::io::Result<std::process::Output> {
-            let writer = s.spawn(move || -> std::io::Result<()> {
-                if let Some(mut pipe) = stdin_pipe.take() {
-                    pipe.write_all(stdin_bytes)?;
-                }
-                Ok(())
-            });
-            let output = child.wait_with_output()?;
-            let write_res = writer
-                .join()
-                .unwrap_or_else(|_| Err(std::io::Error::other("stdin writer thread panicked")));
-            if let Err(err) = write_res {
-                if err.kind() != std::io::ErrorKind::BrokenPipe {
-                    return Err(err);
-                }
-            }
-            Ok(output)
-        })?;
-        Ok(GitOutput {
-            status: output.status,
-            stdout: output.stdout,
-            stderr: output.stderr,
-        })
+    /// Executes `git` in `cwd` under `mode` with scrubbed local-git defaults, custom
+    /// scoped environment overrides (such as `GIT_OBJECT_DIRECTORY` / `GIT_INDEX_FILE` /
+    /// fixed `GIT_AUTHOR_*`), and piped stdin bytes.
+    pub(crate) fn run_with_env_and_stdin(
+        &self,
+        mode: GitMode,
+        cwd: &Path,
+        envs: &[(&str, &OsStr)],
+        args: &[&OsStr],
+        stdin_bytes: &[u8],
+    ) -> Result<GitOutput, GroveError> {
+        let mut cmd = self.build_command(mode, cwd, args)?;
+        for (key, val) in envs {
+            cmd.env(key, val);
+        }
+        spawn_with_stdin(cmd, stdin_bytes)
     }
 
     /// Convenience wrapper around [`Self::run`] accepting UTF-8 `&str` arguments.
@@ -275,17 +265,19 @@ impl GitRunner {
         &self,
         repo_or_git_dir: &Path,
     ) -> Result<Vec<String>, GroveError> {
-        let output = self.run_strs(
-            GitMode::ReadOnly,
-            repo_or_git_dir,
-            &[
-                "config",
-                "--name-only",
-                "-z",
-                "--get-regexp",
-                r"^filter\..*\.(smudge|process|clean)$",
-            ],
-        )?;
+        let mut args: Vec<&std::ffi::OsStr> = Vec::with_capacity(7);
+        if repo_or_git_dir.join(".git").exists() {
+            args.push(std::ffi::OsStr::new("--work-tree"));
+            args.push(repo_or_git_dir.as_os_str());
+        }
+        args.extend([
+            std::ffi::OsStr::new("config"),
+            std::ffi::OsStr::new("--name-only"),
+            std::ffi::OsStr::new("-z"),
+            std::ffi::OsStr::new("--get-regexp"),
+            std::ffi::OsStr::new(r"^filter\..*\.(smudge|process|clean)$"),
+        ]);
+        let output = self.run(GitMode::ReadOnly, repo_or_git_dir, &args)?;
 
         let mut drivers = BTreeSet::new();
         match output.status.code() {
@@ -762,7 +754,7 @@ fn resolve_live_worktree_gitdir(wt_path: &Path) -> PathBuf {
 /// Canonicalizes `path` when it exists; otherwise canonicalizes the deepest existing
 /// ancestor prefix and reattaches remaining components so deleted (`prunable`) paths
 /// never fail with `ENOENT`.
-fn canonicalize_best_effort(path: &Path) -> PathBuf {
+pub(crate) fn canonicalize_best_effort(path: &Path) -> PathBuf {
     if let Ok(canon) = fs::canonicalize(path) {
         return canon;
     }
@@ -1029,19 +1021,31 @@ pub(crate) fn resolve_head_oid_pretrust(
     git: &GitRunner,
     gitdir: &Path,
 ) -> Result<Option<String>, GroveError> {
-    let out = git.run(
-        GitMode::PreTrust,
-        gitdir,
-        &[
-            OsStr::new("--no-replace-objects"),
-            OsStr::new("--git-dir"),
-            gitdir.as_os_str(),
-            OsStr::new("rev-parse"),
-            OsStr::new("--verify"),
-            OsStr::new("--quiet"),
-            OsStr::new("HEAD^{commit}"),
-        ],
-    )?;
+    resolve_head_oid_pretrust_in_wt(git, gitdir, None)
+}
+
+pub(crate) fn resolve_head_oid_pretrust_in_wt(
+    git: &GitRunner,
+    gitdir: &Path,
+    work_tree: Option<&Path>,
+) -> Result<Option<String>, GroveError> {
+    let cwd = work_tree.unwrap_or(gitdir);
+    let mut args = vec![
+        OsStr::new("--no-replace-objects"),
+        OsStr::new("--git-dir"),
+        gitdir.as_os_str(),
+    ];
+    if let Some(wt) = work_tree {
+        args.push(OsStr::new("--work-tree"));
+        args.push(wt.as_os_str());
+    }
+    args.extend([
+        OsStr::new("rev-parse"),
+        OsStr::new("--verify"),
+        OsStr::new("--quiet"),
+        OsStr::new("HEAD^{commit}"),
+    ]);
+    let out = git.run(GitMode::PreTrust, cwd, &args)?;
     if !out.status.success() {
         return Ok(None);
     }
@@ -1110,7 +1114,7 @@ fn parse_leading_u32(segment: Option<&str>) -> Option<u32> {
     digits.parse().ok()
 }
 
-fn normalize_lexical(path: &Path) -> PathBuf {
+pub(crate) fn normalize_lexical(path: &Path) -> PathBuf {
     use std::path::Component;
     let mut out = PathBuf::new();
     for comp in path.components() {
@@ -1154,6 +1158,38 @@ fn resolve_safe_git_binary() -> PathBuf {
         }
     }
     PathBuf::from("git")
+}
+
+fn spawn_with_stdin(mut cmd: Command, stdin_bytes: &[u8]) -> Result<GitOutput, GroveError> {
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn()?;
+    let mut stdin_pipe = child.stdin.take();
+    let output = std::thread::scope(|s| -> std::io::Result<std::process::Output> {
+        let writer = s.spawn(move || -> std::io::Result<()> {
+            if let Some(mut pipe) = stdin_pipe.take() {
+                pipe.write_all(stdin_bytes)?;
+            }
+            Ok(())
+        });
+        let output = child.wait_with_output()?;
+        let write_res = writer
+            .join()
+            .unwrap_or_else(|_| Err(std::io::Error::other("stdin writer thread panicked")));
+        if let Err(err) = write_res {
+            if err.kind() != std::io::ErrorKind::BrokenPipe {
+                return Err(err);
+            }
+        }
+        Ok(output)
+    })?;
+    Ok(GitOutput {
+        status: output.status,
+        stdout: output.stdout,
+        stderr: output.stderr,
+    })
 }
 
 fn bytes_to_trimmed_path(bytes: &[u8]) -> PathBuf {
