@@ -298,7 +298,14 @@ pub(crate) fn apply_snapshot_with_report(
     let manifest: SavedManifest = read_json(&manifest_path)?;
 
     if let Some((ref target_wt, ref target_gitdir)) = target_inplace_ctx {
-        validate_inplace_target_under_locks(git, target_wt, target_gitdir, &manifest, opts.force)?;
+        validate_inplace_target_under_locks(
+            git,
+            target_wt,
+            target_gitdir,
+            &manifest,
+            opts.force,
+            opts.with_nested,
+        )?;
     }
 
     // Determine effective user-local config (for `secret_mode` / `worktrees_dir` / `trust`).
@@ -361,6 +368,7 @@ pub(crate) fn apply_snapshot_with_report(
             &identity,
             &effective_cfg.trust,
             baseline.as_ref(),
+            manifest.head_sha.as_deref(),
         )
     };
 
@@ -382,6 +390,7 @@ pub(crate) fn apply_snapshot_with_report(
         &snapshot_dir,
         &manifest,
         is_full_trust,
+        opts.force,
         opts.with_nested,
     )?;
 
@@ -921,48 +930,13 @@ fn validate_inplace_target_under_locks(
     target_gitdir: &Path,
     manifest: &SavedManifest,
     force: bool,
+    with_nested: bool,
 ) -> Result<(), GroveError> {
     if force {
         return Ok(());
     }
 
-    if let Some(op) = detect_in_progress_git_op(target_gitdir) {
-        return Err(GroveError::SafetyRefusal(format!(
-            "refusing `--in-place` restore into {}: in-progress Git operation ({op}); pass --force to override",
-            target_wt.display()
-        )));
-    }
-
-    let status_out = git.run_checked(
-        GitMode::ReadOnly,
-        target_wt,
-        &[
-            OsStr::new("--git-dir"),
-            target_gitdir.as_os_str(),
-            OsStr::new("--work-tree"),
-            target_wt.as_os_str(),
-            OsStr::new("-c"),
-            OsStr::new("status.showUntrackedFiles=all"),
-            OsStr::new("status"),
-            OsStr::new("--porcelain=v1"),
-            OsStr::new("-z"),
-            OsStr::new("--untracked-files=all"),
-        ],
-    )?;
-    if !status_out.stdout.is_empty() {
-        return Err(GroveError::SafetyRefusal(format!(
-            "refusing `--in-place` restore into dirty worktree {}; pass --force to override",
-            target_wt.display()
-        )));
-    }
-
-    let flagged = detect_flagged_edits(git, target_gitdir, target_wt)?;
-    if !flagged.is_empty() {
-        return Err(GroveError::SafetyRefusal(format!(
-            "refusing `--in-place` restore into {} with flagged edits; pass --force to override",
-            target_wt.display()
-        )));
-    }
+    ensure_worktree_clean(git, target_wt, target_gitdir, "worktree")?;
 
     let cur_head = resolve_head_oid_pretrust(git, target_gitdir)?;
     if manifest.unborn_head {
@@ -979,6 +953,17 @@ fn validate_inplace_target_under_locks(
             cur_head.as_deref().unwrap_or("<unborn>"),
             manifest.head_sha.as_deref().unwrap_or("<none>")
         )));
+    }
+
+    if with_nested {
+        for nested in &manifest.rescued_nested_repos {
+            let rel = Path::new(&nested.rel_path);
+            let _ = validate_rel_path(rel)?;
+            let nested_abs = target_wt.join(rel);
+            if let Some(nested_gitdir) = resolve_nested_repo_gitdir(&nested_abs)? {
+                ensure_worktree_clean(git, &nested_abs, &nested_gitdir, "nested repository")?;
+            }
+        }
     }
 
     Ok(())
@@ -1137,6 +1122,7 @@ fn prepare_inplace_target_head(
         identity,
         trust_cfg,
         baseline,
+        Some(head_sha.as_str()),
     );
     run_reset_hard_safely(git, target_wt, head_sha, full_trust)?;
     Ok(())
@@ -1342,6 +1328,7 @@ fn materialize_fresh_recovery_worktree(
         identity,
         trust_cfg,
         baseline,
+        Some(head_sha),
     );
 
     run_reset_hard_safely(git, &canon_wt, "HEAD", full_trust)?;
@@ -1357,6 +1344,7 @@ fn materialize_fresh_recovery_worktree(
     Ok((canon_wt, dest_gitdir))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn evaluate_target_full_trust(
     git: &GitRunner,
     common_dir: &Path,
@@ -1365,6 +1353,7 @@ fn evaluate_target_full_trust(
     identity: &RepoLookupIdentity,
     trust_cfg: &crate::config::TrustConfig,
     baseline: Option<&ResolvedBaseline>,
+    target_head_oid: Option<&str>,
 ) -> bool {
     if identity.enrolled_repo_id.is_none() {
         return false;
@@ -1380,7 +1369,7 @@ fn evaluate_target_full_trust(
         gitdir: gitdir.to_path_buf(),
         trust_config: trust_cfg.clone(),
         baseline: base.clone(),
-        target_head_oid: None,
+        target_head_oid: target_head_oid.map(str::to_string),
         current_manifest_hash: None,
         current_grove_toml_hash: None,
         current_worktreeinclude_hash: None,
@@ -1547,12 +1536,14 @@ fn apply_bundle_worktree_state(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn restore_nested_repos_before_files(
     git: &GitRunner,
     dest_wt: &Path,
     snapshot_dir: &Path,
     manifest: &SavedManifest,
     full_trust: bool,
+    force: bool,
     with_nested: bool,
 ) -> Result<Vec<PathBuf>, GroveError> {
     let gitlinks = list_gitlink_paths(git, dest_wt)?;
@@ -1566,11 +1557,18 @@ fn restore_nested_repos_before_files(
             let bundle_path = snapshot_dir.join(bundle_rel);
             let nested_abs = dest_wt.join(rel);
 
-            if nested_abs.join(".git").exists() {
+            if let Some(nested_gitdir) = resolve_nested_repo_gitdir(&nested_abs)? {
+                if !force {
+                    ensure_worktree_clean(git, &nested_abs, &nested_gitdir, "nested repository")?;
+                }
                 git.run_checked(
                     GitMode::Mutating,
                     &nested_abs,
                     &[
+                        OsStr::new("-c"),
+                        OsStr::new("core.hooksPath=/dev/null"),
+                        OsStr::new("-c"),
+                        OsStr::new("core.fsmonitor=false"),
                         OsStr::new("-c"),
                         OsStr::new("transfer.fsckObjects=false"),
                         OsStr::new("bundle"),
@@ -1578,6 +1576,23 @@ fn restore_nested_repos_before_files(
                         bundle_path.as_os_str(),
                     ],
                 )?;
+                if let Some(bundle_head) = read_bundle_head_oid(git, &bundle_path)? {
+                    git.run_checked(
+                        GitMode::Mutating,
+                        &nested_abs,
+                        &[
+                            OsStr::new("-c"),
+                            OsStr::new("core.hooksPath=/dev/null"),
+                            OsStr::new("-c"),
+                            OsStr::new("core.fsmonitor=false"),
+                            OsStr::new("update-ref"),
+                            OsStr::new("--no-deref"),
+                            OsStr::new("HEAD"),
+                            OsStr::new(&bundle_head),
+                        ],
+                    )?;
+                    run_reset_hard_safely(git, &nested_abs, "HEAD", full_trust)?;
+                }
                 continue;
             }
 
@@ -1856,6 +1871,88 @@ fn append_sidecar_suffix(rel: &Path, n: u32) -> PathBuf {
     let mut os = rel.as_os_str().to_os_string();
     os.push(format!(".grove-restored.{n}"));
     PathBuf::from(os)
+}
+
+fn resolve_nested_repo_gitdir(nested_abs: &Path) -> Result<Option<PathBuf>, GroveError> {
+    if let Some(wt_meta) = lstat_optional(nested_abs)? {
+        if wt_meta.file_type().is_symlink() || !wt_meta.is_dir() {
+            return Err(GroveError::SafetyRefusal(format!(
+                "refusing symlink or non-directory at nested repository {}",
+                nested_abs.display()
+            )));
+        }
+    } else {
+        return Ok(None);
+    }
+
+    let dot_git = nested_abs.join(".git");
+    let Some(meta) = lstat_optional(&dot_git)? else {
+        return Ok(None);
+    };
+    if meta.file_type().is_symlink() {
+        return Err(GroveError::SafetyRefusal(format!(
+            "refusing symlinked .git at nested repository {}",
+            nested_abs.display()
+        )));
+    }
+    if meta.is_dir() {
+        return Ok(Some(canonicalize_best_effort(&dot_git)));
+    }
+    if meta.is_file() {
+        return Ok(Some(resolve_worktree_gitdir(nested_abs)?));
+    }
+    Err(GroveError::SafetyRefusal(format!(
+        "refusing non-regular .git at nested repository {}",
+        nested_abs.display()
+    )))
+}
+
+fn ensure_worktree_clean(
+    git: &GitRunner,
+    wt: &Path,
+    gitdir: &Path,
+    label: &str,
+) -> Result<(), GroveError> {
+    if let Some(op) = detect_in_progress_git_op(gitdir) {
+        return Err(GroveError::SafetyRefusal(format!(
+            "refusing `--in-place` restore into {label} {}: in-progress Git operation ({op}); pass --force to override",
+            wt.display()
+        )));
+    }
+
+    let status_out = git.run_checked(
+        GitMode::PreTrust,
+        wt,
+        &[
+            OsStr::new("--no-replace-objects"),
+            OsStr::new("--git-dir"),
+            gitdir.as_os_str(),
+            OsStr::new("--work-tree"),
+            wt.as_os_str(),
+            OsStr::new("-c"),
+            OsStr::new("status.showUntrackedFiles=all"),
+            OsStr::new("status"),
+            OsStr::new("--porcelain=v1"),
+            OsStr::new("-z"),
+            OsStr::new("--untracked-files=all"),
+        ],
+    )?;
+    if !status_out.stdout.is_empty() {
+        return Err(GroveError::SafetyRefusal(format!(
+            "refusing `--in-place` restore into dirty {label} {}; pass --force to override",
+            wt.display()
+        )));
+    }
+
+    let flagged = detect_flagged_edits(git, gitdir, wt)?;
+    if !flagged.is_empty() {
+        return Err(GroveError::SafetyRefusal(format!(
+            "refusing `--in-place` restore into {label} {} with flagged edits; pass --force to override",
+            wt.display()
+        )));
+    }
+
+    Ok(())
 }
 
 fn list_gitlink_paths(git: &GitRunner, wt: &Path) -> Result<Vec<PathBuf>, GroveError> {

@@ -1486,3 +1486,295 @@ fn rm_prunable_worktree_refuses_unmounted_mount_root_and_rescues_staged_index() 
         "staged before dir deleted\n"
     );
 }
+
+#[test]
+fn restore_apply_in_place_force_disables_filters_when_restoring_untrusted_snapshot_onto_trusted_worktree(
+) {
+    let (_tmp, home_dir, grove_home, _home, _locks) = init_env();
+    let repo = TestRepo::new_with_origin("main");
+    let sentinel = repo.root.join("evil-smudge-ran");
+
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+
+    // Configure an evil smudge filter on the repository config.
+    let smudge_cmd = format!("sh -c 'touch \"{}\" && cat'", sentinel.display());
+    repo.git(&["config", "filter.evil.clean", "cat"]);
+    repo.git(&["config", "filter.evil.smudge", &smudge_cmd]);
+    repo.git(&["config", "filter.evil.required", "true"]);
+
+    // Trusted worktree on `main` (FullTrust).
+    let trusted_out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["new", "feat/trusted"])
+        .output()
+        .expect("grove new feat/trusted");
+    assert!(trusted_out.status.success());
+    let wt_trusted = canonical(Path::new(
+        String::from_utf8_lossy(&trusted_out.stdout).trim(),
+    ));
+
+    // Create a second worktree with an untrusted orphan commit carrying `.gitattributes` (`filter=evil`).
+    let pr_out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["new", "feat/untrusted-pr"])
+        .output()
+        .expect("grove new feat/untrusted-pr");
+    assert!(pr_out.status.success());
+    let wt_pr = canonical(Path::new(String::from_utf8_lossy(&pr_out.stdout).trim()));
+
+    git_ok(&wt_pr, &["checkout", "--orphan", "untrusted-pr-branch"]);
+    git_ok(&wt_pr, &["rm", "-rf", "."]);
+    fs::write(wt_pr.join(".gitattributes"), "payload.txt filter=evil\n").unwrap();
+    fs::write(wt_pr.join("payload.txt"), "untrusted payload\n").unwrap();
+    git_ok(&wt_pr, &["add", ".gitattributes", "payload.txt"]);
+    git_ok(
+        &wt_pr,
+        &[
+            "-c",
+            "filter.evil.smudge=cat",
+            "commit",
+            "-m",
+            "untrusted commit",
+        ],
+    );
+    let untrusted_sha = git_ok(&wt_pr, &["rev-parse", "HEAD"]);
+    repo.git(&["update-ref", "refs/pull/42/head", &untrusted_sha]);
+    git_ok(
+        &wt_pr,
+        &["-c", "filter.evil.smudge=cat", "checkout", "--detach"],
+    );
+    repo.git(&["branch", "-D", "untrusted-pr-branch"]);
+    fs::write(wt_pr.join("dirty.txt"), "ensure snapshot created\n").unwrap();
+
+    let rm_out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["rm", wt_pr.to_str().unwrap()])
+        .output()
+        .expect("grove rm wt_pr");
+    assert!(
+        rm_out.status.success(),
+        "grove rm failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&rm_out.stdout),
+        String::from_utf8_lossy(&rm_out.stderr)
+    );
+
+    let git = GitRunner::new();
+    let home = GroveHome::ensure_initialized_at(grove_home.clone()).unwrap();
+    let snaps = list_snapshots(&home, &git, Some(&repo.path), None, false, None).unwrap();
+    let untrusted_snap = snaps
+        .iter()
+        .find(|s| s.manifest.head_sha.as_deref() == Some(untrusted_sha.as_str()))
+        .expect("untrusted snapshot present")
+        .manifest
+        .snapshot_id
+        .clone();
+
+    if sentinel.exists() {
+        fs::remove_file(&sentinel).unwrap();
+    }
+
+    // Restore untrusted snapshot `--in-place --force` onto the formerly trusted worktree.
+    grove_cmd(&home_dir, &grove_home, &wt_trusted)
+        .args([
+            "restore",
+            "--apply",
+            &untrusted_snap,
+            "--in-place",
+            "--force",
+        ])
+        .assert()
+        .success();
+
+    assert_eq!(git_ok(&wt_trusted, &["rev-parse", "HEAD"]), untrusted_sha);
+    assert_eq!(
+        fs::read_to_string(wt_trusted.join("payload.txt")).unwrap(),
+        "untrusted payload\n"
+    );
+    assert!(
+        !sentinel.exists(),
+        "evil smudge filter executed during `--in-place --force` reset onto trusted worktree"
+    );
+}
+
+#[test]
+fn restore_apply_in_place_with_nested_updates_existing_nested_repo_head_and_overlays_files() {
+    let (_tmp, home_dir, grove_home, home, _locks) = init_env();
+    let repo = TestRepo::new_with_origin("main");
+    repo.commit_file(".gitignore", "nested-repo/\n", "ignore nested repo");
+    repo.git(&["push", "origin", "main"]);
+
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+
+    // Seed bare repo containing commit C1 for `nested-repo`.
+    let nested_seed = repo.root.join("nested-seed.git");
+    git_ok(
+        &repo.root,
+        &[
+            "init",
+            "--bare",
+            "-b",
+            "main",
+            nested_seed.to_str().unwrap(),
+        ],
+    );
+    let nested_tmp = repo.root.join("nested-work");
+    git_ok(
+        &repo.root,
+        &[
+            "clone",
+            nested_seed.to_str().unwrap(),
+            nested_tmp.to_str().unwrap(),
+        ],
+    );
+    git_ok(&nested_tmp, &["config", "user.name", "Test"]);
+    git_ok(&nested_tmp, &["config", "user.email", "test@example.com"]);
+    fs::write(nested_tmp.join(".gitignore"), "*.db\n").unwrap();
+    fs::write(nested_tmp.join("tracked.txt"), "v1\n").unwrap();
+    git_ok(&nested_tmp, &["add", ".gitignore", "tracked.txt"]);
+    git_ok(&nested_tmp, &["commit", "-m", "nested c1"]);
+    git_ok(&nested_tmp, &["push", "origin", "main"]);
+    let c1_sha = git_ok(&nested_tmp, &["rev-parse", "HEAD"]);
+
+    // Source worktree clones C1, adds unpushed commit C2 + ignored `local.db`, then is removed.
+    let src_out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["new", "feat/nested-src"])
+        .output()
+        .expect("grove new src");
+    assert!(src_out.status.success());
+    let wt_src = canonical(Path::new(String::from_utf8_lossy(&src_out.stdout).trim()));
+    let src_nested = wt_src.join("nested-repo");
+    git_ok(
+        &wt_src,
+        &[
+            "clone",
+            nested_seed.to_str().unwrap(),
+            src_nested.to_str().unwrap(),
+        ],
+    );
+    git_ok(&src_nested, &["config", "user.name", "Test"]);
+    git_ok(&src_nested, &["config", "user.email", "test@example.com"]);
+    fs::write(src_nested.join("tracked.txt"), "v2\n").unwrap();
+    fs::write(src_nested.join("added_in_c2.txt"), "from c2\n").unwrap();
+    git_ok(&src_nested, &["add", "tracked.txt", "added_in_c2.txt"]);
+    git_ok(&src_nested, &["commit", "-m", "nested unpushed c2"]);
+    let c2_sha = git_ok(&src_nested, &["rev-parse", "HEAD"]);
+    let local_db_bytes = b"sqlite-nested-payload";
+    fs::write(src_nested.join("local.db"), local_db_bytes).unwrap();
+
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["rm", "feat/nested-src"])
+        .assert()
+        .success();
+
+    let git = GitRunner::new();
+    let snaps = list_snapshots(&home, &git, Some(&repo.path), None, false, None).unwrap();
+    assert_eq!(snaps.len(), 1);
+    let snap_id = snaps[0].manifest.snapshot_id.clone();
+
+    // Target worktree has `nested-repo` ALREADY initialized at stale commit C1 + post-checkout hook.
+    let dst_out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["new", "feat/nested-dst"])
+        .output()
+        .expect("grove new dst");
+    assert!(dst_out.status.success());
+    let wt_dst = canonical(Path::new(String::from_utf8_lossy(&dst_out.stdout).trim()));
+    let dst_nested = wt_dst.join("nested-repo");
+    git_ok(
+        &wt_dst,
+        &[
+            "clone",
+            nested_seed.to_str().unwrap(),
+            dst_nested.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(git_ok(&dst_nested, &["rev-parse", "HEAD"]), c1_sha);
+
+    let hook_sentinel = repo.root.join("nested-hook-ran");
+    let hooks_dir = dst_nested.join(".git/hooks");
+    fs::create_dir_all(&hooks_dir).unwrap();
+    let hook_path = hooks_dir.join("post-checkout");
+    fs::write(
+        &hook_path,
+        format!("#!/bin/sh\ntouch \"{}\"\n", hook_sentinel.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Dirty nested repo without `--force` must be refused with exit 3 cleanly.
+    fs::write(dst_nested.join("dirty.txt"), "unsaved\n").unwrap();
+    grove_cmd(&home_dir, &grove_home, &wt_dst)
+        .args([
+            "restore",
+            "--apply",
+            &snap_id,
+            "--in-place",
+            "--with-nested",
+        ])
+        .assert()
+        .code(3);
+    assert_eq!(git_ok(&dst_nested, &["rev-parse", "HEAD"]), c1_sha);
+    assert!(dst_nested.join("dirty.txt").exists());
+    fs::remove_file(dst_nested.join("dirty.txt")).unwrap();
+
+    // Clean nested repo with `--in-place --with-nested` updates HEAD to C2 BEFORE copying `files/`.
+    grove_cmd(&home_dir, &grove_home, &wt_dst)
+        .args([
+            "restore",
+            "--apply",
+            &snap_id,
+            "--in-place",
+            "--with-nested",
+        ])
+        .assert()
+        .success();
+
+    assert_eq!(git_ok(&dst_nested, &["rev-parse", "HEAD"]), c2_sha);
+    assert_eq!(
+        fs::read_to_string(dst_nested.join("tracked.txt")).unwrap(),
+        "v2\n"
+    );
+    assert_eq!(
+        fs::read_to_string(dst_nested.join("added_in_c2.txt")).unwrap(),
+        "from c2\n"
+    );
+    assert_eq!(
+        fs::read(dst_nested.join("local.db")).unwrap(),
+        local_db_bytes
+    );
+    assert!(
+        !hook_sentinel.exists(),
+        "nested post-checkout hook must not run during `--in-place --with-nested`"
+    );
+
+    // Dirty nested repo WITH `--force` (no `--overwrite`) resets C2 and writes sidecar for `local.db`.
+    fs::write(dst_nested.join("tracked.txt"), "dirty modification\n").unwrap();
+    fs::write(dst_nested.join("local.db"), b"existing-local-db").unwrap();
+    grove_cmd(&home_dir, &grove_home, &wt_dst)
+        .args([
+            "restore",
+            "--apply",
+            &snap_id,
+            "--in-place",
+            "--with-nested",
+            "--force",
+        ])
+        .assert()
+        .success();
+
+    assert_eq!(
+        fs::read_to_string(dst_nested.join("tracked.txt")).unwrap(),
+        "v2\n"
+    );
+    assert_eq!(
+        fs::read(dst_nested.join("local.db")).unwrap(),
+        b"existing-local-db"
+    );
+    assert_eq!(
+        fs::read(dst_nested.join("local.db.grove-restored.1")).unwrap(),
+        local_db_bytes
+    );
+    assert!(!hook_sentinel.exists());
+}
