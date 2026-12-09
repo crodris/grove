@@ -1038,3 +1038,235 @@ fn quarantine_backs_up_and_restores_port_recovery_metadata_across_gitdir_prune()
         0o600
     );
 }
+
+#[test]
+fn sole_worktree_lock_survives_removing_and_recreating_entire_worktrees_dir() {
+    let (_home_tmp, home) = init_test_home();
+    let locks = LockManager::from_home(&home);
+    let peer_locks = LockManager::new(home.locks_dir());
+    let repo = TestRepo::new_local("main");
+    let git = GitRunner::new();
+
+    let only_wt = repo.add_worktree("only-wt", "feat/only-wt");
+    let only_gd = find_worktree_gitdir(&git, &repo.path, &only_wt);
+    let worktrees_dir = only_gd.parent().unwrap().to_path_buf();
+    let other_gd = worktrees_dir.join("other-wt");
+
+    let lock_path_before = locks
+        .worktree_lock_path_for_gitdir(&only_gd)
+        .expect("lock path before");
+    let wt_lock = locks
+        .acquire_worktree_path(&only_gd, None)
+        .expect("acquire sole-worktree lock");
+    let orig_worktrees_ino = fs::metadata(&worktrees_dir).expect("stat worktrees").ino();
+    let orig_gd_ino = fs::metadata(&only_gd).expect("stat only_gd").ino();
+
+    let aq = enter_quarantine(
+        &home,
+        &git,
+        "repo1",
+        &only_wt,
+        &only_gd,
+        QuarantineMode::Rm,
+        false,
+    )
+    .expect("enter quarantine");
+
+    // Simulate Git 2.38+ pruning the sole worktree AND removing `.git/worktrees` completely.
+    fs::remove_dir_all(&worktrees_dir).expect("remove entire .git/worktrees");
+    assert!(!worktrees_dir.exists());
+    assert!(!only_gd.exists());
+
+    assert_eq!(
+        peer_locks
+            .worktree_lock_path_for_gitdir(&only_gd)
+            .expect("lock path while worktrees dir missing"),
+        lock_path_before,
+        "worktree lock path must remain identical when .git/worktrees is absent"
+    );
+    assert!(
+        peer_locks
+            .try_acquire_worktree_path(&only_gd)
+            .expect("try_acquire while worktrees absent")
+            .is_none(),
+        "held lock must contend even while .git/worktrees is missing"
+    );
+
+    // Recreate `.git/worktrees` and `only-wt` with fresh inodes on both dirs.
+    fs::create_dir_all(repo.common_dir().join("inode-bump")).expect("bump parent inode");
+    fs::create_dir_all(&worktrees_dir).expect("recreate .git/worktrees");
+    fs::create_dir_all(worktrees_dir.join("inode-bump-leaf")).expect("bump leaf inode");
+    reconstruct_gitdir_from_admin_backup(&aq.record).expect("reconstruct only_gd");
+    assert_ne!(
+        fs::metadata(&worktrees_dir).unwrap().ino(),
+        orig_worktrees_ino
+    );
+    assert_ne!(fs::metadata(&only_gd).unwrap().ino(), orig_gd_ino);
+
+    assert!(
+        peer_locks
+            .try_acquire_worktree_path(&only_gd)
+            .expect("peer try_acquire after recreate")
+            .is_none(),
+        "original guard must still contend after .git/worktrees and gitdir are recreated with new inodes"
+    );
+    let other_lock = peer_locks
+        .try_acquire_worktree_path(&other_gd)
+        .expect("peer try_acquire other-wt")
+        .expect("distinct registration name must remain independently lockable");
+    drop(other_lock);
+
+    drop(wt_lock);
+    let reacquired = peer_locks
+        .try_acquire_worktree_path(&only_gd)
+        .expect("peer re-acquire only_gd")
+        .expect("sole worktree lock must be acquirable once released");
+    drop(reacquired);
+
+    rollback_quarantine(&git, &aq).expect("rollback quarantine");
+    assert!(only_wt.is_dir());
+}
+
+#[test]
+fn dead_quarantine_rollback_does_not_reconstruct_absent_worktrees_dir_under_contended_lock() {
+    let (_home_tmp, home) = init_test_home();
+    let locks = LockManager::from_home(&home);
+    let peer_locks = LockManager::new(home.locks_dir());
+    let repo = TestRepo::new_local("main");
+    let git = GitRunner::new();
+
+    let only_wt = repo.add_worktree("only-dead-wt", "feat/only-dead");
+    let only_gd = find_worktree_gitdir(&git, &repo.path, &only_wt);
+    let worktrees_dir = only_gd.parent().unwrap().to_path_buf();
+
+    let mut aq = enter_quarantine(
+        &home,
+        &git,
+        "repo1",
+        &only_wt,
+        &only_gd,
+        QuarantineMode::Rm,
+        false,
+    )
+    .expect("enter quarantine");
+    aq.record.pid = 999_990;
+    aq.record.started_at_os = "1:0".to_string();
+    write_json_atomic(&aq.record_path, &aq.record, 0o600).expect("write dead pid record");
+    let record_bytes_before = fs::read(&aq.record_path).expect("read record before");
+
+    // Hold `worktree.lock` on peer BEFORE deleting both `only_gd` and `.git/worktrees`.
+    let held_lock = peer_locks
+        .acquire_worktree_path(&only_gd, None)
+        .expect("peer hold worktree.lock");
+    fs::remove_dir_all(&worktrees_dir).expect("delete both only_gd and .git/worktrees");
+    assert!(!worktrees_dir.exists());
+    assert!(!only_gd.exists());
+
+    // Non-blocking dead-quarantine rollback MUST see contention, return Ok(false),
+    // and leave `.git/worktrees`, `<gitdir>`, and the quarantine record untouched!
+    let contended = try_locked_dead_quarantine_rollback(&home, &locks, &git, &aq, true)
+        .expect("contended rollback returns Ok(false)");
+    assert!(!contended, "contended worktree.lock must return Ok(false)");
+    assert!(
+        !worktrees_dir.exists(),
+        ".git/worktrees must NOT be reconstructed after failed/contended lock acquisition"
+    );
+    assert!(
+        !only_gd.exists(),
+        "gitdir must NOT be reconstructed after failed/contended lock acquisition"
+    );
+    assert_eq!(
+        fs::read(&aq.record_path).expect("record must remain"),
+        record_bytes_before,
+        "quarantine record must remain untouched on contention"
+    );
+
+    // Release `worktree.lock` and retry: must acquire lock, reconstruct, and cleanly recover.
+    drop(held_lock);
+    let recovered = try_locked_dead_quarantine_rollback(&home, &locks, &git, &aq, true)
+        .expect("unlocked rollback must succeed");
+    assert!(
+        recovered,
+        "dead-PID quarantine must recover once lock is released"
+    );
+    assert!(only_wt.is_dir(), "worktree path must be restored");
+    assert!(only_gd.is_dir(), "gitdir must be reconstructed");
+    assert!(!only_gd.join("locked").exists(), "gitdir lock must clear");
+    assert!(
+        !aq.record_path.exists(),
+        "quarantine record must be removed"
+    );
+    assert!(
+        !Path::new(&aq.record.admin_backup_dir).exists(),
+        "admin backup must be removed"
+    );
+}
+
+#[test]
+fn rollback_quarantine_retains_backup_and_record_if_reconstruction_leaves_corrupt_head_but_restores_missing_head(
+) {
+    let (_home_tmp, home) = init_test_home();
+    let repo = TestRepo::new_local("main");
+    let git = GitRunner::new();
+
+    // Case 1: Worktree already at `original_path`, `<gitdir>/HEAD` is 0 bytes (corrupt/empty),
+    // while `admin_backup_dir/HEAD` has the good `HEAD`. Rollback MUST return Err naming `HEAD`
+    // and MUST retain both `admin_backup_dir` and `record_path`.
+    let wt1 = repo.add_worktree("wt-empty-head", "feat/empty-head");
+    let gd1 = find_worktree_gitdir(&git, &repo.path, &wt1);
+    let aq1 = enter_quarantine(&home, &git, "repo1", &wt1, &gd1, QuarantineMode::Rm, false)
+        .expect("enter quarantine 1");
+
+    fs::rename(&aq1.record.quarantine_path, &wt1).expect("move wt1 back to original_path");
+    fs::write(gd1.join("HEAD"), b"").expect("corrupt HEAD to 0 bytes");
+    let backup_head1 = Path::new(&aq1.record.admin_backup_dir).join("HEAD");
+    assert!(
+        fs::metadata(&backup_head1).unwrap().len() > 0,
+        "admin backup must hold valid non-empty HEAD"
+    );
+
+    let err = rollback_quarantine(&git, &aq1).expect_err(
+        "rollback must fail when 0-byte HEAD leaves gitdir invalid after reconstruction",
+    );
+    let err_msg = err.to_string();
+    assert!(
+        err_msg.contains("HEAD"),
+        "error must name invalid HEAD file, got: {err_msg}"
+    );
+    assert!(
+        aq1.record_path.is_file(),
+        "quarantine record must be retained when gitdir remains invalid"
+    );
+    assert!(
+        Path::new(&aq1.record.admin_backup_dir).is_dir() && backup_head1.is_file(),
+        "admin_backup_dir and its good HEAD must be retained when gitdir remains invalid"
+    );
+
+    // Removing the corrupt 0-byte HEAD allows retry reconstruction + cleanup to succeed.
+    fs::remove_file(gd1.join("HEAD")).expect("remove corrupt 0-byte HEAD");
+    rollback_quarantine(&git, &aq1).expect("retry after removing corrupt HEAD succeeds");
+    assert!(!aq1.record_path.exists());
+    assert!(!Path::new(&aq1.record.admin_backup_dir).exists());
+
+    // Case 2: Worktree already at `original_path`, `<gitdir>/HEAD` is missing (deleted) ->
+    // reconstruction restores `HEAD`, re-validation passes, and cleanup succeeds.
+    let wt2 = repo.add_worktree("wt-missing-head", "feat/missing-head");
+    let gd2 = find_worktree_gitdir(&git, &repo.path, &wt2);
+    let aq2 = enter_quarantine(&home, &git, "repo1", &wt2, &gd2, QuarantineMode::Rm, false)
+        .expect("enter quarantine 2");
+
+    fs::rename(&aq2.record.quarantine_path, &wt2).expect("move wt2 back to original_path");
+    fs::remove_file(gd2.join("HEAD")).expect("delete HEAD");
+
+    rollback_quarantine(&git, &aq2)
+        .expect("missing HEAD must be reconstructed from backup and cleaned up");
+    assert!(wt2.is_dir());
+    assert!(gd2.join("HEAD").is_file());
+    assert!(
+        !fs::read(gd2.join("HEAD")).unwrap().is_empty(),
+        "restored HEAD must be non-empty"
+    );
+    assert!(!gd2.join("locked").exists());
+    assert!(!aq2.record_path.exists());
+    assert!(!Path::new(&aq2.record.admin_backup_dir).exists());
+}

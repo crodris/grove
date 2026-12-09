@@ -581,7 +581,12 @@ where
     drop(_saved_lock);
 
     tmp_bare_guard.disarm();
-    remove_dir_if_exists(&tmp_bare_dir)?;
+    if let Err(err) = remove_dir_if_exists(&tmp_bare_dir) {
+        eprintln!(
+            "warning: failed to remove temporary rescue directory {}: {err}",
+            tmp_bare_dir.display()
+        );
+    }
 
     Ok(Some(PublishedSnapshot {
         snapshot_id: final_snapshot_id,
@@ -2423,27 +2428,97 @@ fn filter_non_ancestor_refs(
     Ok(kept)
 }
 
+fn run_git_checked_with_stdin(
+    git: &GitRunner,
+    mode: GitMode,
+    cwd: &Path,
+    args: &[&OsStr],
+    stdin_bytes: &[u8],
+) -> Result<crate::git::GitOutput, GroveError> {
+    let output = git.run_with_stdin(mode, cwd, args, stdin_bytes)?;
+    if !output.status.success() {
+        let rendered_args: Vec<String> = args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        return Err(GroveError::Operational(format!(
+            "git {} failed (status={}): {}",
+            rendered_args.join(" "),
+            output.status,
+            output.stderr_lossy().trim()
+        )));
+    }
+    Ok(output)
+}
+
+fn build_rev_list_stdin<'a, I>(refs: I, prerequisite_oids: &[String]) -> Result<String, GroveError>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let mut stdin = String::new();
+    for r in refs {
+        if r.is_empty() || r.starts_with('-') || r.contains(['\n', '\r', '\0']) {
+            return Err(GroveError::SafetyRefusal(format!(
+                "invalid ref name for rev-list stdin: {r:?}"
+            )));
+        }
+        stdin.push_str(r);
+        stdin.push('\n');
+    }
+    for prereq in prerequisite_oids {
+        if prereq.is_empty() || prereq.starts_with('-') || prereq.contains(['\n', '\r', '\0']) {
+            return Err(GroveError::SafetyRefusal(format!(
+                "invalid prerequisite OID for rev-list stdin: {prereq:?}"
+            )));
+        }
+        stdin.push('^');
+        stdin.push_str(prereq);
+        stdin.push('\n');
+    }
+    Ok(stdin)
+}
+
 fn write_refs_in_bare_repo(
     git: &GitRunner,
     bare_dir: &Path,
     refs: &BTreeMap<String, String>,
 ) -> Result<(), GroveError> {
-    for (ref_name, oid) in refs {
-        git.run_checked(
-            GitMode::Mutating,
-            bare_dir,
-            &[
-                OsStr::new("--no-optional-locks"),
-                OsStr::new("--git-dir"),
-                bare_dir.as_os_str(),
-                OsStr::new("-c"),
-                OsStr::new("core.hooksPath=/dev/null"),
-                OsStr::new("update-ref"),
-                OsStr::new(ref_name),
-                OsStr::new(oid),
-            ],
-        )?;
+    if refs.is_empty() {
+        return Ok(());
     }
+    let mut stdin = String::new();
+    for (ref_name, oid) in refs {
+        if ref_name.is_empty()
+            || ref_name.starts_with('-')
+            || ref_name.contains(['\n', '\r', '\0', ' '])
+            || oid.is_empty()
+            || oid.contains(['\n', '\r', '\0', ' '])
+        {
+            return Err(GroveError::SafetyRefusal(format!(
+                "invalid ref update entry: {ref_name:?} -> {oid:?}"
+            )));
+        }
+        stdin.push_str("update ");
+        stdin.push_str(ref_name);
+        stdin.push(' ');
+        stdin.push_str(oid);
+        stdin.push('\n');
+    }
+    run_git_checked_with_stdin(
+        git,
+        GitMode::Mutating,
+        bare_dir,
+        &[
+            OsStr::new("--no-optional-locks"),
+            OsStr::new("--git-dir"),
+            bare_dir.as_os_str(),
+            OsStr::new("-c"),
+            OsStr::new("core.hooksPath=/dev/null"),
+            OsStr::new("update-ref"),
+            OsStr::new("--stdin"),
+        ],
+        stdin.as_bytes(),
+    )?;
     Ok(())
 }
 
@@ -2454,27 +2529,27 @@ fn create_bundle_from_bare(
     refs: &BTreeMap<String, String>,
     prerequisite_oids: &[String],
 ) -> Result<(), GroveError> {
-    let mut args: Vec<OsString> = vec![
-        OsStr::new("--no-optional-locks").to_os_string(),
-        OsStr::new("--git-dir").to_os_string(),
-        bare_dir.as_os_str().to_os_string(),
-        OsStr::new("-c").to_os_string(),
-        OsStr::new("core.hooksPath=/dev/null").to_os_string(),
-        OsStr::new("-c").to_os_string(),
-        OsStr::new("core.fsmonitor=false").to_os_string(),
-        OsStr::new("bundle").to_os_string(),
-        OsStr::new("create").to_os_string(),
-        OsStr::new("-q").to_os_string(),
-        bundle_path.as_os_str().to_os_string(),
-    ];
-    for ref_name in refs.keys() {
-        args.push(OsStr::new(ref_name).to_os_string());
-    }
-    for prereq in prerequisite_oids {
-        args.push(OsStr::new(&format!("^{prereq}")).to_os_string());
-    }
-    let arg_refs: Vec<&OsStr> = args.iter().map(OsString::as_os_str).collect();
-    git.run_checked(GitMode::Mutating, bare_dir, &arg_refs)?;
+    let stdin = build_rev_list_stdin(refs.keys().map(String::as_str), prerequisite_oids)?;
+    run_git_checked_with_stdin(
+        git,
+        GitMode::Mutating,
+        bare_dir,
+        &[
+            OsStr::new("--no-optional-locks"),
+            OsStr::new("--git-dir"),
+            bare_dir.as_os_str(),
+            OsStr::new("-c"),
+            OsStr::new("core.hooksPath=/dev/null"),
+            OsStr::new("-c"),
+            OsStr::new("core.fsmonitor=false"),
+            OsStr::new("bundle"),
+            OsStr::new("create"),
+            OsStr::new("-q"),
+            bundle_path.as_os_str(),
+            OsStr::new("--stdin"),
+        ],
+        stdin.as_bytes(),
+    )?;
     Ok(())
 }
 
@@ -2493,27 +2568,25 @@ fn copy_bundle_lfs_objects(
     staging_root: &SafeRoot,
     out_lfs_objects: &mut Vec<String>,
 ) -> Result<(), GroveError> {
-    let mut rev_args: Vec<OsString> = vec![
-        OsStr::new("--no-replace-objects").to_os_string(),
-        OsStr::new("--git-dir").to_os_string(),
-        bare_dir.as_os_str().to_os_string(),
-        OsStr::new("rev-list").to_os_string(),
-        OsStr::new("--objects").to_os_string(),
+    let stdin = build_rev_list_stdin(refs.keys().map(String::as_str), prerequisite_oids)?;
+    let mut rev_args: Vec<&OsStr> = vec![
+        OsStr::new("--no-replace-objects"),
+        OsStr::new("--git-dir"),
+        bare_dir.as_os_str(),
+        OsStr::new("rev-list"),
+        OsStr::new("--objects"),
     ];
     if is_partial {
-        rev_args.push(OsStr::new("--missing=print").to_os_string());
+        rev_args.push(OsStr::new("--missing=print"));
     }
-    for ref_name in refs.keys() {
-        rev_args.push(OsStr::new(ref_name).to_os_string());
-    }
-    if !prerequisite_oids.is_empty() {
-        rev_args.push(OsStr::new("--not").to_os_string());
-        for p in prerequisite_oids {
-            rev_args.push(OsStr::new(p).to_os_string());
-        }
-    }
-    let arg_refs: Vec<&OsStr> = rev_args.iter().map(OsString::as_os_str).collect();
-    let rev_out = git.run_checked(GitMode::ReadOnly, bare_dir, &arg_refs)?;
+    rev_args.push(OsStr::new("--stdin"));
+    let rev_out = run_git_checked_with_stdin(
+        git,
+        GitMode::ReadOnly,
+        bare_dir,
+        &rev_args,
+        stdin.as_bytes(),
+    )?;
 
     let mut check_stdin = String::new();
     for line in rev_out.stdout_lossy().lines() {
@@ -3451,55 +3524,65 @@ fn verify_bundle_in_bare(
     let fetch_refs: Vec<&OsStr> = fetch_args.iter().map(OsString::as_os_str).collect();
     git.run_checked(GitMode::Mutating, verify_bare, &fetch_refs)?;
 
+    let refs_out = git.run_checked(
+        GitMode::ReadOnly,
+        verify_bare,
+        &[
+            OsStr::new("--no-replace-objects"),
+            OsStr::new("--git-dir"),
+            verify_bare.as_os_str(),
+            OsStr::new("for-each-ref"),
+            OsStr::new("--format=%(refname)%00%(objectname)"),
+        ],
+    )?;
+    let mut resolved_refs = BTreeMap::new();
+    for line in refs_out.stdout_lossy().lines() {
+        if let Some((name, oid)) = line.split_once('\0') {
+            resolved_refs.insert(name.to_string(), oid.trim().to_string());
+        }
+    }
     for (orig_ref, expected_oid) in expected_refs {
         let local_ref = if orig_ref == "HEAD" && !all_grove_refs {
             "refs/grove-verify/HEAD"
         } else {
             orig_ref.as_str()
         };
-        let resolved = git.run_checked(
-            GitMode::ReadOnly,
-            verify_bare,
-            &[
-                OsStr::new("--no-replace-objects"),
-                OsStr::new("--git-dir"),
-                verify_bare.as_os_str(),
-                OsStr::new("rev-parse"),
-                OsStr::new("--verify"),
-                OsStr::new(local_ref),
-            ],
-        )?;
-        if resolved.stdout_lossy().trim() != expected_oid {
+        let actual_oid = resolved_refs.get(local_ref).ok_or_else(|| {
+            GroveError::Operational(format!(
+                "fetched ref `{local_ref}` missing in verify repo (expected `{expected_oid}`)"
+            ))
+        })?;
+        if actual_oid != expected_oid {
             return Err(GroveError::Operational(format!(
-                "fetched ref `{local_ref}` in verify repo resolved to `{}` (expected `{expected_oid}`)",
-                resolved.stdout_lossy().trim()
+                "fetched ref `{local_ref}` in verify repo resolved to `{actual_oid}` (expected `{expected_oid}`)"
             )));
         }
     }
 
-    // Step 3: `git rev-list --objects <bundle-refs> --not <prerequisite_oids> | git cat-file --batch-check`.
-    let mut rev_args: Vec<OsString> = vec![
-        OsStr::new("--no-replace-objects").to_os_string(),
-        OsStr::new("--git-dir").to_os_string(),
-        verify_bare.as_os_str().to_os_string(),
-        OsStr::new("rev-list").to_os_string(),
-        OsStr::new("--objects").to_os_string(),
+    // Step 3: `git rev-list --objects <bundle-refs> --not <prerequisite_oids> | git cat-file --batch-check`
+    // via `--stdin` so large reflog/shallow sets cannot hit OS `E2BIG`.
+    let rev_stdin = build_rev_list_stdin(
+        verify_local_refs.iter().map(String::as_str),
+        prerequisite_oids,
+    )?;
+    let mut rev_args: Vec<&OsStr> = vec![
+        OsStr::new("--no-replace-objects"),
+        OsStr::new("--git-dir"),
+        verify_bare.as_os_str(),
+        OsStr::new("rev-list"),
+        OsStr::new("--objects"),
     ];
     if is_partial {
-        rev_args.push(OsStr::new("--missing=print").to_os_string());
+        rev_args.push(OsStr::new("--missing=print"));
     }
-    for r in &verify_local_refs {
-        rev_args.push(OsStr::new(r).to_os_string());
-    }
-    if !prerequisite_oids.is_empty() {
-        rev_args.push(OsStr::new("--not").to_os_string());
-        for p in prerequisite_oids {
-            rev_args.push(OsStr::new(p).to_os_string());
-        }
-    }
-
-    let rev_refs: Vec<&OsStr> = rev_args.iter().map(OsString::as_os_str).collect();
-    let rev_out = git.run_checked(GitMode::ReadOnly, verify_bare, &rev_refs)?;
+    rev_args.push(OsStr::new("--stdin"));
+    let rev_out = run_git_checked_with_stdin(
+        git,
+        GitMode::ReadOnly,
+        verify_bare,
+        &rev_args,
+        rev_stdin.as_bytes(),
+    )?;
 
     let mut present_oids = BTreeSet::new();
     let mut missing_oids = BTreeSet::new();
@@ -4183,5 +4266,104 @@ mod tests {
         .expect("real git independent tips must terminate");
         real_oids.sort();
         assert_eq!(reduced_real, real_oids);
+    }
+
+    #[test]
+    fn bundle_create_and_deep_verify_process_stalled_large_ref_sets_via_bounded_stdin() {
+        let tmp = PrivateTempDir::new("grove-rescue-bounded-refs").expect("tempdir");
+        let git = GitRunner::new();
+
+        let seed = tmp.path().join("seed");
+        create_private_dir_exclusive(&seed).expect("mkdir seed");
+        git.run_strs(GitMode::Mutating, &seed, &["init", "-b", "main"])
+            .expect("init seed");
+        git.run_strs(GitMode::Mutating, &seed, &["config", "user.name", "Test"])
+            .expect("user.name");
+        git.run_strs(
+            GitMode::Mutating,
+            &seed,
+            &["config", "user.email", "test@example.com"],
+        )
+        .expect("user.email");
+        fs::write(seed.join("base.txt"), "base\n").expect("write base");
+        git.run_strs(GitMode::Mutating, &seed, &["add", "base.txt"])
+            .expect("add");
+        git.run_strs(GitMode::Mutating, &seed, &["commit", "-m", "base"])
+            .expect("commit");
+        let base_oid = git
+            .run_checked(
+                GitMode::ReadOnly,
+                &seed,
+                &[OsStr::new("rev-parse"), OsStr::new("HEAD")],
+            )
+            .expect("rev-parse HEAD")
+            .stdout_lossy()
+            .trim()
+            .to_string();
+
+        let empty_tree = empty_tree_oid(&git, &seed.join(".git")).expect("empty tree");
+        let mut tip_oids = Vec::new();
+        for i in 0..16 {
+            let oid = run_commit_tree(
+                &git,
+                &seed.join(".git"),
+                &seed.join(".git/objects"),
+                &seed.join(".git/objects"),
+                &empty_tree,
+                &[base_oid.as_str()],
+                &format!("tip-{i}"),
+            )
+            .expect("commit-tree");
+            tip_oids.push(oid);
+        }
+
+        // Simulate a stalled reflog reduction returning far more than REFLOG_REDUCE_CHUNK_SIZE (200) refs.
+        let mut refs = BTreeMap::new();
+        for idx in 0..1500usize {
+            refs.insert(
+                format!("refs/grove/reflog/{idx}"),
+                tip_oids[idx % tip_oids.len()].clone(),
+            );
+        }
+        let prereqs = vec![base_oid];
+
+        let stdin = build_rev_list_stdin(refs.keys().map(String::as_str), &prereqs).expect("stdin");
+        assert!(stdin.lines().count() == 1501);
+        assert!(build_rev_list_stdin(["-bad-ref"], &[]).is_err());
+
+        let bare = tmp.path().join("bare.git");
+        create_private_dir_exclusive(&bare).expect("mkdir bare");
+        init_bare_repo(&git, &bare, "sha1").expect("init bare");
+        configure_alternates(&bare, &seed.join(".git/objects")).expect("alternates");
+        write_refs_in_bare_repo(&git, &bare, &refs).expect("write 1500 refs via stdin");
+
+        let staging = tmp.path().join("staging");
+        create_private_dir_exclusive(&staging).expect("mkdir staging");
+        let staging_root = SafeRoot::open(&staging).expect("open staging");
+        let mut lfs_out = Vec::new();
+        copy_bundle_lfs_objects(
+            &git,
+            &bare,
+            &seed.join(".git/lfs/objects"),
+            &refs,
+            &prereqs,
+            false,
+            &staging_root,
+            &mut lfs_out,
+        )
+        .expect("lfs scan with 1500 refs");
+
+        let bundle_path = staging.join("git-snapshot.bundle");
+        create_bundle_from_bare(&git, &bare, &bundle_path, &refs, &prereqs)
+            .expect("bundle create with 1500 refs");
+        verify_bundle_deep(
+            &git,
+            &seed.join(".git"),
+            &bundle_path,
+            &refs,
+            &prereqs,
+            false,
+        )
+        .expect("deep verify 1500 refs");
     }
 }

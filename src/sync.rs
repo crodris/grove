@@ -1,7 +1,7 @@
 use crate::classifier::{
     classify_harness_origin, classify_ignored_files, detect_flagged_edits_with_trust,
-    is_protected_branch, is_protected_worktree, ClassifiedIgnored, DisposableMatcher,
-    FlaggedEditsReport, HarnessOrigin, PrivateTempDir,
+    detect_flagged_edits_with_trust_for_dry_run, is_protected_branch, is_protected_worktree,
+    ClassifiedIgnored, DisposableMatcher, FlaggedEditsReport, HarnessOrigin, PrivateTempDir,
 };
 use crate::commands::{enforce_remote_url_pin, require_enrolled_gate0, EnrolledGate0};
 use crate::config::{
@@ -716,6 +716,7 @@ where
         is_detached,
         false,
         clean_filter_aware,
+        opts.dry_run,
     )?;
     if let KeepGuardsResult::Keep(reason) = pre_guards {
         report.outcome.kept.push((canon_wt.to_path_buf(), reason));
@@ -946,6 +947,7 @@ fn reverify_and_rescue_quarantined(
         is_detached,
         true,
         clean_filter_aware,
+        false,
     )? {
         KeepGuardsResult::Clear(clear) => (clear.classified, clear.flagged),
         KeepGuardsResult::Keep(_) => return Ok(PostQuarantineStatus::KeepConcurrentlyModified),
@@ -1336,6 +1338,7 @@ fn check_keep_guards(
     is_detached: bool,
     in_quarantine: bool,
     clean_filter_aware: bool,
+    dry_run: bool,
 ) -> Result<KeepGuardsResult, GroveError> {
     // Guard 1: In-progress Git operation or unmerged index conflicts.
     if let Some(op) = detect_in_progress_git_op(gitdir) {
@@ -1423,7 +1426,20 @@ fn check_keep_guards(
     }
 
     // Guard 4: Clean-filter-aware `flagged_edits()` (only on verified FullTrust checkouts).
-    let flagged = detect_flagged_edits_with_trust(git, gitdir, check_wt, clean_filter_aware)?;
+    let flagged = if dry_run {
+        match detect_flagged_edits_with_trust_for_dry_run(git, gitdir, check_wt, clean_filter_aware)
+        {
+            Ok(rep) => rep,
+            Err(GroveError::SafetyRefusal(reason))
+                if reason.starts_with("dry-run scratch worktree ") =>
+            {
+                return Ok(KeepGuardsResult::Keep(format!("kept: {reason}")));
+            }
+            Err(err) => return Err(err),
+        }
+    } else {
+        detect_flagged_edits_with_trust(git, gitdir, check_wt, clean_filter_aware)?
+    };
     if !flagged.is_empty() {
         let mut paths = Vec::new();
         for p in flagged

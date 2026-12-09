@@ -1,6 +1,7 @@
 mod support;
 
 use assert_cmd::Command as AssertCommand;
+use grove::classifier::detect_flagged_edits_with_trust_for_dry_run;
 use grove::config::{
     read_json, write_json_atomic, GroveHome, QuarantineMode, QuarantinePhase, QuarantineRecord,
     SlotsState, StartMarker, SyncThrottleState, UserConfig, STATE_SCHEMA_VERSION,
@@ -2379,4 +2380,378 @@ fn sync_dry_run_probes_stable_worktree_lock_without_creating_lockfile() {
     assert!(!slots_after
         .entries
         .contains_key(&wt_gd.to_string_lossy().into_owned()));
+}
+
+#[test]
+fn sync_dry_run_matches_real_run_guard4_with_repo_relative_and_side_effect_filter() {
+    let (_tmp, home_dir, grove_home, home, locks) = init_env();
+    let repo = TestRepo::new_local("main");
+    let git = GitRunner::new();
+
+    fs::create_dir_all(repo.path.join("scripts")).unwrap();
+    fs::write(
+        repo.path.join("scripts/normalize"),
+        "#!/bin/sh\ntouch ./filter-side-effect.txt\ngrep -v '^LOCAL:' | tr 'a-z' 'A-Z'\n",
+    )
+    .unwrap();
+    fs::set_permissions(
+        repo.path.join("scripts/normalize"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    fs::write(
+        repo.path.join("scripts/normalize-disposable-log"),
+        "#!/bin/sh\nmkdir -p ./log\ntouch ./log/filter-side-effect.log\ngrep -v '^LOCAL:' | tr 'a-z' 'A-Z'\n",
+    )
+    .unwrap();
+    fs::set_permissions(
+        repo.path.join("scripts/normalize-disposable-log"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+
+    fs::write(repo.path.join(".gitignore"), "log/\n").unwrap();
+    fs::write(
+        repo.path.join(".gitattributes"),
+        "*.flt filter=norm\n*.cleanflt filter=normlog\n",
+    )
+    .unwrap();
+    repo.git(&[
+        "add",
+        ".gitignore",
+        "scripts/normalize",
+        "scripts/normalize-disposable-log",
+        ".gitattributes",
+    ]);
+    repo.git(&["commit", "-m", "add repo-relative filter scripts"]);
+
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+
+    // 1. Create BOTH worktrees from `main` BEFORE merging branch-specific `.flt` fixtures.
+    let wt_keep_out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["new", "feat/guard4-keep"])
+        .output()
+        .unwrap();
+    assert!(wt_keep_out.status.success());
+    let wt_keep = canonical(Path::new(
+        String::from_utf8_lossy(&wt_keep_out.stdout).trim(),
+    ));
+
+    let wt_remove_out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["new", "feat/guard4-remove"])
+        .output()
+        .unwrap();
+    assert!(wt_remove_out.status.success());
+    let wt_remove = canonical(Path::new(
+        String::from_utf8_lossy(&wt_remove_out.stdout).trim(),
+    ));
+
+    // Worktree 1: MUST BE KEPT by Guard 4 (`assume-unchanged` modified + lossy clean filter + cwd write).
+    fs::write(wt_keep.join("flagged.flt"), "WORLD\n").unwrap();
+    git_ok(&wt_keep, &["add", "flagged.flt"]);
+    git_ok(&wt_keep, &["commit", "-m", "add flagged.flt"]);
+    repo.git(&[
+        "merge",
+        "--no-ff",
+        "-m",
+        "merge feat/guard4-keep",
+        "feat/guard4-keep",
+    ]);
+
+    git_ok(
+        &wt_keep,
+        &["update-index", "--assume-unchanged", "flagged.flt"],
+    );
+    // Writing `world\nLOCAL:secret=1\n` keeps cleaned OID identical to HEAD (`WORLD\n`)
+    // while disk content differs from smudged output (`world\n`), exercising lossy clean + smudge.
+    fs::write(wt_keep.join("flagged.flt"), "world\nLOCAL:secret=1\n").unwrap();
+
+    // Worktree 2: MUST BE REMOVED (clean `assume-unchanged` file under repo-relative filter + cwd log write).
+    fs::write(wt_remove.join("clean.cleanflt"), "HELLO\n").unwrap();
+    git_ok(&wt_remove, &["add", "clean.cleanflt"]);
+    git_ok(&wt_remove, &["commit", "-m", "add clean.cleanflt"]);
+    repo.git(&[
+        "merge",
+        "--no-ff",
+        "-m",
+        "merge feat/guard4-remove",
+        "feat/guard4-remove",
+    ]);
+
+    git_ok(
+        &wt_remove,
+        &["update-index", "--assume-unchanged", "clean.cleanflt"],
+    );
+    // Ensure smudged content (`hello\n`) matches what clean->smudge produces cleanly.
+    fs::write(wt_remove.join("clean.cleanflt"), "hello\n").unwrap();
+
+    // Configure repo-relative clean/smudge filters AFTER setup so `add`/`worktree add` do not run them prematurely.
+    repo.git(&["config", "filter.norm.clean", "./scripts/normalize"]);
+    repo.git(&["config", "filter.norm.smudge", "tr 'A-Z' 'a-z'"]);
+    repo.git(&["config", "filter.norm.required", "true"]);
+    repo.git(&[
+        "config",
+        "filter.normlog.clean",
+        "./scripts/normalize-disposable-log",
+    ]);
+    repo.git(&["config", "filter.normlog.smudge", "tr 'A-Z' 'a-z'"]);
+    repo.git(&["config", "filter.normlog.required", "true"]);
+
+    let wt_keep_files_before = collect_relative_files(&wt_keep);
+    let wt_remove_files_before = collect_relative_files(&wt_remove);
+    let objects_before = collect_relative_files(&repo.common_dir().join("objects"));
+
+    let dry_outcome = run_sync(
+        &home,
+        &locks,
+        &git,
+        &repo.path,
+        &SyncOptions {
+            dry_run: true,
+            now: true,
+            ..SyncOptions::default()
+        },
+    )
+    .expect("dry-run sync with repo-relative side-effect clean filter");
+
+    assert_eq!(
+        dry_outcome.removed,
+        vec![wt_remove.clone()],
+        "dry-run must predict removal for clean assume-unchanged worktree; outcome={dry_outcome:?}"
+    );
+    let dry_keep_reason = dry_outcome
+        .kept
+        .iter()
+        .find(|(p, _)| p == &wt_keep)
+        .map(|(_, r)| r.clone())
+        .expect("wt_keep must be kept in dry-run");
+    assert!(
+        dry_keep_reason.contains("flagged working-tree edits")
+            && dry_keep_reason.contains("flagged.flt"),
+        "expected Guard 4 flagged edit keep reason in dry-run, got: {dry_keep_reason}"
+    );
+
+    // Zero writes to either real worktree or `.git/objects` during `--dry-run`.
+    assert!(wt_keep.is_dir() && wt_remove.is_dir());
+    assert!(
+        !wt_keep.join("filter-side-effect.txt").exists(),
+        "dry-run MUST NOT write side-effect file into kept real worktree"
+    );
+    assert!(
+        !wt_remove.join("log/filter-side-effect.log").exists(),
+        "dry-run MUST NOT write side-effect file into removable real worktree"
+    );
+    assert_eq!(collect_relative_files(&wt_keep), wt_keep_files_before);
+    assert_eq!(collect_relative_files(&wt_remove), wt_remove_files_before);
+    assert_eq!(
+        collect_relative_files(&repo.common_dir().join("objects")),
+        objects_before
+    );
+
+    // Real run MUST produce the exact same Guard 4 keep/remove decisions.
+    let real_outcome = run_sync(
+        &home,
+        &locks,
+        &git,
+        &repo.path,
+        &SyncOptions {
+            fetch: Some(false),
+            now: true,
+            ..SyncOptions::default()
+        },
+    )
+    .expect("real sync with repo-relative side-effect clean filter");
+
+    assert_eq!(real_outcome.removed, vec![wt_remove.clone()]);
+    assert!(!wt_remove.exists());
+    let real_keep_reason = real_outcome
+        .kept
+        .iter()
+        .find(|(p, _)| p == &wt_keep)
+        .map(|(_, r)| r.clone())
+        .expect("wt_keep must be kept in real run");
+    assert_eq!(
+        real_keep_reason, dry_keep_reason,
+        "dry-run and real run Guard 4 keep reasons must match identically"
+    );
+    assert!(
+        wt_keep.join("filter-side-effect.txt").exists(),
+        "sanity check: real run ran clean filter in wt_keep cwd"
+    );
+}
+
+#[test]
+fn sync_dry_run_partial_clone_with_clean_filter_keeps_candidate_without_promisor_fetch() {
+    let tmp = TempDir::new().expect("tempdir");
+    let root = canonical(tmp.path());
+    let home_dir = root.join("home");
+    let grove_home = home_dir.join(".grove");
+    let home = GroveHome::ensure_initialized_at(grove_home.clone()).expect("init GroveHome");
+    let locks = LockManager::from_home(&home);
+
+    let origin = root.join("origin.git");
+    let seed = root.join("seed");
+    let clone = root.join("partial-clone");
+    fs::create_dir_all(&origin).unwrap();
+    fs::create_dir_all(&seed).unwrap();
+
+    git_ok(&origin, &["init", "--bare", "-b", "main"]);
+    git_ok(&origin, &["config", "uploadpack.allowFilter", "true"]);
+    git_ok(
+        &origin,
+        &["config", "uploadpack.allowanysha1inwant", "true"],
+    );
+
+    git_ok(&seed, &["init", "-b", "main"]);
+    git_ok(&seed, &["config", "user.name", "Grove Test"]);
+    git_ok(&seed, &["config", "user.email", "grove-test@example.com"]);
+    git_ok(&seed, &["config", "commit.gpgsign", "false"]);
+    fs::create_dir_all(seed.join("dir1")).unwrap();
+    fs::create_dir_all(seed.join("dir2")).unwrap();
+    fs::write(seed.join(".gitattributes"), "*.flt filter=norm\n").unwrap();
+    fs::write(seed.join("dir1/app.flt"), "HELLO\n").unwrap();
+    fs::write(seed.join("dir2/unfetched.txt"), "promisor payload\n").unwrap();
+    git_ok(&seed, &["add", "."]);
+    git_ok(&seed, &["commit", "-m", "init"]);
+    let missing_oid = git_ok(&seed, &["rev-parse", "HEAD:dir2/unfetched.txt"]);
+    git_ok(
+        &seed,
+        &["push", origin.to_str().unwrap(), "HEAD:refs/heads/main"],
+    );
+
+    let origin_url = format!("file://{}", origin.display());
+    git_ok(
+        &root,
+        &[
+            "clone",
+            "--filter=blob:none",
+            "--sparse",
+            &origin_url,
+            clone.to_str().unwrap(),
+        ],
+    );
+    git_ok(&clone, &["config", "user.name", "Grove Test"]);
+    git_ok(&clone, &["config", "user.email", "grove-test@example.com"]);
+    git_ok(&clone, &["config", "commit.gpgsign", "false"]);
+    git_ok(&clone, &["sparse-checkout", "set", "dir1"]);
+
+    grove_cmd(&home_dir, &grove_home, &clone)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+
+    let wt_pc = root.join("wt-partial-flt");
+    git_ok(
+        &clone,
+        &[
+            "worktree",
+            "add",
+            "--no-checkout",
+            "-b",
+            "feat/pc-flt",
+            wt_pc.to_str().unwrap(),
+        ],
+    );
+    git_ok(&wt_pc, &["config", "extensions.worktreeConfig", "true"]);
+    git_ok(&wt_pc, &["sparse-checkout", "set", "dir1"]);
+    git_ok(&wt_pc, &["checkout"]);
+
+    let git = GitRunner::new();
+    let clone_common = canonical(&clone.join(".git"));
+    let wt_pc_gd = find_worktree_gitdir(&git, &clone_common, &wt_pc);
+    fs::write(wt_pc_gd.join("grove-origin"), "grove\n").unwrap();
+
+    // Commit in `dir1/` and merge `--no-ff` into `main` so `wt_pc` is merged & FullTrust.
+    fs::write(wt_pc.join("dir1/work.txt"), "done\n").unwrap();
+    git_ok(&wt_pc, &["add", "dir1/work.txt"]);
+    git_ok(&wt_pc, &["commit", "-m", "work in dir1"]);
+    git_ok(
+        &clone,
+        &["merge", "--no-ff", "-m", "merge pc-flt", "feat/pc-flt"],
+    );
+    let main_oid = git_ok(&clone, &["rev-parse", "HEAD"]);
+    git_ok(
+        &clone,
+        &["update-ref", "refs/remotes/origin/main", &main_oid],
+    );
+
+    git_ok(
+        &wt_pc,
+        &["update-index", "--assume-unchanged", "dir1/app.flt"],
+    );
+    fs::write(wt_pc.join("dir1/app.flt"), "hello\n").unwrap();
+    git_ok(&clone, &["config", "filter.norm.clean", "tr 'a-z' 'A-Z'"]);
+    git_ok(&clone, &["config", "filter.norm.smudge", "tr 'A-Z' 'a-z'"]);
+
+    let missing_out = git_ok(
+        &wt_pc,
+        &["rev-list", "--objects", "--missing=print", "HEAD"],
+    );
+    assert!(
+        missing_out
+            .lines()
+            .any(|l| l.trim() == format!("?{missing_oid}")),
+        "dir2/unfetched.txt blob {missing_oid} must remain unfetched locally:\n{missing_out}"
+    );
+
+    // Arm upload-pack trap so any implicit promisor fetch fails the test immediately.
+    let upload_pack_sentinel = root.join("pc-flt-upload-pack-ran");
+    let upload_pack_wrapper = root.join("trap-upload-pack-flt.sh");
+    fs::write(
+        &upload_pack_wrapper,
+        format!(
+            "#!/bin/sh\ntouch '{}'\nexec git-upload-pack \"$@\"\n",
+            upload_pack_sentinel.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&upload_pack_wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    git_ok(
+        &clone,
+        &[
+            "config",
+            "remote.origin.uploadpack",
+            upload_pack_wrapper.to_str().unwrap(),
+        ],
+    );
+
+    // Direct dry-run classifier call fails closed with SafetyRefusal without fetching.
+    let err = detect_flagged_edits_with_trust_for_dry_run(&git, &wt_pc_gd, &wt_pc, true)
+        .expect_err("dry-run with missing HEAD promisor blob must fail closed");
+    assert!(
+        matches!(err, GroveError::SafetyRefusal(_)),
+        "expected SafetyRefusal on missing promisor blob, got: {err:?}"
+    );
+    assert!(!upload_pack_sentinel.exists());
+
+    // `sync --dry-run` keeps the candidate cleanly without fetching or writing objects.
+    let objects_before = collect_relative_files(&clone_common.join("objects"));
+    let dry_outcome = run_sync(
+        &home,
+        &locks,
+        &git,
+        &clone,
+        &SyncOptions {
+            dry_run: true,
+            now: true,
+            ..SyncOptions::default()
+        },
+    )
+    .expect("dry-run sync on partial clone with clean filter");
+    assert!(dry_outcome.removed.is_empty());
+    assert!(
+        dry_outcome.kept.iter().any(|(p, r)| {
+            p == &wt_pc && r.contains("dry-run scratch worktree missing local blob(s)")
+        }),
+        "expected kept reason for partial clone dry-run scratch refusal, got: {:?}",
+        dry_outcome.kept
+    );
+    assert!(!upload_pack_sentinel.exists());
+    assert_eq!(
+        collect_relative_files(&clone_common.join("objects")),
+        objects_before
+    );
 }

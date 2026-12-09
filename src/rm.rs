@@ -101,8 +101,11 @@ where
     let baseline = resolve_baseline(git, &common_dir, enrollment.default_branch.as_deref())?;
     let worktrees = list_worktrees(git, &common_dir)?;
 
-    let target_wt = match resolve_target_worktree(&opts.target, &worktrees)? {
-        Some(wt) => wt,
+    let cwd = std::env::current_dir()?;
+    let canon_cwd = canonicalize_best_effort(&cwd);
+
+    let resolved_target = match resolve_target_worktree(&opts.target, &cwd, &worktrees)? {
+        Some(rt) => rt,
         None => {
             if let Some(aq) = find_quarantine_for_target(home, &repo_id, &opts.target)? {
                 return Err(active_quarantine_refusal(&aq));
@@ -113,12 +116,12 @@ where
             )));
         }
     };
+    let target_match_kind = resolved_target.kind;
+    let target_wt = resolved_target.worktree;
 
     let env_source = resolved_env_source(&worktrees, enrollment.env_source.as_deref());
     let bare_primaries =
         bare_primary_worktrees(&worktrees, &baseline, enrollment.env_source.as_deref());
-    let cwd = std::env::current_dir()?;
-    let canon_cwd = canonicalize_best_effort(&cwd);
 
     enforce_prelock_immutable_guards(
         home,
@@ -175,6 +178,32 @@ where
             canon_wt.display(),
             locked_canon_wt.display()
         )));
+    }
+    if target_match_kind == TargetMatchKind::Branch {
+        let branch_short = opts
+            .target
+            .strip_prefix("refs/heads/")
+            .unwrap_or(&opts.target);
+        let re_resolved = resolve_target_worktree(&opts.target, &cwd, &locked_worktrees)?;
+        let still_matches = !locked_wt.is_bare
+            && locked_wt.short_branch() == Some(branch_short)
+            && matches!(
+                re_resolved,
+                Some(ref rt)
+                    if rt.kind == TargetMatchKind::Branch
+                        && canonicalize_best_effort(&rt.worktree.gitdir) == canon_gitdir
+                        && canonicalize_best_effort(&rt.worktree.path) == canon_wt
+            );
+        if !still_matches {
+            let now_branch = locked_wt
+                .short_branch()
+                .map(|b| format!("branch `{b}`"))
+                .unwrap_or_else(|| "detached HEAD".to_string());
+            return Err(GroveError::SafetyRefusal(format!(
+                "refusing removal: worktree {} changed from `{branch_short}` to {now_branch} while waiting for lock; select the target again",
+                canon_wt.display()
+            )));
+        }
     }
     let locked_env_source =
         resolved_env_source(&locked_worktrees, enrollment.env_source.as_deref());
@@ -422,7 +451,8 @@ fn remove_prunable_worktree(
     check_index_utf8_and_unmerged(git, canon_gitdir, None)?;
 
     let mut gitdir_removed = false;
-    let published = create_and_verify_snapshot_with_hook(
+    let mut published_snapshot_id: Option<String> = None;
+    let rescue_res = create_and_verify_snapshot_with_hook(
         &RescueRequest {
             home,
             locks,
@@ -445,14 +475,79 @@ fn remove_prunable_worktree(
             clean_filter_aware: false,
             sync_archive_only: false,
         },
-        |_snap_id| {
+        |snap_id| {
+            published_snapshot_id = Some(snap_id.to_string());
             remove_dir_if_exists(canon_gitdir)?;
             gitdir_removed = true;
             Ok(())
         },
-    )?;
+    );
 
-    let snapshot_id = published.map(|p| p.snapshot_id);
+    handle_prunable_rescue_outcome(
+        home,
+        locks,
+        wt_lock,
+        canon_wt,
+        canon_gitdir,
+        gitdir_removed,
+        published_snapshot_id,
+        rescue_res,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_prunable_rescue_outcome(
+    home: &GroveHome,
+    locks: &LockManager,
+    wt_lock: crate::locks::HeldLock,
+    canon_wt: &Path,
+    canon_gitdir: &Path,
+    gitdir_removed: bool,
+    published_snapshot_id: Option<String>,
+    rescue_res: Result<Option<crate::rescue::PublishedSnapshot>, GroveError>,
+) -> Result<RmOutcome, GroveError> {
+    let snapshot_id = match rescue_res {
+        Ok(published) => published.map(|p| p.snapshot_id).or(published_snapshot_id),
+        Err(err) => {
+            if gitdir_removed {
+                let slot_res = free_slot_for_gitdir(home, locks, canon_gitdir, None);
+                drop(wt_lock);
+                let sid_note = published_snapshot_id
+                    .as_deref()
+                    .map(|sid| {
+                        format!(
+                            "; snapshot {sid} was published — restore via `grove restore --apply {sid}`"
+                        )
+                    })
+                    .unwrap_or_default();
+                let slot_note = match slot_res {
+                    Ok(_) => String::new(),
+                    Err(slot_err) => {
+                        format!("; additionally, failed to release port slot ({slot_err})")
+                    }
+                };
+                let msg = format!(
+                    "prunable worktree gitdir {} was removed, but post-publication step failed: {err}{sid_note}{slot_note}",
+                    canon_gitdir.display()
+                );
+                return Err(match err {
+                    GroveError::SafetyRefusal(_) => GroveError::SafetyRefusal(msg),
+                    _ => GroveError::Operational(msg),
+                });
+            }
+            if let Some(sid) = published_snapshot_id.as_deref() {
+                let msg = format!(
+                    "{err}; snapshot {sid} was published — restore via `grove restore --apply {sid}`"
+                );
+                return Err(match err {
+                    GroveError::SafetyRefusal(_) => GroveError::SafetyRefusal(msg),
+                    _ => GroveError::Operational(msg),
+                });
+            }
+            return Err(err);
+        }
+    };
+
     if !gitdir_removed {
         remove_dir_if_exists(canon_gitdir)?;
     }
@@ -1067,15 +1162,28 @@ fn detect_mount_root(path: &Path) -> Option<PathBuf> {
     None
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TargetMatchKind {
+    Path,
+    Branch,
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedTarget {
+    worktree: WorktreeInfo,
+    kind: TargetMatchKind,
+}
+
 fn resolve_target_worktree(
     target: &str,
+    cwd: &Path,
     worktrees: &[WorktreeInfo],
-) -> Result<Option<WorktreeInfo>, GroveError> {
+) -> Result<Option<ResolvedTarget>, GroveError> {
     let raw = Path::new(target);
     let abs = if raw.is_absolute() {
         raw.to_path_buf()
     } else {
-        std::env::current_dir()?.join(raw)
+        cwd.join(raw)
     };
     let norm = normalize_lexical(&abs);
     let canon = canonicalize_best_effort(&norm);
@@ -1085,7 +1193,10 @@ fn resolve_target_worktree(
         let wt_canon = canonicalize_best_effort(&wt_norm);
         wt_canon == canon || wt_norm == norm || wt.path == norm || wt.path == abs
     }) {
-        return Ok(Some(by_path.clone()));
+        return Ok(Some(ResolvedTarget {
+            worktree: by_path.clone(),
+            kind: TargetMatchKind::Path,
+        }));
     }
 
     let branch_short = target.strip_prefix("refs/heads/").unwrap_or(target);
@@ -1093,7 +1204,10 @@ fn resolve_target_worktree(
         .iter()
         .find(|wt| !wt.is_bare && wt.short_branch() == Some(branch_short))
     {
-        return Ok(Some(by_branch.clone()));
+        return Ok(Some(ResolvedTarget {
+            worktree: by_branch.clone(),
+            kind: TargetMatchKind::Branch,
+        }));
     }
 
     Ok(None)
@@ -1192,4 +1306,122 @@ fn deleting_phase_failure(wt_hash: &str, snapshot_id: Option<&str>, msg: &str) -
     GroveError::SafetyRefusal(format!(
         "{msg}; quarantine remains in `deleting` phase — finish cleanup with `grove restore --recover-quarantine {wt_hash} --finish`{apply_hint}"
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{read_json, PortsConfig, SlotsState};
+    use crate::ports::{allocate_or_get_slot, SlotRequest};
+    use tempfile::TempDir;
+
+    #[test]
+    fn handle_prunable_rescue_outcome_frees_slot_and_reports_snapshot_if_gitdir_already_removed() {
+        let tmp = TempDir::new().expect("tempdir");
+        let home = GroveHome::ensure_initialized_at(tmp.path().join("grove-home")).expect("home");
+        let locks = LockManager::from_home(&home);
+        let wt_path = canonicalize_best_effort(tmp.path()).join("wt-prunable");
+        let gitdir_raw =
+            canonicalize_best_effort(tmp.path()).join("repo/.git/worktrees/wt-prunable");
+        fs::create_dir_all(&gitdir_raw).expect("mkdir gitdir");
+        let gitdir = canonicalize_best_effort(&gitdir_raw);
+
+        allocate_or_get_slot(
+            &home,
+            &locks,
+            &SlotRequest {
+                repo_id: "repo-1".to_string(),
+                gitdir: gitdir.clone(),
+                worktree_path: wt_path.clone(),
+                is_primary: false,
+                ports_config: PortsConfig::default(),
+                lock_deadline: None,
+            },
+        )
+        .expect("allocate slot");
+
+        let wt_lock = locks
+            .acquire_worktree_path(&gitdir, None)
+            .expect("acquire wt lock");
+        let snap_id = "20261209T000000Z-123-abcdef".to_string();
+
+        // Simulate `on_published` having already deleted `canon_gitdir` before a post-publication error.
+        fs::remove_dir_all(&gitdir).expect("remove gitdir");
+
+        // 1. Error AFTER `gitdir_removed == true` must still free the slot and report `snap_id`.
+        let err = handle_prunable_rescue_outcome(
+            &home,
+            &locks,
+            wt_lock,
+            &wt_path,
+            &gitdir,
+            true,
+            Some(snap_id.clone()),
+            Err(GroveError::Operational(
+                "post-publication tmp cleanup failed".into(),
+            )),
+        )
+        .expect_err("expected post-publication error");
+        let msg = err.to_string();
+        assert!(
+            msg.contains(&snap_id),
+            "error must include snapshot id: {msg}"
+        );
+
+        let slots: SlotsState = read_json(&home.slots_path()).expect("read slots");
+        assert!(
+            !slots.entries.keys().any(
+                |k| canonicalize_best_effort(Path::new(k)) == canonicalize_best_effort(&gitdir)
+            ),
+            "slot must be freed when gitdir was already removed"
+        );
+        assert!(
+            locks
+                .try_acquire_worktree_path(&gitdir)
+                .expect("try acquire")
+                .is_some(),
+            "worktree lock must be released after cleanup"
+        );
+
+        // 2. Error when `gitdir_removed == false` (gitdir still exists) must NOT free slot,
+        //    but still reports `snap_id` when published.
+        fs::create_dir_all(&gitdir).expect("recreate gitdir");
+        allocate_or_get_slot(
+            &home,
+            &locks,
+            &SlotRequest {
+                repo_id: "repo-1".to_string(),
+                gitdir: gitdir.clone(),
+                worktree_path: wt_path.clone(),
+                is_primary: false,
+                ports_config: PortsConfig::default(),
+                lock_deadline: None,
+            },
+        )
+        .expect("reallocate slot");
+        let wt_lock2 = locks
+            .acquire_worktree_path(&gitdir, None)
+            .expect("acquire wt lock 2");
+        let err2 = handle_prunable_rescue_outcome(
+            &home,
+            &locks,
+            wt_lock2,
+            &wt_path,
+            &gitdir,
+            false,
+            Some(snap_id.clone()),
+            Err(GroveError::Operational(
+                "remove_dir_if_exists failed".into(),
+            )),
+        )
+        .expect_err("expected deletion failure");
+        assert!(err2.to_string().contains(&snap_id));
+        let slots2: SlotsState = read_json(&home.slots_path()).expect("read slots 2");
+        assert!(
+            slots2.entries.keys().any(
+                |k| canonicalize_best_effort(Path::new(k)) == canonicalize_best_effort(&gitdir)
+            ),
+            "slot must remain allocated when gitdir still exists"
+        );
+    }
 }

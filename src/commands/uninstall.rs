@@ -366,22 +366,27 @@ fn prune_orphaned_worktree_locks(home: &GroveHome, remaining_config: &UserConfig
     let locks = LockManager::from_home(home);
     let mut live_lock_names: HashSet<String> = HashSet::new();
     for enrollment in remaining_config.repos.values() {
-        if let Ok(wts) = list_worktrees(&git, &enrollment.canonical_common_dir) {
-            for wt in wts {
-                if let Ok(meta) = fs::metadata(&wt.gitdir) {
-                    if let Some(name) = locks
-                        .worktree_lock_path(meta.dev(), meta.ino())
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                    {
-                        live_lock_names.insert(name.to_string());
-                    }
+        let Ok(wts) = list_worktrees(&git, &enrollment.canonical_common_dir) else {
+            // Skip pruning altogether if any remaining enrolled repository cannot be listed so
+            // its live worktree locks are never treated as orphaned.
+            return;
+        };
+        for wt in wts {
+            if let Ok(meta) = fs::metadata(&wt.gitdir) {
+                if let Some(name) = locks
+                    .worktree_lock_path(meta.dev(), meta.ino())
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                {
+                    live_lock_names.insert(name.to_string());
                 }
-                if let Ok(stable_path) = locks.worktree_lock_path_for_gitdir(&wt.gitdir) {
-                    if let Some(name) = stable_path.file_name().and_then(|n| n.to_str()) {
-                        live_lock_names.insert(name.to_string());
-                    }
-                }
+            }
+            let Ok(stable_path) = locks.worktree_lock_path_for_gitdir(&wt.gitdir) else {
+                // Fail closed if any listed worktree's stable lock path cannot be resolved.
+                return;
+            };
+            if let Some(name) = stable_path.file_name().and_then(|n| n.to_str()) {
+                live_lock_names.insert(name.to_string());
             }
         }
     }
@@ -405,7 +410,18 @@ fn prune_orphaned_worktree_locks(home: &GroveHome, remaining_config: &UserConfig
             .open(&path)
         {
             if file.try_lock_exclusive().is_ok() {
-                let _ = fs::remove_file(&path);
+                let same_inode = match (file.metadata(), fs::symlink_metadata(&path)) {
+                    (Ok(fd_meta), Ok(path_meta)) => {
+                        !path_meta.file_type().is_symlink()
+                            && path_meta.is_file()
+                            && fd_meta.dev() == path_meta.dev()
+                            && fd_meta.ino() == path_meta.ino()
+                    }
+                    _ => false,
+                };
+                if same_inode {
+                    let _ = fs::remove_file(&path);
+                }
                 let _ = file.unlock();
             }
         }

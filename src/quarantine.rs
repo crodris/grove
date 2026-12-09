@@ -215,10 +215,22 @@ pub fn enter_quarantine(
         started_at_os,
     };
 
-    // Step 2: Write & fsync `pre_rename` record.
-    if let Err(err) = write_json_atomic(&record_path, &record, 0o600) {
-        let _ = remove_dir_if_exists(&admin_backup_dir);
-        return Err(err);
+    // Step 2: Write & fsync `pre_rename` record while holding Rank 7 `quarantine-prune.lock`
+    // so concurrent stale-slot pruning (`slots.lock` -> `quarantine-prune.lock`) cannot
+    // observe a missing worktree backlink between record checks and its live check.
+    {
+        let prune_gate = LockManager::from_home(home);
+        let _prune_lock = match prune_gate.acquire_quarantine_prune(None) {
+            Ok(lock) => lock,
+            Err(err) => {
+                let _ = remove_dir_if_exists(&admin_backup_dir);
+                return Err(err);
+            }
+        };
+        if let Err(err) = write_json_atomic(&record_path, &record, 0o600) {
+            let _ = remove_dir_if_exists(&admin_backup_dir);
+            return Err(err);
+        }
     }
 
     // Step 3: Lock worktree unless already locked (handling external prune race right before lock).
@@ -602,6 +614,16 @@ pub fn rollback_quarantine(git: &GitRunner, aq: &ActiveQuarantine) -> Result<(),
                     )));
                 }
             }
+
+            if let Err(err) = validate_gitdir_intact_for_worktree(gitdir, orig) {
+                return Err(GroveError::SafetyRefusal(format!(
+                    "quarantine rollback restored worktree at {}, but Git registration {} is invalid ({err}); retaining record at {} and admin backup at {}",
+                    orig.display(),
+                    gitdir.display(),
+                    aq.record_path.display(),
+                    aq.record.admin_backup_dir
+                )));
+            }
         }
         (None, Some(o_meta)) => {
             if o_meta.file_type().is_symlink() || !o_meta.is_dir() {
@@ -612,6 +634,14 @@ pub fn rollback_quarantine(git: &GitRunner, aq: &ActiveQuarantine) -> Result<(),
             }
             if !is_gitdir_intact_for_worktree(gitdir, orig)? {
                 reconstruct_gitdir_from_admin_backup(&aq.record)?;
+                if let Err(err) = validate_gitdir_intact_for_worktree(gitdir, orig) {
+                    return Err(GroveError::SafetyRefusal(format!(
+                        "quarantine rollback could not repair Git registration {} ({err}); retaining record at {} and admin backup at {}",
+                        gitdir.display(),
+                        aq.record_path.display(),
+                        aq.record.admin_backup_dir
+                    )));
+                }
             }
         }
     }
@@ -875,68 +905,26 @@ pub fn try_locked_dead_quarantine_rollback_with_deadline(
     }
 
     let gd = PathBuf::from(&fresh.gitdir);
-    for attempt in 0..2 {
-        if let Some(gd_meta) = lstat_optional(&gd)? {
-            if gd_meta.file_type().is_symlink() || !gd_meta.is_dir() {
-                return Err(GroveError::SafetyRefusal(format!(
-                    "worktree gitdir is a symlink or non-directory: {}",
-                    gd.display()
-                )));
-            }
+    if let Some(gd_meta) = lstat_optional(&gd)? {
+        if gd_meta.file_type().is_symlink() || !gd_meta.is_dir() {
+            return Err(GroveError::SafetyRefusal(format!(
+                "worktree gitdir is a symlink or non-directory: {}",
+                gd.display()
+            )));
         }
-
-        let lock_res = if non_blocking {
-            locks.try_acquire_worktree_path(&gd)
-        } else {
-            locks.acquire_worktree_path(&gd, lock_deadline).map(Some)
-        };
-        let _wt_lock = match lock_res {
-            Ok(Some(lock)) => lock,
-            Ok(None) => return Ok(false),
-            Err(GroveError::Io(ref err))
-                if err.kind() == io::ErrorKind::NotFound && attempt == 0 =>
-            {
-                let backup_dir = Path::new(&fresh.admin_backup_dir);
-                let Some(backup_meta) = lstat_optional(backup_dir)? else {
-                    return Err(GroveError::SafetyRefusal(format!(
-                        "cannot recover externally pruned worktree gitdir {}: missing quarantine admin backup at {}",
-                        gd.display(),
-                        backup_dir.display()
-                    )));
-                };
-                if backup_meta.file_type().is_symlink() || !backup_meta.is_dir() {
-                    return Err(GroveError::SafetyRefusal(format!(
-                        "quarantine admin backup is a symlink or not a directory: {}",
-                        backup_dir.display()
-                    )));
-                }
-                let Some(rec_meta2) = lstat_optional(&aq.record_path)? else {
-                    return Ok(false);
-                };
-                if rec_meta2.file_type().is_symlink() || !rec_meta2.is_file() {
-                    return Err(GroveError::SafetyRefusal(format!(
-                        "quarantine record path is a symlink or non-regular file: {}",
-                        aq.record_path.display()
-                    )));
-                }
-                let recheck: QuarantineRecord = read_json(&aq.record_path)?;
-                if !matches!(
-                    recheck.phase,
-                    QuarantinePhase::PreRename | QuarantinePhase::Quarantined
-                ) || is_pid_start_alive(recheck.pid, &recheck.started_at_os)
-                {
-                    return Ok(false);
-                }
-                reconstruct_gitdir_from_admin_backup(&recheck)?;
-                continue;
-            }
-            Err(err) => return Err(err),
-        };
-
-        return auto_rollback_dead_quarantines_for_gitdir(home, git, &fresh.repo_id, &gd);
     }
 
-    Ok(false)
+    let lock_res = if non_blocking {
+        locks.try_acquire_worktree_path(&gd)
+    } else {
+        locks.acquire_worktree_path(&gd, lock_deadline).map(Some)
+    };
+    let _wt_lock = match lock_res? {
+        Some(lock) => lock,
+        None => return Ok(false),
+    };
+
+    auto_rollback_dead_quarantines_for_gitdir(home, git, &fresh.repo_id, &gd)
 }
 
 /// Returns `true` if `<gitdir>/locked` is a regular file whose trimmed content matches
@@ -1269,9 +1257,15 @@ fn git_worktree_lock(
     Ok(())
 }
 
-fn is_gitdir_intact_for_worktree(gitdir: &Path, worktree_path: &Path) -> Result<bool, GroveError> {
+fn validate_gitdir_intact_for_worktree(
+    gitdir: &Path,
+    worktree_path: &Path,
+) -> Result<(), GroveError> {
     let Some(gd_meta) = lstat_optional(gitdir)? else {
-        return Ok(false);
+        return Err(GroveError::SafetyRefusal(format!(
+            "worktree gitdir {} is missing",
+            gitdir.display()
+        )));
     };
     if gd_meta.file_type().is_symlink() || !gd_meta.is_dir() {
         return Err(GroveError::SafetyRefusal(format!(
@@ -1281,21 +1275,43 @@ fn is_gitdir_intact_for_worktree(gitdir: &Path, worktree_path: &Path) -> Result<
     }
     let gd_root = SafeRoot::open(gitdir)?;
     for required in ["HEAD", "commondir", "gitdir"] {
-        if !matches!(
-            gd_root.lstat_kind(Path::new(required))?,
-            Some((_, SafeFileType::Regular))
-        ) {
-            return Ok(false);
+        match gd_root.lstat_kind(Path::new(required))? {
+            Some((_, SafeFileType::Regular)) => {}
+            None => {
+                return Err(GroveError::SafetyRefusal(format!(
+                    "invalid worktree gitdir {}: missing required file {required}",
+                    gitdir.display()
+                )));
+            }
+            Some((_, other)) => {
+                return Err(GroveError::SafetyRefusal(format!(
+                    "invalid worktree gitdir {}: non-regular file {required} ({other:?})",
+                    gitdir.display()
+                )));
+            }
         }
     }
     let head_bytes = gd_root.read_capped(Path::new("HEAD"), MAX_LOCK_FILE_BYTES)?;
     if crate::trim_line_endings(&head_bytes).is_empty() {
-        return Ok(false);
+        return Err(GroveError::SafetyRefusal(format!(
+            "invalid worktree gitdir {}: empty HEAD file",
+            gitdir.display()
+        )));
+    }
+    let commondir_bytes = gd_root.read_capped(Path::new("commondir"), MAX_LOCK_FILE_BYTES)?;
+    if crate::trim_line_endings(&commondir_bytes).is_empty() {
+        return Err(GroveError::SafetyRefusal(format!(
+            "invalid worktree gitdir {}: empty commondir file",
+            gitdir.display()
+        )));
     }
     let raw_backlink = gd_root.read_capped(Path::new("gitdir"), MAX_LOCK_FILE_BYTES)?;
     let trimmed = crate::trim_line_endings(&raw_backlink);
     if trimmed.is_empty() {
-        return Ok(false);
+        return Err(GroveError::SafetyRefusal(format!(
+            "invalid worktree gitdir {}: empty gitdir backlink file",
+            gitdir.display()
+        )));
     }
     let target = Path::new(OsStr::from_bytes(trimmed));
     let resolved = if target.is_absolute() {
@@ -1304,13 +1320,42 @@ fn is_gitdir_intact_for_worktree(gitdir: &Path, worktree_path: &Path) -> Result<
         gitdir.join(target)
     };
     let Some(resolved_meta) = lstat_optional(&resolved)? else {
-        return Ok(false);
+        return Err(GroveError::SafetyRefusal(format!(
+            "invalid worktree gitdir {}: missing gitdir backlink target {}",
+            gitdir.display(),
+            resolved.display()
+        )));
     };
     if resolved_meta.file_type().is_symlink() {
-        return Ok(false);
+        return Err(GroveError::SafetyRefusal(format!(
+            "invalid worktree gitdir {}: gitdir backlink target {} is a symlink",
+            gitdir.display(),
+            resolved.display()
+        )));
     }
     let expected = canonicalize_best_effort(&worktree_path.join(".git"));
-    Ok(canonicalize_best_effort(&resolved) == expected)
+    let actual = canonicalize_best_effort(&resolved);
+    if actual != expected {
+        return Err(GroveError::SafetyRefusal(format!(
+            "invalid worktree gitdir {}: gitdir backlink mismatch (expected {}, got {})",
+            gitdir.display(),
+            expected.display(),
+            actual.display()
+        )));
+    }
+    Ok(())
+}
+
+fn is_gitdir_intact_for_worktree(gitdir: &Path, worktree_path: &Path) -> Result<bool, GroveError> {
+    if let Some(gd_meta) = lstat_optional(gitdir)? {
+        if gd_meta.file_type().is_symlink() || !gd_meta.is_dir() {
+            return Err(GroveError::SafetyRefusal(format!(
+                "refusing quarantine rollback: worktree gitdir {} is a symlink or not a directory",
+                gitdir.display()
+            )));
+        }
+    }
+    Ok(validate_gitdir_intact_for_worktree(gitdir, worktree_path).is_ok())
 }
 
 fn unlock_gitdir_if_present(

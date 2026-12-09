@@ -2459,3 +2459,73 @@ fn uninstall_prunes_orphaned_stable_and_legacy_worktree_locks_preserving_live_on
         "remaining enrolled repo's live legacy worktree lockfile must be preserved"
     );
 }
+
+#[test]
+fn uninstall_skips_pruning_worktree_locks_when_remaining_repo_worktrees_cannot_be_listed() {
+    let repo_a = TestRepo::new_with_origin("main");
+    let repo_b = TestRepo::new_with_origin("main");
+    let home_tmp = TempDir::new().unwrap();
+    let home_dir = canonical(home_tmp.path());
+    let grove_home = home_dir.join(".grove");
+
+    grove_cmd(&home_dir, &grove_home, &repo_a.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+    grove_cmd(&home_dir, &grove_home, &repo_b.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+
+    let wt_b_out = grove_cmd(&home_dir, &grove_home, &repo_b.path)
+        .args(["new", "feat/repo-b-unlistable"])
+        .output()
+        .unwrap();
+    assert!(wt_b_out.status.success());
+    let wt_b = canonical(Path::new(String::from_utf8_lossy(&wt_b_out.stdout).trim()));
+    let wt_b_gd = canonical(Path::new(
+        git_ok(&wt_b, &["rev-parse", "--path-format=absolute", "--git-dir"]).trim(),
+    ));
+
+    let home = GroveHome::ensure_initialized_at(grove_home.clone()).unwrap();
+    let locks = LockManager::from_home(&home);
+    let meta_b = fs::metadata(&wt_b_gd).unwrap();
+    let wt_b_stable = locks.worktree_lock_path_for_gitdir(&wt_b_gd).unwrap();
+    let wt_b_legacy = locks.worktree_lock_path(meta_b.dev(), meta_b.ino());
+    let orphan_stable = home
+        .locks_dir()
+        .join("worktree-id-fedcba9876543210fedcba9876543210.lock");
+
+    drop(locks.acquire_worktree_path(&wt_b_gd, None).unwrap());
+    drop(
+        locks
+            .acquire_worktree(meta_b.dev(), meta_b.ino(), None)
+            .unwrap(),
+    );
+    fs::write(&orphan_stable, b"").unwrap();
+
+    // Make remaining enrolled `repo_b` un-listable by `git worktree list` (e.g., offline/moved disk).
+    let repo_b_hidden = repo_b.root.join("repo-b-temporarily-unavailable");
+    fs::rename(&repo_b.path, &repo_b_hidden).expect("temporarily hide repo_b");
+
+    grove_cmd(&home_dir, &grove_home, &repo_a.path)
+        .args(["uninstall", "--with-worktrees"])
+        .assert()
+        .success();
+
+    // Restore `repo_b` path before assertions / TempDir cleanup.
+    fs::rename(&repo_b_hidden, &repo_b.path).expect("restore repo_b");
+
+    assert!(
+        wt_b_stable.is_file(),
+        "remaining un-listable repo's stable lockfile must NOT be pruned"
+    );
+    assert!(
+        wt_b_legacy.is_file(),
+        "remaining un-listable repo's legacy lockfile must NOT be pruned"
+    );
+    assert!(
+        orphan_stable.is_file(),
+        "lock pruning must be skipped altogether when a remaining repo fails list_worktrees"
+    );
+}

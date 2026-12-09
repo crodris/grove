@@ -2480,6 +2480,10 @@ fn prune_stale_entries_with_hook<V, FBeforeLiveCheck>(
 where
     FBeforeLiveCheck: FnMut(&str),
 {
+    let Ok(_prune_lock) = LockManager::from_home(home).acquire_quarantine_prune(None) else {
+        // Fail closed if we cannot serialize with quarantine `PreRename` publication.
+        return false;
+    };
     let QuarantinedGitdirs::Known(quarantined) = collect_quarantined_gitdirs(home) else {
         return false;
     };
@@ -2489,11 +2493,11 @@ where
             return true;
         }
         let gitdir = Path::new(gitdir_key);
-        // Never prune locked worktrees or entries with an active quarantine record (§6.5).
-        if has_or_uninspectable_lock_marker(gitdir) {
+        // Never prune entries with an active quarantine record or locked worktrees (§6.5).
+        if is_gitdir_quarantined(gitdir_key, &quarantined) {
             return true;
         }
-        if is_gitdir_quarantined(gitdir_key, &quarantined) {
+        if has_or_uninspectable_lock_marker(gitdir) {
             return true;
         }
         before_live_check(gitdir_key);
@@ -10132,5 +10136,179 @@ mod tests {
         ));
         assert!(!slots_stale.entries.contains_key(&gd1_key));
         assert!(!pending_stale.entries.contains_key(&gd1_key));
+    }
+
+    #[test]
+    fn enter_quarantine_blocks_while_slot_pruning_runs_preventing_aba_slot_theft() {
+        use crate::config::QuarantineMode;
+        use crate::quarantine::{enter_quarantine, list_quarantine_records, rollback_quarantine};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (_tmp, home, wt1, gd1, wt2, gd2) = setup_repo_with_two_worktrees();
+        let locks = LockManager::from_home(&home);
+        let git = GitRunner::new();
+        let cfg = PortsConfig {
+            base_stride: 1,
+            vars: BTreeMap::from([("PORT".to_string(), 38700)]),
+            files: BTreeMap::new(),
+        };
+
+        let a1 = allocate_or_get_slot_with_probe(
+            &home,
+            &locks,
+            &SlotRequest {
+                repo_id: "repo-aba".to_string(),
+                gitdir: gd1.clone(),
+                worktree_path: wt1.clone(),
+                ports_config: cfg.clone(),
+                is_primary: false,
+                lock_deadline: None,
+            },
+            |_| PortProbeStatus::Available,
+        )
+        .expect("alloc wt1");
+        assert_eq!(a1.slot, 1);
+
+        let gd1_key = gd1.to_str().unwrap().to_string();
+        let mut pending = PendingSlotsState::default();
+        pending.entries.insert(
+            gd1_key.clone(),
+            PendingSlotReservation {
+                repo_id: "repo-aba".to_string(),
+                worktree_path: wt1.to_str().unwrap().to_string(),
+                slot: 1,
+                extra_slots: Vec::new(),
+                ports: vec![38701],
+            },
+        );
+        save_pending_slots(&home, &pending).expect("save pending");
+
+        // Quarantine 1 followed by Rollback 1 leaves wt1 live without a record or lock marker.
+        let aq1 = enter_quarantine(
+            &home,
+            &git,
+            "repo-aba",
+            &wt1,
+            &gd1,
+            QuarantineMode::Rm,
+            false,
+        )
+        .expect("quarantine 1");
+        rollback_quarantine(&git, &aq1).expect("rollback 1");
+        assert!(wt1.is_dir());
+        assert!(!gd1.join("locked").exists());
+        assert!(list_quarantine_records(&home, Some("repo-aba"))
+            .unwrap()
+            .is_empty());
+
+        // Inside `before_live_check` during `prune_stale_slots_with_hook`, attempt Quarantine 2
+        // via real `enter_quarantine`. Because pruning holds `quarantine-prune.lock` (Rank 7
+        // acquired inside `slots.lock`), Quarantine 2 MUST block before writing `PreRename` or
+        // moving `wt1`, keeping `wt1` live across the prune check!
+        let spawned = Arc::new(AtomicBool::new(false));
+        let started = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicBool::new(false));
+        let handle = Arc::new(Mutex::new(None));
+
+        let spawned_hook = Arc::clone(&spawned);
+        let started_hook = Arc::clone(&started);
+        let finished_hook = Arc::clone(&finished);
+        let handle_hook = Arc::clone(&handle);
+        let home_hook = home.clone();
+        let wt1_hook = wt1.clone();
+        let gd1_hook = gd1.clone();
+        let gd1_key_hook = gd1_key.clone();
+
+        let a2 = allocate_or_get_slot_with_probe_and_prune_hook(
+            &home,
+            &locks,
+            &SlotRequest {
+                repo_id: "repo-aba".to_string(),
+                gitdir: gd2,
+                worktree_path: wt2,
+                ports_config: cfg,
+                is_primary: false,
+                lock_deadline: None,
+            },
+            |_| PortProbeStatus::Available,
+            move |checked_key| {
+                if checked_key == gd1_key_hook && !spawned_hook.swap(true, Ordering::SeqCst) {
+                    let home_bg = home_hook.clone();
+                    let wt1_bg = wt1_hook.clone();
+                    let gd1_bg = gd1_hook.clone();
+                    let started_bg = Arc::clone(&started_hook);
+                    let finished_bg = Arc::clone(&finished_hook);
+                    let jh = std::thread::spawn(move || {
+                        let locks_bg = LockManager::from_home(&home_bg);
+                        let git_bg = GitRunner::new();
+                        let _wt_lock = locks_bg
+                            .acquire_worktree_path(&gd1_bg, None)
+                            .expect("acquire wt1 lock for quarantine 2");
+                        started_bg.store(true, Ordering::SeqCst);
+                        let res = enter_quarantine(
+                            &home_bg,
+                            &git_bg,
+                            "repo-aba",
+                            &wt1_bg,
+                            &gd1_bg,
+                            QuarantineMode::Rm,
+                            false,
+                        );
+                        finished_bg.store(true, Ordering::SeqCst);
+                        res
+                    });
+
+                    while !started_hook.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    std::thread::sleep(Duration::from_millis(80));
+                    assert!(
+                        !finished_hook.load(Ordering::SeqCst),
+                        "enter_quarantine (Quarantine 2) must block while pruning holds prune lock"
+                    );
+                    assert!(
+                        wt1_hook.is_dir(),
+                        "wt1 must stay live at original path while enter_quarantine is blocked"
+                    );
+                    assert!(
+                        list_quarantine_records(&home_hook, Some("repo-aba"))
+                            .unwrap()
+                            .is_empty(),
+                        "Quarantine 2 must not publish PreRename while pruning holds prune lock"
+                    );
+                    *handle_hook.lock().unwrap() = Some(jh);
+                }
+            },
+        )
+        .expect("alloc wt2");
+
+        let aq2 = handle
+            .lock()
+            .unwrap()
+            .take()
+            .expect("quarantine 2 thread must have spawned")
+            .join()
+            .expect("join quarantine 2 thread")
+            .expect("quarantine 2 must succeed once prune releases lock");
+        assert!(finished.load(Ordering::SeqCst));
+        assert!(!wt1.exists(), "Quarantine 2 must move wt1 after prune");
+
+        assert_eq!(
+            a2.slot, 2,
+            "sibling allocator must not steal slot 1 across Quarantine 1 -> Rollback 1 -> Quarantine 2"
+        );
+        let slots_after: SlotsState = read_json(&home.slots_path()).expect("read slots");
+        assert!(
+            slots_after.entries.contains_key(&gd1_key),
+            "slots.json must retain wt1"
+        );
+        let pending_after: PendingSlotsState =
+            read_json(&pending_slots_path(&home)).expect("read pending");
+        assert!(
+            pending_after.entries.contains_key(&gd1_key),
+            "slots-pending.json must retain wt1"
+        );
+
+        rollback_quarantine(&git, &aq2).expect("cleanup quarantine 2");
     }
 }

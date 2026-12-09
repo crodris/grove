@@ -867,14 +867,42 @@ fn read_linux_stat_state(stat_path: &Path) -> LinuxStatRead {
 /// while `exit_notify()` has not yet marked the state `'Z'`), wait briefly for
 /// `exit_files()` + `exit_notify()` to complete so we only treat the task as dead
 /// once the kernel confirms `DeadOrZombie` or `NotFound`.
+#[cfg(test)]
+type ExitingWaitHook = Box<dyn FnMut(&Path, usize)>;
+
+#[cfg(test)]
+std::thread_local! {
+    static LINUX_EXITING_WAIT_HOOK: std::cell::RefCell<Option<ExitingWaitHook>> =
+        std::cell::RefCell::new(None);
+}
+
 #[cfg(any(target_os = "linux", test))]
 fn wait_if_linux_stat_exiting(stat_path: &Path) -> LinuxStatRead {
     let mut state = read_linux_stat_state(stat_path);
     if !matches!(state, LinuxStatRead::Exiting) {
         return state;
     }
-    for _ in 0..LINUX_EXITING_WAIT_ATTEMPTS {
-        std::thread::sleep(LINUX_EXITING_WAIT_STEP);
+    for attempt in 0..LINUX_EXITING_WAIT_ATTEMPTS {
+        #[cfg(test)]
+        {
+            let mut hook = LINUX_EXITING_WAIT_HOOK.with(|cell| cell.borrow_mut().take());
+            if let Some(ref mut cb) = hook {
+                cb(stat_path, attempt);
+                LINUX_EXITING_WAIT_HOOK.with(|cell| {
+                    let mut slot = cell.borrow_mut();
+                    if slot.is_none() {
+                        *slot = hook;
+                    }
+                });
+            } else {
+                std::thread::sleep(LINUX_EXITING_WAIT_STEP);
+            }
+        }
+        #[cfg(not(test))]
+        {
+            let _ = attempt;
+            std::thread::sleep(LINUX_EXITING_WAIT_STEP);
+        }
         state = read_linux_stat_state(stat_path);
         if !matches!(state, LinuxStatRead::Exiting) {
             return state;
@@ -1008,6 +1036,7 @@ struct LinuxScanTarget<'a> {
 #[cfg(any(target_os = "linux", test))]
 enum LeaderFallbackReason<'a> {
     DeadOrNotFound,
+    LeaderDone,
     PermissionDenied { what: &'a str, err: &'a io::Error },
 }
 
@@ -1206,9 +1235,11 @@ fn inspect_linux_live_task(
 }
 
 #[cfg(any(target_os = "linux", test))]
+#[allow(clippy::too_many_arguments)]
 fn inspect_linux_tasks(
     target: &LinuxScanTarget<'_>,
     leader_confirmed_dead: bool,
+    skip_leader_tid: bool,
     leader_exe: Option<&Path>,
     leader_cmdline_checked: bool,
     fallback_reason: LeaderFallbackReason<'_>,
@@ -1267,6 +1298,9 @@ fn inspect_linux_tasks(
             continue;
         }
         saw_task_entry = true;
+        if skip_leader_tid && tid == pid {
+            continue;
+        }
         inspect_linux_live_task(
             target,
             &task_entry.path(),
@@ -1296,10 +1330,23 @@ fn handle_linux_leader_fd_outcome(
     collector: &mut ScanCollector,
 ) {
     match outcome {
-        LinuxFdCheckOutcome::Done => {}
+        LinuxFdCheckOutcome::Done => {
+            // A worker thread created without CLONE_FILES/CLONE_FS (or after unshare)
+            // can hold its own open FDs or cwd even when the leader's probes are clean.
+            inspect_linux_tasks(
+                target,
+                false,
+                true,
+                leader_exe,
+                leader_cmdline_checked,
+                LeaderFallbackReason::LeaderDone,
+                collector,
+            );
+        }
         LinuxFdCheckOutcome::NotFound => {
             inspect_linux_tasks(
                 target,
+                false,
                 false,
                 leader_exe,
                 leader_cmdline_checked,
@@ -1310,6 +1357,7 @@ fn handle_linux_leader_fd_outcome(
         LinuxFdCheckOutcome::PermissionDenied(err) => {
             inspect_linux_tasks(
                 target,
+                false,
                 false,
                 leader_exe,
                 leader_cmdline_checked,
@@ -1325,6 +1373,15 @@ fn handle_linux_leader_fd_outcome(
                 "failed to read /proc/{}/fd for same-UID process: {err}",
                 target.pid
             ));
+            inspect_linux_tasks(
+                target,
+                false,
+                true,
+                leader_exe,
+                leader_cmdline_checked,
+                LeaderFallbackReason::LeaderDone,
+                collector,
+            );
         }
     }
 }
@@ -1367,6 +1424,7 @@ fn inspect_linux_proc_dir(
             inspect_linux_tasks(
                 &target,
                 true,
+                false,
                 None,
                 false,
                 LeaderFallbackReason::DeadOrNotFound,
@@ -1393,6 +1451,7 @@ fn inspect_linux_proc_dir(
         Err(err) if is_permission_denied(&err) => {
             inspect_linux_tasks(
                 &target,
+                false,
                 false,
                 None,
                 false,
@@ -1428,6 +1487,7 @@ fn inspect_linux_proc_dir(
             inspect_linux_tasks(
                 &target,
                 false,
+                false,
                 exe.as_deref(),
                 false,
                 LeaderFallbackReason::DeadOrNotFound,
@@ -1438,6 +1498,7 @@ fn inspect_linux_proc_dir(
         Err(err) if is_permission_denied(&err) => {
             inspect_linux_tasks(
                 &target,
+                false,
                 false,
                 exe.as_deref(),
                 false,
@@ -1473,6 +1534,7 @@ fn inspect_linux_proc_dir(
             inspect_linux_tasks(
                 &target,
                 false,
+                false,
                 exe.as_deref(),
                 leader_cmdline_checked,
                 LeaderFallbackReason::DeadOrNotFound,
@@ -1483,6 +1545,7 @@ fn inspect_linux_proc_dir(
         Err(err) if is_permission_denied(&err) => {
             inspect_linux_tasks(
                 &target,
+                false,
                 false,
                 exe.as_deref(),
                 leader_cmdline_checked,
@@ -2202,6 +2265,116 @@ mod tests {
         assert_eq!(exited_collector.finish(), ProcScanResult::Clear);
     }
 
+    struct ExitingWaitHookGuard;
+
+    impl ExitingWaitHookGuard {
+        fn install(hook: ExitingWaitHook) -> Self {
+            LINUX_EXITING_WAIT_HOOK.with(|cell| {
+                *cell.borrow_mut() = Some(hook);
+            });
+            Self
+        }
+    }
+
+    impl Drop for ExitingWaitHookGuard {
+        fn drop(&mut self) {
+            LINUX_EXITING_WAIT_HOOK.with(|cell| {
+                *cell.borrow_mut() = None;
+            });
+        }
+    }
+
+    #[test]
+    fn synthetic_linux_proc_root_detects_live_worker_tasks_when_leader_is_readable_and_clear() {
+        let euid: u32 = unsafe { libc::geteuid() };
+        let temp = TempDir::new().expect("tempdir");
+        let proc_root = temp.path().join("proc");
+        let target = temp.path().join("wt");
+        fs::create_dir_all(&target).expect("target");
+        let canonical_target = fs::canonicalize(&target).expect("canonical target");
+
+        // 1. Readable, clear leader (pid=750) with outer cwd and non-target FD, while
+        //    worker task 751 holds an open FD inside target (unshared CLONE_FILES).
+        let pid1 = proc_root.join("750");
+        fs::create_dir_all(pid1.join("fd")).expect("750 fd");
+        fs::create_dir_all(pid1.join("task/750/fd")).expect("750 task fd");
+        fs::create_dir_all(pid1.join("task/751/fd")).expect("751 task fd");
+        fs::write(pid1.join("stat"), "750 (app) S 1 750 750\n").expect("750 stat");
+        fs::write(pid1.join("cmdline"), b"app\0--serve\0").expect("750 cmdline");
+        symlink("/usr/bin/app", pid1.join("exe")).expect("750 exe");
+        symlink("/", pid1.join("cwd")).expect("750 cwd");
+        symlink("/dev/null", pid1.join("fd/3")).expect("750 fd/3");
+        fs::write(pid1.join("task/750/stat"), "750 (app) S 1 750 750\n").expect("750 task stat");
+        symlink("/", pid1.join("task/750/cwd")).expect("750 task cwd");
+        fs::write(pid1.join("task/751/stat"), "751 (app-worker) S 1 750 750\n")
+            .expect("751 task stat");
+        symlink("/", pid1.join("task/751/cwd")).expect("751 cwd");
+        symlink(
+            canonical_target.join("worker-held.txt"),
+            pid1.join("task/751/fd/8"),
+        )
+        .expect("751 fd/8");
+
+        // 2. Readable, clear leader (pid=760) with outer cwd and empty fd/, while
+        //    worker task 761 holds cwd inside target (unshared CLONE_FS).
+        let pid2 = proc_root.join("760");
+        fs::create_dir_all(pid2.join("fd")).expect("760 fd");
+        fs::create_dir_all(pid2.join("task/760/fd")).expect("760 task fd");
+        fs::create_dir_all(pid2.join("task/761/fd")).expect("761 task fd");
+        fs::write(pid2.join("stat"), "760 (fs-worker) S 1 760 760\n").expect("760 stat");
+        fs::write(pid2.join("cmdline"), b"fs-worker\0").expect("760 cmdline");
+        symlink("/usr/bin/fs-worker", pid2.join("exe")).expect("760 exe");
+        symlink("/", pid2.join("cwd")).expect("760 cwd");
+        fs::write(pid2.join("task/760/stat"), "760 (fs-worker) S 1 760 760\n")
+            .expect("760 task stat");
+        symlink("/", pid2.join("task/760/cwd")).expect("760 task cwd");
+        fs::write(pid2.join("task/761/stat"), "761 (fs-io) S 1 760 760\n").expect("761 task stat");
+        symlink(&canonical_target, pid2.join("task/761/cwd")).expect("761 cwd");
+
+        // 3. Single-threaded readable, clear leader (pid=770) with only tid==pid -> Clear.
+        let pid3 = proc_root.join("770");
+        fs::create_dir_all(pid3.join("fd")).expect("770 fd");
+        fs::create_dir_all(pid3.join("task/770/fd")).expect("770 task fd");
+        fs::write(pid3.join("stat"), "770 (clean) S 1 770 770\n").expect("770 stat");
+        fs::write(pid3.join("cmdline"), b"clean\0").expect("770 cmdline");
+        symlink("/usr/bin/clean", pid3.join("exe")).expect("770 exe");
+        symlink("/", pid3.join("cwd")).expect("770 cwd");
+        fs::write(pid3.join("task/770/stat"), "770 (clean) S 1 770 770\n").expect("770 task stat");
+        symlink("/", pid3.join("task/770/cwd")).expect("770 task cwd");
+
+        assert_eq!(
+            scan_linux_proc_root(&proc_root, euid, 100, &canonical_target),
+            ProcScanResult::Busy(vec![
+                ActiveProcessHit {
+                    pid: 750,
+                    reason: "fd".to_string(),
+                    path: canonical_target.join("worker-held.txt"),
+                },
+                ActiveProcessHit {
+                    pid: 760,
+                    reason: "cwd".to_string(),
+                    path: canonical_target.clone(),
+                },
+            ])
+        );
+
+        // 4. Readable, clear leader whose `task/` directory fails with EACCES / non-exit error
+        //    must fail closed rather than returning Clear.
+        let proc_task_err = temp.path().join("proc-clear-leader-task-err");
+        let pid4 = proc_task_err.join("780");
+        fs::create_dir_all(pid4.join("fd")).expect("780 fd");
+        fs::write(pid4.join("stat"), "780 (app) S 1 780 780\n").expect("780 stat");
+        fs::write(pid4.join("cmdline"), b"app\0").expect("780 cmdline");
+        symlink("/usr/bin/app", pid4.join("exe")).expect("780 exe");
+        symlink("/", pid4.join("cwd")).expect("780 cwd");
+        fs::write(pid4.join("task"), b"not-a-dir").expect("780 task regular file");
+        let res_err = scan_linux_proc_root(&proc_task_err, euid, 100, &canonical_target);
+        assert!(
+            matches!(res_err, ProcScanResult::SameUidPermissionDenied(_)),
+            "unreadable task dir with clear leader must fail closed, got {res_err:?}"
+        );
+    }
+
     #[test]
     fn synthetic_linux_pf_exiting_waits_for_exit_completion_and_fails_closed_when_stuck() {
         let euid: u32 = unsafe { libc::geteuid() };
@@ -2222,7 +2395,7 @@ mod tests {
         let canonical_target = fs::canonicalize(&target).expect("canonical target");
 
         // 1. Mid-do_exit() process: PF_EXITING set (0x4), state still 'R', fd returns EACCES,
-        //    and transitions to 'Z' shortly after -> must return Clear without false EACCES.
+        //    and transitions to 'Z' synchronously on the scanner's first retry after observing Exiting.
         let pid_dir = proc_root.join("950");
         let task_dir = pid_dir.join("task/950");
         let leader_fd = pid_dir.join("fd");
@@ -2239,14 +2412,26 @@ mod tests {
 
         let task_stat_path = task_dir.join("stat");
         let leader_stat_path = pid_dir.join("stat");
-        let updater = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(8));
-            let zombie_stat = b"950 (git) Z 1 2 3 0 -1 4194308 0 0\n";
-            let _ = fs::write(&task_stat_path, zombie_stat);
-            let _ = fs::write(&leader_stat_path, zombie_stat);
-        });
-        let res = scan_linux_proc_root(&proc_root, euid, 100, &canonical_target);
-        updater.join().expect("join updater");
+        let retry_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let retry_count_hook = std::sync::Arc::clone(&retry_count);
+        let expected_stat_path = task_stat_path.clone();
+        let res = {
+            let _hook_guard = ExitingWaitHookGuard::install(Box::new(move |stat_path, attempt| {
+                assert_eq!(stat_path, expected_stat_path);
+                retry_count_hook.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if attempt == 0 {
+                    let zombie_stat = b"950 (git) Z 1 2 3 0 -1 4194308 0 0\n";
+                    fs::write(&task_stat_path, zombie_stat).expect("write zombie task stat");
+                    fs::write(&leader_stat_path, zombie_stat).expect("write zombie leader stat");
+                }
+            }));
+            scan_linux_proc_root(&proc_root, euid, 100, &canonical_target)
+        };
+        assert_eq!(
+            retry_count.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "scanner must observe Exiting and perform exactly one synchronized retry"
+        );
         assert_eq!(
             res,
             ProcScanResult::Clear,

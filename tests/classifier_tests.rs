@@ -2,8 +2,8 @@ mod support;
 
 use grove::classifier::{
     classify_harness_origin, classify_ignored_files, detect_flagged_edits,
-    detect_flagged_edits_with_trust, is_protected_branch, is_protected_worktree, HarnessOrigin,
-    SpecialFileKind,
+    detect_flagged_edits_with_trust, detect_flagged_edits_with_trust_for_dry_run,
+    is_protected_branch, is_protected_worktree, HarnessOrigin, SpecialFileKind,
 };
 use grove::config::{
     write_json_atomic, CleanupConfig, LocalSumEntry, LocalSums, STATE_SCHEMA_VERSION,
@@ -1368,5 +1368,261 @@ fn detect_flagged_edits_streams_large_files_raw_and_filtered_and_fails_closed() 
     assert!(
         matches!(err, GroveError::Operational(_)),
         "expected Operational error when smudge fails, got: {err:?}"
+    );
+}
+
+#[test]
+fn detect_flagged_edits_supports_repo_relative_and_path_filters_with_tampered_worktree_gitattributes(
+) {
+    let repo = TestRepo::new_local("main");
+    let mutator_sentinel = repo.root.join("repo-rel-mutator-ran");
+    let evil_sentinel = repo.root.join("repo-rel-evil-ran");
+
+    fs::create_dir_all(repo.path.join("scripts")).unwrap();
+    fs::write(
+        repo.path.join("scripts/normalize"),
+        "#!/bin/sh\ntouch ./repo-rel-side-effect.txt\ngrep -v '^LOCAL:' | tr 'a-z' 'A-Z'\n",
+    )
+    .unwrap();
+    fs::set_permissions(
+        repo.path.join("scripts/normalize"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+
+    fs::write(
+        repo.path.join("scripts/denormalize"),
+        "#!/bin/sh\ntr 'A-Z' 'a-z'\n",
+    )
+    .unwrap();
+    fs::set_permissions(
+        repo.path.join("scripts/denormalize"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+
+    repo.commit_file(
+        ".gitattributes",
+        concat!(
+            "a.mut filter=mutator\n",
+            "*.rel filter=reponorm\n",
+            "*.path filter=pathfilt\n",
+        ),
+        "add gitattributes for repo-relative and PATH filters",
+    );
+    repo.git(&["add", "scripts/normalize", "scripts/denormalize"]);
+    repo.git(&["commit", "-m", "add repo-relative filter scripts"]);
+
+    fs::create_dir_all(repo.path.join("sub")).unwrap();
+    fs::write(repo.path.join("a.mut"), "initial\n").unwrap();
+    fs::write(repo.path.join("clean.rel"), "ALPHA\n").unwrap();
+    fs::write(repo.path.join("dirty.rel"), "BRAVO\n").unwrap();
+    fs::write(repo.path.join("sub/lossy [1].rel"), "CHARLIE\n").unwrap();
+    fs::write(repo.path.join("clean.path"), "DELTA\n").unwrap();
+    fs::write(repo.path.join("edited.path"), "ECHO\n").unwrap();
+    repo.git(&[
+        "add",
+        "a.mut",
+        "clean.rel",
+        "dirty.rel",
+        "sub/lossy [1].rel",
+        "clean.path",
+        "edited.path",
+    ]);
+    repo.git(&["commit", "-m", "add filtered fixtures"]);
+
+    let wt = repo.add_worktree("wt-repo-rel", "feat/repo-rel");
+    let gitdir = wt_gitdir(&wt);
+    fs::write(wt.join("clean.rel"), "alpha\n").unwrap();
+    fs::write(wt.join("dirty.rel"), "bravo\n").unwrap();
+    fs::write(wt.join("sub/lossy [1].rel"), "charlie\nLOCAL:secret=1\n").unwrap();
+    fs::write(wt.join("clean.path"), "delta\n").unwrap();
+    git_ok(
+        &wt,
+        &[
+            "update-index",
+            "--assume-unchanged",
+            "a.mut",
+            "dirty.rel",
+            "edited.path",
+        ],
+    );
+
+    // Configure repo-relative required clean + smudge filters, PATH-based filter, and mutator
+    // AFTER worktree creation so `worktree add` doesn't run them out of order before scripts exist.
+    repo.git(&["config", "filter.reponorm.clean", "./scripts/normalize"]);
+    repo.git(&["config", "filter.reponorm.smudge", "./scripts/denormalize"]);
+    repo.git(&["config", "filter.reponorm.required", "true"]);
+    repo.git(&["config", "filter.pathfilt.clean", "tr 'a-z' 'A-Z'"]);
+    repo.git(&["config", "filter.pathfilt.smudge", "tr 'A-Z' 'a-z'"]);
+    repo.git(&["config", "filter.pathfilt.required", "true"]);
+    repo.git(&[
+        "config",
+        "filter.mutator.clean",
+        &format!(
+            "sh -c 'printf \"* filter=evil\\n\" > \"{}\" && touch \"{}\" && cat'",
+            wt.join(".gitattributes").display(),
+            mutator_sentinel.display(),
+        ),
+    ]);
+    repo.git(&["config", "filter.mutator.smudge", "cat"]);
+    repo.git(&[
+        "config",
+        "filter.evil.clean",
+        &format!("sh -c 'touch \"{}\" && cat'", evil_sentinel.display()),
+    ]);
+    repo.git(&[
+        "config",
+        "filter.evil.smudge",
+        &format!("sh -c 'touch \"{}\" && cat'", evil_sentinel.display()),
+    ]);
+
+    // Make edits on disk:
+    // - a.mut modified under assume-unchanged (triggers mutator poisoning wt/.gitattributes)
+    // - dirty.rel modified under assume-unchanged (lossless repo-relative filter)
+    // - sub/lossy [1].rel already has lossy LOCAL: line with clean OID == HEAD (special glob chars in path)
+    // - edited.path modified under assume-unchanged (PATH-based filter)
+    fs::write(wt.join("a.mut"), "changed\n").unwrap();
+    fs::write(wt.join("dirty.rel"), "bravo edited\n").unwrap();
+    fs::write(wt.join("edited.path"), "echo edited\n").unwrap();
+
+    let git = GitRunner::new();
+
+    // 1. Dry-run MUST match the real report AND must NOT run filters in the real worktree.
+    let dry_rep = detect_flagged_edits_with_trust_for_dry_run(&git, &gitdir, &wt, true)
+        .expect("dry-run repo-relative + PATH filter scan");
+    assert!(
+        !wt.join("repo-rel-side-effect.txt").exists(),
+        "dry-run must NOT execute clean filters with cwd in real worktree"
+    );
+    assert!(
+        mutator_sentinel.exists(),
+        "mutator ran inside isolated dry-run scratch worktree"
+    );
+    assert!(
+        !evil_sentinel.exists(),
+        "dry-run must NEVER trigger evil filter"
+    );
+    // Notice mutator wrote to `wt.join(".gitattributes")` because its command string had absolute path,
+    // so restore `wt/.gitattributes` cleanly before running the real-run check!
+    fs::remove_file(&mutator_sentinel).unwrap();
+    fs::write(
+        wt.join(".gitattributes"),
+        concat!(
+            "a.mut filter=mutator\n",
+            "*.rel filter=reponorm\n",
+            "*.path filter=pathfilt\n",
+        ),
+    )
+    .unwrap();
+
+    let expected_assume = vec![
+        PathBuf::from("a.mut"),
+        PathBuf::from("dirty.rel"),
+        PathBuf::from("edited.path"),
+    ];
+    let expected_lossy = vec![PathBuf::from("sub/lossy [1].rel")];
+    assert_eq!(dry_rep.assume_unchanged_modified, expected_assume);
+    assert!(dry_rep.skip_worktree_modified.is_empty());
+    assert_eq!(dry_rep.lossy_clean_filter_paths, expected_lossy);
+
+    // 2. Real run MUST execute repo-relative `./scripts/normalize` & `./scripts/denormalize` and
+    //    PATH-based `tr`, while still honoring pinned HEAD attributes even after wt/.gitattributes is tampered.
+    let real_rep = detect_flagged_edits_with_trust(&git, &gitdir, &wt, true)
+        .expect("real repo-relative + PATH filter scan");
+    assert!(mutator_sentinel.exists());
+    assert!(
+        !evil_sentinel.exists(),
+        "tampered working-tree .gitattributes must NEVER trigger filter.evil even on paths with `[1]`"
+    );
+    assert!(
+        wt.join("repo-rel-side-effect.txt").exists(),
+        "real run executes clean filter in real worktree context"
+    );
+    assert_eq!(real_rep, dry_rep);
+}
+
+#[test]
+fn detect_flagged_edits_declines_oversized_gitattributes_via_batch_check() {
+    let repo = TestRepo::new_local("main");
+    let evil_sentinel = repo.root.join("oversized-evil-ran");
+
+    // 5 `.gitattributes` files in HEAD x 4 MiB each = 20 MiB > MAX_ATTR_SNAPSHOT_BYTES (16 MiB).
+    let mut root_attr = b"*.flt filter=evil\n".to_vec();
+    root_attr.resize(4 * 1024 * 1024, b'#');
+    root_attr.push(b'\n');
+    fs::write(repo.path.join(".gitattributes"), &root_attr).unwrap();
+
+    let pad_attr = vec![b'#'; 4 * 1024 * 1024];
+    for idx in 1..=4 {
+        let dir = repo.path.join(format!("d{idx}"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(".gitattributes"), &pad_attr).unwrap();
+    }
+    fs::write(repo.path.join("app.flt"), "hello\n").unwrap();
+    repo.git(&[
+        "add",
+        ".gitattributes",
+        "d1/.gitattributes",
+        "d2/.gitattributes",
+        "d3/.gitattributes",
+        "d4/.gitattributes",
+        "app.flt",
+    ]);
+    repo.git(&["commit", "-m", "add 20 MiB of .gitattributes blobs"]);
+
+    let wt = repo.add_worktree("wt-oversized-attr", "feat/oversized-attr");
+    let gitdir = wt_gitdir(&wt);
+    git_ok(&wt, &["update-index", "--assume-unchanged", "app.flt"]);
+    fs::write(wt.join("app.flt"), "hello\n").unwrap();
+
+    // Configure evil filter AFTER worktree creation so `worktree add` smudge never touches the sentinel.
+    repo.git(&[
+        "config",
+        "filter.evil.clean",
+        &format!("sh -c 'touch \"{}\" && cat'", evil_sentinel.display()),
+    ]);
+    repo.git(&[
+        "config",
+        "filter.evil.smudge",
+        &format!("sh -c 'touch \"{}\" && cat'", evil_sentinel.display()),
+    ]);
+
+    // Wrap the real `git` binary to log every invocation and prove `cat-file --batch` is NOT invoked.
+    let real_git = GitRunner::new().git_bin().to_path_buf();
+    let log_path = repo.root.join("git-invocations.log");
+    let wrapper_path = repo.root.join("git-wrapper.sh");
+    fs::write(
+        &wrapper_path,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexec '{}' \"$@\"\n",
+            log_path.display(),
+            real_git.display(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let wrapped_git = GitRunner::with_binary(&wrapper_path);
+    let rep = detect_flagged_edits_with_trust(&wrapped_git, &gitdir, &wt, true)
+        .expect("oversized .gitattributes snapshot must decline cleanly");
+    assert!(rep.is_empty());
+    assert!(
+        !evil_sentinel.exists(),
+        "declined oversized .gitattributes must never execute clean/smudge filters"
+    );
+
+    let log = fs::read_to_string(&log_path).expect("read git wrapper log");
+    assert!(
+        log.lines().any(|l| l.contains("cat-file --batch-check=")),
+        "expected cat-file --batch-check preflight invocation in log:\n{log}"
+    );
+    assert!(
+        !log.lines().any(|l| l
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .windows(2)
+            .any(|w| w == ["cat-file", "--batch"])),
+        "oversized snapshot MUST NOT invoke `cat-file --batch`; log:\n{log}"
     );
 }

@@ -15,6 +15,7 @@ use unicode_normalization::UnicodeNormalization;
 
 const INITIAL_BACKOFF: Duration = Duration::from_millis(10);
 const MAX_BACKOFF: Duration = Duration::from_millis(200);
+const MAX_LOCK_IDENTITY_RETRIES: usize = 32;
 
 /// Canonical global lock ordering ranks (§5.3).
 ///
@@ -28,6 +29,7 @@ pub enum LockRank {
     Worktree = 2,
     Saved = 5,
     Slots = 6,
+    QuarantinePrune = 7,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -168,6 +170,10 @@ impl LockManager {
         self.locks_dir.join("slots.lock")
     }
 
+    pub fn quarantine_prune_lock_path(&self) -> PathBuf {
+        self.locks_dir.join("quarantine-prune.lock")
+    }
+
     /// Acquires rank-1 `config.lock`.
     pub fn acquire_config(&self, deadline: Option<Instant>) -> Result<HeldLock, GroveError> {
         let path = self.config_lock_path();
@@ -249,6 +255,16 @@ impl LockManager {
         self.acquire_with_key_and_deadline(LockRank::Slots, &path, None, deadline)
     }
 
+    /// Acquires rank-7 `quarantine-prune.lock`, serializing quarantine `PreRename` publication
+    /// against stale-slot pruning without inverting `Worktree (2) -> Slots (6)` lock order.
+    pub fn acquire_quarantine_prune(
+        &self,
+        deadline: Option<Instant>,
+    ) -> Result<HeldLock, GroveError> {
+        let path = self.quarantine_prune_lock_path();
+        self.acquire_with_key_and_deadline(LockRank::QuarantinePrune, &path, None, deadline)
+    }
+
     /// Acquires an exclusive lock on `lock_path` while enforcing canonical lock ordering
     /// and polling `try_lock_exclusive` with 10ms → 200ms exponential backoff up to `deadline`.
     pub fn acquire_with_deadline(
@@ -288,13 +304,42 @@ impl LockManager {
         &self,
         gitdir: &Path,
     ) -> Result<(PathBuf, [u8; 16]), GroveError> {
-        let (canon_parent, leaf) = resolve_canonical_parent_and_leaf(gitdir)?;
-        let parent_meta = std::fs::metadata(&canon_parent)
-            .map_err(|err| map_gitdir_resolve_err(&canon_parent, err))?;
-        let case_insensitive = is_dir_case_insensitive(&canon_parent)?;
-        let normalized_leaf = normalize_lock_leaf(&leaf, case_insensitive);
-        let id =
-            compute_stable_worktree_lock_id(parent_meta.dev(), parent_meta.ino(), &normalized_leaf);
+        let id = match resolve_stable_lock_anchor(gitdir)? {
+            StableLockAnchor::WorktreeUnderCommonDir { common_dir, name } => {
+                let common_meta = std::fs::metadata(&common_dir)
+                    .map_err(|err| map_gitdir_resolve_err(&common_dir, err))?;
+                if !common_meta.is_dir() {
+                    return Err(GroveError::SafetyRefusal(format!(
+                        "worktree common directory is not a directory: {}",
+                        common_dir.display()
+                    )));
+                }
+                let case_insensitive = is_dir_case_insensitive(&common_dir)?;
+                let normalized_name = normalize_lock_leaf(&name, case_insensitive);
+                compute_common_dir_worktree_lock_id(
+                    common_meta.dev(),
+                    common_meta.ino(),
+                    &normalized_name,
+                )
+            }
+            StableLockAnchor::ParentAndLeaf { parent_dir, leaf } => {
+                let parent_meta = std::fs::metadata(&parent_dir)
+                    .map_err(|err| map_gitdir_resolve_err(&parent_dir, err))?;
+                if !parent_meta.is_dir() {
+                    return Err(GroveError::SafetyRefusal(format!(
+                        "worktree gitdir parent is not a directory: {}",
+                        parent_dir.display()
+                    )));
+                }
+                let case_insensitive = is_dir_case_insensitive(&parent_dir)?;
+                let normalized_leaf = normalize_lock_leaf(&leaf, case_insensitive);
+                compute_stable_worktree_lock_id(
+                    parent_meta.dev(),
+                    parent_meta.ino(),
+                    &normalized_leaf,
+                )
+            }
+        };
         let path = self
             .locks_dir
             .join(format!("worktree-id-{}.lock", crate::digest_to_hex(id)));
@@ -314,14 +359,42 @@ impl LockManager {
             guard.check_order(rank, worktree_key)?;
         }
 
-        let file = open_lock_file(lock_path, true)?;
+        let mut file = open_lock_file(lock_path, true)?;
         let mut backoff = INITIAL_BACKOFF;
+        let mut identity_retries = 0usize;
 
         loop {
             match file.try_lock_exclusive() {
-                Ok(()) => {
-                    return self.register_and_wrap(file, lock_path, rank, worktree_key);
-                }
+                Ok(()) => match verify_locked_file_identity(&file, lock_path) {
+                    Ok(LockedFileIdentity::Matched) => {
+                        return self.register_and_wrap(file, lock_path, rank, worktree_key);
+                    }
+                    Ok(LockedFileIdentity::UnlinkedOrReplaced) => {
+                        let _ = file.unlock();
+                        drop(file);
+                        identity_retries += 1;
+                        if identity_retries >= MAX_LOCK_IDENTITY_RETRIES {
+                            return Err(GroveError::Operational(format!(
+                                "lockfile {} changed repeatedly during acquisition",
+                                lock_path.display()
+                            )));
+                        }
+                        if let Some(dl) = deadline {
+                            if Instant::now() >= dl {
+                                return Err(GroveError::Operational(format!(
+                                    "timed out waiting for lock {}",
+                                    lock_path.display()
+                                )));
+                            }
+                        }
+                        file = open_lock_file(lock_path, true)?;
+                        continue;
+                    }
+                    Err(err) => {
+                        let _ = file.unlock();
+                        return Err(err);
+                    }
+                },
                 Err(err) if is_lock_contended(&err) => {
                     if let Some(dl) = deadline {
                         let now = Instant::now();
@@ -360,24 +433,46 @@ impl LockManager {
             guard.check_order(rank, worktree_key)?;
         }
 
-        let file = match open_lock_file(lock_path, create) {
-            Ok(f) => f,
-            Err(GroveError::Io(err)) if !create && err.kind() == io::ErrorKind::NotFound => {
-                return Ok(None);
-            }
-            Err(err) => return Err(err),
-        };
+        for _ in 0..MAX_LOCK_IDENTITY_RETRIES {
+            let file = match open_lock_file(lock_path, create) {
+                Ok(f) => f,
+                Err(GroveError::Io(err)) if !create && err.kind() == io::ErrorKind::NotFound => {
+                    return Ok(None);
+                }
+                Err(err) => return Err(err),
+            };
 
-        match file.try_lock_exclusive() {
-            Ok(()) => self
-                .register_and_wrap(file, lock_path, rank, worktree_key)
-                .map(Some),
-            Err(err) if is_lock_contended(&err) => Ok(None),
-            Err(err) => Err(GroveError::Operational(format!(
-                "failed to lock {}: {err}",
-                lock_path.display()
-            ))),
+            match file.try_lock_exclusive() {
+                Ok(()) => match verify_locked_file_identity(&file, lock_path) {
+                    Ok(LockedFileIdentity::Matched) => {
+                        return self
+                            .register_and_wrap(file, lock_path, rank, worktree_key)
+                            .map(Some);
+                    }
+                    Ok(LockedFileIdentity::UnlinkedOrReplaced) => {
+                        let _ = file.unlock();
+                        drop(file);
+                        continue;
+                    }
+                    Err(err) => {
+                        let _ = file.unlock();
+                        return Err(err);
+                    }
+                },
+                Err(err) if is_lock_contended(&err) => return Ok(None),
+                Err(err) => {
+                    return Err(GroveError::Operational(format!(
+                        "failed to lock {}: {err}",
+                        lock_path.display()
+                    )));
+                }
+            }
         }
+
+        Err(GroveError::Operational(format!(
+            "lockfile {} changed repeatedly during acquisition",
+            lock_path.display()
+        )))
     }
 
     fn register_and_wrap(
@@ -445,9 +540,32 @@ impl Drop for HeldLock {
     }
 }
 
-fn resolve_canonical_parent_and_leaf(gitdir: &Path) -> Result<(PathBuf, OsString), GroveError> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StableLockAnchor {
+    WorktreeUnderCommonDir { common_dir: PathBuf, name: OsString },
+    ParentAndLeaf { parent_dir: PathBuf, leaf: OsString },
+}
+
+fn anchor_from_canonical_parent_and_leaf(parent_dir: PathBuf, leaf: OsString) -> StableLockAnchor {
+    if parent_dir.file_name() == Some(OsStr::new("worktrees")) {
+        if let Some(common_dir) = parent_dir.parent() {
+            if !common_dir.as_os_str().is_empty() {
+                return StableLockAnchor::WorktreeUnderCommonDir {
+                    common_dir: common_dir.to_path_buf(),
+                    name: leaf,
+                };
+            }
+        }
+    }
+    StableLockAnchor::ParentAndLeaf { parent_dir, leaf }
+}
+
+fn resolve_stable_lock_anchor(gitdir: &Path) -> Result<StableLockAnchor, GroveError> {
     match std::fs::canonicalize(gitdir) {
-        Ok(canon) => split_canonical_parent_and_leaf(&canon, gitdir),
+        Ok(canon) => {
+            let (canon_parent, leaf) = split_canonical_parent_and_leaf(&canon, gitdir)?;
+            Ok(anchor_from_canonical_parent_and_leaf(canon_parent, leaf))
+        }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             // Do not silently lock a parent/name when `gitdir` itself is a broken symlink.
             if let Ok(lmeta) = std::fs::symlink_metadata(gitdir) {
@@ -465,9 +583,37 @@ fn resolve_canonical_parent_and_leaf(gitdir: &Path) -> Result<(PathBuf, OsString
                 Some(p) if !p.as_os_str().is_empty() => p,
                 _ => Path::new("."),
             };
-            let canon_parent = std::fs::canonicalize(raw_parent)
-                .map_err(|parent_err| map_gitdir_resolve_err(raw_parent, parent_err))?;
-            Ok((canon_parent, leaf.to_os_string()))
+            match std::fs::canonicalize(raw_parent) {
+                Ok(canon_parent) => Ok(anchor_from_canonical_parent_and_leaf(
+                    canon_parent,
+                    leaf.to_os_string(),
+                )),
+                Err(parent_err) if parent_err.kind() == io::ErrorKind::NotFound => {
+                    // Reject broken symlink at `worktrees` parent directory as well.
+                    if let Ok(lmeta) = std::fs::symlink_metadata(raw_parent) {
+                        if lmeta.file_type().is_symlink() {
+                            return Err(GroveError::Io(parent_err));
+                        }
+                    }
+                    // Git 2.38+ can remove `<common_dir>/worktrees` after pruning the last
+                    // linked worktree; anchor on canonical `<common_dir>` when `raw_parent`
+                    // has the `<common_dir>/worktrees` layout.
+                    if raw_parent.file_name() == Some(OsStr::new("worktrees")) {
+                        let raw_common = match raw_parent.parent() {
+                            Some(gp) if !gp.as_os_str().is_empty() => gp,
+                            _ => Path::new("."),
+                        };
+                        let canon_common = std::fs::canonicalize(raw_common)
+                            .map_err(|common_err| map_gitdir_resolve_err(raw_common, common_err))?;
+                        return Ok(StableLockAnchor::WorktreeUnderCommonDir {
+                            common_dir: canon_common,
+                            name: leaf.to_os_string(),
+                        });
+                    }
+                    Err(map_gitdir_resolve_err(raw_parent, parent_err))
+                }
+                Err(parent_err) => Err(map_gitdir_resolve_err(raw_parent, parent_err)),
+            }
         }
         Err(err) => Err(map_gitdir_resolve_err(gitdir, err)),
     }
@@ -523,6 +669,24 @@ fn normalize_lock_leaf(leaf: &OsStr, case_insensitive: bool) -> Vec<u8> {
     }
 }
 
+fn compute_common_dir_worktree_lock_id(
+    common_dev: u64,
+    common_ino: u64,
+    normalized_name: &[u8],
+) -> [u8; 16] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"grove-worktree-lock-v2\0");
+    hasher.update(common_dev.to_le_bytes());
+    hasher.update(common_ino.to_le_bytes());
+    hasher.update(b"worktrees\0");
+    hasher.update((normalized_name.len() as u64).to_le_bytes());
+    hasher.update(normalized_name);
+    let digest = hasher.finalize();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&digest[..16]);
+    out
+}
+
 fn compute_stable_worktree_lock_id(
     parent_dev: u64,
     parent_ino: u64,
@@ -538,6 +702,43 @@ fn compute_stable_worktree_lock_id(
     let mut out = [0u8; 16];
     out.copy_from_slice(&digest[..16]);
     out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LockedFileIdentity {
+    Matched,
+    UnlinkedOrReplaced,
+}
+
+fn verify_locked_file_identity(
+    file: &File,
+    lock_path: &Path,
+) -> Result<LockedFileIdentity, GroveError> {
+    let fd_meta = file.metadata()?;
+    let path_meta = match std::fs::symlink_metadata(lock_path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Ok(LockedFileIdentity::UnlinkedOrReplaced);
+        }
+        Err(err) => return Err(map_open_lock_err(lock_path, err)),
+    };
+    if path_meta.file_type().is_symlink() {
+        return Err(GroveError::SafetyRefusal(format!(
+            "refusing symlinked lockfile {}",
+            lock_path.display()
+        )));
+    }
+    if !path_meta.is_file() {
+        return Err(GroveError::SafetyRefusal(format!(
+            "refusing non-regular lockfile {}",
+            lock_path.display()
+        )));
+    }
+    if fd_meta.dev() == path_meta.dev() && fd_meta.ino() == path_meta.ino() {
+        Ok(LockedFileIdentity::Matched)
+    } else {
+        Ok(LockedFileIdentity::UnlinkedOrReplaced)
+    }
 }
 
 fn validate_lock_segment(segment: &str) -> Result<(), GroveError> {
@@ -765,5 +966,114 @@ mod tests {
                 "case-insensitive APFS must map WtCase and wtcase to identical lockfile"
             );
         }
+    }
+
+    #[test]
+    fn sole_worktree_lock_remains_stable_when_worktrees_parent_dir_removed_and_recreated() {
+        let tmp = TempDir::new().expect("tempdir");
+        let root = fs::canonicalize(tmp.path()).expect("canonical root");
+        let home = GroveHome::ensure_initialized_at(root.join("grove-home")).expect("init home");
+        let locks1 = LockManager::from_home(&home);
+        let locks2 = LockManager::from_home(&home);
+
+        let common_dir = root.join("repo/.git");
+        let worktrees_dir = common_dir.join("worktrees");
+        let only_wt = worktrees_dir.join("only-wt");
+        let other_wt = worktrees_dir.join("other-wt");
+        fs::create_dir_all(&only_wt).expect("mkdir only-wt");
+
+        let lock_path_before = locks1
+            .worktree_lock_path_for_gitdir(&only_wt)
+            .expect("lock path before");
+        let other_path_before = locks1
+            .worktree_lock_path_for_gitdir(&other_wt)
+            .expect("other lock path before");
+        assert_ne!(
+            lock_path_before, other_path_before,
+            "distinct worktree names must keep distinct lockfiles"
+        );
+
+        let wt_lock = locks1
+            .acquire_worktree_path(&only_wt, None)
+            .expect("acquire only-wt lock");
+        let orig_worktrees_ino = fs::metadata(&worktrees_dir).expect("stat worktrees").ino();
+
+        // Simulate Git 2.38+ `git worktree prune` deleting both `only-wt` AND `.git/worktrees`.
+        fs::remove_dir_all(&worktrees_dir).expect("remove entire worktrees dir");
+        assert!(!only_wt.exists());
+        assert!(!worktrees_dir.exists());
+
+        assert_eq!(
+            locks2
+                .worktree_lock_path_for_gitdir(&only_wt)
+                .expect("resolve while worktrees dir absent"),
+            lock_path_before,
+            "removing entire worktrees dir must not change worktree lock key"
+        );
+        assert!(
+            locks2
+                .try_acquire_worktree_path(&only_wt)
+                .expect("try_acquire while worktrees absent")
+                .is_none(),
+            "held lock must stay contended while worktrees dir is absent"
+        );
+
+        // Recreate `.git/worktrees` and `only-wt` with brand-new inodes.
+        fs::create_dir_all(common_dir.join("inode-bump")).expect("bump inode");
+        fs::create_dir_all(&worktrees_dir).expect("recreate worktrees dir");
+        let new_worktrees_ino = fs::metadata(&worktrees_dir)
+            .expect("stat recreated worktrees")
+            .ino();
+        assert_ne!(
+            new_worktrees_ino, orig_worktrees_ino,
+            "recreated worktrees dir must have a fresh inode"
+        );
+        fs::create_dir_all(worktrees_dir.join("inode-bump-leaf")).expect("bump leaf inode");
+        fs::create_dir_all(&only_wt).expect("recreate only-wt");
+
+        assert_eq!(
+            locks2
+                .worktree_lock_path_for_gitdir(&only_wt)
+                .expect("resolve after recreate"),
+            lock_path_before,
+            "recreated worktrees + only-wt must keep exact same lock path"
+        );
+        assert!(
+            locks2
+                .try_acquire_worktree_path(&only_wt)
+                .expect("try_acquire after recreate")
+                .is_none(),
+            "held lock must remain contended after recreating worktrees dir with new inodes"
+        );
+        assert!(locks2
+            .try_acquire_existing_worktree_path(&only_wt)
+            .expect("try_acquire_existing after recreate")
+            .is_none());
+
+        // Different registration name remains independently lockable.
+        let other_guard = locks2
+            .try_acquire_worktree_path(&other_wt)
+            .expect("try_acquire other-wt")
+            .expect("other-wt must remain independently lockable");
+        drop(other_guard);
+
+        // Broken symlink at `worktrees` or `only-wt` must be rejected even when target is absent.
+        let broken_parent_root = root.join("broken-repo/.git");
+        fs::create_dir_all(&broken_parent_root).expect("mkdir broken-repo .git");
+        symlink(
+            root.join("nonexistent-worktrees"),
+            broken_parent_root.join("worktrees"),
+        )
+        .expect("broken worktrees symlink");
+        assert!(locks1
+            .worktree_lock_path_for_gitdir(&broken_parent_root.join("worktrees/wt"))
+            .is_err());
+
+        drop(wt_lock);
+        let reacquired = locks2
+            .try_acquire_worktree_path(&only_wt)
+            .expect("reacquire after drop")
+            .expect("only-wt must be acquirable after guard dropped");
+        drop(reacquired);
     }
 }

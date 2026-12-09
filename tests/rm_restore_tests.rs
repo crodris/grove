@@ -8,6 +8,7 @@ use grove::config::{
 use grove::exit::GroveError;
 use grove::git::{list_worktrees, resolve_baseline, GitRunner};
 use grove::locks::LockManager;
+use grove::ports::free_slot_for_gitdir;
 use grove::quarantine::{advance_quarantine_phase, enter_quarantine, worktree_quarantine_hash};
 use grove::rescue::{
     create_and_verify_snapshot, create_and_verify_snapshot_with_hook, RescueRequest,
@@ -3064,4 +3065,297 @@ fn restore_recover_quarantine_finish_captures_late_tracked_edit_in_sync_quaranti
     assert!(!Path::new(&aq_clean.record.quarantine_path).exists());
     assert!(!wt_clean_gitdir.exists());
     assert!(!aq_clean.record_path.exists());
+}
+
+#[test]
+fn rm_branch_selector_refuses_when_branch_changed_while_waiting_for_lock() {
+    let (_tmp, home_dir, grove_home, home, locks) = init_env();
+    let repo = TestRepo::new_with_origin("main");
+    let git = GitRunner::new();
+
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+
+    // 1. Worktree switches from `feat/branch-race-a` to `feat/branch-race-b` while waiting for lock.
+    let wt = repo.add_worktree("wt-branch-race", "feat/branch-race-a");
+    let wt_gitdir = find_worktree_gitdir(&git, &repo.path, &wt);
+    fs::write(wt.join("wip.txt"), "do not delete feat/branch-race-b\n").unwrap();
+
+    let wt_hook = wt.clone();
+    let err = run_rm_with_prelock_hook(
+        &home,
+        &locks,
+        &git,
+        &repo.path,
+        &RmOptions {
+            target: "feat/branch-race-a".to_string(),
+            force: false,
+            allow_large_rescue: false,
+            skip_special_files: false,
+        },
+        move || {
+            git_ok(&wt_hook, &["checkout", "-b", "feat/branch-race-b"]);
+            Ok(())
+        },
+    )
+    .expect_err("branch selector rm must refuse when branch changed before lock");
+
+    assert!(matches!(err, GroveError::SafetyRefusal(_)), "err={err:?}");
+    assert!(wt.is_dir() && wt_gitdir.is_dir());
+    assert_eq!(
+        git_ok(&wt, &["rev-parse", "--abbrev-ref", "HEAD"]),
+        "feat/branch-race-b"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("wip.txt")).unwrap(),
+        "do not delete feat/branch-race-b\n"
+    );
+
+    // 2. Even if another worktree checks out `feat/branch-race-a` after `wt` switches away,
+    //    `run_rm` must refuse because `feat/branch-race-a` no longer resolves to the locked checkout.
+    let wt2 = repo.root.join("wt-branch-race-rebound");
+    let wt_hook2 = wt.clone();
+    let repo_hook2 = repo.path.clone();
+    let wt2_hook = wt2.clone();
+    git_ok(&wt, &["checkout", "feat/branch-race-a"]);
+    let err2 = run_rm_with_prelock_hook(
+        &home,
+        &locks,
+        &git,
+        &repo.path,
+        &RmOptions {
+            target: "feat/branch-race-a".to_string(),
+            force: false,
+            allow_large_rescue: false,
+            skip_special_files: false,
+        },
+        move || {
+            git_ok(&wt_hook2, &["checkout", "feat/branch-race-b"]);
+            git_ok(
+                &repo_hook2,
+                &[
+                    "worktree",
+                    "add",
+                    wt2_hook.to_str().unwrap(),
+                    "feat/branch-race-a",
+                ],
+            );
+            Ok(())
+        },
+    )
+    .expect_err("branch selector rm must refuse when branch moved to another worktree");
+    assert!(
+        matches!(err2, GroveError::SafetyRefusal(_)),
+        "err2={err2:?}"
+    );
+    assert!(wt.is_dir() && wt_gitdir.is_dir());
+    assert!(wt2.is_dir());
+
+    // 3. Worktree switches to detached HEAD while waiting for lock -> refuse.
+    let wt_det = repo.add_worktree("wt-branch-detach", "feat/branch-detach");
+    let wt_det_gd = find_worktree_gitdir(&git, &repo.path, &wt_det);
+    let wt_det_hook = wt_det.clone();
+    let err3 = run_rm_with_prelock_hook(
+        &home,
+        &locks,
+        &git,
+        &repo.path,
+        &RmOptions {
+            target: "refs/heads/feat/branch-detach".to_string(),
+            force: false,
+            allow_large_rescue: false,
+            skip_special_files: false,
+        },
+        move || {
+            git_ok(&wt_det_hook, &["checkout", "--detach"]);
+            Ok(())
+        },
+    )
+    .expect_err("branch selector rm must refuse when worktree detached before lock");
+    assert!(
+        matches!(err3, GroveError::SafetyRefusal(_)),
+        "err3={err3:?}"
+    );
+    assert!(wt_det.is_dir() && wt_det_gd.is_dir());
+}
+
+#[test]
+fn rm_path_selector_succeeds_when_branch_changed_while_waiting_for_lock() {
+    let (_tmp, home_dir, grove_home, home, locks) = init_env();
+    let repo = TestRepo::new_with_origin("main");
+    let git = GitRunner::new();
+
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+
+    let wt = repo.add_worktree("wt-path-race", "feat/path-race-a");
+    let wt_gitdir = find_worktree_gitdir(&git, &repo.path, &wt);
+    fs::write(wt.join("wip.txt"), "preserve across branch switch\n").unwrap();
+
+    let wt_hook = wt.clone();
+    let outcome = run_rm_with_prelock_hook(
+        &home,
+        &locks,
+        &git,
+        &repo.path,
+        &RmOptions {
+            target: wt.to_string_lossy().into_owned(),
+            force: false,
+            allow_large_rescue: false,
+            skip_special_files: false,
+        },
+        move || {
+            git_ok(&wt_hook, &["checkout", "-b", "feat/path-race-b"]);
+            Ok(())
+        },
+    )
+    .expect("path selector rm must succeed when only branch changed before lock");
+
+    assert!(!wt.exists(), "worktree directory must be removed");
+    assert!(!wt_gitdir.exists(), "worktree gitdir must be removed");
+    let snap_id = outcome.snapshot_id.expect("snapshot must be created");
+    let snaps = list_snapshots(&home, &git, Some(&repo.path), None, false, None).unwrap();
+    let snap = snaps
+        .into_iter()
+        .find(|s| s.manifest.snapshot_id == snap_id)
+        .expect("saved snapshot present");
+    assert_eq!(snap.manifest.branch.as_deref(), Some("feat/path-race-b"));
+
+    let restored = apply_snapshot(
+        &home,
+        &locks,
+        &git,
+        &repo.path,
+        &RestoreApplyOptions {
+            snapshot_id: snap_id,
+            repo_id: None,
+            path: None,
+            branch: None,
+            in_place: false,
+            force: false,
+            overwrite: false,
+            with_nested: false,
+        },
+    )
+    .expect("restore rescued snapshot");
+    assert_eq!(
+        fs::read_to_string(restored.worktree_path.join("wip.txt")).unwrap(),
+        "preserve across branch switch\n"
+    );
+}
+
+#[test]
+fn rescue_post_publication_tmp_cleanup_failure_still_returns_snapshot_and_allows_slot_cleanup() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let (_tmp, home_dir, grove_home, home, locks) = init_env();
+    let repo = TestRepo::new_with_origin("main");
+    let git = GitRunner::new();
+
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+    let repo_id = enrolled_repo_id(&grove_home, &repo.common_dir());
+    let common_dir = repo.common_dir();
+    let baseline = resolve_baseline(&git, &common_dir, None).expect("baseline");
+    let cleanup = CleanupConfig::default();
+
+    let new_out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["new", "feat/prun-tmp-cleanup"])
+        .output()
+        .expect("grove new");
+    assert!(new_out.status.success());
+    let wt = canonical(Path::new(String::from_utf8_lossy(&new_out.stdout).trim()));
+    let gd = find_worktree_gitdir(&git, &repo.path, &wt);
+
+    fs::write(
+        wt.join("staged_rescue.txt"),
+        "must survive tmp cleanup err\n",
+    )
+    .unwrap();
+    git_ok(&wt, &["add", "staged_rescue.txt"]);
+    fs::remove_dir_all(&wt).unwrap();
+
+    let mut tmp_ro_guard: Option<ModeGuard> = None;
+    let mut hook_snap_id: Option<String> = None;
+    let published = create_and_verify_snapshot_with_hook(
+        &RescueRequest {
+            home: &home,
+            locks: &locks,
+            git: &git,
+            repo_id: &repo_id,
+            common_dir: &common_dir,
+            baseline: &baseline,
+            baseline_remote_url_normalized: None,
+            gitdir: &gd,
+            admin_backup_dir: None,
+            work_tree: None,
+            branch: Some("feat/prun-tmp-cleanup"),
+            cleanup: &cleanup,
+            secret_mode: 0o600,
+            allow_large_rescue: false,
+            skip_special_files: false,
+            registered_worktree_paths: std::slice::from_ref(&repo.path),
+            classified: None,
+            flagged: None,
+            clean_filter_aware: false,
+            sync_archive_only: false,
+        },
+        |snap_id| {
+            hook_snap_id = Some(snap_id.to_string());
+            fs::remove_dir_all(&gd)?;
+            // Make `$GROVE_HOME/tmp` read-only so `remove_dir_if_exists(&tmp_bare_dir)` fails
+            // right after `on_published` returns.
+            tmp_ro_guard = Some(ModeGuard::chmod(&home.tmp_dir(), 0o555));
+            Ok(())
+        },
+    )
+    .expect("post-publication tmp cleanup failure must be nonfatal")
+    .expect("published snapshot");
+
+    drop(tmp_ro_guard);
+    assert_eq!(
+        Some(published.snapshot_id.as_str()),
+        hook_snap_id.as_deref()
+    );
+    assert!(!gd.exists(), "prunable gitdir must be deleted");
+    assert!(published.snapshot_dir.join("manifest.json").is_file());
+
+    free_slot_for_gitdir(&home, &locks, &gd, None).expect("free slot");
+    let slots_after: SlotsState = read_json(&home.slots_path()).expect("slots");
+    assert!(
+        !slots_after
+            .entries
+            .keys()
+            .any(|k| canonical(Path::new(k)) == gd),
+        "slot must be released"
+    );
+
+    let restored = apply_snapshot(
+        &home,
+        &locks,
+        &git,
+        &repo.path,
+        &RestoreApplyOptions {
+            snapshot_id: published.snapshot_id,
+            repo_id: None,
+            path: None,
+            branch: None,
+            in_place: false,
+            force: false,
+            overwrite: false,
+            with_nested: false,
+        },
+    )
+    .expect("restore snapshot after tmp cleanup error");
+    assert_eq!(
+        fs::read_to_string(restored.worktree_path.join("staged_rescue.txt")).unwrap(),
+        "must survive tmp cleanup err\n"
+    );
 }
