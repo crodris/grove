@@ -286,6 +286,139 @@ impl SafeRoot {
         }
     }
 
+    /// Streams a regular file from `src_root/src_rel` into `self/dst_rel` via a staged temp
+    /// file + `fsync` + `renameat`, enforcing `cap_bytes` incrementally as bytes are read so
+    /// oversized/growing files fail fast without loading the payload into memory.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stream_copy_from_root(
+        &self,
+        dst_rel: &Path,
+        src_root: &SafeRoot,
+        src_rel: &Path,
+        mode: u32,
+        is_secret: bool,
+        running_total: &mut u64,
+        cap_bytes: Option<u64>,
+        cap_description: &str,
+    ) -> Result<u64, GroveError> {
+        let mut src_file = src_root.open_regular_file(src_rel)?;
+        let effective_mode = validate_write_mode(mode, is_secret)?;
+        let components = validate_non_empty_rel_path(dst_rel)?;
+        let (parents, leaf) = split_parent_leaf(&components);
+        let parent_fd = self.ensure_parent_dirs(parents, dst_rel)?;
+        let leaf_cstr = os_str_to_cstr(leaf)?;
+
+        match lstat_at(parent_fd.as_raw_fd(), &leaf_cstr) {
+            Ok(st) => {
+                let kind = st.st_mode & libc::S_IFMT;
+                if kind == libc::S_IFLNK {
+                    return Err(GroveError::SafetyRefusal(format!(
+                        "refusing to replace symlink at {}",
+                        dst_rel.display()
+                    )));
+                }
+                if kind != libc::S_IFREG {
+                    return Err(GroveError::SafetyRefusal(format!(
+                        "refusing to replace non-regular entry at {}",
+                        dst_rel.display()
+                    )));
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+
+        let (tmp_cstr, mut dst_file, mut guard) =
+            self.open_staged_temp_writer(parent_fd.as_raw_fd(), effective_mode, is_secret)?;
+        let mut buf = [0u8; 64 * 1024];
+        let mut copied = 0u64;
+        loop {
+            let n = src_file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            let chunk_len = n as u64;
+            *running_total = running_total.saturating_add(chunk_len);
+            if let Some(cap) = cap_bytes {
+                if *running_total > cap {
+                    return Err(GroveError::SafetyRefusal(format!(
+                        "{cap_description} ({} exceeds limit of {cap} bytes); re-run with --allow-large-rescue",
+                        *running_total
+                    )));
+                }
+            }
+            dst_file.write_all(&buf[..n])?;
+            copied = copied.saturating_add(chunk_len);
+        }
+
+        fsync_file_fd(dst_file.as_raw_fd())?;
+        drop(dst_file);
+
+        let rc = unsafe {
+            libc::renameat(
+                parent_fd.as_raw_fd(),
+                tmp_cstr.as_ptr(),
+                parent_fd.as_raw_fd(),
+                leaf_cstr.as_ptr(),
+            )
+        };
+        if rc < 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        guard.disarm();
+        fsync_dir_fd(parent_fd.as_raw_fd())?;
+        Ok(copied)
+    }
+
+    /// Calls `fsync()` on a regular file beneath the root without following symlinks.
+    pub fn fsync_regular_file(&self, rel: &Path) -> Result<(), GroveError> {
+        let file = self.open_regular_file(rel)?;
+        fsync_file_fd(file.as_raw_fd())?;
+        Ok(())
+    }
+
+    /// Recursively `fsync()`s all subdirectories beneath the root (bottom-up) and the root itself.
+    pub fn fsync_dir_tree(&self) -> Result<(), GroveError> {
+        self.fsync_dir_recursive(self.dir_fd.as_raw_fd(), Path::new(""))
+    }
+
+    fn fsync_dir_recursive(&self, dir_fd: RawFd, rel_dir: &Path) -> Result<(), GroveError> {
+        let mut subdirs = Vec::new();
+        {
+            let stream = DirStream::open_reopened(dir_fd)?;
+            for entry_res in stream {
+                let (name_cstr, d_type) = entry_res?;
+                if is_dot_or_dotdot(&name_cstr) {
+                    continue;
+                }
+                let is_dir = match d_type {
+                    libc::DT_DIR => true,
+                    libc::DT_UNKNOWN => {
+                        let st = lstat_at(dir_fd, &name_cstr)?;
+                        (st.st_mode & libc::S_IFMT) == libc::S_IFDIR
+                    }
+                    _ => false,
+                };
+                if is_dir {
+                    subdirs.push(name_cstr);
+                }
+            }
+        }
+        subdirs.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+        for name_cstr in subdirs {
+            let name_os = OsStr::from_bytes(name_cstr.as_bytes());
+            let child_rel = if rel_dir.as_os_str().is_empty() {
+                PathBuf::from(name_os)
+            } else {
+                rel_dir.join(name_os)
+            };
+            let child_fd = self.open_child_dir(dir_fd, &name_cstr, false, &child_rel)?;
+            self.fsync_dir_recursive(child_fd.as_raw_fd(), &child_rel)?;
+        }
+        fsync_dir_fd(dir_fd)?;
+        Ok(())
+    }
+
     /// Recursively removes a directory tree beneath `rel` without following symlinks
     /// or crossing mount boundaries.
     ///
@@ -984,13 +1117,12 @@ impl SafeRoot {
         Ok(())
     }
 
-    fn write_staged_temp(
+    fn open_staged_temp_writer(
         &self,
         parent_fd: RawFd,
-        bytes: &[u8],
         effective_mode: u32,
         is_secret: bool,
-    ) -> Result<(CString, TempFileGuard), GroveError> {
+    ) -> Result<(CString, File, TempFileGuard), GroveError> {
         let pid = std::process::id();
         for _ in 0..64 {
             let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -1031,16 +1163,27 @@ impl SafeRoot {
                 }
             }
 
-            let mut file = File::from(owned);
-            file.write_all(bytes)?;
-            fsync_file_fd(file.as_raw_fd())?;
-            drop(file);
-            return Ok((tmp_cstr, guard));
+            return Ok((tmp_cstr, File::from(owned), guard));
         }
 
         Err(GroveError::Operational(
             "failed to allocate unique temp filename after 64 attempts".into(),
         ))
+    }
+
+    fn write_staged_temp(
+        &self,
+        parent_fd: RawFd,
+        bytes: &[u8],
+        effective_mode: u32,
+        is_secret: bool,
+    ) -> Result<(CString, TempFileGuard), GroveError> {
+        let (tmp_cstr, mut file, guard) =
+            self.open_staged_temp_writer(parent_fd, effective_mode, is_secret)?;
+        file.write_all(bytes)?;
+        fsync_file_fd(file.as_raw_fd())?;
+        drop(file);
+        Ok((tmp_cstr, guard))
     }
 }
 

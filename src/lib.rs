@@ -12,6 +12,7 @@ pub mod locks;
 pub mod ports;
 pub mod proc_scan;
 pub mod quarantine;
+pub mod rescue;
 pub mod safe_fs;
 pub mod trust;
 

@@ -39,7 +39,7 @@ pub struct ActiveQuarantine {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RenameOutcome {
+pub(crate) enum RenameOutcome {
     Renamed,
     AlreadyExists,
 }
@@ -1198,7 +1198,10 @@ fn stop_fsmonitor_best_effort(git: &GitRunner, gitdir: &Path, wt_path: &Path) {
 // Atomic no-replace directory rename (macOS & Linux)
 // ---------------------------------------------------------------------------
 
-fn rename_dir_noreplace(src_dir: &Path, dst_dir: &Path) -> Result<RenameOutcome, GroveError> {
+pub(crate) fn rename_dir_noreplace(
+    src_dir: &Path,
+    dst_dir: &Path,
+) -> Result<RenameOutcome, GroveError> {
     let (src_parent, src_leaf) = split_parent_and_leaf(src_dir)?;
     let (dst_parent, dst_leaf) = split_parent_and_leaf(dst_dir)?;
 
@@ -1363,7 +1366,7 @@ fn path_to_utf8_string(path: &Path, label: &str) -> Result<String, GroveError> {
         .ok_or_else(|| GroveError::SafetyRefusal(format!("non-UTF-8 {label}: {}", path.display())))
 }
 
-fn ensure_private_dir(path: &Path) -> Result<(), GroveError> {
+pub(crate) fn ensure_private_dir(path: &Path) -> Result<(), GroveError> {
     let my_uid = unsafe { libc::geteuid() };
     match fs::symlink_metadata(path) {
         Ok(lmeta) => verify_private_dir_meta(path, &lmeta, my_uid),

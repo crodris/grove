@@ -1000,7 +1000,7 @@ fn is_certificate_pem(rel_path: &Path) -> bool {
     parent_is_certs && is_pem
 }
 
-fn is_secret_path(rel_path: &Path) -> bool {
+pub(crate) fn is_secret_path(rel_path: &Path) -> bool {
     if is_dotenv_file(rel_path) {
         return true;
     }

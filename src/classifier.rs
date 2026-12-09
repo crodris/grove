@@ -22,12 +22,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 static TEMP_OBJ_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Private `0700` temporary directory under `$TMPDIR` cleaned up on `Drop`.
-struct PrivateTempDir {
+pub(crate) struct PrivateTempDir {
     path: PathBuf,
 }
 
 impl PrivateTempDir {
-    fn new(prefix: &str) -> Result<Self, GroveError> {
+    pub(crate) fn new(prefix: &str) -> Result<Self, GroveError> {
         let base = std::env::temp_dir();
         let pid = std::process::id();
         for _ in 0..64 {
@@ -44,7 +44,7 @@ impl PrivateTempDir {
         ))
     }
 
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.path
     }
 }

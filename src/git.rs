@@ -223,6 +223,24 @@ impl GitRunner {
         spawn_with_stdin(cmd, stdin_bytes)
     }
 
+    /// Executes `git` in `cwd` under `mode` with scrubbed local-git defaults, custom
+    /// scoped environment overrides (such as `GIT_OBJECT_DIRECTORY` / `GIT_INDEX_FILE` /
+    /// fixed `GIT_AUTHOR_*`), and piped stdin bytes.
+    pub(crate) fn run_with_env_and_stdin(
+        &self,
+        mode: GitMode,
+        cwd: &Path,
+        envs: &[(&str, &OsStr)],
+        args: &[&OsStr],
+        stdin_bytes: &[u8],
+    ) -> Result<GitOutput, GroveError> {
+        let mut cmd = self.build_command(mode, cwd, args)?;
+        for (key, val) in envs {
+            cmd.env(key, val);
+        }
+        spawn_with_stdin(cmd, stdin_bytes)
+    }
+
     /// Convenience wrapper around [`Self::run`] accepting UTF-8 `&str` arguments.
     pub fn run_strs(
         &self,
