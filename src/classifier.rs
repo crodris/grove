@@ -305,7 +305,7 @@ pub fn classify_ignored_files(
     let ignore_protected_matcher = PathPatternMatcher::new(&cleanup.ignore_protected_leaves);
 
     let status_out = git.run_checked(
-        GitMode::ReadOnly,
+        GitMode::PreTrust,
         &wt_canon,
         &[
             OsStr::new("--git-dir"),
@@ -418,21 +418,38 @@ pub fn classify_ignored_files(
 }
 
 /// Detects modified `assume-unchanged` (`h`), modified sparse-safe `skip-worktree` (`S`),
-/// and lossy non-LFS clean-filter working-tree files (§6.6 Guard 4).
+/// and (when `clean_filter_aware` is `true` and `.gitattributes` is unmodified) lossy non-LFS
+/// clean-filter working-tree files (§6.6 Guard 4).
 ///
-/// Strictly read-only (`GitMode::ReadOnly`, explicit `--git-dir` + `--work-tree`,
-/// zero writes to `<gitdir>`, `<common-dir>`, or `<worktree_path>`).
+/// Delegates to [`detect_flagged_edits_with_trust`] with `clean_filter_aware = false` (pre-trust
+/// safe default: runs `GitMode::PreTrust` and `--no-filters`).
 pub fn detect_flagged_edits(
     git: &GitRunner,
     gitdir: &Path,
     worktree_path: &Path,
+) -> Result<FlaggedEditsReport, GroveError> {
+    detect_flagged_edits_with_trust(git, gitdir, worktree_path, false)
+}
+
+/// Trust-aware variant of [`detect_flagged_edits`] (§6.6 Guard 4).
+///
+/// - When `clean_filter_aware == false` (nested repos, `UntrustedPr`, `Unverified`, etc.), runs
+///   strictly with `GitMode::PreTrust` and NEVER invokes `hash-object --filters` or
+///   `cat-file --filters`.
+/// - Even when `clean_filter_aware == true` (verified `FullTrust` outer checkout), verifies
+///   `.gitattributes` is completely unmodified before invoking filtered commands.
+pub fn detect_flagged_edits_with_trust(
+    git: &GitRunner,
+    gitdir: &Path,
+    worktree_path: &Path,
+    clean_filter_aware: bool,
 ) -> Result<FlaggedEditsReport, GroveError> {
     let wt_canon = canonicalize_best_effort(worktree_path);
     let gitdir_canon = canonicalize_best_effort(gitdir);
     let wt_root = SafeRoot::open(&wt_canon)?;
 
     let ls_out = git.run_checked(
-        GitMode::ReadOnly,
+        GitMode::PreTrust,
         &wt_canon,
         &[
             OsStr::new("--git-dir"),
@@ -452,18 +469,53 @@ pub fn detect_flagged_edits(
     }
 
     let filemode_enabled = query_core_filemode(git, &gitdir_canon, &wt_canon)?;
-    let non_lfs_clean_drivers = query_non_lfs_clean_drivers(git, &gitdir_canon, &wt_canon)?;
 
-    let filtered_paths = if non_lfs_clean_drivers.is_empty() {
-        HashSet::new()
+    let mut use_clean_filters =
+        clean_filter_aware && are_gitattributes_clean_pretrust(git, &gitdir_canon, &wt_canon)?;
+    if use_clean_filters {
+        for idx_entry in &entries {
+            if idx_entry.mode == "160000" || idx_entry.stage != 0 {
+                continue;
+            }
+            if !(idx_entry.tag == b'h' || matches!(idx_entry.tag, b'S' | b's')) {
+                continue;
+            }
+            if is_gitattributes_path(&idx_entry.rel_path) {
+                match wt_root.lstat_kind(&idx_entry.rel_path)? {
+                    Some((_, SafeFileType::Regular)) => {
+                        let mut f = wt_root.open_regular_file(&idx_entry.rel_path)?;
+                        let mut bytes = Vec::new();
+                        f.read_to_end(&mut bytes)?;
+                        if hash_object_raw(git, &gitdir_canon, &wt_canon, &bytes)? != idx_entry.oid
+                        {
+                            use_clean_filters = false;
+                            break;
+                        }
+                    }
+                    _ => {
+                        use_clean_filters = false;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let filtered_paths = if use_clean_filters {
+        let non_lfs_clean_drivers = query_non_lfs_clean_drivers(git, &gitdir_canon, &wt_canon)?;
+        if non_lfs_clean_drivers.is_empty() {
+            HashSet::new()
+        } else {
+            query_paths_with_clean_filter(
+                git,
+                &gitdir_canon,
+                &wt_canon,
+                &entries,
+                &non_lfs_clean_drivers,
+            )?
+        }
     } else {
-        query_paths_with_clean_filter(
-            git,
-            &gitdir_canon,
-            &wt_canon,
-            &entries,
-            &non_lfs_clean_drivers,
-        )?
+        HashSet::new()
     };
 
     let mut temp_obj_ctx: Option<(PrivateTempDir, PathBuf)> = None;
@@ -513,11 +565,12 @@ pub fn detect_flagged_edits(
                 }
             }
             SafeFileType::Regular => {
-                if idx_entry.mode == "120000" {
+                if idx_entry.mode != "100644" && idx_entry.mode != "100755" {
                     modified = true;
                 } else {
                     if filemode_enabled {
-                        let disk_exec = (disk_entry.mode & 0o111) != 0;
+                        // Git tracks ONLY the owner-executable bit (`0o100`).
+                        let disk_exec = (disk_entry.mode & 0o100) != 0;
                         let idx_exec = idx_entry.mode == "100755";
                         if disk_exec != idx_exec {
                             modified = true;
@@ -528,13 +581,16 @@ pub fn detect_flagged_edits(
                     let mut raw_bytes = Vec::new();
                     file.read_to_end(&mut raw_bytes)?;
 
-                    let cleaned_oid =
-                        hash_object_filtered(git, &gitdir_canon, &wt_canon, rel, &raw_bytes)?;
+                    let cleaned_oid = if use_clean_filters && !is_gitattributes_path(rel) {
+                        hash_object_filtered(git, &gitdir_canon, &wt_canon, rel, &raw_bytes)?
+                    } else {
+                        hash_object_raw(git, &gitdir_canon, &wt_canon, &raw_bytes)?
+                    };
                     if cleaned_oid != idx_entry.oid {
                         modified = true;
                     }
 
-                    if has_non_lfs_clean {
+                    if use_clean_filters && has_non_lfs_clean && !is_gitattributes_path(rel) {
                         let roundtripped = if cleaned_oid == idx_entry.oid {
                             cat_file_filtered(git, &gitdir_canon, &wt_canon, rel, &idx_entry.oid)?
                         } else {
@@ -1350,13 +1406,88 @@ fn parse_ls_files_vs_z(stdout: &[u8]) -> Vec<IndexEntry> {
     entries
 }
 
+fn is_gitattributes_path(rel: &Path) -> bool {
+    rel.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case(".gitattributes"))
+}
+
+pub(crate) fn are_gitattributes_clean_pretrust(
+    git: &GitRunner,
+    gitdir: &Path,
+    wt: &Path,
+) -> Result<bool, GroveError> {
+    let wt_diff = git.run(
+        GitMode::PreTrust,
+        wt,
+        &[
+            OsStr::new("--no-replace-objects"),
+            OsStr::new("--git-dir"),
+            gitdir.as_os_str(),
+            OsStr::new("--work-tree"),
+            wt.as_os_str(),
+            OsStr::new("diff"),
+            OsStr::new("--no-ext-diff"),
+            OsStr::new("--quiet"),
+            OsStr::new("HEAD"),
+            OsStr::new("--"),
+            OsStr::new(":(glob)**/.gitattributes"),
+            OsStr::new(".gitattributes"),
+        ],
+    )?;
+    if wt_diff.status.code() != Some(0) {
+        return Ok(false);
+    }
+    let idx_diff = git.run(
+        GitMode::PreTrust,
+        wt,
+        &[
+            OsStr::new("--no-replace-objects"),
+            OsStr::new("--git-dir"),
+            gitdir.as_os_str(),
+            OsStr::new("--work-tree"),
+            wt.as_os_str(),
+            OsStr::new("diff"),
+            OsStr::new("--cached"),
+            OsStr::new("--no-ext-diff"),
+            OsStr::new("--quiet"),
+            OsStr::new("HEAD"),
+            OsStr::new("--"),
+            OsStr::new(":(glob)**/.gitattributes"),
+            OsStr::new(".gitattributes"),
+        ],
+    )?;
+    if idx_diff.status.code() != Some(0) {
+        return Ok(false);
+    }
+    let untracked = git.run(
+        GitMode::PreTrust,
+        wt,
+        &[
+            OsStr::new("--no-replace-objects"),
+            OsStr::new("--git-dir"),
+            gitdir.as_os_str(),
+            OsStr::new("--work-tree"),
+            wt.as_os_str(),
+            OsStr::new("ls-files"),
+            OsStr::new("--others"),
+            OsStr::new("--exclude-standard"),
+            OsStr::new("-z"),
+            OsStr::new("--"),
+            OsStr::new(":(glob)**/.gitattributes"),
+            OsStr::new(".gitattributes"),
+        ],
+    )?;
+    Ok(untracked.status.success() && untracked.stdout.is_empty())
+}
+
 fn query_core_filemode(
     git: &GitRunner,
     gitdir: &Path,
     worktree_path: &Path,
 ) -> Result<bool, GroveError> {
     let out = git.run(
-        GitMode::ReadOnly,
+        GitMode::PreTrust,
         worktree_path,
         &[
             OsStr::new("--git-dir"),
@@ -1465,6 +1596,7 @@ fn query_paths_with_clean_filter(
             OsStr::new("--stdin"),
             OsStr::new("-z"),
             OsStr::new("filter"),
+            OsStr::new("--"),
         ],
         &stdin,
     )?;
@@ -1500,7 +1632,7 @@ fn hash_object_raw(
     bytes: &[u8],
 ) -> Result<String, GroveError> {
     let out = git.run_with_stdin(
-        GitMode::ReadOnly,
+        GitMode::PreTrust,
         worktree_path,
         &[
             OsStr::new("--git-dir"),

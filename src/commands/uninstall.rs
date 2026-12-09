@@ -1,5 +1,8 @@
 use crate::classifier::{has_grove_origin_marker, is_protected_worktree};
-use crate::config::{read_json_optional, write_json_atomic, GroveHome, SlotsState, UserConfig};
+use crate::config::{
+    read_json, read_json_optional, write_json_atomic, GroveHome, QuarantinePhase, SavedManifest,
+    SlotsState, UserConfig,
+};
 use crate::exit::GroveError;
 use crate::gate::{find_enrollment_by_id, read_grove_id};
 use crate::git::{
@@ -11,7 +14,10 @@ use crate::hooks::{
     remove_skill_files_for_home, restore_or_remove_post_checkout_hook, HookUninstallOutcome,
 };
 use crate::locks::LockManager;
-use crate::quarantine::lstat_optional;
+use crate::proc_scan::is_pid_start_alive;
+use crate::quarantine::{
+    list_quarantine_records, lstat_optional, try_locked_dead_quarantine_rollback,
+};
 use crate::rm::{run_rm, RmOptions};
 use crate::safe_fs::SafeRoot;
 use crate::{canonicalize_best_effort, home_dir, resolve_target_dir};
@@ -56,12 +62,20 @@ pub fn exec(
     let removed_repo_id =
         find_repo_id_to_remove(&user_config, &common_dir, existing_nonce.as_deref())?;
 
-    // Run fallible snapshot purge and slot pruning BEFORE mutating enrollment or local
-    // repo metadata so a failed `--purge-saved` or slot prune remains retryable.
+    // Run fallible snapshot purge and active-quarantine checks BEFORE mutating slots,
+    // enrollment, or local repo metadata so failures remain safely retryable.
     if let Some(ref rid) = removed_repo_id {
         if purge_saved {
             let _saved_lock = locks.acquire_saved(rid, None)?;
             purge_saved_snapshots(&home, rid)?;
+        }
+
+        let remaining_quarantines = list_quarantine_records(&home, Some(rid))?;
+        if !remaining_quarantines.is_empty() {
+            return Err(GroveError::SafetyRefusal(format!(
+                "refusing uninstall for `{rid}`: {} active quarantine record(s) remain (resolve with `grove restore --recover-quarantine`)",
+                remaining_quarantines.len()
+            )));
         }
 
         let _slots_lock = locks.acquire_slots(None)?;
@@ -215,8 +229,14 @@ fn prune_repo_slots(home: &GroveHome, repo_id: &str) -> Result<(), GroveError> {
 
 fn purge_saved_snapshots(home: &GroveHome, repo_id: &str) -> Result<(), GroveError> {
     let repo_saved_dir = home.saved_dir().join(repo_id);
-    if fs::symlink_metadata(&repo_saved_dir).is_err() {
+    let Some(repo_meta) = lstat_optional(&repo_saved_dir)? else {
         return Ok(());
+    };
+    if repo_meta.file_type().is_symlink() || !repo_meta.is_dir() {
+        return Err(GroveError::SafetyRefusal(format!(
+            "saved repository path is a symlink or non-directory: {}",
+            repo_saved_dir.display()
+        )));
     }
 
     // Protect any `snapshot_id` referenced by an active `$GROVE_HOME/quarantine/<repo-id>/` record (§6.6).
@@ -228,28 +248,73 @@ fn purge_saved_snapshots(home: &GroveHome, repo_id: &str) -> Result<(), GroveErr
         return Ok(());
     }
 
-    let repo_root = SafeRoot::open(&repo_saved_dir)?;
-    if let Ok(branch_dirs) = fs::read_dir(&repo_saved_dir) {
-        for branch_entry in branch_dirs.flatten() {
-            let branch_name = branch_entry.file_name();
-            let branch_path = branch_entry.path();
-            if !branch_path.is_dir() {
+    for branch_entry in fs::read_dir(&repo_saved_dir)? {
+        let branch_entry = branch_entry?;
+        let branch_name_os = branch_entry.file_name();
+        let Some(branch_name) = branch_name_os.to_str() else {
+            continue;
+        };
+        if branch_name.starts_with(".staging-") {
+            continue;
+        }
+        let branch_path = branch_entry.path();
+        let branch_meta = fs::symlink_metadata(&branch_path)?;
+        if branch_meta.file_type().is_symlink() {
+            return Err(GroveError::SafetyRefusal(format!(
+                "refusing symlink inside saved store: {}",
+                branch_path.display()
+            )));
+        }
+        if !branch_meta.is_dir() {
+            continue;
+        }
+
+        let branch_root = SafeRoot::open(&branch_path)?;
+        for snap_entry in fs::read_dir(&branch_path)? {
+            let snap_entry = snap_entry?;
+            let snap_name_os = snap_entry.file_name();
+            let Some(snap_name) = snap_name_os.to_str() else {
+                continue;
+            };
+            if snap_name.starts_with(".staging-") {
                 continue;
             }
-            if let Ok(snaps) = fs::read_dir(&branch_path) {
-                for snap in snaps.flatten() {
-                    let snap_name = snap.file_name();
-                    let snap_id = snap_name.to_string_lossy();
-                    if protected.contains(snap_id.as_ref()) {
-                        eprintln!("grove: preserved quarantine-referenced snapshot {snap_id}");
-                        continue;
-                    }
-                    let rel = Path::new(&branch_name).join(&snap_name);
-                    if snap.path().is_dir() {
-                        repo_root.remove_dir_all_beneath(&rel)?;
-                    }
-                }
+            let snap_path = snap_entry.path();
+            let snap_meta = fs::symlink_metadata(&snap_path)?;
+            if snap_meta.file_type().is_symlink() {
+                return Err(GroveError::SafetyRefusal(format!(
+                    "refusing symlink inside saved store: {}",
+                    snap_path.display()
+                )));
             }
+            if !snap_meta.is_dir() {
+                continue;
+            }
+
+            let manifest_path = snap_path.join("manifest.json");
+            let parsed_manifest = match lstat_optional(&manifest_path)? {
+                Some(m) if !m.file_type().is_symlink() && m.is_file() => {
+                    read_json::<SavedManifest>(&manifest_path).ok()
+                }
+                _ => None,
+            };
+            let manifest_sid = parsed_manifest.as_ref().map(|m| m.snapshot_id.as_str());
+            if protected.contains(snap_name)
+                || manifest_sid.is_some_and(|sid| protected.contains(sid))
+            {
+                let preserved_id = manifest_sid.unwrap_or(snap_name);
+                eprintln!("grove: preserved quarantine-referenced snapshot {preserved_id}");
+                continue;
+            }
+
+            branch_root.remove_dir_all_beneath(Path::new(snap_name))?;
+        }
+
+        if fs::read_dir(&branch_path)
+            .map(|mut rd| rd.next().is_none())
+            .unwrap_or(false)
+        {
+            let _ = fs::remove_dir(&branch_path);
         }
     }
     Ok(())
@@ -409,13 +474,41 @@ fn collect_quarantine_referenced_snapshots(
 
 fn remove_grove_linked_worktrees_before_config_lock(common_dir: &Path) -> Result<(), GroveError> {
     let git = GitRunner::new();
-    let worktrees = list_worktrees(&git, common_dir)?;
     let home_ro = GroveHome::resolve_readonly()?;
     let user_config = UserConfig::load_or_default(&home_ro.config_path())?;
     let existing_nonce = read_grove_id(common_dir)?;
-    let matched_enrollment =
-        find_repo_id_to_remove(&user_config, common_dir, existing_nonce.as_deref())?
-            .and_then(|rid| user_config.repos.get(&rid));
+    let matched_repo_id =
+        find_repo_id_to_remove(&user_config, common_dir, existing_nonce.as_deref())?;
+    let matched_enrollment = matched_repo_id
+        .as_deref()
+        .and_then(|rid| user_config.repos.get(rid));
+
+    if let Some(ref rid) = matched_repo_id {
+        let records = list_quarantine_records(&home_ro, Some(rid))?;
+        let dead_records: Vec<_> = records
+            .into_iter()
+            .filter(|aq| {
+                matches!(
+                    aq.record.phase,
+                    QuarantinePhase::PreRename | QuarantinePhase::Quarantined
+                ) && !is_pid_start_alive(aq.record.pid, &aq.record.started_at_os)
+            })
+            .collect();
+        if !dead_records.is_empty() {
+            let home = GroveHome::ensure_initialized()?;
+            let locks = LockManager::from_home(&home);
+            for aq in dead_records {
+                if try_locked_dead_quarantine_rollback(&home, &locks, &git, &aq, false)? {
+                    eprintln!(
+                        "grove: rolled back interrupted dead-PID quarantine for {}",
+                        aq.record.original_path
+                    );
+                }
+            }
+        }
+    }
+
+    let worktrees = list_worktrees(&git, common_dir)?;
 
     let env_source = resolved_env_source(
         &worktrees,

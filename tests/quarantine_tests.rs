@@ -6,12 +6,14 @@ use grove::config::{
 };
 use grove::exit::{ExitCode, GroveError};
 use grove::git::{list_worktrees, GitRunner};
+use grove::locks::LockManager;
 use grove::proc_scan::current_process_start_id;
 use grove::quarantine::{
     advance_quarantine_phase, auto_rollback_dead_quarantines_for_gitdir, enter_quarantine,
     finalize_quarantine_cleanup, is_grove_quarantine_lock, list_quarantine_records,
     quarantine_referenced_snapshots, reconstruct_gitdir_from_admin_backup, rollback_quarantine,
-    verify_dir_deletable, worktree_quarantine_hash, ActiveQuarantine,
+    try_locked_dead_quarantine_rollback, verify_dir_deletable, worktree_quarantine_hash,
+    ActiveQuarantine,
 };
 use std::collections::HashSet;
 use std::fs::{self, File};
@@ -648,4 +650,139 @@ fn quarantine_hash_and_record_roundtrip_smoke() {
         record: loaded,
     };
     assert_eq!(aq.record, rec);
+}
+
+#[test]
+fn rollback_quarantine_recovers_after_crash_between_backup_removal_and_record_unlink() {
+    let (_home_tmp, home) = init_test_home();
+    let repo = TestRepo::new_local("main");
+    let git = GitRunner::new();
+
+    // Case 1: Crash after rename-back and admin_backup_dir deletion, while `<gitdir>/locked` still exists.
+    let wt1 = repo.add_worktree("wt-crash-locked", "feat/crash-locked");
+    let gd1 = find_worktree_gitdir(&git, &repo.path, &wt1);
+    let aq1 = enter_quarantine(&home, &git, "repo1", &wt1, &gd1, QuarantineMode::Rm, false)
+        .expect("enter quarantine 1");
+    fs::rename(&aq1.record.quarantine_path, &wt1).expect("simulate rename-back");
+    fs::remove_dir_all(&aq1.record.admin_backup_dir).expect("simulate backup deleted before crash");
+    assert!(gd1.join("locked").is_file());
+    assert!(aq1.record_path.is_file());
+
+    rollback_quarantine(&git, &aq1)
+        .expect("rollback_quarantine must recover cleanly when admin_backup_dir already removed");
+    assert!(wt1.is_dir());
+    assert!(!gd1.join("locked").exists());
+    assert!(!aq1.record_path.exists());
+
+    // Case 2: Crash right before `unlink_if_exists(&aq.record_path)` after unlock & backup removal.
+    let wt2 = repo.add_worktree("wt-crash-unlocked", "feat/crash-unlocked");
+    let gd2 = find_worktree_gitdir(&git, &repo.path, &wt2);
+    let aq2 = enter_quarantine(
+        &home,
+        &git,
+        "repo1",
+        &wt2,
+        &gd2,
+        QuarantineMode::Sync,
+        false,
+    )
+    .expect("enter quarantine 2");
+    fs::rename(&aq2.record.quarantine_path, &wt2).expect("simulate rename-back");
+    git_ok(&repo.path, &["worktree", "unlock", wt2.to_str().unwrap()]);
+    fs::remove_dir_all(&aq2.record.admin_backup_dir).expect("simulate backup deleted before crash");
+    assert!(!gd2.join("locked").exists());
+
+    rollback_quarantine(&git, &aq2).expect(
+        "rollback_quarantine must succeed even if unlock and backup deletion already finished",
+    );
+    assert!(wt2.is_dir());
+    assert!(!aq2.record_path.exists());
+}
+
+#[test]
+fn try_locked_dead_quarantine_rollback_with_pruned_gitdir_respects_lock_and_deleting_phase() {
+    let (_home_tmp, home) = init_test_home();
+    let locks = LockManager::from_home(&home);
+    let repo = TestRepo::new_local("main");
+    let git = GitRunner::new();
+
+    // 1. Pruned `<gitdir>`, stale in-memory `Quarantined` record, while on-disk record transitioned to `Deleting`:
+    //    MUST NOT reconstruct `<gitdir>` or roll back `quarantine_path`.
+    let wt1 = repo.add_worktree("wt-pruned-deleting", "feat/pruned-deleting");
+    let gd1 = find_worktree_gitdir(&git, &repo.path, &wt1);
+    let mut stale_aq1 = enter_quarantine(
+        &home,
+        &git,
+        "repo1",
+        &wt1,
+        &gd1,
+        QuarantineMode::Sync,
+        false,
+    )
+    .expect("enter quarantine 1");
+    stale_aq1.record.pid = 999_991;
+    stale_aq1.record.started_at_os = "1:0".to_string();
+    write_json_atomic(&stale_aq1.record_path, &stale_aq1.record, 0o600).expect("write dead pid");
+
+    // Simulate concurrent process advancing to `Deleting` and removing `<gitdir>`.
+    let mut disk_aq1 = stale_aq1.clone();
+    advance_quarantine_phase(
+        &mut disk_aq1,
+        QuarantinePhase::Deleting,
+        Some("20261208T120000Z-999991-abcdef".to_string()),
+    )
+    .expect("advance on-disk to Deleting");
+    fs::remove_dir_all(&gd1).expect("simulate pruned/deleted gitdir");
+
+    let rolled1 = try_locked_dead_quarantine_rollback(&home, &locks, &git, &stale_aq1, false)
+        .expect("must skip cleanly instead of rolling back Deleting");
+    assert!(!rolled1, "must never roll back Deleting record");
+    assert!(
+        !gd1.exists(),
+        "must not reconstruct gitdir for Deleting record"
+    );
+    assert!(
+        !wt1.exists() && Path::new(&stale_aq1.record.quarantine_path).is_dir(),
+        "quarantine directory must remain untouched when record advanced to Deleting"
+    );
+
+    // 2. Pruned `<gitdir>` with dead-PID `Quarantined` record respects `worktree.lock` in non-blocking mode
+    //    and recovers cleanly once unlocked.
+    let wt2 = repo.add_worktree("wt-pruned-locked", "feat/pruned-locked");
+    let gd2 = find_worktree_gitdir(&git, &repo.path, &wt2);
+    let mut aq2 = enter_quarantine(&home, &git, "repo1", &wt2, &gd2, QuarantineMode::Rm, false)
+        .expect("enter quarantine 2");
+    aq2.record.pid = 999_992;
+    aq2.record.started_at_os = "1:0".to_string();
+    write_json_atomic(&aq2.record_path, &aq2.record, 0o600).expect("write dead pid 2");
+
+    // External prune removes `<gitdir>`, then a recovery holder reconstructs & locks `<gitdir>` in a separate LockManager.
+    fs::remove_dir_all(&gd2).expect("externally prune gitdir 2");
+    reconstruct_gitdir_from_admin_backup(&aq2.record).expect("reconstruct for lock holder");
+    let peer_locks = LockManager::new(home.locks_dir());
+    let held_peer_lock = peer_locks
+        .acquire_worktree_path(&gd2, None)
+        .expect("peer acquire worktree.lock");
+
+    let skipped_busy = try_locked_dead_quarantine_rollback(&home, &locks, &git, &aq2, true)
+        .expect("non-blocking rollback must skip when lock contended");
+    assert!(!skipped_busy, "contended worktree.lock must skip safely");
+    assert!(
+        aq2.record_path.is_file() && Path::new(&aq2.record.quarantine_path).is_dir(),
+        "contended lock must leave quarantine intact"
+    );
+
+    drop(held_peer_lock);
+    // Re-prune `<gitdir>` so the helper exercises full reconstruction + locking + rollback end-to-end.
+    fs::remove_dir_all(&gd2).expect("prune gitdir 2 again");
+    let rolled2 = try_locked_dead_quarantine_rollback(&home, &locks, &git, &aq2, true)
+        .expect("unlocked pruned gitdir rollback succeeds");
+    assert!(
+        rolled2,
+        "dead-PID pruned gitdir must roll back once unlocked"
+    );
+    assert!(wt2.is_dir(), "wt2 must be restored");
+    assert!(gd2.is_dir(), "gd2 must be reconstructed");
+    assert!(!gd2.join("locked").exists(), "gd2 must be unlocked");
+    assert!(!aq2.record_path.exists(), "record must be cleaned up");
 }

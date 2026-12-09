@@ -20,7 +20,7 @@ use crate::ports::{
 };
 use crate::quarantine::{
     auto_rollback_dead_quarantines_for_gitdir, list_quarantine_records, lstat_optional,
-    rollback_quarantine,
+    try_locked_dead_quarantine_rollback,
 };
 use crate::safe_fs::{validate_rel_path, SafeRoot};
 use crate::trust::{evaluate_trust, prompt_tty_trust, FullTrustSource, TrustContext, TrustState};
@@ -8870,23 +8870,19 @@ fn try_rollback_dead_quarantine_for_target(
     };
     let locks = LockManager::from_home(&home);
     let git = GitRunner::new();
-    let gd = PathBuf::from(&aq.record.gitdir);
 
-    let rolled = if gd.exists() {
-        let _wt_lock = locks.acquire_worktree_path(&gd, None)?;
-        auto_rollback_dead_quarantines_for_gitdir(&home, &git, &aq.record.repo_id, &gd)?
-    } else {
-        rollback_quarantine(&git, &aq)?;
-        true
-    };
-
-    let note = rolled.then(|| {
-        format!(
+    let rolled = try_locked_dead_quarantine_rollback(&home, &locks, &git, &aq, false)?;
+    if rolled {
+        let note = Some(format!(
             "rolled back interrupted dead-PID quarantine for {}",
             aq.record.original_path
-        )
-    });
-    Ok(Some((PathBuf::from(&aq.record.original_path), note)))
+        ));
+        return Ok(Some((PathBuf::from(&aq.record.original_path), note)));
+    }
+    if lstat_optional(&aq.record_path)?.is_none() && Path::new(&aq.record.original_path).is_dir() {
+        return Ok(Some((PathBuf::from(&aq.record.original_path), None)));
+    }
+    Ok(None)
 }
 
 pub(crate) fn load_tracked_grove_toml(

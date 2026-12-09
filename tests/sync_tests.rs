@@ -1250,25 +1250,26 @@ fn hydrate_auto_rolls_back_dead_quarantine_and_uninstall_with_worktrees_removes_
         .unwrap();
     write_json_atomic(&q_rec_path, &prot_q_rec, 0o600).unwrap();
 
-    let ok_uninst = grove_cmd(&home_dir, &grove_home, &repo.path)
+    let fail_prot = grove_cmd(&home_dir, &grove_home, &repo.path)
         .args(["uninstall", "--with-worktrees", "--purge-saved"])
         .output()
-        .expect("uninstall --with-worktrees --purge-saved");
-    assert!(
-        ok_uninst.status.success(),
-        "uninstall --with-worktrees --purge-saved failed:\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&ok_uninst.stdout),
-        String::from_utf8_lossy(&ok_uninst.stderr)
+        .expect("uninstall --with-worktrees --purge-saved with remaining quarantine");
+    assert_eq!(
+        fail_prot.status.code(),
+        Some(3),
+        "uninstall must refuse with exit 3 while quarantine record remains:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&fail_prot.stdout),
+        String::from_utf8_lossy(&fail_prot.stderr)
     );
-    let ok_stderr = String::from_utf8_lossy(&ok_uninst.stderr);
+    let prot_stderr = String::from_utf8_lossy(&fail_prot.stderr);
     assert!(!wt_q.exists(), "wt_q must be removed by --with-worktrees");
     assert!(
         !wt_dirty.exists(),
         "wt_dirty must be removed by --with-worktrees"
     );
     assert!(
-        !repo.common_dir().join("grove/id").exists(),
-        "grove/id must be removed"
+        repo.common_dir().join("grove/id").is_file(),
+        "grove/id must remain intact while quarantine record exists"
     );
     assert!(
         snaps_dir.join(prot_snap_id).join("keep.txt").is_file(),
@@ -1279,8 +1280,25 @@ fn hydrate_auto_rolls_back_dead_quarantine_and_uninstall_with_worktrees_removes_
         "unreferenced snapshot must be purged during --purge-saved"
     );
     assert!(
-        ok_stderr.contains(prot_snap_id),
-        "skipped protected snapshot must be reported cleanly; stderr:\n{ok_stderr}"
+        prot_stderr.contains(prot_snap_id),
+        "skipped protected snapshot must be reported cleanly; stderr:\n{prot_stderr}"
+    );
+
+    // Resolve the `Deleting` quarantine record, then retry `uninstall --with-worktrees --purge-saved` -> succeeds!
+    fs::remove_file(&q_rec_path).unwrap();
+    let ok_uninst = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["uninstall", "--with-worktrees", "--purge-saved"])
+        .output()
+        .expect("uninstall --with-worktrees --purge-saved retry");
+    assert!(
+        ok_uninst.status.success(),
+        "uninstall --with-worktrees --purge-saved failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&ok_uninst.stdout),
+        String::from_utf8_lossy(&ok_uninst.stderr)
+    );
+    assert!(
+        !repo.common_dir().join("grove/id").exists(),
+        "grove/id must be removed"
     );
     // Verify slots were freed for removed worktrees!
     let slots_after_uninst: SlotsState =
@@ -1644,5 +1662,85 @@ fn sync_post_quarantine_rolls_back_on_protected_branch_switch_and_error() {
             .unwrap()
             .is_empty(),
         "quarantine record must be cleaned up after post-quarantine Err rollback"
+    );
+}
+
+#[test]
+fn sync_idle_skips_disposable_files_and_continues_past_corrupt_prunable_worktree() {
+    let (_tmp, home_dir, grove_home, home, locks) = init_env();
+    let repo = TestRepo::new_with_origin("main");
+    let git = GitRunner::new();
+    repo.commit_file(".gitignore", "next-env.d.ts\n", "ignore disposable file");
+    repo.git(&["push", "origin", "main"]);
+
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+
+    // 1. Live merged worktree with an old gitdir/worktree mtime but a freshly written
+    //    disposable FILE (`next-env.d.ts`): must NOT reset idle duration!
+    let wt_out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["new", "feat/disp-file"])
+        .output()
+        .unwrap();
+    assert!(wt_out.status.success());
+    let wt_disp = canonical(Path::new(String::from_utf8_lossy(&wt_out.stdout).trim()));
+    let wt_disp_gd = find_worktree_gitdir(&git, &repo.common_dir(), &wt_disp);
+    fs::write(wt_disp.join("work.txt"), "done\n").unwrap();
+    git_ok(&wt_disp, &["add", "work.txt"]);
+    git_ok(&wt_disp, &["commit", "-m", "work done"]);
+    repo.git(&["merge", "--no-ff", "-m", "merge disp", "feat/disp-file"]);
+    repo.git(&["push", "origin", "main"]);
+
+    // Write `next-env.d.ts` before backdating `wt_disp`, then bump `next-env.d.ts`'s own mtime
+    // to now (`secs_ago = 0`) so only the disposable file is fresh while `wt_disp` remains 2h old.
+    fs::write(wt_disp.join("next-env.d.ts"), "// initial\n").unwrap();
+    backdate_worktree_secs_ago(&wt_disp, &wt_disp_gd, 7200);
+    set_mtime_secs_ago(&wt_disp.join("next-env.d.ts"), 0);
+
+    // 2. Two expired prunable worktrees: one with a corrupt index (so `check_index_utf8_and_unmerged`
+    //    errors), and a second valid one after it. `sync` must record the corrupt one in `kept`
+    //    and STILL prune the valid one and remove `wt_disp`!
+    let wt_bad_p = repo.add_worktree("prunable-a-bad", "feat/prunable-bad");
+    let wt_bad_gd = find_worktree_gitdir(&git, &repo.common_dir(), &wt_bad_p);
+    let wt_good_p = repo.add_worktree("prunable-b-good", "feat/prunable-good");
+    let wt_good_gd = find_worktree_gitdir(&git, &repo.common_dir(), &wt_good_p);
+    fs::remove_dir_all(&wt_bad_p).unwrap();
+    fs::remove_dir_all(&wt_good_p).unwrap();
+    fs::write(wt_bad_gd.join("index"), b"CORRUPT").unwrap();
+
+    backdate_tree_secs_ago(&wt_bad_gd, 30 * 86_400);
+    backdate_tree_secs_ago(&wt_good_gd, 30 * 86_400);
+
+    let outcome = run_sync(
+        &home,
+        &locks,
+        &git,
+        &repo.path,
+        &SyncOptions {
+            fetch: Some(false),
+            // Enforce default 30m idle floor (NOT --now!) so `next-env.d.ts` would block if counted!
+            now: false,
+            ..SyncOptions::default()
+        },
+    )
+    .expect("run_sync must continue past corrupt prunable worktree");
+
+    assert!(
+        outcome.removed.contains(&wt_disp),
+        "disposable file next-env.d.ts must not block idle floor; outcome={outcome:?}"
+    );
+    assert!(
+        outcome
+            .kept
+            .iter()
+            .any(|(p, reason)| p == &wt_bad_p
+                && reason.contains("prunable worktree index check failed")),
+        "corrupt prunable worktree must be recorded in kept; outcome={outcome:?}"
+    );
+    assert!(
+        outcome.pruned.contains(&wt_good_p),
+        "remaining valid prunable worktree must still be pruned; outcome={outcome:?}"
     );
 }

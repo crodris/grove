@@ -18,7 +18,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Retention age threshold for `$GROVE_HOME/saved/` notices (§5.2: 30 days).
@@ -579,6 +579,8 @@ fn query_repo_prs_batched(
     cmd.current_dir(probe_dir)
         .env("PATH", &tool_env.path)
         .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GH_PROMPT_DISABLED", "1")
+        .stdin(Stdio::null())
         .args([
             "pr",
             "list",

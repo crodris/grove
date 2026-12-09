@@ -700,7 +700,7 @@ fn inspect_macos_pid(
         }
     } else {
         let err = io::Error::last_os_error();
-        if matches!(err.raw_os_error(), Some(libc::ESRCH | libc::ENOENT)) {
+        if err.raw_os_error() == Some(libc::ESRCH) {
             return;
         }
         if is_permission_denied(&err) {

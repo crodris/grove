@@ -1,8 +1,9 @@
 mod support;
 
 use grove::classifier::{
-    classify_harness_origin, classify_ignored_files, detect_flagged_edits, is_protected_branch,
-    is_protected_worktree, HarnessOrigin, SpecialFileKind,
+    classify_harness_origin, classify_ignored_files, detect_flagged_edits,
+    detect_flagged_edits_with_trust, is_protected_branch, is_protected_worktree, HarnessOrigin,
+    SpecialFileKind,
 };
 use grove::config::{
     write_json_atomic, CleanupConfig, LocalSumEntry, LocalSums, STATE_SCHEMA_VERSION,
@@ -663,11 +664,35 @@ fn flagged_edits_detects_assume_unchanged_skip_worktree_and_lossy_clean_filter()
 
     let git = GitRunner::new();
 
-    // Verify strictly read-only (zero writes to repo/.git or worktree)
+    // Pre-trust default (`clean_filter_aware = false`) skips clean/smudge filters completely.
+    let pretrust_report = detect_flagged_edits(&git, &gitdir, &wt).expect("pretrust detect");
+    assert_eq!(
+        pretrust_report.assume_unchanged_modified,
+        vec![
+            PathBuf::from("au-del.txt"),
+            PathBuf::from("au-mod.txt"),
+            PathBuf::from("au-mode.sh"),
+        ]
+    );
+    assert_eq!(
+        pretrust_report.skip_worktree_modified,
+        vec![
+            PathBuf::from("lossless.rev"),
+            PathBuf::from("sw-lossy.filtered"),
+            PathBuf::from("sw-mod.txt"),
+        ]
+    );
+    assert!(
+        pretrust_report.lossy_clean_filter_paths.is_empty(),
+        "pre-trust detect_flagged_edits must never evaluate lossy clean/smudge filters"
+    );
+
+    // Verify strictly read-only (zero writes to repo/.git or worktree) with FullTrust clean-filter-aware mode.
     let report = {
         let _ro_repo = ReadOnlyGuard::make_readonly_recursive(&repo.path);
         let _ro_wt = ReadOnlyGuard::make_readonly_recursive(&wt);
-        detect_flagged_edits(&git, &gitdir, &wt).expect("detect_flagged_edits")
+        detect_flagged_edits_with_trust(&git, &gitdir, &wt, true)
+            .expect("detect_flagged_edits_with_trust")
     };
 
     assert_eq!(
@@ -697,7 +722,8 @@ fn flagged_edits_detects_assume_unchanged_skip_worktree_and_lossy_clean_filter()
     // Also works when worktree is moved to a quarantined sibling directory
     let quar_wt = repo.root.join(".grove-quarantine-flags");
     fs::rename(&wt, &quar_wt).expect("quarantine rename");
-    let quar_report = detect_flagged_edits(&git, &gitdir, &quar_wt).expect("quarantine detect");
+    let quar_report =
+        detect_flagged_edits_with_trust(&git, &gitdir, &quar_wt, true).expect("quarantine detect");
     assert_eq!(quar_report, report);
 }
 
@@ -848,5 +874,106 @@ fn non_collapsed_disposable_dirs_enforce_protected_leaves_and_error_propagation(
             GroveError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::PermissionDenied
         ),
         "expected PermissionDenied error, got: {err:?}"
+    );
+}
+
+#[test]
+fn detect_flagged_edits_checks_owner_exec_bit_supports_colon_repo_and_gates_on_clean_gitattributes()
+{
+    let colon_parent = TempDir::new().expect("tempdir");
+    let colon_root = canonical(colon_parent.path()).join("repo:with:colons");
+    fs::create_dir_all(&colon_root).expect("mkdir colon root");
+    git_ok(&colon_root, &["init", "-b", "main"]);
+    git_ok(&colon_root, &["config", "user.name", "Grove Test"]);
+    git_ok(
+        &colon_root,
+        &["config", "user.email", "grove-test@example.com"],
+    );
+    git_ok(&colon_root, &["config", "commit.gpgsign", "false"]);
+    git_ok(&colon_root, &["config", "core.filemode", "true"]);
+
+    let smudge_sentinel = colon_parent.path().join("smudge-gate-sentinel");
+    git_ok(
+        &colon_root,
+        &[
+            "config",
+            "filter.striplocal.clean",
+            "grep -v '^LOCAL:' || true",
+        ],
+    );
+    git_ok(
+        &colon_root,
+        &[
+            "config",
+            "filter.striplocal.smudge",
+            &format!("sh -c 'touch \"{}\" && cat'", smudge_sentinel.display()),
+        ],
+    );
+
+    fs::write(
+        colon_root.join(".gitattributes"),
+        "*.flt filter=striplocal\n",
+    )
+    .unwrap();
+    fs::write(colon_root.join("mode.txt"), "data\n").unwrap();
+    fs::write(colon_root.join("app.flt"), "keep=1\n").unwrap();
+    git_ok(
+        &colon_root,
+        &["add", ".gitattributes", "mode.txt", "app.flt"],
+    );
+    git_ok(&colon_root, &["commit", "-m", "init"]);
+
+    let wt = colon_parent.path().join("wt:colon");
+    git_ok(
+        &colon_root,
+        &["worktree", "add", "-b", "feat/c", wt.to_str().unwrap()],
+    );
+    let gd = wt_gitdir(&wt);
+
+    // Group/other exec bit only (0o655) must NOT trigger core.filemode modification against 100644.
+    git_ok(&wt, &["update-index", "--assume-unchanged", "mode.txt"]);
+    fs::set_permissions(wt.join("mode.txt"), fs::Permissions::from_mode(0o655)).unwrap();
+
+    // Both canonical and local lines edited on colon-containing repo path -> temp objects must handle `:`.
+    fs::write(wt.join("app.flt"), "keep=2\nLOCAL:secret=1\n").unwrap();
+
+    let git = GitRunner::new();
+    let rep = detect_flagged_edits_with_trust(&git, &gd, &wt, true)
+        .expect("detect_flagged_edits_with_trust on colon repo");
+    assert!(
+        !rep.assume_unchanged_modified
+            .contains(&PathBuf::from("mode.txt")),
+        "0o655 (group/other exec only) must not be treated as executable under core.filemode; rep={rep:?}"
+    );
+    assert_eq!(rep.lossy_clean_filter_paths, vec![PathBuf::from("app.flt")]);
+    assert!(
+        smudge_sentinel.exists(),
+        "clean gitattributes ran filter on FullTrust"
+    );
+    fs::remove_file(&smudge_sentinel).unwrap();
+
+    // Owner exec bit (0o755) MUST be flagged.
+    fs::set_permissions(wt.join("mode.txt"), fs::Permissions::from_mode(0o755)).unwrap();
+    let rep_exec = detect_flagged_edits_with_trust(&git, &gd, &wt, true).unwrap();
+    assert!(rep_exec
+        .assume_unchanged_modified
+        .contains(&PathBuf::from("mode.txt")));
+
+    // Modifying `.gitattributes` must disable clean/smudge filters even when `clean_filter_aware = true`.
+    assert!(smudge_sentinel.exists());
+    fs::remove_file(&smudge_sentinel).unwrap();
+    fs::write(
+        wt.join(".gitattributes"),
+        "*.flt filter=striplocal\n# tampered\n",
+    )
+    .unwrap();
+    let rep_dirty_attr = detect_flagged_edits_with_trust(&git, &gd, &wt, true).unwrap();
+    assert!(
+        rep_dirty_attr.lossy_clean_filter_paths.is_empty(),
+        "dirty .gitattributes must skip clean-filter evaluation"
+    );
+    assert!(
+        !smudge_sentinel.exists(),
+        "smudge filter must NEVER execute when .gitattributes is modified"
     );
 }

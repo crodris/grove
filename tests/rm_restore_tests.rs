@@ -1570,7 +1570,7 @@ fn restore_apply_in_place_force_disables_filters_when_restoring_untrusted_snapsh
         .clone();
 
     if sentinel.exists() {
-        fs::remove_file(&sentinel).unwrap();
+        panic!("evil smudge filter executed during `grove rm` on untrusted PR");
     }
 
     // Restore untrusted snapshot `--in-place --force` onto the formerly trusted worktree.
@@ -1777,4 +1777,240 @@ fn restore_apply_in_place_with_nested_updates_existing_nested_repo_head_and_over
         local_db_bytes
     );
     assert!(!hook_sentinel.exists());
+}
+
+#[test]
+fn nested_repo_never_runs_clean_or_smudge_filters_during_rm_or_restore_with_nested() {
+    let (_tmp, home_dir, grove_home, home, _locks) = init_env();
+    let repo = TestRepo::new_with_origin("main");
+    repo.commit_file(".gitignore", "nested-repo/\n", "ignore nested repo");
+    repo.git(&["push", "origin", "main"]);
+
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+
+    let clean_sentinel = repo.root.join("nested-clean-ran");
+    let smudge_sentinel = repo.root.join("nested-smudge-ran");
+
+    // Seed upstream bare repo for `nested-repo` (without evil filters in bare config).
+    let nested_seed = repo.root.join("nested-filter-seed.git");
+    git_ok(
+        &repo.root,
+        &[
+            "init",
+            "--bare",
+            "-b",
+            "main",
+            nested_seed.to_str().unwrap(),
+        ],
+    );
+    let nested_tmp = repo.root.join("nested-filter-seed-work");
+    git_ok(
+        &repo.root,
+        &[
+            "clone",
+            nested_seed.to_str().unwrap(),
+            nested_tmp.to_str().unwrap(),
+        ],
+    );
+    git_ok(&nested_tmp, &["config", "user.name", "Test"]);
+    git_ok(&nested_tmp, &["config", "user.email", "test@example.com"]);
+    fs::write(
+        nested_tmp.join(".gitattributes"),
+        "payload.txt filter=evil\nstatus_racy.txt filter=evil\n",
+    )
+    .unwrap();
+    fs::write(nested_tmp.join("payload.txt"), "nested payload v1\n").unwrap();
+    fs::write(nested_tmp.join("status_racy.txt"), "nested status v1\n").unwrap();
+    git_ok(
+        &nested_tmp,
+        &["add", ".gitattributes", "payload.txt", "status_racy.txt"],
+    );
+    git_ok(&nested_tmp, &["commit", "-m", "nested v1"]);
+    git_ok(&nested_tmp, &["push", "origin", "main"]);
+
+    // FullTrust outer worktree `wt_src` with a nested repo configuring BOTH evil clean & smudge filters.
+    let src_out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["new", "feat/nested-filter-src"])
+        .output()
+        .expect("grove new src");
+    assert!(src_out.status.success());
+    let wt_src = canonical(Path::new(String::from_utf8_lossy(&src_out.stdout).trim()));
+    let src_nested = wt_src.join("nested-repo");
+    git_ok(
+        &wt_src,
+        &[
+            "clone",
+            nested_seed.to_str().unwrap(),
+            src_nested.to_str().unwrap(),
+        ],
+    );
+    git_ok(&src_nested, &["config", "user.name", "Test"]);
+    git_ok(&src_nested, &["config", "user.email", "test@example.com"]);
+    fs::write(src_nested.join("extra.txt"), "nested unpushed v2\n").unwrap();
+    git_ok(&src_nested, &["add", "extra.txt"]);
+    git_ok(&src_nested, &["commit", "-m", "nested unpushed v2"]);
+
+    // Mark `payload.txt` assume-unchanged BEFORE configuring `filter.evil.*` so test setup never
+    // runs the clean filter during racy-git re-hash, then configure evil clean & smudge filters
+    // and touch both `payload.txt` and `status_racy.txt` with identical bytes so an unisolated
+    // `git status` or `detect_flagged_edits_with_trust(..., true)` would execute `filter.evil.clean`.
+    git_ok(
+        &src_nested,
+        &["update-index", "--assume-unchanged", "payload.txt"],
+    );
+    let clean_cmd = format!("sh -c 'touch \"{}\" && cat'", clean_sentinel.display());
+    let smudge_cmd = format!("sh -c 'touch \"{}\" && cat'", smudge_sentinel.display());
+    git_ok(&src_nested, &["config", "filter.evil.clean", &clean_cmd]);
+    git_ok(&src_nested, &["config", "filter.evil.smudge", &smudge_cmd]);
+    git_ok(&src_nested, &["config", "filter.evil.required", "true"]);
+    fs::write(src_nested.join("payload.txt"), "nested payload v1\n").unwrap();
+    fs::write(src_nested.join("status_racy.txt"), "nested status v1\n").unwrap();
+    assert!(!clean_sentinel.exists() && !smudge_sentinel.exists());
+
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["rm", "feat/nested-filter-src"])
+        .assert()
+        .success();
+    assert!(
+        !clean_sentinel.exists(),
+        "nested filter.evil.clean executed during `grove rm`"
+    );
+    assert!(
+        !smudge_sentinel.exists(),
+        "nested filter.evil.smudge executed during `grove rm`"
+    );
+
+    let git = GitRunner::new();
+    let snaps = list_snapshots(&home, &git, Some(&repo.path), None, false, None).unwrap();
+    let snap_id = snaps[0].manifest.snapshot_id.clone();
+
+    // 1. Fresh `grove restore --apply <snap> --with-nested`: filters in outer/global config or nested
+    //    repo must never execute during nested clone/reset.
+    let restore_out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["restore", "--apply", &snap_id, "--with-nested"])
+        .output()
+        .expect("restore --apply --with-nested");
+    assert!(
+        restore_out.status.success(),
+        "restore --apply --with-nested failed: {}",
+        String::from_utf8_lossy(&restore_out.stderr)
+    );
+    assert!(!clean_sentinel.exists());
+    assert!(!smudge_sentinel.exists());
+
+    // 2. `grove restore --apply <snap> --in-place --with-nested` onto a FullTrust worktree whose
+    //    existing nested repo has evil clean/smudge filters and a post-checkout hook.
+    let dst_out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["new", "feat/nested-filter-dst"])
+        .output()
+        .expect("grove new dst");
+    assert!(dst_out.status.success());
+    let wt_dst = canonical(Path::new(String::from_utf8_lossy(&dst_out.stdout).trim()));
+    let dst_nested = wt_dst.join("nested-repo");
+    git_ok(
+        &wt_dst,
+        &[
+            "clone",
+            nested_seed.to_str().unwrap(),
+            dst_nested.to_str().unwrap(),
+        ],
+    );
+    git_ok(
+        &dst_nested,
+        &["update-index", "--assume-unchanged", "payload.txt"],
+    );
+    git_ok(&dst_nested, &["config", "filter.evil.clean", &clean_cmd]);
+    git_ok(&dst_nested, &["config", "filter.evil.smudge", &smudge_cmd]);
+    git_ok(&dst_nested, &["config", "filter.evil.required", "true"]);
+    fs::write(dst_nested.join("payload.txt"), "nested payload v1\n").unwrap();
+    fs::write(dst_nested.join("status_racy.txt"), "nested status v1\n").unwrap();
+    assert!(!clean_sentinel.exists() && !smudge_sentinel.exists());
+
+    let hook_sentinel = repo.root.join("nested-filter-hook-ran");
+    let hook_path = dst_nested.join(".git/hooks/post-checkout");
+    fs::create_dir_all(hook_path.parent().unwrap()).unwrap();
+    fs::write(
+        &hook_path,
+        format!("#!/bin/sh\ntouch \"{}\"\n", hook_sentinel.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+    grove_cmd(&home_dir, &grove_home, &wt_dst)
+        .args([
+            "restore",
+            "--apply",
+            &snap_id,
+            "--in-place",
+            "--with-nested",
+        ])
+        .assert()
+        .success();
+
+    assert!(
+        !clean_sentinel.exists(),
+        "nested filter.evil.clean executed during `grove restore --in-place --with-nested`"
+    );
+    assert!(
+        !smudge_sentinel.exists(),
+        "nested filter.evil.smudge executed during `grove restore --in-place --with-nested`"
+    );
+    assert!(
+        !hook_sentinel.exists(),
+        "nested post-checkout hook executed during `grove restore --in-place --with-nested`"
+    );
+    assert_eq!(
+        fs::read_to_string(dst_nested.join("extra.txt")).unwrap(),
+        "nested unpushed v2\n"
+    );
+}
+
+#[test]
+fn rm_resolves_deleted_prunable_worktree_via_symlinked_parent_and_filters_bare_in_branch_lookup() {
+    let (_tmp, home_dir, grove_home, _home, _locks) = init_env();
+    let bare = support::BareTestRepo::new("main");
+    let bare_primary = bare.add_worktree_existing("primary-main", "main");
+    let wt_dir_real = bare.root.join("real-wts/wt-sym-del");
+    fs::create_dir_all(wt_dir_real.parent().unwrap()).unwrap();
+    let alias_parent = bare.root.join("alias-wts");
+    std::os::unix::fs::symlink(bare.root.join("real-wts"), &alias_parent).unwrap();
+    let wt_alias = alias_parent.join("wt-sym-del");
+    git_ok(
+        &bare_primary,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat/prunable-sym",
+            wt_alias.to_str().unwrap(),
+            "main",
+        ],
+    );
+
+    grove_cmd(&home_dir, &grove_home, &bare_primary)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+
+    // Remove the prunable worktree directory on disk, then remove via the symlinked alias path!
+    fs::remove_dir_all(&wt_dir_real).unwrap();
+    let rm_out = grove_cmd(&home_dir, &grove_home, &bare_primary)
+        .args(["rm", wt_alias.to_str().unwrap()])
+        .output()
+        .expect("grove rm deleted prunable via symlink alias");
+    assert!(
+        rm_out.status.success(),
+        "expected grove rm on deleted prunable via symlinked parent to succeed; stderr={}",
+        String::from_utf8_lossy(&rm_out.stderr)
+    );
+
+    // Branch lookup on bare repo must resolve the checked-out `primary-main` (and refuse as protected),
+    // never matching the bare entry itself.
+    grove_cmd(&home_dir, &grove_home, &bare_primary)
+        .args(["rm", "main"])
+        .assert()
+        .code(3);
 }

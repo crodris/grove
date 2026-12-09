@@ -802,8 +802,8 @@ EOF
   [[ "$dry_rc" -eq 0 ]] || die "sync --dry-run --now failed under read-only .git/GROVE_HOME (rc=$dry_rc)"
   idx_mtime_after=$(file_mtime_ns "$R/.git/index")
   [[ "$idx_mtime_before" == "$idx_mtime_after" ]] || die "sync --dry-run modified .git/index mtime"
-  grep -q "would remove: $wt_a" "$ev_dir/21-sync-dry-run.stdout" || die "dry-run did not preview removing wt-a"
-  grep -q "$wt_b: kept:" "$ev_dir/21-sync-dry-run.stdout" || die "dry-run did not preview keeping wt-b"
+  grep -Fq "would remove: $wt_a" "$ev_dir/21-sync-dry-run.stdout" || die "dry-run did not preview removing wt-a"
+  grep -Fq "$wt_b: kept:" "$ev_dir/21-sync-dry-run.stdout" || die "dry-run did not preview keeping wt-b"
   [[ -d "$wt_a" && -d "$S/code/.claude/worktrees/acme-claude" ]] || die "dry-run deleted worktrees"
 
   run_in "$R" "22-sync-now" "$G" sync --now
@@ -815,7 +815,7 @@ EOF
   [[ -d "$wt_b" && -f "$wt_b/prisma/dev.db" ]] || die "sync --now must keep wt-b with prisma/dev.db"
   [[ -d "$S/code/.fathom/acme-prisma" && -f "$S/code/.fathom/acme-prisma/prisma/dev.db" ]] || die "sync --now must keep acme-prisma with prisma/dev.db"
   [[ -d "$S/code/acme-manual" ]] || die "sync --now must keep manual worktree without --include-manual"
-  find "$SANDBOX_GROVE_HOME/saved" -path '*/files/.claude/settings.local.json' -print -quit | grep -q . \
+  [[ -n "$(find "$SANDBOX_GROVE_HOME/saved" -path '*/files/.claude/settings.local.json' -print -quit)" ]] \
     || die "sync --now did not archive modified .claude/settings.local.json into GROVE_HOME/saved"
 
   # 8. Slice 2: grove rm safety refusal + dirty rescue + detached grove restore --apply + prune
@@ -923,5 +923,5 @@ case ${1:-} in
   doctor) shift; cmd_doctor "$@" ;;
   drive) shift; cmd_drive "$@" ;;
   cleanup | clean | teardown) shift; cmd_cleanup "$@" ;;
-  *) sed -n '2,19p' "$0" >&2; exit 2 ;;
+  *) sed -n '2,22p' "$0" >&2; exit 2 ;;
 esac

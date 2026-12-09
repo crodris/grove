@@ -1,6 +1,6 @@
 use crate::classifier::{
-    classify_ignored_files, detect_flagged_edits, ClassifiedIgnored, FlaggedEditsReport,
-    PrivateTempDir,
+    are_gitattributes_clean_pretrust, classify_ignored_files, detect_flagged_edits_with_trust,
+    ClassifiedIgnored, FlaggedEditsReport, PrivateTempDir,
 };
 use crate::config::{
     write_json_atomic, CleanupConfig, GroveHome, RescuedNestedRepo, RescuedSymlink, SavedManifest,
@@ -62,6 +62,7 @@ pub struct RescueRequest<'a> {
     pub registered_worktree_paths: &'a [PathBuf],
     pub classified: Option<&'a ClassifiedIgnored>,
     pub flagged: Option<&'a FlaggedEditsReport>,
+    pub clean_filter_aware: bool,
     pub sync_archive_only: bool,
 }
 
@@ -180,14 +181,13 @@ pub fn create_and_verify_snapshot(
 
     // Create throwaway private bare repo under `$GROVE_HOME/tmp/bundle-<pid>-<6hex>.git`.
     let pid = std::process::id();
-    let hex6 = unique_6hex(pid)?;
-    let tmp_bare_name = format!("bundle-{pid}-{hex6}.git");
-    let tmp_bare_dir = req.home.tmp_dir().join(&tmp_bare_name);
-    create_private_dir_exclusive(&tmp_bare_dir)?;
+    let tmp_bare_dir = create_unique_private_dir(&req.home.tmp_dir(), pid, |hex6| {
+        format!("bundle-{pid}-{hex6}.git")
+    })?;
     let mut tmp_bare_guard = TempDirGuard::new(tmp_bare_dir.clone());
 
-    let tmp_work_dir = tmp_bare_dir.join("grove-tmp");
-    create_private_dir_exclusive(&tmp_work_dir)?;
+    let tmp_work_dir =
+        create_unique_private_dir(&tmp_bare_dir, pid, |hex6| format!("grove-tmp-{hex6}"))?;
 
     let object_format = query_object_format(req.git, &common_dir)?;
     let is_partial = query_is_partial_clone(req.git, &common_dir)?;
@@ -241,15 +241,32 @@ pub fn create_and_verify_snapshot(
     });
 
     let (compact_ts, created_at) = utc_timestamps_now()?;
-    let snap_hex6 = unique_6hex(pid)?;
-    let snapshot_id = format!("{compact_ts}-{pid}-{snap_hex6}");
     let provisional_branch_id = encode_branch_id(resolved_branch.as_deref())?;
-    let provisional_branch_dir = saved_repo_dir.join(&provisional_branch_id);
-    ensure_private_dir(&provisional_branch_dir)?;
 
-    let staging_name = format!(".staging-{snapshot_id}");
-    let staging_dir = provisional_branch_dir.join(&staging_name);
-    create_private_dir_exclusive(&staging_dir)?;
+    let (snapshot_id, staging_dir) = {
+        let mut created = None;
+        for _ in 0..64 {
+            let snap_hex6 = unique_6hex(pid)?;
+            let cand_id = format!("{compact_ts}-{pid}-{snap_hex6}");
+            let cand_dir = saved_repo_dir.join(format!(".staging-{cand_id}"));
+            match create_private_dir_exclusive(&cand_dir) {
+                Ok(()) => {
+                    created = Some((cand_id, cand_dir));
+                    break;
+                }
+                Err(GroveError::Io(ref err)) if err.kind() == io::ErrorKind::AlreadyExists => {
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        created.ok_or_else(|| {
+            GroveError::Operational(format!(
+                "exhausted retries creating unique staging directory under {}",
+                saved_repo_dir.display()
+            ))
+        })?
+    };
     let mut staging_guard = TempDirGuard::new(staging_dir.clone());
     let staging_root = SafeRoot::open(&staging_dir)?;
 
@@ -291,7 +308,12 @@ pub fn create_and_verify_snapshot(
         let flagged_opt: Option<&FlaggedEditsReport> = if let Some(f) = req.flagged {
             Some(f)
         } else if let Some(ref wt) = work_tree_canon {
-            owned_flagged = Some(detect_flagged_edits(req.git, &active_gitdir, wt)?);
+            owned_flagged = Some(detect_flagged_edits_with_trust(
+                req.git,
+                &active_gitdir,
+                wt,
+                req.clean_filter_aware,
+            )?);
             owned_flagged.as_ref()
         } else {
             None
@@ -516,9 +538,13 @@ pub fn create_and_verify_snapshot(
 
     let mut final_snapshot_id = snapshot_id;
     let mut final_snapshot_dir = final_branch_dir.join(&final_snapshot_id);
-    loop {
+    let mut published_rename = false;
+    for _ in 0..64 {
         match rename_dir_noreplace(&staging_dir, &final_snapshot_dir)? {
-            RenameOutcome::Renamed => break,
+            RenameOutcome::Renamed => {
+                published_rename = true;
+                break;
+            }
             RenameOutcome::AlreadyExists => {
                 let retry_hex = unique_6hex(pid)?;
                 final_snapshot_id = format!("{compact_ts}-{pid}-{retry_hex}");
@@ -529,13 +555,16 @@ pub fn create_and_verify_snapshot(
             }
         }
     }
+    if !published_rename {
+        return Err(GroveError::Operational(format!(
+            "exhausted retries publishing snapshot under {}",
+            final_branch_dir.display()
+        )));
+    }
     staging_guard.disarm();
 
     fsync_dir_strict(&final_branch_dir)?;
     fsync_dir_strict(&saved_repo_dir)?;
-    if final_branch_dir != provisional_branch_dir {
-        fsync_dir_strict(&provisional_branch_dir)?;
-    }
     drop(_saved_lock);
 
     tmp_bare_guard.disarm();
@@ -610,6 +639,9 @@ pub fn sweep_dead_tmp_dirs(home: &GroveHome) -> Result<usize, GroveError> {
     let tmp_dir = home.tmp_dir();
     if let Some(tmp_root) = open_optional_private_dir_root(&tmp_dir)? {
         for name in list_direct_dir_names(&tmp_dir)? {
+            if !is_real_dir_nofollow(&tmp_dir.join(&name)) {
+                continue;
+            }
             if let Some(pid) = parse_bundle_or_staging_pid(&name) {
                 if is_dead_owner_pid(pid) {
                     tmp_root.remove_dir_all_beneath(Path::new(&name))?;
@@ -620,17 +652,18 @@ pub fn sweep_dead_tmp_dirs(home: &GroveHome) -> Result<usize, GroveError> {
     }
 
     let saved_dir = home.saved_dir();
-    if saved_dir.is_dir() {
+    if is_real_dir_nofollow(&saved_dir) {
         for repo_name in list_direct_dir_names(&saved_dir)? {
             let repo_dir = saved_dir.join(&repo_name);
-            let Ok(repo_lmeta) = fs::symlink_metadata(&repo_dir) else {
-                continue;
-            };
-            if repo_lmeta.file_type().is_symlink() || !repo_lmeta.is_dir() {
+            if !is_real_dir_nofollow(&repo_dir) {
                 continue;
             }
             if let Some(repo_root) = open_optional_private_dir_root(&repo_dir)? {
                 for entry_name in list_direct_dir_names(&repo_dir)? {
+                    let branch_dir = repo_dir.join(&entry_name);
+                    if !is_real_dir_nofollow(&branch_dir) {
+                        continue;
+                    }
                     if let Some(pid) = parse_staging_dir_pid(&entry_name) {
                         if is_dead_owner_pid(pid) {
                             repo_root.remove_dir_all_beneath(Path::new(&entry_name))?;
@@ -638,15 +671,11 @@ pub fn sweep_dead_tmp_dirs(home: &GroveHome) -> Result<usize, GroveError> {
                         }
                         continue;
                     }
-                    let branch_dir = repo_dir.join(&entry_name);
-                    let Ok(branch_lmeta) = fs::symlink_metadata(&branch_dir) else {
-                        continue;
-                    };
-                    if branch_lmeta.file_type().is_symlink() || !branch_lmeta.is_dir() {
-                        continue;
-                    }
                     if let Some(branch_root) = open_optional_private_dir_root(&branch_dir)? {
                         for item in list_direct_dir_names(&branch_dir)? {
+                            if !is_real_dir_nofollow(&branch_dir.join(&item)) {
+                                continue;
+                            }
                             if let Some(pid) = parse_staging_dir_pid(&item) {
                                 if is_dead_owner_pid(pid) {
                                     branch_root.remove_dir_all_beneath(Path::new(&item))?;
@@ -842,7 +871,7 @@ fn query_is_shallow_in_wt(
         OsStr::new("rev-parse"),
         OsStr::new("--is-shallow-repository"),
     ]);
-    let out = git.run_checked(GitMode::ReadOnly, cwd, &args)?;
+    let out = git.run_checked(GitMode::PreTrust, cwd, &args)?;
     Ok(out.stdout_lossy().trim() == "true")
 }
 
@@ -898,6 +927,10 @@ fn init_bare_repo(git: &GitRunner, bare_dir: &Path, object_format: &str) -> Resu
         GitMode::Mutating,
         bare_dir,
         &[
+            OsStr::new("-c"),
+            OsStr::new("core.hooksPath=/dev/null"),
+            OsStr::new("-c"),
+            OsStr::new("init.templateDir="),
             OsStr::new("init"),
             OsStr::new("--bare"),
             OsStr::new(&fmt_arg),
@@ -1289,6 +1322,9 @@ fn build_index_and_worktree_commits(
         }
     }
 
+    let use_clean_filters =
+        req.clean_filter_aware && are_gitattributes_clean_pretrust(req.git, active_gitdir, wt)?;
+
     let u_paths = collect_untracked_paths(
         req.git,
         active_gitdir,
@@ -1298,7 +1334,7 @@ fn build_index_and_worktree_commits(
         extra_nested_repos,
     )?;
 
-    let diff_files_paths = collect_diff_files_paths(req.git, active_gitdir, wt)?;
+    let diff_files_paths = collect_diff_files_paths(req.git, active_gitdir, wt, use_clean_filters)?;
 
     let flagged_non_empty = flagged.is_some_and(|f| !f.is_empty());
     let needs_worktree_snapshot = has_staged_changes
@@ -1323,32 +1359,45 @@ fn build_index_and_worktree_commits(
         "grove index",
     )?;
 
+    let filter_disable_args = if use_clean_filters {
+        Vec::new()
+    } else {
+        req.git.disable_all_filter_args(wt)?
+    };
+
     // `u_commit` (optional, parentless)
     let u_commit = if !u_paths.is_empty() {
         let idx_u = tmp_work_dir.join("idx-u");
         let stdin_u = encode_nul_paths(&u_paths);
         let envs_u = private_git_envs(&bare_objects_dir, common_objects_dir, Some(&idx_u));
+        let mut u_args: Vec<OsString> = vec![
+            OsString::from("--no-optional-locks"),
+            OsString::from("--git-dir"),
+            active_gitdir.as_os_str().to_os_string(),
+            OsString::from("--work-tree"),
+            wt.as_os_str().to_os_string(),
+            OsString::from("-c"),
+            OsString::from("core.splitIndex=false"),
+            OsString::from("-c"),
+            OsString::from("core.fsmonitor=false"),
+            OsString::from("-c"),
+            OsString::from("core.hooksPath=/dev/null"),
+        ];
+        for fa in &filter_disable_args {
+            u_args.push(OsString::from(fa));
+        }
+        u_args.extend([
+            OsString::from("update-index"),
+            OsString::from("-z"),
+            OsString::from("--add"),
+            OsString::from("--stdin"),
+        ]);
+        let u_arg_refs: Vec<&OsStr> = u_args.iter().map(OsString::as_os_str).collect();
         let out = req.git.run_with_env_and_stdin(
             GitMode::Mutating,
             wt,
             &envs_u,
-            &[
-                OsStr::new("--no-optional-locks"),
-                OsStr::new("--git-dir"),
-                active_gitdir.as_os_str(),
-                OsStr::new("--work-tree"),
-                wt.as_os_str(),
-                OsStr::new("-c"),
-                OsStr::new("core.splitIndex=false"),
-                OsStr::new("-c"),
-                OsStr::new("core.fsmonitor=false"),
-                OsStr::new("-c"),
-                OsStr::new("core.hooksPath=/dev/null"),
-                OsStr::new("update-index"),
-                OsStr::new("-z"),
-                OsStr::new("--add"),
-                OsStr::new("--stdin"),
-            ],
+            &u_arg_refs,
             &stdin_u,
         )?;
         if !out.status.success() {
@@ -1450,28 +1499,35 @@ fn build_index_and_worktree_commits(
     if !w_paths.is_empty() {
         let stdin_w = encode_nul_paths(&w_paths);
         let envs_w = private_git_envs(&bare_objects_dir, common_objects_dir, Some(&idx_w));
+        let mut w_args: Vec<OsString> = vec![
+            OsString::from("--no-optional-locks"),
+            OsString::from("--git-dir"),
+            active_gitdir.as_os_str().to_os_string(),
+            OsString::from("--work-tree"),
+            wt.as_os_str().to_os_string(),
+            OsString::from("-c"),
+            OsString::from("core.splitIndex=false"),
+            OsString::from("-c"),
+            OsString::from("core.fsmonitor=false"),
+            OsString::from("-c"),
+            OsString::from("core.hooksPath=/dev/null"),
+        ];
+        for fa in &filter_disable_args {
+            w_args.push(OsString::from(fa));
+        }
+        w_args.extend([
+            OsString::from("update-index"),
+            OsString::from("-z"),
+            OsString::from("--add"),
+            OsString::from("--remove"),
+            OsString::from("--stdin"),
+        ]);
+        let w_arg_refs: Vec<&OsStr> = w_args.iter().map(OsString::as_os_str).collect();
         let out = req.git.run_with_env_and_stdin(
             GitMode::Mutating,
             wt,
             &envs_w,
-            &[
-                OsStr::new("--no-optional-locks"),
-                OsStr::new("--git-dir"),
-                active_gitdir.as_os_str(),
-                OsStr::new("--work-tree"),
-                wt.as_os_str(),
-                OsStr::new("-c"),
-                OsStr::new("core.splitIndex=false"),
-                OsStr::new("-c"),
-                OsStr::new("core.fsmonitor=false"),
-                OsStr::new("-c"),
-                OsStr::new("core.hooksPath=/dev/null"),
-                OsStr::new("update-index"),
-                OsStr::new("-z"),
-                OsStr::new("--add"),
-                OsStr::new("--remove"),
-                OsStr::new("--stdin"),
-            ],
+            &w_arg_refs,
             &stdin_w,
         )?;
         if !out.status.success() {
@@ -1516,7 +1572,7 @@ fn detect_intent_to_add_paths(
     empty_tree: &str,
 ) -> Result<Vec<PathBuf>, GroveError> {
     let with_ita_out = git.run_checked(
-        GitMode::ReadOnly,
+        GitMode::PreTrust,
         active_gitdir,
         &[
             OsStr::new("--no-replace-objects"),
@@ -1530,7 +1586,7 @@ fn detect_intent_to_add_paths(
         ],
     )?;
     let without_ita_out = git.run_checked(
-        GitMode::ReadOnly,
+        GitMode::PreTrust,
         active_gitdir,
         &[
             OsStr::new("--no-replace-objects"),
@@ -1581,7 +1637,7 @@ fn collect_untracked_paths(
     extra_nested_repos: &mut Vec<PathBuf>,
 ) -> Result<Vec<PathBuf>, GroveError> {
     let out = git.run_checked(
-        GitMode::ReadOnly,
+        GitMode::PreTrust,
         wt,
         &[
             OsStr::new("--git-dir"),
@@ -1646,9 +1702,15 @@ fn collect_diff_files_paths(
     git: &GitRunner,
     active_gitdir: &Path,
     wt: &Path,
+    use_clean_filters: bool,
 ) -> Result<Vec<PathBuf>, GroveError> {
+    let mode = if use_clean_filters {
+        GitMode::ReadOnly
+    } else {
+        GitMode::PreTrust
+    };
     let out = git.run_checked(
-        GitMode::ReadOnly,
+        mode,
         wt,
         &[
             OsStr::new("--git-dir"),
@@ -1745,6 +1807,8 @@ fn run_write_tree(
             OsStr::new("core.splitIndex=false"),
             OsStr::new("-c"),
             OsStr::new("core.fsmonitor=false"),
+            OsStr::new("-c"),
+            OsStr::new("core.hooksPath=/dev/null"),
             OsStr::new("write-tree"),
         ],
         &[],
@@ -1774,6 +1838,8 @@ fn run_commit_tree(
         tmp_bare_dir.as_os_str(),
         OsStr::new("-c"),
         OsStr::new("core.fsmonitor=false"),
+        OsStr::new("-c"),
+        OsStr::new("core.hooksPath=/dev/null"),
         OsStr::new("commit-tree"),
         OsStr::new(tree_oid),
     ];
@@ -1954,7 +2020,7 @@ fn filter_unreachable_commits_in_wt(
         args.push(wt.as_os_str());
     }
     args.extend([OsStr::new("rev-list"), OsStr::new("--stdin")]);
-    let out = git.run_with_stdin(GitMode::ReadOnly, cwd, &args, stdin.as_bytes())?;
+    let out = git.run_with_stdin(GitMode::PreTrust, cwd, &args, stdin.as_bytes())?;
     if !out.status.success() {
         return Err(GroveError::Operational(format!(
             "git rev-list unreachable filter failed: {}",
@@ -2305,6 +2371,8 @@ fn write_refs_in_bare_repo(
                 OsStr::new("--no-optional-locks"),
                 OsStr::new("--git-dir"),
                 bare_dir.as_os_str(),
+                OsStr::new("-c"),
+                OsStr::new("core.hooksPath=/dev/null"),
                 OsStr::new("update-ref"),
                 OsStr::new(ref_name),
                 OsStr::new(oid),
@@ -2325,6 +2393,8 @@ fn create_bundle_from_bare(
         OsStr::new("--no-optional-locks").to_os_string(),
         OsStr::new("--git-dir").to_os_string(),
         bare_dir.as_os_str().to_os_string(),
+        OsStr::new("-c").to_os_string(),
+        OsStr::new("core.hooksPath=/dev/null").to_os_string(),
         OsStr::new("-c").to_os_string(),
         OsStr::new("core.fsmonitor=false").to_os_string(),
         OsStr::new("bundle").to_os_string(),
@@ -2662,7 +2732,7 @@ pub(crate) fn discover_initialized_submodules(
         return Ok(Vec::new());
     }
     let out = git.run_checked(
-        GitMode::ReadOnly,
+        GitMode::PreTrust,
         wt,
         &[
             OsStr::new("--git-dir"),
@@ -2750,7 +2820,7 @@ pub(crate) fn ensure_nested_repo_clean(
     rel_display: &str,
 ) -> Result<(), GroveError> {
     let status_out = git.run_checked(
-        GitMode::ReadOnly,
+        GitMode::PreTrust,
         sub_wt,
         &[
             OsStr::new("--git-dir"),
@@ -2770,7 +2840,7 @@ pub(crate) fn ensure_nested_repo_clean(
             "refusing rescue: nested repository `{rel_display}` has uncommitted or untracked changes"
         )));
     }
-    let flagged = detect_flagged_edits(git, sub_gitdir, sub_wt)?;
+    let flagged = detect_flagged_edits_with_trust(git, sub_gitdir, sub_wt, false)?;
     if !flagged.is_empty() {
         return Err(GroveError::SafetyRefusal(format!(
             "refusing rescue: nested repository `{rel_display}` has modified flagged edits"
@@ -2785,7 +2855,7 @@ fn query_nested_remote_url(
     sub_wt: &Path,
 ) -> Result<Option<String>, GroveError> {
     let origin_out = git.run(
-        GitMode::ReadOnly,
+        GitMode::PreTrust,
         sub_wt,
         &[
             OsStr::new("--no-replace-objects"),
@@ -2806,7 +2876,7 @@ fn query_nested_remote_url(
     }
 
     let remotes_out = git.run(
-        GitMode::ReadOnly,
+        GitMode::PreTrust,
         sub_wt,
         &[
             OsStr::new("--no-replace-objects"),
@@ -2826,7 +2896,7 @@ fn query_nested_remote_url(
         {
             let key = format!("remote.{first_remote}.url");
             let out = git.run(
-                GitMode::ReadOnly,
+                GitMode::PreTrust,
                 sub_wt,
                 &[
                     OsStr::new("--no-replace-objects"),
@@ -2864,7 +2934,7 @@ fn export_and_verify_nested_bundle(
     bundle_rel: &Path,
 ) -> Result<bool, GroveError> {
     let sub_common_out = git.run_checked(
-        GitMode::ReadOnly,
+        GitMode::PreTrust,
         sub_wt,
         &[
             OsStr::new("--no-replace-objects"),
@@ -2899,7 +2969,7 @@ fn export_and_verify_nested_bundle(
             }
         }
         let reflog_out = git.run(
-            GitMode::ReadOnly,
+            GitMode::PreTrust,
             sub_wt,
             &[
                 OsStr::new("--no-replace-objects"),
@@ -2967,6 +3037,8 @@ fn export_and_verify_nested_bundle(
                     OsStr::new("--no-optional-locks"),
                     OsStr::new("--git-dir"),
                     nested_bare.as_os_str(),
+                    OsStr::new("-c"),
+                    OsStr::new("core.hooksPath=/dev/null"),
                     OsStr::new("update-ref"),
                     OsStr::new(refname),
                     OsStr::new(oid),
@@ -2992,6 +3064,8 @@ fn export_and_verify_nested_bundle(
                         OsStr::new("--no-optional-locks"),
                         OsStr::new("--git-dir"),
                         nested_bare.as_os_str(),
+                        OsStr::new("-c"),
+                        OsStr::new("core.hooksPath=/dev/null"),
                         OsStr::new("symbolic-ref"),
                         OsStr::new("HEAD"),
                         OsStr::new(&full_branch),
@@ -3006,6 +3080,8 @@ fn export_and_verify_nested_bundle(
                         OsStr::new("--no-optional-locks"),
                         OsStr::new("--git-dir"),
                         nested_bare.as_os_str(),
+                        OsStr::new("-c"),
+                        OsStr::new("core.hooksPath=/dev/null"),
                         OsStr::new("update-ref"),
                         OsStr::new("--no-deref"),
                         OsStr::new("HEAD"),
@@ -3022,6 +3098,8 @@ fn export_and_verify_nested_bundle(
                     OsStr::new("--no-optional-locks"),
                     OsStr::new("--git-dir"),
                     nested_bare.as_os_str(),
+                    OsStr::new("-c"),
+                    OsStr::new("core.hooksPath=/dev/null"),
                     OsStr::new("update-ref"),
                     OsStr::new("--no-deref"),
                     OsStr::new("HEAD"),
@@ -3052,6 +3130,8 @@ fn export_and_verify_nested_bundle(
                 OsStr::new("--no-optional-locks"),
                 OsStr::new("--git-dir"),
                 nested_bare.as_os_str(),
+                OsStr::new("-c"),
+                OsStr::new("core.hooksPath=/dev/null"),
                 OsStr::new("update-ref"),
                 OsStr::new(&refname),
                 OsStr::new(&oid),
@@ -3072,6 +3152,8 @@ fn export_and_verify_nested_bundle(
         OsStr::new("--no-optional-locks").to_os_string(),
         OsStr::new("--git-dir").to_os_string(),
         nested_bare.as_os_str().to_os_string(),
+        OsStr::new("-c").to_os_string(),
+        OsStr::new("core.hooksPath=/dev/null").to_os_string(),
         OsStr::new("-c").to_os_string(),
         OsStr::new("core.fsmonitor=false").to_os_string(),
         OsStr::new("bundle").to_os_string(),
@@ -3140,7 +3222,7 @@ fn list_all_refs_in_repo(
         OsStr::new("for-each-ref"),
         OsStr::new("--format=%(objectname)%00%(refname)"),
     ]);
-    let out = git.run_checked(GitMode::ReadOnly, cwd, &args)?;
+    let out = git.run_checked(GitMode::PreTrust, cwd, &args)?;
     let mut map = BTreeMap::new();
     for line in out.stdout.split(|&b| b == b'\n') {
         if line.is_empty() {
@@ -3678,6 +3760,36 @@ fn create_private_dir_exclusive(path: &Path) -> Result<(), GroveError> {
             GroveError::Io(err)
         }
     })
+}
+
+fn create_unique_private_dir<F>(
+    parent: &Path,
+    pid: u32,
+    mut build_name: F,
+) -> Result<PathBuf, GroveError>
+where
+    F: FnMut(&str) -> String,
+{
+    for _ in 0..64 {
+        let hex6 = unique_6hex(pid)?;
+        let candidate = parent.join(build_name(&hex6));
+        match create_private_dir_exclusive(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(GroveError::Io(ref err)) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(GroveError::Operational(format!(
+        "exhausted retries creating unique private directory under {}",
+        parent.display()
+    )))
+}
+
+fn is_real_dir_nofollow(path: &Path) -> bool {
+    matches!(
+        fs::symlink_metadata(path),
+        Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir()
+    )
 }
 
 fn fsync_dir_strict(path: &Path) -> Result<(), GroveError> {

@@ -1,4 +1,4 @@
-use crate::classifier::detect_flagged_edits;
+use crate::classifier::detect_flagged_edits_with_trust;
 use crate::commands::ls::parse_iso8601_utc_epoch_secs;
 use crate::commands::new::{
     default_worktrees_dir, resolve_worktree_gitdir, sanitize_branch_slug, uses_git_lfs,
@@ -297,30 +297,12 @@ pub(crate) fn apply_snapshot_with_report(
     }
     let manifest: SavedManifest = read_json(&manifest_path)?;
 
-    if let Some((ref target_wt, ref target_gitdir)) = target_inplace_ctx {
-        validate_inplace_target_under_locks(
-            git,
-            target_wt,
-            target_gitdir,
-            &manifest,
-            opts.force,
-            opts.with_nested,
-        )?;
-    }
-
     // Determine effective user-local config (for `secret_mode` / `worktrees_dir` / `trust`).
     let config_repo_id = identity.enrolled_repo_id.as_deref();
     let effective_cfg =
         EffectiveConfig::merge(&user_config, config_repo_id, None, &CliOverrides::default());
     let secret_mode = effective_cfg.env.parsed_secret_mode()?;
 
-    // Step 1 — Private Unbundle FIRST (zero shared refs!).
-    restore_lfs_objects(home, &snapshot_dir, &common_dir, &manifest)?;
-    if manifest.has_git_bundle {
-        verify_and_unbundle_snapshot(git, &common_dir, &snapshot_dir, &manifest)?;
-    }
-
-    // Step 2 — Materialize Target Worktree (hooks & filters disabled, detached by default).
     let baseline = resolve_baseline(
         git,
         &common_dir,
@@ -330,6 +312,36 @@ pub(crate) fn apply_snapshot_with_report(
             .and_then(|e| e.default_branch.as_deref()),
     )
     .ok();
+
+    if let Some((ref target_wt, ref target_gitdir)) = target_inplace_ctx {
+        let outer_full_trust = evaluate_target_full_trust(
+            git,
+            &common_dir,
+            target_wt,
+            target_gitdir,
+            &identity,
+            &effective_cfg.trust,
+            baseline.as_ref(),
+            None,
+        );
+        validate_inplace_target_under_locks(
+            git,
+            target_wt,
+            target_gitdir,
+            &manifest,
+            outer_full_trust,
+            opts.force,
+            opts.with_nested,
+        )?;
+    }
+
+    // Step 1 — Private Unbundle FIRST (zero shared refs!).
+    restore_lfs_objects(home, &snapshot_dir, &common_dir, &manifest)?;
+    if manifest.has_git_bundle {
+        verify_and_unbundle_snapshot(git, &common_dir, &snapshot_dir, &manifest)?;
+    }
+
+    // Step 2 — Materialize Target Worktree (hooks & filters disabled, detached by default).
 
     let (dest_wt, dest_gitdir) = if let Some((target_wt, target_gitdir)) = target_inplace_ctx {
         prepare_inplace_target_head(
@@ -474,8 +486,21 @@ pub fn recover_quarantine(
     } else if selected.record.phase != QuarantinePhase::Deleting
         && lstat_optional(Path::new(&selected.record.admin_backup_dir))?.is_some()
     {
-        reconstruct_gitdir_from_admin_backup(&selected.record)?;
-        Some(locks.acquire_worktree_path(&gitdir_path, None)?)
+        if lstat_optional(&selected.record_path)?.is_none() {
+            return Err(GroveError::Operational(format!(
+                "quarantine record {} was already resolved concurrently",
+                selected.record_path.display()
+            )));
+        }
+        let pre_reloaded: QuarantineRecord = read_json(&selected.record_path)?;
+        if pre_reloaded.phase != QuarantinePhase::Deleting
+            && lstat_optional(Path::new(&pre_reloaded.admin_backup_dir))?.is_some()
+        {
+            reconstruct_gitdir_from_admin_backup(&pre_reloaded)?;
+            Some(locks.acquire_worktree_path(&gitdir_path, None)?)
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -929,6 +954,7 @@ fn validate_inplace_target_under_locks(
     target_wt: &Path,
     target_gitdir: &Path,
     manifest: &SavedManifest,
+    outer_full_trust: bool,
     force: bool,
     with_nested: bool,
 ) -> Result<(), GroveError> {
@@ -936,7 +962,7 @@ fn validate_inplace_target_under_locks(
         return Ok(());
     }
 
-    ensure_worktree_clean(git, target_wt, target_gitdir, "worktree")?;
+    ensure_worktree_clean(git, target_wt, target_gitdir, "worktree", outer_full_trust)?;
 
     let cur_head = resolve_head_oid_pretrust(git, target_gitdir)?;
     if manifest.unborn_head {
@@ -961,7 +987,13 @@ fn validate_inplace_target_under_locks(
             let _ = validate_rel_path(rel)?;
             let nested_abs = target_wt.join(rel);
             if let Some(nested_gitdir) = resolve_nested_repo_gitdir(&nested_abs)? {
-                ensure_worktree_clean(git, &nested_abs, &nested_gitdir, "nested repository")?;
+                ensure_worktree_clean(
+                    git,
+                    &nested_abs,
+                    &nested_gitdir,
+                    "nested repository",
+                    false,
+                )?;
             }
         }
     }
@@ -1559,7 +1591,13 @@ fn restore_nested_repos_before_files(
 
             if let Some(nested_gitdir) = resolve_nested_repo_gitdir(&nested_abs)? {
                 if !force {
-                    ensure_worktree_clean(git, &nested_abs, &nested_gitdir, "nested repository")?;
+                    ensure_worktree_clean(
+                        git,
+                        &nested_abs,
+                        &nested_gitdir,
+                        "nested repository",
+                        false,
+                    )?;
                 }
                 git.run_checked(
                     GitMode::Mutating,
@@ -1591,7 +1629,7 @@ fn restore_nested_repos_before_files(
                             OsStr::new(&bundle_head),
                         ],
                     )?;
-                    run_reset_hard_safely(git, &nested_abs, "HEAD", full_trust)?;
+                    run_reset_hard_safely(git, &nested_abs, "HEAD", false)?;
                 }
                 continue;
             }
@@ -1624,10 +1662,8 @@ fn restore_nested_repos_before_files(
                 OsString::from("-c"),
                 OsString::from("submodule.recurse=false"),
             ];
-            if !full_trust {
-                for fa in git.disable_all_filter_args(dest_wt)? {
-                    clone_args.push(OsString::from(fa));
-                }
+            for fa in git.disable_all_filter_args(dest_wt)? {
+                clone_args.push(OsString::from(fa));
             }
             clone_args.extend([
                 OsString::from("clone"),
@@ -1667,7 +1703,7 @@ fn restore_nested_repos_before_files(
                 }
             }
 
-            run_reset_hard_safely(git, &nested_abs, "HEAD", full_trust)?;
+            run_reset_hard_safely(git, &nested_abs, "HEAD", false)?;
 
             if let Some(ref url) = nested.remote_url {
                 let _ = git.run_checked(
@@ -1676,6 +1712,7 @@ fn restore_nested_repos_before_files(
                     &[
                         OsStr::new("remote"),
                         OsStr::new("set-url"),
+                        OsStr::new("--"),
                         OsStr::new("origin"),
                         OsStr::new(url),
                     ],
@@ -1912,6 +1949,7 @@ fn ensure_worktree_clean(
     wt: &Path,
     gitdir: &Path,
     label: &str,
+    clean_filter_aware: bool,
 ) -> Result<(), GroveError> {
     if let Some(op) = detect_in_progress_git_op(gitdir) {
         return Err(GroveError::SafetyRefusal(format!(
@@ -1944,7 +1982,7 @@ fn ensure_worktree_clean(
         )));
     }
 
-    let flagged = detect_flagged_edits(git, gitdir, wt)?;
+    let flagged = detect_flagged_edits_with_trust(git, gitdir, wt, clean_filter_aware)?;
     if !flagged.is_empty() {
         return Err(GroveError::SafetyRefusal(format!(
             "refusing `--in-place` restore into {label} {} with flagged edits; pass --force to override",
@@ -2040,6 +2078,25 @@ fn finish_quarantine_rescue(
         .find(|w| canonicalize_best_effort(&w.gitdir) == canonicalize_best_effort(gitdir))
         .and_then(|w| w.short_branch().map(ToOwned::to_owned));
 
+    let clean_filter_aware = enrollment.is_some()
+        && gitdir.join("HEAD").is_file()
+        && matches!(
+            evaluate_trust(&TrustContext {
+                git: git.clone(),
+                enrolled: true,
+                common_dir: common_dir.clone(),
+                worktree_path: PathBuf::from(&aq.record.quarantine_path),
+                gitdir: gitdir.to_path_buf(),
+                trust_config: effective_cfg.trust.clone(),
+                baseline: baseline.clone(),
+                target_head_oid: None,
+                current_manifest_hash: None,
+                current_grove_toml_hash: None,
+                current_worktreeinclude_hash: None,
+            }),
+            Ok(TrustState::FullTrust { .. })
+        );
+
     let published = create_and_verify_snapshot(&RescueRequest {
         home,
         locks,
@@ -2060,6 +2117,7 @@ fn finish_quarantine_rescue(
         registered_worktree_paths: &registered_paths,
         classified: None,
         flagged: None,
+        clean_filter_aware,
         sync_archive_only: aq.record.mode == QuarantineMode::Sync,
     })?;
     Ok(published.map(|p| p.snapshot_id))

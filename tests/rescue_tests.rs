@@ -159,6 +159,7 @@ fn rescue_builds_private_bundle_without_touching_shared_refs_or_objects() {
         registered_worktree_paths: &registered,
         classified: None,
         flagged: None,
+        clean_filter_aware: false,
         sync_archive_only: false,
     })
     .expect("create_and_verify_snapshot")
@@ -355,6 +356,7 @@ fn rescue_handles_head_equals_merge_base_thin_bundle_and_lossy_clean_filter() {
         registered_worktree_paths: &registered,
         classified: None,
         flagged: None,
+        clean_filter_aware: true,
         sync_archive_only: false,
     })
     .expect("create_and_verify_snapshot")
@@ -434,6 +436,7 @@ fn rescue_enforces_500mib_cap_special_file_refusal_and_non_utf8_refusal() {
         registered_worktree_paths: &registered,
         classified: None,
         flagged: None,
+        clean_filter_aware: false,
         sync_archive_only: false,
     })
     .expect_err("FIFO must refuse without --skip-special-files");
@@ -458,6 +461,7 @@ fn rescue_enforces_500mib_cap_special_file_refusal_and_non_utf8_refusal() {
         registered_worktree_paths: &registered,
         classified: None,
         flagged: None,
+        clean_filter_aware: false,
         sync_archive_only: false,
     })
     .expect("skip_special_files = true must succeed")
@@ -498,6 +502,7 @@ fn rescue_enforces_500mib_cap_special_file_refusal_and_non_utf8_refusal() {
         registered_worktree_paths: &registered_large,
         classified: None,
         flagged: None,
+        clean_filter_aware: false,
         sync_archive_only: false,
     })
     .expect_err("large rescue over cap must fail with exit 3");
@@ -522,6 +527,7 @@ fn rescue_enforces_500mib_cap_special_file_refusal_and_non_utf8_refusal() {
         registered_worktree_paths: &registered_large,
         classified: None,
         flagged: None,
+        clean_filter_aware: false,
         sync_archive_only: false,
     })
     .expect("allow_large_rescue = true must succeed")
@@ -555,6 +561,7 @@ fn rescue_enforces_500mib_cap_special_file_refusal_and_non_utf8_refusal() {
         registered_worktree_paths: &registered_large,
         classified: Some(&non_utf8),
         flagged: Some(&FlaggedEditsReport::default()),
+        clean_filter_aware: false,
         sync_archive_only: false,
     })
     .expect_err("non-UTF-8 path must refuse with exit 3");
@@ -594,6 +601,7 @@ fn rescue_enforces_500mib_cap_special_file_refusal_and_non_utf8_refusal() {
                 registered_worktree_paths: &reg_par,
                 classified: None,
                 flagged: None,
+                clean_filter_aware: false,
                 sync_archive_only: false,
             })
         });
@@ -618,6 +626,7 @@ fn rescue_enforces_500mib_cap_special_file_refusal_and_non_utf8_refusal() {
                 registered_worktree_paths: &reg_par,
                 classified: None,
                 flagged: None,
+                clean_filter_aware: false,
                 sync_archive_only: false,
             })
         });
@@ -648,12 +657,20 @@ fn rescue_enforces_500mib_cap_special_file_refusal_and_non_utf8_refusal() {
         fs::create_dir_all(d).expect("mkdir tmp/staging fixture");
         fs::write(d.join("marker"), "x").expect("write marker");
     }
+    // Non-directory entries matching bundle-/staging- patterns must be skipped cleanly without error.
+    let non_dir_bundle = home.tmp_dir().join("bundle-9999999-nondir.git");
+    let non_dir_staging = staging_parent.join(".staging-20261208T120000Z-9999999-nondir");
+    fs::write(&non_dir_bundle, "file").expect("write non-dir bundle");
+    fs::write(&non_dir_staging, "file").expect("write non-dir staging");
+
     let swept = sweep_dead_tmp_dirs(&home).expect("sweep_dead_tmp_dirs");
     assert_eq!(swept, 2);
     assert!(!dead_bundle.exists());
     assert!(!dead_staging.exists());
     assert!(live_bundle.exists());
     assert!(live_staging.exists());
+    assert!(non_dir_bundle.is_file());
+    assert!(non_dir_staging.is_file());
 }
 
 #[test]
@@ -786,6 +803,7 @@ fn rescue_bundles_clean_submodule_and_nested_repo_and_rescues_submodule_bucket4_
         registered_worktree_paths: &registered,
         classified: None,
         flagged: None,
+        clean_filter_aware: false,
         sync_archive_only: false,
     })
     .expect("create_and_verify_snapshot")
@@ -922,6 +940,7 @@ fn rescue_prunable_worktree_captures_detached_commit_and_staged_index_without_wo
         registered_worktree_paths: &registered,
         classified: None,
         flagged: None,
+        clean_filter_aware: false,
         sync_archive_only: false,
     })
     .expect("create_and_verify_snapshot for prunable")
@@ -1028,6 +1047,7 @@ fn rescue_handles_skip_worktree_sync_archive_only_shallow_clone_and_admin_backup
         registered_worktree_paths: &reg_sw,
         classified: None,
         flagged: None,
+        clean_filter_aware: false,
         sync_archive_only: false,
     })
     .expect("skip-worktree rescue ok")
@@ -1104,10 +1124,15 @@ fn rescue_handles_skip_worktree_sync_archive_only_shallow_clone_and_admin_backup
         registered_worktree_paths: &reg_sync,
         classified: None,
         flagged: None,
+        clean_filter_aware: false,
         sync_archive_only: true,
     })
     .expect("clean sync_archive_only ok");
     assert!(none_res.is_none());
+    assert!(
+        !home.saved_repo_dir("demo-extra").unwrap().join("feat-sync").exists(),
+        "clean Ok(None) run must not leave empty provisional branch directory under $GROVE_HOME/saved"
+    );
 
     fs::create_dir_all(wt_sync.join(".claude")).expect("mkdir .claude");
     fs::write(
@@ -1134,6 +1159,7 @@ fn rescue_handles_skip_worktree_sync_archive_only_shallow_clone_and_admin_backup
         registered_worktree_paths: &reg_sync,
         classified: None,
         flagged: None,
+        clean_filter_aware: false,
         sync_archive_only: true,
     })
     .expect("sync_archive_only ok")
@@ -1214,6 +1240,7 @@ fn rescue_handles_skip_worktree_sync_archive_only_shallow_clone_and_admin_backup
         registered_worktree_paths: &reg_sh,
         classified: None,
         flagged: None,
+        clean_filter_aware: false,
         sync_archive_only: false,
     })
     .expect("shallow rescue ok")
@@ -1258,6 +1285,7 @@ fn rescue_handles_skip_worktree_sync_archive_only_shallow_clone_and_admin_backup
         registered_worktree_paths: &reg_sw,
         classified: None,
         flagged: None,
+        clean_filter_aware: false,
         sync_archive_only: false,
     })
     .expect("admin_backup_dir fallback rescue ok")
@@ -1294,6 +1322,7 @@ fn rescue_handles_skip_worktree_sync_archive_only_shallow_clone_and_admin_backup
         registered_worktree_paths: &reg_reflog,
         classified: None,
         flagged: None,
+        clean_filter_aware: false,
         sync_archive_only: true,
     })
     .expect("sync_archive_only reflog ok")
@@ -1368,6 +1397,7 @@ fn rescue_handles_skip_worktree_sync_archive_only_shallow_clone_and_admin_backup
         registered_worktree_paths: &reg_colon,
         classified: None,
         flagged: None,
+        clean_filter_aware: false,
         sync_archive_only: false,
     })
     .expect("colon + LFS rescue ok")
@@ -1515,6 +1545,7 @@ fn rescue_handles_partial_promisor_clone_with_lfs_objects_and_missing_blob() {
         registered_worktree_paths: &reg_partial,
         classified: None,
         flagged: None,
+        clean_filter_aware: false,
         sync_archive_only: false,
     })
     .expect("partial clone rescue must succeed")

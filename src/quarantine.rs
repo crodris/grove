@@ -4,6 +4,7 @@ use crate::config::{
 };
 use crate::exit::GroveError;
 use crate::git::{canonicalize_best_effort, resolve_head_oid_pretrust, GitMode, GitRunner};
+use crate::locks::LockManager;
 use crate::proc_scan::{
     current_process_start_id, is_pid_start_alive, scan_open_processes_under, ProcScanResult,
 };
@@ -419,9 +420,12 @@ pub fn advance_quarantine_phase(
         }
     }
 
-    aq.record.phase = phase;
-    aq.record.snapshot_id = snapshot_id;
-    write_json_atomic(&aq.record_path, &aq.record, 0o600)
+    let mut candidate = aq.record.clone();
+    candidate.phase = phase;
+    candidate.snapshot_id = snapshot_id;
+    write_json_atomic(&aq.record_path, &candidate, 0o600)?;
+    aq.record = candidate;
+    Ok(())
 }
 
 /// Reconstructs `<gitdir>` from `record.admin_backup_dir` if externally pruned (e.g. Git 2.38+
@@ -605,7 +609,18 @@ pub fn rollback_quarantine(git: &GitRunner, aq: &ActiveQuarantine) -> Result<(),
                     orig.display()
                 )));
             }
-            reconstruct_gitdir_from_admin_backup(&aq.record)?;
+            let backup_exists = lstat_optional(Path::new(&aq.record.admin_backup_dir))?.is_some();
+            let gd_meta_opt = lstat_optional(gitdir)?;
+            if backup_exists || gd_meta_opt.is_none() {
+                reconstruct_gitdir_from_admin_backup(&aq.record)?;
+            } else if let Some(gd_meta) = gd_meta_opt {
+                if gd_meta.file_type().is_symlink() || !gd_meta.is_dir() {
+                    return Err(GroveError::SafetyRefusal(format!(
+                        "refusing quarantine rollback: worktree gitdir {} is a symlink or not a directory",
+                        gitdir.display()
+                    )));
+                }
+            }
         }
     }
 
@@ -817,6 +832,121 @@ pub fn auto_rollback_dead_quarantines_for_gitdir(
 
     rollback_quarantine(git, &aq)?;
     Ok(true)
+}
+
+/// Safely rolls back an interrupted dead-PID `pre_rename` or `quarantined` record under
+/// Rank 2 `worktree.lock`, reconstructing `<gitdir>` from `admin_backup_dir` first when
+/// `<gitdir>` was externally pruned (§5.3, §6.6).
+///
+/// Re-reads the on-disk record before reconstructing and again under `worktree.lock` via
+/// [`auto_rollback_dead_quarantines_for_gitdir`], returning `Ok(false)` cleanly if the
+/// record vanished, transitioned out of `PreRename`/`Quarantined` (e.g. `Deleting`), or
+/// belongs to a live PID.
+pub fn try_locked_dead_quarantine_rollback(
+    home: &GroveHome,
+    locks: &LockManager,
+    git: &GitRunner,
+    aq: &ActiveQuarantine,
+    non_blocking: bool,
+) -> Result<bool, GroveError> {
+    let Some(rec_meta) = lstat_optional(&aq.record_path)? else {
+        return Ok(false);
+    };
+    if rec_meta.file_type().is_symlink() || !rec_meta.is_file() {
+        return Err(GroveError::SafetyRefusal(format!(
+            "quarantine record path is a symlink or non-regular file: {}",
+            aq.record_path.display()
+        )));
+    }
+    let fresh: QuarantineRecord = read_json(&aq.record_path)?;
+    if !matches!(
+        fresh.phase,
+        QuarantinePhase::PreRename | QuarantinePhase::Quarantined
+    ) {
+        return Ok(false);
+    }
+    if is_pid_start_alive(fresh.pid, &fresh.started_at_os) {
+        return Ok(false);
+    }
+
+    let gd = PathBuf::from(&fresh.gitdir);
+    for attempt in 0..2 {
+        match lstat_optional(&gd)? {
+            Some(gd_meta) => {
+                if gd_meta.file_type().is_symlink() || !gd_meta.is_dir() {
+                    return Err(GroveError::SafetyRefusal(format!(
+                        "worktree gitdir is a symlink or non-directory: {}",
+                        gd.display()
+                    )));
+                }
+            }
+            None => {
+                let backup_dir = Path::new(&fresh.admin_backup_dir);
+                let Some(backup_meta) = lstat_optional(backup_dir)? else {
+                    return Err(GroveError::SafetyRefusal(format!(
+                        "cannot recover externally pruned worktree gitdir {}: missing quarantine admin backup at {}",
+                        gd.display(),
+                        backup_dir.display()
+                    )));
+                };
+                if backup_meta.file_type().is_symlink() || !backup_meta.is_dir() {
+                    return Err(GroveError::SafetyRefusal(format!(
+                        "quarantine admin backup is a symlink or not a directory: {}",
+                        backup_dir.display()
+                    )));
+                }
+                let Some(rec_meta2) = lstat_optional(&aq.record_path)? else {
+                    return Ok(false);
+                };
+                if rec_meta2.file_type().is_symlink() || !rec_meta2.is_file() {
+                    return Err(GroveError::SafetyRefusal(format!(
+                        "quarantine record path is a symlink or non-regular file: {}",
+                        aq.record_path.display()
+                    )));
+                }
+                let recheck: QuarantineRecord = read_json(&aq.record_path)?;
+                if !matches!(
+                    recheck.phase,
+                    QuarantinePhase::PreRename | QuarantinePhase::Quarantined
+                ) || is_pid_start_alive(recheck.pid, &recheck.started_at_os)
+                {
+                    return Ok(false);
+                }
+                reconstruct_gitdir_from_admin_backup(&recheck)?;
+            }
+        }
+
+        let lock_res = if non_blocking {
+            locks.try_acquire_worktree_path(&gd)
+        } else {
+            locks.acquire_worktree_path(&gd, None).map(Some)
+        };
+        let _wt_lock = match lock_res {
+            Ok(Some(lock)) => lock,
+            Ok(None) => return Ok(false),
+            Err(GroveError::Io(ref err))
+                if err.kind() == io::ErrorKind::NotFound && attempt == 0 =>
+            {
+                if lstat_optional(&aq.record_path)?.is_none() {
+                    return Ok(false);
+                }
+                let retry_rec: QuarantineRecord = read_json(&aq.record_path)?;
+                if !matches!(
+                    retry_rec.phase,
+                    QuarantinePhase::PreRename | QuarantinePhase::Quarantined
+                ) || is_pid_start_alive(retry_rec.pid, &retry_rec.started_at_os)
+                {
+                    return Ok(false);
+                }
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
+
+        return auto_rollback_dead_quarantines_for_gitdir(home, git, &fresh.repo_id, &gd);
+    }
+
+    Ok(false)
 }
 
 /// Returns `true` if `<gitdir>/locked` is a regular file whose trimmed content matches
@@ -1116,6 +1246,7 @@ fn dump_worktree_refs(git: &GitRunner, gitdir: &Path) -> Result<Vec<u8>, GroveEr
             gitdir.as_os_str(),
             OsStr::new("for-each-ref"),
             OsStr::new("--format=%(objectname)%00%(refname)"),
+            OsStr::new("--"),
             OsStr::new("refs/worktree"),
         ],
     )?;

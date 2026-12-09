@@ -1,10 +1,12 @@
 use crate::exit::GroveError;
+use crate::safe_fs::SafeRoot;
 use crate::{scrub_git_command_env, trim_line_endings};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
-use std::fs;
+use std::fs::{self, DirBuilder};
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 
@@ -207,8 +209,9 @@ impl GitRunner {
     }
 
     /// Executes a read-only `git` command with `GIT_OBJECT_DIRECTORY` redirected to a
-    /// private temporary directory and `GIT_ALTERNATE_OBJECT_DIRECTORIES` pointing at
-    /// `<common-dir>/objects`, ensuring zero writes to the repository's object store.
+    /// private temporary directory and `info/alternates` (plus `GIT_ALTERNATE_OBJECT_DIRECTORIES`
+    /// when `alternate_objects_dir` has no `:`) pointing at `<common-dir>/objects`, ensuring zero
+    /// writes to the repository's object store even for repo paths containing `:`.
     pub(crate) fn run_readonly_with_temp_objects_stdin(
         &self,
         cwd: &Path,
@@ -217,9 +220,34 @@ impl GitRunner {
         args: &[&OsStr],
         stdin_bytes: &[u8],
     ) -> Result<GitOutput, GroveError> {
+        let alt_bytes = alternate_objects_dir.as_os_str().as_bytes();
+        if alt_bytes.contains(&b'\n') || alt_bytes.contains(&b'\r') || alt_bytes.contains(&0) {
+            return Err(GroveError::SafetyRefusal(format!(
+                "cannot configure temp alternates with newline/NUL in path: {}",
+                alternate_objects_dir.display()
+            )));
+        }
+        let info_dir = object_dir.join("info");
+        if let Err(err) = DirBuilder::new().mode(0o700).create(&info_dir) {
+            if err.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(err.into());
+            }
+        }
+        let obj_root = SafeRoot::open(object_dir)?;
+        let mut alternates_payload = alt_bytes.to_vec();
+        alternates_payload.push(b'\n');
+        obj_root.write_atomic_replace(
+            Path::new("info/alternates"),
+            &alternates_payload,
+            0o600,
+            true,
+        )?;
+
         let mut cmd = self.build_command(GitMode::ReadOnly, cwd, args)?;
         cmd.env("GIT_OBJECT_DIRECTORY", object_dir);
-        cmd.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", alternate_objects_dir);
+        if !alt_bytes.contains(&b':') {
+            cmd.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", alternate_objects_dir);
+        }
         spawn_with_stdin(cmd, stdin_bytes)
     }
 

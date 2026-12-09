@@ -1,7 +1,7 @@
 use crate::classifier::{
-    classify_harness_origin, classify_ignored_files, detect_flagged_edits, is_protected_branch,
-    is_protected_worktree, ClassifiedIgnored, DisposableMatcher, FlaggedEditsReport, HarnessOrigin,
-    PrivateTempDir,
+    classify_harness_origin, classify_ignored_files, detect_flagged_edits_with_trust,
+    is_protected_branch, is_protected_worktree, ClassifiedIgnored, DisposableMatcher,
+    FlaggedEditsReport, HarnessOrigin, PrivateTempDir,
 };
 use crate::commands::{enforce_remote_url_pin, require_enrolled_gate0, EnrolledGate0};
 use crate::config::{
@@ -23,9 +23,10 @@ use crate::locks::{LockManager, LockRank};
 use crate::ports::free_slot_for_gitdir;
 use crate::proc_scan::{is_pid_start_alive, scan_open_processes_under, ProcScanResult};
 use crate::quarantine::{
-    advance_quarantine_phase, auto_rollback_dead_quarantines_for_gitdir, enter_quarantine,
-    finalize_quarantine_cleanup, is_grove_quarantine_lock, list_quarantine_records, lstat_optional,
-    remove_dir_if_exists, rollback_quarantine, verify_dir_deletable, worktree_quarantine_hash,
+    advance_quarantine_phase, enter_quarantine, finalize_quarantine_cleanup,
+    is_grove_quarantine_lock, list_quarantine_records, lstat_optional, remove_dir_if_exists,
+    rollback_quarantine, try_locked_dead_quarantine_rollback, verify_dir_deletable,
+    worktree_quarantine_hash,
 };
 use crate::rescue::{
     commit_exists, create_and_verify_snapshot, discover_initialized_submodules,
@@ -36,7 +37,8 @@ use crate::rm::{
     check_index_utf8_and_unmerged, check_prunable_mount_root, ensure_utf8_path,
     find_active_quarantine_for_worktree,
 };
-use crate::safe_fs::{SafeFileType, SafeRoot};
+use crate::safe_fs::SafeRoot;
+use crate::trust::{evaluate_trust, TrustContext, TrustState};
 use crate::{home_dir, scrub_git_command_env};
 use globset::{GlobBuilder, GlobMatcher};
 use serde::Deserialize;
@@ -706,6 +708,23 @@ where
         }
     }
 
+    let clean_filter_aware = matches!(
+        evaluate_trust(&TrustContext {
+            git: git.clone(),
+            enrolled: true,
+            common_dir: common_dir.to_path_buf(),
+            worktree_path: canon_wt.to_path_buf(),
+            gitdir: canon_gitdir.clone(),
+            trust_config: effective_cfg.trust.clone(),
+            baseline: baseline.clone(),
+            target_head_oid: None,
+            current_manifest_hash: None,
+            current_grove_toml_hash: None,
+            current_worktreeinclude_hash: None,
+        })?,
+        TrustState::FullTrust { .. }
+    );
+
     // Pre-quarantine Keep Guards 1–6 (§6.6).
     let pre_guards = check_keep_guards(
         git,
@@ -720,6 +739,7 @@ where
         &head_oid,
         is_detached,
         false,
+        clean_filter_aware,
     )?;
     if let KeepGuardsResult::Keep(reason) = pre_guards {
         report.outcome.kept.push((canon_wt.to_path_buf(), reason));
@@ -819,6 +839,7 @@ where
         secret_mode,
         registered_paths,
         surviving_refs,
+        clean_filter_aware,
     ) {
         Ok(PostQuarantineStatus::KeepConcurrentlyModified) => {
             rollback_quarantine(git, &aq)?;
@@ -911,6 +932,7 @@ fn reverify_and_rescue_quarantined(
     secret_mode: u32,
     registered_paths: &[PathBuf],
     surviving_refs: &BTreeSet<String>,
+    clean_filter_aware: bool,
 ) -> Result<PostQuarantineStatus, GroveError> {
     if !matches!(
         scan_open_processes_under(quarantine_path),
@@ -941,6 +963,7 @@ fn reverify_and_rescue_quarantined(
         head_oid,
         is_detached,
         true,
+        clean_filter_aware,
     )? {
         KeepGuardsResult::Clear(clear) => (clear.classified, clear.flagged),
         KeepGuardsResult::Keep(_) => return Ok(PostQuarantineStatus::KeepConcurrentlyModified),
@@ -965,6 +988,7 @@ fn reverify_and_rescue_quarantined(
         registered_worktree_paths: registered_paths,
         classified: Some(&q_classified),
         flagged: Some(&q_flagged),
+        clean_filter_aware,
         sync_archive_only: true,
     })?;
 
@@ -1093,8 +1117,20 @@ fn evaluate_and_prune_prunable(
         return Ok(());
     }
 
-    verify_dir_deletable(&canon_gitdir)?;
-    check_index_utf8_and_unmerged(git, &canon_gitdir, None)?;
+    if let Err(err) = verify_dir_deletable(&canon_gitdir) {
+        report.outcome.kept.push((
+            canon_wt.to_path_buf(),
+            format!("kept: prunable gitdir not deletable ({err})"),
+        ));
+        return Ok(());
+    }
+    if let Err(err) = check_index_utf8_and_unmerged(git, &canon_gitdir, None) {
+        report.outcome.kept.push((
+            canon_wt.to_path_buf(),
+            format!("kept: prunable worktree index check failed ({err})"),
+        ));
+        return Ok(());
+    }
 
     let published = create_and_verify_snapshot(&RescueRequest {
         home,
@@ -1115,6 +1151,7 @@ fn evaluate_and_prune_prunable(
         registered_worktree_paths: registered_paths,
         classified: None,
         flagged: None,
+        clean_filter_aware: false,
         sync_archive_only: false,
     })?;
 
@@ -1323,6 +1360,7 @@ fn check_keep_guards(
     head_oid: &str,
     is_detached: bool,
     in_quarantine: bool,
+    clean_filter_aware: bool,
 ) -> Result<KeepGuardsResult, GroveError> {
     // Guard 1: In-progress Git operation or unmerged index conflicts.
     if let Some(op) = detect_in_progress_git_op(gitdir) {
@@ -1409,8 +1447,8 @@ fn check_keep_guards(
         )));
     }
 
-    // Guard 4: Clean-filter-aware `flagged_edits()`.
-    let flagged = detect_flagged_edits(git, gitdir, check_wt)?;
+    // Guard 4: Clean-filter-aware `flagged_edits()` (only on verified FullTrust checkouts).
+    let flagged = detect_flagged_edits_with_trust(git, gitdir, check_wt, clean_filter_aware)?;
     if !flagged.is_empty() {
         let mut paths = Vec::new();
         for p in flagged
@@ -1677,41 +1715,16 @@ fn rollback_dead_quarantines_in_phase1(
         if is_pid_start_alive(aq.record.pid, &aq.record.started_at_os) {
             continue;
         }
-        let gd = PathBuf::from(&aq.record.gitdir);
-        if gd.exists() {
-            match locks.try_acquire_worktree_path(&gd) {
-                Ok(Some(_lock)) => {
-                    match auto_rollback_dead_quarantines_for_gitdir(home, git, repo_id, &gd) {
-                        Ok(true) => report.notices.push(format!(
-                            "auto-rolled back dead-PID quarantine for {}",
-                            aq.record.original_path
-                        )),
-                        Ok(false) => {}
-                        Err(err) => report.notices.push(format!(
-                            "failed to auto-roll back dead-PID quarantine for {}: {err}",
-                            aq.record.original_path
-                        )),
-                    }
-                }
-                Ok(None) => {
-                    // Lock contended; skip safely.
-                }
-                Err(err) => report.notices.push(format!(
-                    "failed to acquire lock for dead-PID quarantine rollback at {}: {err}",
-                    aq.record.original_path
-                )),
-            }
-        } else {
-            match rollback_quarantine(git, &aq) {
-                Ok(()) => report.notices.push(format!(
-                    "auto-rolled back dead-PID quarantine for {}",
-                    aq.record.original_path
-                )),
-                Err(err) => report.notices.push(format!(
-                    "failed to auto-roll back dead-PID quarantine for {}: {err}",
-                    aq.record.original_path
-                )),
-            }
+        match try_locked_dead_quarantine_rollback(home, locks, git, &aq, true) {
+            Ok(true) => report.notices.push(format!(
+                "auto-rolled back dead-PID quarantine for {}",
+                aq.record.original_path
+            )),
+            Ok(false) => {}
+            Err(err) => report.notices.push(format!(
+                "failed to auto-roll back dead-PID quarantine for {}: {err}",
+                aq.record.original_path
+            )),
         }
     }
 }
@@ -2620,14 +2633,8 @@ fn compute_worktree_idle_duration(
 
     let disposable_matcher = DisposableMatcher::new(&cleanup.disposable_paths);
     let wt_root = SafeRoot::open(wt_path)?;
-    let entries = wt_root.walk_subtree_with_kind(Path::new("."), |rel, kind| {
-        if rel.file_name() == Some(OsStr::new(".git")) {
-            return Ok(true);
-        }
-        if kind == SafeFileType::Dir && disposable_matcher.matches(rel) {
-            return Ok(true);
-        }
-        Ok(false)
+    let entries = wt_root.walk_subtree_with_kind(Path::new("."), |rel, _kind| {
+        Ok(rel.file_name() == Some(OsStr::new(".git")) || disposable_matcher.matches(rel))
     })?;
 
     for (entry, _) in entries {

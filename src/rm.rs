@@ -1,6 +1,6 @@
 use crate::classifier::{
-    classify_ignored_files, detect_flagged_edits, is_protected_worktree, ClassifiedIgnored,
-    FlaggedEditsReport,
+    classify_ignored_files, detect_flagged_edits_with_trust, is_protected_worktree,
+    ClassifiedIgnored, FlaggedEditsReport,
 };
 use crate::commands::{enforce_remote_url_pin, require_enrolled_gate0, EnrolledGate0};
 use crate::config::{
@@ -26,6 +26,7 @@ use crate::rescue::{
     resolve_nested_gitdir, RescueRequest,
 };
 use crate::safe_fs::{SafeFileType, SafeRoot};
+use crate::trust::{evaluate_trust, TrustContext, TrustState};
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs;
@@ -199,6 +200,22 @@ pub fn run_rm(
 
     // Live worktree Step 1 checks under `worktree.lock`.
     verify_worktree_identity_locked(&canon_gitdir, &canon_wt)?;
+    let clean_filter_aware = matches!(
+        evaluate_trust(&TrustContext {
+            git: git.clone(),
+            enrolled: true,
+            common_dir: common_dir.clone(),
+            worktree_path: canon_wt.clone(),
+            gitdir: canon_gitdir.clone(),
+            trust_config: effective_cfg.trust.clone(),
+            baseline: baseline.clone(),
+            target_head_oid: None,
+            current_manifest_hash: None,
+            current_grove_toml_hash: None,
+            current_worktreeinclude_hash: None,
+        })?,
+        TrustState::FullTrust { .. }
+    );
     check_live_immutable_guards(
         git,
         &common_dir,
@@ -208,6 +225,7 @@ pub fn run_rm(
         locked_env_source.as_deref(),
         &effective_cfg.cleanup,
         &registered_paths,
+        clean_filter_aware,
     )?;
 
     // Overridable Step 1 checks (`--force`).
@@ -274,6 +292,7 @@ pub fn run_rm(
         &effective_cfg.cleanup,
         secret_mode,
         &registered_paths,
+        clean_filter_aware,
         opts,
     ) {
         Ok(res) => res,
@@ -388,6 +407,7 @@ fn remove_prunable_worktree(
         registered_worktree_paths: registered_paths,
         classified: None,
         flagged: None,
+        clean_filter_aware: false,
         sync_archive_only: false,
     })?;
 
@@ -446,6 +466,7 @@ fn check_live_immutable_guards(
     env_source: Option<&Path>,
     cleanup: &crate::config::CleanupConfig,
     registered_paths: &[PathBuf],
+    clean_filter_aware: bool,
 ) -> Result<(), GroveError> {
     let _ = common_dir;
     for other in worktrees {
@@ -493,7 +514,7 @@ fn check_live_immutable_guards(
         )));
     }
 
-    let flagged = detect_flagged_edits(git, canon_gitdir, canon_wt)?;
+    let flagged = detect_flagged_edits_with_trust(git, canon_gitdir, canon_wt, clean_filter_aware)?;
     validate_flagged_utf8(&flagged)?;
 
     if resolve_head_oid_pretrust(git, canon_gitdir)?.is_none() {
@@ -521,6 +542,7 @@ fn verify_and_rescue_quarantined(
     cleanup: &crate::config::CleanupConfig,
     secret_mode: u32,
     registered_paths: &[PathBuf],
+    clean_filter_aware: bool,
     opts: &RmOptions,
 ) -> Result<Option<crate::rescue::PublishedSnapshot>, GroveError> {
     let q_classified = classify_ignored_files(
@@ -538,7 +560,8 @@ fn verify_and_rescue_quarantined(
         )));
     }
 
-    let q_flagged = detect_flagged_edits(git, canon_gitdir, quarantine_path)?;
+    let q_flagged =
+        detect_flagged_edits_with_trust(git, canon_gitdir, quarantine_path, clean_filter_aware)?;
     validate_flagged_utf8(&q_flagged)?;
 
     // Re-verify submodule & nested repo cleanliness inside `<quarantine-dir>` before rescue (§6.6).
@@ -563,6 +586,7 @@ fn verify_and_rescue_quarantined(
         registered_worktree_paths: registered_paths,
         classified: Some(&q_classified),
         flagged: Some(&q_flagged),
+        clean_filter_aware,
         sync_archive_only: false,
     })
 }
@@ -586,7 +610,7 @@ fn verify_nested_repos_clean(
 
     // Also include untracked directories containing `.git`.
     let untracked_out = git.run_checked(
-        GitMode::ReadOnly,
+        GitMode::PreTrust,
         wt,
         &[
             OsStr::new("--git-dir"),
@@ -682,7 +706,7 @@ fn check_special_files_preflight(
 
     let wt_root = SafeRoot::open(wt)?;
     let untracked_out = git.run_checked(
-        GitMode::ReadOnly,
+        GitMode::PreTrust,
         wt,
         &[
             OsStr::new("--git-dir"),
@@ -740,7 +764,7 @@ fn check_unborn_head_clean(
     }
 
     let ls_out = git.run_checked(
-        GitMode::ReadOnly,
+        GitMode::PreTrust,
         wt,
         &[
             OsStr::new("--git-dir"),
@@ -757,7 +781,7 @@ fn check_unborn_head_clean(
     }
 
     let status_out = git.run_checked(
-        GitMode::ReadOnly,
+        GitMode::PreTrust,
         wt,
         &[
             OsStr::new("--git-dir"),
@@ -796,7 +820,7 @@ pub(crate) fn check_index_utf8_and_unmerged(
         unmerged_args.push(wt.as_os_str());
     }
     unmerged_args.extend([OsStr::new("ls-files"), OsStr::new("-u"), OsStr::new("-z")]);
-    let unmerged = git.run_checked(GitMode::ReadOnly, cwd, &unmerged_args)?;
+    let unmerged = git.run_checked(GitMode::PreTrust, cwd, &unmerged_args)?;
     if !unmerged.stdout.is_empty() {
         return Err(GroveError::SafetyRefusal(format!(
             "refusing removal of worktree with unmerged index conflicts in {}",
@@ -810,7 +834,7 @@ pub(crate) fn check_index_utf8_and_unmerged(
         ls_args.push(wt.as_os_str());
     }
     ls_args.extend([OsStr::new("ls-files"), OsStr::new("-z")]);
-    let ls_all = git.run_checked(GitMode::ReadOnly, cwd, &ls_args)?;
+    let ls_all = git.run_checked(GitMode::PreTrust, cwd, &ls_args)?;
     for raw in ls_all.stdout.split(|&b| b == 0) {
         if !raw.is_empty() && std::str::from_utf8(raw).is_err() {
             return Err(GroveError::SafetyRefusal(format!(
@@ -862,7 +886,7 @@ fn check_worktree_utf8_paths(git: &GitRunner, gitdir: &Path, wt: &Path) -> Resul
                 idx += 1;
             }
         }
-        let out = git.run_checked(GitMode::ReadOnly, wt, &actual)?;
+        let out = git.run_checked(GitMode::PreTrust, wt, &actual)?;
         for raw in out.stdout.split(|&b| b == 0) {
             if !raw.is_empty() && std::str::from_utf8(raw).is_err() {
                 return Err(GroveError::SafetyRefusal(format!(
@@ -1010,8 +1034,9 @@ fn resolve_target_worktree(
     let canon = canonicalize_best_effort(&norm);
 
     if let Some(by_path) = worktrees.iter().find(|wt| {
-        let wt_canon = canonicalize_best_effort(&wt.path);
-        wt_canon == canon || wt.path == norm || wt.path == abs
+        let wt_norm = normalize_lexical(&wt.path);
+        let wt_canon = canonicalize_best_effort(&wt_norm);
+        wt_canon == canon || wt_norm == norm || wt.path == norm || wt.path == abs
     }) {
         return Ok(Some(by_path.clone()));
     }
@@ -1019,7 +1044,7 @@ fn resolve_target_worktree(
     let branch_short = target.strip_prefix("refs/heads/").unwrap_or(target);
     if let Some(by_branch) = worktrees
         .iter()
-        .find(|wt| wt.short_branch() == Some(branch_short))
+        .find(|wt| !wt.is_bare && wt.short_branch() == Some(branch_short))
     {
         return Ok(Some(by_branch.clone()));
     }

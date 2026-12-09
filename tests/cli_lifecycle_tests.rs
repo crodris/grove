@@ -1,12 +1,19 @@
 mod support;
 
 use assert_cmd::Command as AssertCommand;
-use grove::config::{GroveHome, StartMarker, UserConfig};
+use grove::config::{
+    write_json_atomic, GroveHome, QuarantineMode, QuarantinePhase, QuarantineRecord, SavedManifest,
+    StartMarker, UserConfig, STATE_SCHEMA_VERSION,
+};
+use grove::git::GitRunner;
 use grove::hooks::{self, HookInstallOutcome, GROVE_HOOK_SENTINEL, MAX_ADDITIONAL_CONTEXT_BYTES};
 use grove::hydrate::HydrateOutcome;
+use grove::locks::LockManager;
+use grove::quarantine::enter_quarantine;
 use grove::trust::TrustState;
-use std::fs;
-use std::os::unix::fs::{symlink, PermissionsExt};
+use std::collections::BTreeMap;
+use std::fs::{self, DirBuilder};
+use std::os::unix::fs::{symlink, DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use support::{canonical, git_ok, ReadOnlyGuard, TestRepo};
 use tempfile::TempDir;
@@ -1766,8 +1773,58 @@ fn uninstall_purge_saved_failure_preserves_enrollment_and_succeeds_on_retry() {
     assert!(saved_keep.is_file());
     assert!(saved_drop.is_file());
 
-    // Repair malformed quarantine JSON to reference snap-1 and retry uninstall --purge-saved.
-    fs::write(&q_file, r#"{"snapshot_id":"snap-1"}"#).unwrap();
+    // Repair malformed quarantine JSON to a valid QuarantineRecord referencing snap-1:
+    // `--purge-saved` must purge unreferenced snap-2, preserve snap-1, AND fail closed
+    // with exit 3 (`SafetyRefusal`) so the active quarantine & snap-1 are never stranded.
+    let valid_q = QuarantineRecord {
+        version: STATE_SCHEMA_VERSION,
+        repo_id: repo_id.clone(),
+        original_path: repo.root.join("missing-wt").to_string_lossy().into_owned(),
+        quarantine_path: repo
+            .root
+            .join(".grove-q-missing")
+            .to_string_lossy()
+            .into_owned(),
+        gitdir: repo
+            .common_dir()
+            .join("worktrees/missing")
+            .to_string_lossy()
+            .into_owned(),
+        admin_backup_dir: q_file
+            .parent()
+            .unwrap()
+            .join("corrupt-admin")
+            .to_string_lossy()
+            .into_owned(),
+        was_already_locked: false,
+        mode: QuarantineMode::Rm,
+        phase: QuarantinePhase::Deleting,
+        snapshot_id: Some("snap-1".to_string()),
+        pid: 42,
+        started_at_os: "1:1".to_string(),
+    };
+    write_json_atomic(&q_file, &valid_q, 0o600).unwrap();
+
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["uninstall", "--purge-saved"])
+        .assert()
+        .code(3);
+
+    assert!(
+        repo.common_dir().join("grove/id").is_file(),
+        "grove/id must remain intact while quarantine record exists"
+    );
+    assert!(
+        saved_keep.is_file(),
+        "quarantine-referenced snap-1 must be preserved"
+    );
+    assert!(
+        !saved_drop.exists(),
+        "unreferenced snap-2 must be purged even while snap-1 is preserved"
+    );
+
+    // Resolve/clear quarantine record, then retry `uninstall --purge-saved` -> succeeds cleanly.
+    fs::remove_file(&q_file).unwrap();
     grove_cmd(&home_dir, &grove_home, &repo.path)
         .args(["uninstall", "--purge-saved"])
         .assert()
@@ -1780,12 +1837,8 @@ fn uninstall_purge_saved_failure_preserves_enrollment_and_succeeds_on_retry() {
         "enrollment must be removed after retry succeeds"
     );
     assert!(
-        saved_keep.is_file(),
-        "quarantine-referenced snap-1 must be preserved on successful purge"
-    );
-    assert!(
-        !saved_drop.exists(),
-        "unreferenced snap-2 must be purged on successful retry"
+        !saved_keep.exists(),
+        "remaining saved snapshots must be purged once quarantine is resolved"
     );
 }
 
@@ -1884,4 +1937,212 @@ fn uninstall_in_cp_r_copy_fails_closed_when_original_grove_id_is_unreadable() {
         "unreadable original grove/id must NEVER be misclassified as a moved repo and unenrolled"
     );
     assert!(orig_id_path.is_file());
+}
+
+#[test]
+fn uninstall_refuses_active_quarantine_protects_symlinks_matches_manifest_id_and_recovers_pruned_dead_quarantine(
+) {
+    let repo = TestRepo::new_with_origin("main");
+    let home_tmp = TempDir::new().unwrap();
+    let home_dir = canonical(home_tmp.path());
+    let grove_home = home_dir.join(".grove");
+
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+
+    let cfg = UserConfig::load(&grove_home.join("config.toml")).expect("load config");
+    let repo_id = cfg.repos.keys().next().expect("enrolled repo id").clone();
+    let home = GroveHome::ensure_initialized_at(grove_home.clone()).unwrap();
+    let locks = LockManager::from_home(&home);
+    let git = GitRunner::new();
+
+    // 1. Live active quarantine record refuses plain `grove uninstall` with exit 3,
+    //    preserving `config.toml`, `slots.json`, `worktree-*.lock`, and `<common-dir>/grove/id`.
+    let wt_out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["new", "feat/uninst-quar"])
+        .output()
+        .expect("grove new");
+    assert!(wt_out.status.success());
+    let wt_path = canonical(Path::new(String::from_utf8_lossy(&wt_out.stdout).trim()));
+    let gd_out = git_ok(
+        &wt_path,
+        &["rev-parse", "--path-format=absolute", "--git-dir"],
+    );
+    let wt_gd = canonical(Path::new(gd_out.trim()));
+
+    let mut aq = {
+        let _lk = locks.acquire_worktree_path(&wt_gd, None).unwrap();
+        enter_quarantine(
+            &home,
+            &git,
+            &repo_id,
+            &wt_path,
+            &wt_gd,
+            QuarantineMode::Rm,
+            true,
+        )
+        .expect("enter quarantine")
+    };
+    let q_dir = PathBuf::from(&aq.record.quarantine_path);
+
+    // Active (current PID) quarantine must cause `grove uninstall` to fail closed with exit 3.
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .arg("uninstall")
+        .assert()
+        .code(3);
+    assert!(repo.common_dir().join("grove/id").is_file());
+    assert!(UserConfig::load(&grove_home.join("config.toml"))
+        .unwrap()
+        .repos
+        .contains_key(&repo_id));
+
+    // 2. `--purge-saved` matches `manifest.snapshot_id` even when directory name differs,
+    //    and refuses symlinks inside `$GROVE_HOME/saved/` without following them.
+    let prot_sid = "20261209T010101Z-42-prot99";
+    let alias_snap_dir = grove_home
+        .join("saved")
+        .join(&repo_id)
+        .join("feat-uninst-quar")
+        .join("dir-name-alias");
+    let drop_snap_dir = grove_home
+        .join("saved")
+        .join(&repo_id)
+        .join("feat-uninst-quar")
+        .join("drop-unprotected");
+    DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&alias_snap_dir)
+        .unwrap();
+    DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&drop_snap_dir)
+        .unwrap();
+    let prot_manifest = SavedManifest {
+        version: STATE_SCHEMA_VERSION,
+        snapshot_id: prot_sid.to_string(),
+        repo_id: repo_id.clone(),
+        baseline_remote_url_normalized: None,
+        branch: Some("feat/uninst-quar".to_string()),
+        head_sha: None,
+        unborn_head: false,
+        was_detached: false,
+        created_at: "2026-12-09T01:01:01Z".to_string(),
+        snapshot_encoding: "git-canonical".to_string(),
+        has_git_bundle: false,
+        prerequisite_oids: Vec::new(),
+        bundle_refs: BTreeMap::new(),
+        intent_to_add_paths: Vec::new(),
+        lfs_objects: Vec::new(),
+        raw_filtered_files: Vec::new(),
+        rescued_files: vec!["keep.txt".to_string()],
+        rescued_symlinks: Vec::new(),
+        rescued_nested_repos: Vec::new(),
+    };
+    write_json_atomic(&alias_snap_dir.join("manifest.json"), &prot_manifest, 0o600).unwrap();
+    fs::write(
+        alias_snap_dir.join("keep.txt"),
+        "protected-by-manifest-id\n",
+    )
+    .unwrap();
+    fs::write(drop_snap_dir.join("drop.txt"), "drop-me\n").unwrap();
+
+    // Place a symlinked branch directory pointing to an external directory with a canary file.
+    let external_dir = home_dir.join("external-victim");
+    fs::create_dir_all(&external_dir).unwrap();
+    let external_canary = external_dir.join("canary.txt");
+    fs::write(&external_canary, "do not touch\n").unwrap();
+    let sym_branch = grove_home.join("saved").join(&repo_id).join("sym-branch");
+    symlink(&external_dir, &sym_branch).unwrap();
+
+    // Point a second quarantine record at `prot_sid` so `protected` is non-empty.
+    let q2_path = home
+        .quarantine_record_path(&repo_id, "feedface01234567")
+        .unwrap();
+    let q2 = QuarantineRecord {
+        version: STATE_SCHEMA_VERSION,
+        repo_id: repo_id.clone(),
+        original_path: repo
+            .root
+            .join("other-missing")
+            .to_string_lossy()
+            .into_owned(),
+        quarantine_path: repo
+            .root
+            .join(".grove-q-other")
+            .to_string_lossy()
+            .into_owned(),
+        gitdir: repo
+            .common_dir()
+            .join("worktrees/other")
+            .to_string_lossy()
+            .into_owned(),
+        admin_backup_dir: q2_path
+            .parent()
+            .unwrap()
+            .join("feedface-admin")
+            .to_string_lossy()
+            .into_owned(),
+        was_already_locked: false,
+        mode: QuarantineMode::Rm,
+        phase: QuarantinePhase::Deleting,
+        snapshot_id: Some(prot_sid.to_string()),
+        pid: std::process::id(),
+        started_at_os: aq.record.started_at_os.clone(),
+    };
+    write_json_atomic(&q2_path, &q2, 0o600).unwrap();
+
+    // `--purge-saved` must refuse the symlink with exit 3 and NEVER touch `external_canary`.
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["uninstall", "--purge-saved"])
+        .assert()
+        .code(3);
+    assert_eq!(
+        fs::read_to_string(&external_canary).unwrap(),
+        "do not touch\n"
+    );
+
+    // Remove the symlink; now `--purge-saved` preserves `dir-name-alias` (matched via
+    // `manifest.snapshot_id`), deletes `drop-unprotected`, and refuses exit 3 for active quarantine.
+    fs::remove_file(&sym_branch).unwrap();
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["uninstall", "--purge-saved"])
+        .assert()
+        .code(3);
+    assert!(
+        alias_snap_dir.join("keep.txt").is_file(),
+        "snapshot matched by manifest.snapshot_id must be preserved"
+    );
+    assert!(
+        !drop_snap_dir.exists(),
+        "unprotected snapshot must be purged"
+    );
+
+    // 3. `uninstall --with-worktrees` rolls back an externally-pruned dead-PID quarantine BEFORE
+    //    `list_worktrees`, discovering and removing the recovered Grove worktree cleanly!
+    fs::remove_file(&q2_path).unwrap();
+    aq.record.pid = 999_993;
+    aq.record.started_at_os = "1:0".to_string();
+    write_json_atomic(&aq.record_path, &aq.record, 0o600).unwrap();
+    // Externally prune `<gitdir>` so `git worktree list` would NOT know about `wt_path` without rollback!
+    fs::remove_dir_all(&wt_gd).unwrap();
+
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["uninstall", "--with-worktrees", "--purge-saved"])
+        .assert()
+        .success();
+
+    assert!(
+        !wt_path.exists(),
+        "recovered Grove worktree must be removed"
+    );
+    assert!(!q_dir.exists(), "quarantine dir must be removed");
+    assert!(!repo.common_dir().join("grove/id").exists());
+    assert!(!UserConfig::load(&grove_home.join("config.toml"))
+        .unwrap()
+        .repos
+        .contains_key(&repo_id));
 }

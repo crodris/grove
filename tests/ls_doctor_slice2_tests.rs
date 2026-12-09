@@ -714,7 +714,7 @@ fn grove_ls_pr_passes_sanitized_path_and_optional_locks_zero_to_gh() {
         &trusted_bin.join("gh"),
         &format!(
             r#"#!/bin/sh
-printf 'PATH=%s\nGIT_OPTIONAL_LOCKS=%s\n' "$PATH" "$GIT_OPTIONAL_LOCKS" > '{}'
+printf 'PATH=%s\nGIT_OPTIONAL_LOCKS=%s\nGH_PROMPT_DISABLED=%s\n' "$PATH" "$GIT_OPTIONAL_LOCKS" "$GH_PROMPT_DISABLED" > '{}'
 cat <<'EOF'
 [{{"headRefName":"feat/pr-env-check","number":77,"state":"OPEN","url":"https://github.com/org/repo/pull/77"}}]
 EOF
@@ -758,11 +758,14 @@ EOF
     let captured = fs::read_to_string(&env_capture).expect("read captured gh env");
     let mut captured_path: Option<&str> = None;
     let mut captured_opt_locks: Option<&str> = None;
+    let mut captured_gh_prompt_disabled: Option<&str> = None;
     for line in captured.lines() {
         if let Some(val) = line.strip_prefix("PATH=") {
             captured_path = Some(val);
         } else if let Some(val) = line.strip_prefix("GIT_OPTIONAL_LOCKS=") {
             captured_opt_locks = Some(val);
+        } else if let Some(val) = line.strip_prefix("GH_PROMPT_DISABLED=") {
+            captured_gh_prompt_disabled = Some(val);
         }
     }
 
@@ -770,6 +773,11 @@ EOF
         captured_opt_locks,
         Some("0"),
         "gh must inherit GIT_OPTIONAL_LOCKS=0; captured:\n{captured}"
+    );
+    assert_eq!(
+        captured_gh_prompt_disabled,
+        Some("1"),
+        "gh must inherit GH_PROMPT_DISABLED=1; captured:\n{captured}"
     );
 
     let gh_path = captured_path.expect("PATH line in gh env capture");
