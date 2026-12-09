@@ -678,3 +678,124 @@ fn grove_doctor_reports_dead_quarantine_saved_retention_and_harness_sprawl() {
         "`grove ls` must emit saved retention notice when > 30 days:\n{ls_stdout}"
     );
 }
+
+#[test]
+fn grove_ls_pr_passes_sanitized_path_and_optional_locks_zero_to_gh() {
+    let repo = TestRepo::new_with_origin("main");
+    let home_tmp = TempDir::new().expect("home temp");
+    let home_dir = canonical(home_tmp.path());
+    let grove_home = home_dir.join(".grove");
+
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+
+    let _wt = repo.add_worktree("pr-wt", "feat/pr-env-check");
+
+    // Place poisoned `gh` binaries inside the repo checkout and inside `.git/bin`.
+    let repo_bin = repo.path.join("bin");
+    let common_bin = repo.common_dir().join("bin");
+    let poisoned_sentinel = home_dir.join("poisoned-gh-invoked");
+    for trap_dir in [&repo_bin, &common_bin] {
+        write_executable(
+            &trap_dir.join("gh"),
+            &format!(
+                "#!/bin/sh\ntouch '{}'\nexit 88\n",
+                poisoned_sentinel.display()
+            ),
+        );
+    }
+
+    // Place trusted mock `gh` outside the repository that records its inherited env.
+    let trusted_bin = home_dir.join("trusted-bin");
+    let env_capture = home_dir.join("gh-env-capture.txt");
+    write_executable(
+        &trusted_bin.join("gh"),
+        &format!(
+            r#"#!/bin/sh
+printf 'PATH=%s\nGIT_OPTIONAL_LOCKS=%s\n' "$PATH" "$GIT_OPTIONAL_LOCKS" > '{}'
+cat <<'EOF'
+[{{"headRefName":"feat/pr-env-check","number":77,"state":"OPEN","url":"https://github.com/org/repo/pull/77"}}]
+EOF
+"#,
+            env_capture.display()
+        ),
+    );
+
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let dirty_path = format!(
+        ".:./bin:{}:{}:{}:{orig_path}",
+        repo_bin.display(),
+        common_bin.display(),
+        trusted_bin.display()
+    );
+
+    let out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .env("PATH", &dirty_path)
+        .args(["ls", "--pr", "--json"])
+        .output()
+        .expect("run grove ls --pr --json");
+    assert!(
+        out.status.success(),
+        "grove ls --pr --json failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !poisoned_sentinel.exists(),
+        "grove ls --pr must NEVER execute repo-local or common_dir gh binaries"
+    );
+
+    let payload: Value = serde_json::from_slice(&out.stdout).expect("parse --pr JSON");
+    let pr_wt = payload["worktrees"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["branch"] == "feat/pr-env-check")
+        .expect("find pr-env-check worktree");
+    assert_eq!(pr_wt["pr"]["number"], 77);
+
+    let captured = fs::read_to_string(&env_capture).expect("read captured gh env");
+    let mut captured_path: Option<&str> = None;
+    let mut captured_opt_locks: Option<&str> = None;
+    for line in captured.lines() {
+        if let Some(val) = line.strip_prefix("PATH=") {
+            captured_path = Some(val);
+        } else if let Some(val) = line.strip_prefix("GIT_OPTIONAL_LOCKS=") {
+            captured_opt_locks = Some(val);
+        }
+    }
+
+    assert_eq!(
+        captured_opt_locks,
+        Some("0"),
+        "gh must inherit GIT_OPTIONAL_LOCKS=0; captured:\n{captured}"
+    );
+
+    let gh_path = captured_path.expect("PATH line in gh env capture");
+    let entries: Vec<PathBuf> = std::env::split_paths(gh_path).collect();
+    assert!(
+        entries
+            .iter()
+            .any(|p| canonical(p) == canonical(&trusted_bin)),
+        "sanitized PATH passed to gh must include trusted bin; got: {gh_path}"
+    );
+    for entry in &entries {
+        assert!(
+            entry.is_absolute(),
+            "sanitized PATH passed to gh must not contain relative entry `{}` (full PATH: {gh_path})",
+            entry.display()
+        );
+        let canon_entry = canonical(entry);
+        assert!(
+            !canon_entry.starts_with(&repo.path),
+            "sanitized PATH passed to gh must exclude repo-local entry `{}` (full PATH: {gh_path})",
+            entry.display()
+        );
+        assert!(
+            !canon_entry.starts_with(repo.common_dir()),
+            "sanitized PATH passed to gh must exclude common_dir entry `{}` (full PATH: {gh_path})",
+            entry.display()
+        );
+    }
+}

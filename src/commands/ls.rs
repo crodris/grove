@@ -549,11 +549,12 @@ fn query_repo_prs_batched(
     fallback_bins: &[PathBuf],
     err_out: &mut dyn Write,
 ) -> HashMap<String, PrInfo> {
-    let repo_roots: Vec<PathBuf> = worktrees
+    let mut repo_roots: Vec<PathBuf> = worktrees
         .iter()
         .filter(|w| !w.is_bare && !w.is_prunable)
         .map(|w| w.path.clone())
         .collect();
+    repo_roots.push(common_dir.to_path_buf());
     let tool_env = SanitizedToolEnv::build(
         std::env::var_os("PATH").as_deref(),
         &repo_roots,
@@ -575,16 +576,19 @@ fn query_repo_prs_batched(
 
     let mut cmd = Command::new(&gh_bin);
     scrub_git_command_env(&mut cmd);
-    cmd.current_dir(probe_dir).args([
-        "pr",
-        "list",
-        "--state",
-        "all",
-        "--limit",
-        "200",
-        "--json",
-        "headRefName,number,state,url",
-    ]);
+    cmd.current_dir(probe_dir)
+        .env("PATH", &tool_env.path)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .args([
+            "pr",
+            "list",
+            "--state",
+            "all",
+            "--limit",
+            "200",
+            "--json",
+            "headRefName,number,state,url",
+        ]);
 
     let output = match cmd.output() {
         Ok(out) => out,
@@ -938,6 +942,9 @@ pub(crate) fn format_bytes(bytes: u64) -> String {
 /// or compact `YYYYMMDDTHHMMSSZ`) into UNIX epoch seconds.
 pub(crate) fn parse_iso8601_utc_epoch_secs(raw: &str) -> Option<u64> {
     let s = raw.trim();
+    if !s.is_ascii() {
+        return None;
+    }
     let (year, month, day, hour, min, sec, tz_rest) = if s.len() >= 19
         && s.as_bytes().get(4) == Some(&b'-')
         && s.as_bytes().get(7) == Some(&b'-')
@@ -1067,6 +1074,23 @@ mod tests {
         );
         assert_eq!(parse_iso8601_utc_epoch_secs("not-a-timestamp"), None);
         assert_eq!(parse_iso8601_utc_epoch_secs("2025-02-29T00:00:00Z"), None);
+    }
+
+    #[test]
+    fn parse_iso8601_utc_epoch_secs_rejects_non_ascii_without_panicking() {
+        for bad in [
+            "202é123T000000Z",
+            "202é-12-08T12:00:00Z",
+            "2026-12-08T12:00:00é",
+            "2026-12-08T12:00:00+02:0é",
+            "éééé-éé-ééTéé:éé:ééZ",
+        ] {
+            assert_eq!(
+                parse_iso8601_utc_epoch_secs(bad),
+                None,
+                "non-ASCII timestamp `{bad}` must return None without panicking"
+            );
+        }
     }
 
     #[test]
