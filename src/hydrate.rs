@@ -1,8 +1,8 @@
 use crate::config::{
     read_json, read_json_optional, write_json_atomic, CliOverrides, EffectiveConfig, EnvConfig,
     GroveHome, LocalSumEntry, LocalSums, NpmBackupEntry, NpmBackupJournal, NpmBackupPhase,
-    PortsConfig, RepoGroveToml, StartMarker, TrustedReceipt, UserConfig, VersionedState,
-    STATE_SCHEMA_VERSION,
+    PortsConfig, QuarantinePhase, RepoGroveToml, StartMarker, TrustedReceipt, UserConfig,
+    VersionedState, STATE_SCHEMA_VERSION,
 };
 use crate::env_sync::{check_denylist, sync_local_files, DenylistVerdict, EnvSyncParams};
 use crate::exit::GroveError;
@@ -17,6 +17,10 @@ use crate::ports::{
     allocate_or_get_slot, clear_pending_slot_reservation, get_existing_slot_readonly,
     patch_worktree_env_files, validate_ports_config, validate_ports_files_against_env_config,
     SlotAssignment, SlotRequest,
+};
+use crate::quarantine::{
+    auto_rollback_dead_quarantines_for_gitdir, list_quarantine_records, lstat_optional,
+    rollback_quarantine,
 };
 use crate::safe_fs::{validate_rel_path, SafeRoot};
 use crate::trust::{evaluate_trust, prompt_tty_trust, FullTrustSource, TrustContext, TrustState};
@@ -7117,7 +7121,7 @@ pub fn run_hydrate_with_io(
     input: &mut dyn BufRead,
     output: &mut dyn Write,
 ) -> Result<HydrateOutcome, GroveError> {
-    run_hydrate_with_io_inner(opts, is_tty, input, output, None)
+    run_hydrate_with_io_and_bg_sync(opts, is_tty, input, output, None)
 }
 
 #[doc(hidden)]
@@ -7128,7 +7132,41 @@ pub fn run_hydrate_with_overrides(
     output: &mut dyn Write,
     overrides: HydrateRunOverrides<'_>,
 ) -> Result<HydrateOutcome, GroveError> {
-    run_hydrate_with_io_inner(opts, is_tty, input, output, Some(overrides))
+    run_hydrate_with_io_and_bg_sync(opts, is_tty, input, output, Some(overrides))
+}
+
+fn run_hydrate_with_io_and_bg_sync(
+    opts: &HydrateOptions,
+    is_tty: bool,
+    input: &mut dyn BufRead,
+    output: &mut dyn Write,
+    overrides: Option<HydrateRunOverrides<'_>>,
+) -> Result<HydrateOutcome, GroveError> {
+    let grove_home_override = overrides
+        .as_ref()
+        .and_then(|o| o.grove_home.map(Path::to_path_buf));
+    let outcome = run_hydrate_with_io_inner(opts, is_tty, input, output, overrides)?;
+    if opts.session_start && !outcome.timed_out {
+        if let (Some(repo_id), Some(common_dir), Some(cfg)) = (
+            outcome.repo_id.as_deref(),
+            outcome.common_dir.as_deref(),
+            outcome.effective_config.as_ref(),
+        ) {
+            let home_res = match grove_home_override {
+                Some(path) => GroveHome::ensure_initialized_at(path),
+                None => GroveHome::ensure_initialized(),
+            };
+            if let Ok(home) = home_res {
+                crate::sync::spawn_background_sync_if_due(
+                    &home,
+                    repo_id,
+                    common_dir,
+                    cfg.sync.auto_sync_interval_minutes,
+                );
+            }
+        }
+    }
+    Ok(outcome)
 }
 
 fn run_hydrate_with_io_inner(
@@ -7141,7 +7179,7 @@ fn run_hydrate_with_io_inner(
     let start_time = Instant::now();
     let hook_mode = opts.is_hook_mode();
 
-    let target_dir =
+    let mut target_dir =
         resolve_target_dir(opts.target_path.as_deref().or(opts.global_repo.as_deref()))?;
 
     // Read-only Gate 0 check first so unenrolled repos never create `$GROVE_HOME` or touch disk!
@@ -7150,55 +7188,72 @@ fn run_hydrate_with_io_inner(
         None => GroveHome::resolve_readonly()?,
     };
     let user_config = UserConfig::load_or_default(&home_ro.config_path())?;
+    let mut pre_rollback_warnings: Vec<String> = Vec::new();
 
-    let (repo_id, enrollment, common_dir, gitdir, is_main) =
-        match check_gate0_pure_rust(&target_dir, &user_config)? {
-            Gate0Result::Enrolled {
-                repo_id,
-                enrollment,
-                common_dir,
-                gitdir,
-                is_main,
-            } => (repo_id, enrollment, common_dir, gitdir, is_main),
-            Gate0Result::Unenrolled => {
-                if hook_mode {
-                    return Ok(HydrateOutcome::pass_through(TrustState::Unenrolled, None));
-                }
-                return Err(GroveError::Operational(format!(
-                    "repository at {} is not enrolled with Grove; run `grove init` first",
-                    target_dir.display()
-                )));
+    let mut gate0 = check_gate0_pure_rust(&target_dir, &user_config)?;
+    if matches!(gate0, Gate0Result::Unenrolled | Gate0Result::ForgedBacklink) {
+        if let Some((restored_target, note)) = try_rollback_dead_quarantine_for_target(
+            &home_ro,
+            overrides.as_ref().and_then(|o| o.grove_home),
+            &user_config,
+            &target_dir,
+            matches!(gate0, Gate0Result::Unenrolled),
+            hook_mode,
+        )? {
+            target_dir = restored_target;
+            if let Some(w) = note {
+                pre_rollback_warnings.push(w);
             }
-            Gate0Result::MovedPath {
-                expected, actual, ..
-            } => {
-                let msg = format!(
+            gate0 = check_gate0_pure_rust(&target_dir, &user_config)?;
+        }
+    }
+
+    let (repo_id, enrollment, common_dir, gitdir, is_main) = match gate0 {
+        Gate0Result::Enrolled {
+            repo_id,
+            enrollment,
+            common_dir,
+            gitdir,
+            is_main,
+        } => (repo_id, enrollment, common_dir, gitdir, is_main),
+        Gate0Result::Unenrolled => {
+            if hook_mode {
+                return Ok(HydrateOutcome::pass_through(TrustState::Unenrolled, None));
+            }
+            return Err(GroveError::Operational(format!(
+                "repository at {} is not enrolled with Grove; run `grove init` first",
+                target_dir.display()
+            )));
+        }
+        Gate0Result::MovedPath {
+            expected, actual, ..
+        } => {
+            let msg = format!(
                 "enrolled repository moved from {} to {}; re-run `grove init` to update enrollment",
                 expected.display(),
                 actual.display()
             );
-                if hook_mode {
-                    let mut out =
-                        HydrateOutcome::pass_through(TrustState::Unenrolled, Some(actual));
-                    out.warnings.push(msg);
-                    return Ok(out);
-                }
-                return Err(GroveError::Operational(msg));
+            if hook_mode {
+                let mut out = HydrateOutcome::pass_through(TrustState::Unenrolled, Some(actual));
+                out.warnings.push(msg);
+                return Ok(out);
             }
-            Gate0Result::ForgedBacklink => {
-                let msg = format!(
-                    "refusing forged or symlinked .git metadata at {}",
-                    target_dir.display()
-                );
-                if hook_mode {
-                    let mut out = HydrateOutcome::pass_through(TrustState::Unenrolled, None);
-                    out.is_pass_through_skip = false;
-                    out.warnings.push(msg);
-                    return Ok(out);
-                }
-                return Err(GroveError::SafetyRefusal(msg));
+            return Err(GroveError::Operational(msg));
+        }
+        Gate0Result::ForgedBacklink => {
+            let msg = format!(
+                "refusing forged or symlinked .git metadata at {}",
+                target_dir.display()
+            );
+            if hook_mode {
+                let mut out = HydrateOutcome::pass_through(TrustState::Unenrolled, None);
+                out.is_pass_through_skip = false;
+                out.warnings.push(msg);
+                return Ok(out);
             }
-        };
+            return Err(GroveError::SafetyRefusal(msg));
+        }
+    };
 
     // Fast `--git-post-checkout` `flag == "0"` (file checkout) pass-through skip (§6.1, §6.3).
     if let Some((_, _, ref flag)) = opts.git_post_checkout {
@@ -7232,7 +7287,7 @@ fn run_hydrate_with_io_inner(
     }
 
     let git = GitRunner::new();
-    let mut warnings = Vec::new();
+    let mut warnings = pre_rollback_warnings;
 
     // Post-Gate-0 remote URL pin verification (§4.2, §6.4).
     match check_remote_url_pin(&git, &common_dir, &enrollment)? {
@@ -7428,6 +7483,15 @@ fn run_hydrate_with_io_inner(
         );
         out.trust_evaluated = false;
         return Ok(out);
+    }
+
+    // Auto-roll back any dead-PID `pre_rename`/`quarantined` quarantine record for this gitdir
+    // under `worktree.lock` BEFORE identity verification and crash recovery (§6.2).
+    if auto_rollback_dead_quarantines_for_gitdir(&home, &git, &repo_id, &gitdir)? {
+        warnings.push(format!(
+            "rolled back interrupted dead-PID quarantine for {}",
+            worktree_path.display()
+        ));
     }
 
     // Re-verify `<gitdir>` and worktree identity inside `worktree.lock` (§5.3).
@@ -8683,10 +8747,13 @@ fn update_start_marker(
     let path = gitdir.join("grove-start.json");
     let existing = read_json_optional::<StartMarker>(&path)?;
 
+    let mut changed = true;
     let updated = match existing {
         Some(mut marker) if !force_reanchor && marker.branch == current_branch => {
-            if !head_on_baseline {
+            if !head_on_baseline && marker.last_unmerged_sha.as_deref() != Some(head_oid) {
                 marker.last_unmerged_sha = Some(head_oid.to_string());
+            } else {
+                changed = false;
             }
             marker
         }
@@ -8699,7 +8766,98 @@ fn update_start_marker(
         },
     };
 
-    write_json_atomic(&path, &updated, 0o600)
+    if changed {
+        write_json_atomic(&path, &updated, 0o600)?;
+    }
+    Ok(())
+}
+
+fn try_rollback_dead_quarantine_for_target(
+    home_ro: &GroveHome,
+    home_override: Option<&Path>,
+    user_config: &UserConfig,
+    target_dir: &Path,
+    target_unenrolled: bool,
+    hook_mode: bool,
+) -> Result<Option<(PathBuf, Option<String>)>, GroveError> {
+    let target_lmeta = lstat_optional(target_dir).ok().flatten();
+    if target_lmeta
+        .as_ref()
+        .is_some_and(|m| m.file_type().is_symlink())
+    {
+        return Ok(None);
+    }
+    let target_missing = target_lmeta.is_none();
+    let Ok(records) = list_quarantine_records(home_ro, None) else {
+        return Ok(None);
+    };
+    let canon_target = canonicalize_best_effort(target_dir);
+    let matched = records.into_iter().find(|aq| {
+        if !matches!(
+            aq.record.phase,
+            QuarantinePhase::PreRename | QuarantinePhase::Quarantined
+        ) {
+            return false;
+        }
+        let orig = canonicalize_best_effort(Path::new(&aq.record.original_path));
+        if target_unenrolled {
+            orig == canon_target
+                && (target_missing
+                    || (aq.record.phase == QuarantinePhase::PreRename
+                        && !Path::new(&aq.record.gitdir).exists()))
+        } else {
+            let quar = canonicalize_best_effort(Path::new(&aq.record.quarantine_path));
+            aq.record.phase == QuarantinePhase::Quarantined && quar == canon_target
+        }
+    });
+
+    let Some(aq) = matched else {
+        return Ok(None);
+    };
+
+    let Some(enrollment) = user_config.repos.get(&aq.record.repo_id) else {
+        return Ok(None);
+    };
+    if !matches!(
+        check_gate0_pure_rust(&enrollment.canonical_common_dir, user_config)?,
+        Gate0Result::Enrolled { .. }
+    ) {
+        return Ok(None);
+    }
+
+    if is_process_instance_active(aq.record.pid, &aq.record.started_at_os) {
+        if hook_mode {
+            return Ok(None);
+        }
+        return Err(GroveError::SafetyRefusal(format!(
+            "worktree {} has an active quarantine record (pid {})",
+            aq.record.original_path, aq.record.pid
+        )));
+    }
+
+    let home = match home_override {
+        Some(path) => GroveHome::ensure_initialized_at(path.to_path_buf())?,
+        None => GroveHome::ensure_initialized()?,
+    };
+    let locks = LockManager::from_home(&home);
+    let git = GitRunner::new();
+    let gd = PathBuf::from(&aq.record.gitdir);
+
+    let rolled = if gd.exists() {
+        let _wt_lock = locks.acquire_worktree_path(&gd, None)?;
+        auto_rollback_dead_quarantines_for_gitdir(&home, &git, &aq.record.repo_id, &gd)?
+    } else {
+        rollback_quarantine(&git, &aq)?;
+        true
+    };
+
+    let note = rolled.then(|| {
+        format!(
+            "rolled back interrupted dead-PID quarantine for {}",
+            aq.record.original_path
+        )
+    });
+    Ok(Some((PathBuf::from(&aq.record.original_path), note)))
 }
 
 pub(crate) fn load_tracked_grove_toml(

@@ -16,6 +16,7 @@ pub mod rescue;
 pub mod restore;
 pub mod rm;
 pub mod safe_fs;
+pub mod sync;
 pub mod trust;
 
 use crate::cli::{Cli, Command};

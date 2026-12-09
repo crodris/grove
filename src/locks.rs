@@ -175,6 +175,36 @@ impl LockManager {
         self.acquire_worktree(meta.dev(), meta.ino(), deadline)
     }
 
+    /// Non-blocking `try_lock` for a rank-2 worktree lock (creating the lockfile if absent).
+    /// Returns `Ok(None)` if another process currently holds the lock.
+    pub fn try_acquire_worktree_path(&self, gitdir: &Path) -> Result<Option<HeldLock>, GroveError> {
+        let meta = std::fs::metadata(gitdir).map_err(|err| {
+            if crate::is_access_or_rofs(&err) {
+                GroveError::Operational(format!("cannot stat {}: {err}", gitdir.display()))
+            } else {
+                GroveError::Io(err)
+            }
+        })?;
+        let dev = meta.dev();
+        let ino = meta.ino();
+        let lock_path = self.worktree_lock_path(dev, ino);
+        {
+            let guard = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
+            guard.check_order(LockRank::Worktree, Some((dev, ino)))?;
+        }
+        let file = open_lock_file(&lock_path, true)?;
+        match file.try_lock_exclusive() {
+            Ok(()) => self
+                .register_and_wrap(file, &lock_path, LockRank::Worktree, Some((dev, ino)))
+                .map(Some),
+            Err(err) if is_lock_contended(&err) => Ok(None),
+            Err(err) => Err(GroveError::Operational(format!(
+                "failed to lock {}: {err}",
+                lock_path.display()
+            ))),
+        }
+    }
+
     /// Acquires rank-5 `saved-<repo-id>.lock`.
     pub fn acquire_saved(
         &self,
@@ -358,21 +388,26 @@ fn open_lock_file(lock_path: &Path, create: bool) -> Result<File, GroveError> {
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
 
-    let file = opts.open(lock_path).map_err(|err| {
-        if err.raw_os_error() == Some(libc::ELOOP) {
-            return GroveError::SafetyRefusal(format!(
-                "refusing symlinked lockfile {}",
-                lock_path.display()
-            ));
+    let file = match opts.open(lock_path) {
+        Ok(f) => f,
+        Err(err)
+            if !create
+                && (err.kind() == io::ErrorKind::PermissionDenied
+                    || matches!(
+                        err.raw_os_error(),
+                        Some(libc::EACCES | libc::EPERM | libc::EROFS)
+                    )) =>
+        {
+            // Read-only sandboxes / `chmod a-w` lockfiles can still be inspected and
+            // `flock(2)`-checked via an `O_RDONLY` descriptor without writing any bytes.
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+                .open(lock_path)
+                .map_err(|ro_err| map_open_lock_err(lock_path, ro_err))?
         }
-        if crate::is_access_or_rofs(&err) {
-            return GroveError::Operational(format!(
-                "cannot open lockfile {}: {err}",
-                lock_path.display()
-            ));
-        }
-        GroveError::Io(err)
-    })?;
+        Err(err) => return Err(map_open_lock_err(lock_path, err)),
+    };
 
     let meta = file.metadata()?;
     if !meta.is_file() {
@@ -383,6 +418,22 @@ fn open_lock_file(lock_path: &Path, create: bool) -> Result<File, GroveError> {
     }
 
     Ok(file)
+}
+
+fn map_open_lock_err(lock_path: &Path, err: io::Error) -> GroveError {
+    if err.raw_os_error() == Some(libc::ELOOP) {
+        return GroveError::SafetyRefusal(format!(
+            "refusing symlinked lockfile {}",
+            lock_path.display()
+        ));
+    }
+    if crate::is_access_or_rofs(&err) {
+        return GroveError::Operational(format!(
+            "cannot open lockfile {}: {err}",
+            lock_path.display()
+        ));
+    }
+    GroveError::Io(err)
 }
 
 fn is_lock_contended(err: &io::Error) -> bool {

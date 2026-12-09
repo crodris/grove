@@ -1,0 +1,1393 @@
+mod support;
+
+use assert_cmd::Command as AssertCommand;
+use grove::config::{
+    read_json, write_json_atomic, GroveHome, QuarantineMode, QuarantinePhase, QuarantineRecord,
+    SlotsState, StartMarker, SyncThrottleState, UserConfig, STATE_SCHEMA_VERSION,
+};
+use grove::exit::GroveError;
+use grove::git::{list_worktrees, GitRunner};
+use grove::locks::LockManager;
+use grove::quarantine::enter_quarantine;
+use grove::restore::{list_snapshots, RestoreApplyOptions};
+use grove::sync::{run_sync, run_sync_with_hook, spawn_background_sync_if_due, SyncOptions};
+use grove::SCRUBBED_GIT_ENV_VARS;
+use std::collections::BTreeSet;
+use std::fs::{self, DirBuilder};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use support::{canonical, git_cmd, git_ok, ReadOnlyGuard, TestRepo};
+use tempfile::TempDir;
+
+fn grove_cmd(home_dir: &Path, grove_home: &Path, cwd: &Path) -> AssertCommand {
+    let mut cmd = AssertCommand::new(env!("CARGO_BIN_EXE_grove"));
+    for var in SCRUBBED_GIT_ENV_VARS {
+        cmd.env_remove(var);
+    }
+    cmd.env("HOME", home_dir)
+        .env("GROVE_HOME", grove_home)
+        .env("GROVE_DISABLE_BG_SYNC", "1")
+        .env_remove("T3_WORKTREES_DIR")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_NAME", "Grove Test")
+        .env("GIT_AUTHOR_EMAIL", "grove-test@example.com")
+        .env("GIT_COMMITTER_NAME", "Grove Test")
+        .env("GIT_COMMITTER_EMAIL", "grove-test@example.com")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .current_dir(cwd);
+    cmd
+}
+
+fn init_env() -> (TempDir, PathBuf, PathBuf, GroveHome, LockManager) {
+    let tmp = TempDir::new().expect("tempdir");
+    let home_dir = canonical(tmp.path());
+    let grove_home = home_dir.join(".grove");
+    let home = GroveHome::ensure_initialized_at(grove_home.clone()).expect("init GroveHome");
+    let locks = LockManager::from_home(&home);
+    (tmp, home_dir, grove_home, home, locks)
+}
+
+fn enrolled_repo_id(grove_home: &Path, common_dir: &Path) -> String {
+    let cfg = UserConfig::load(&grove_home.join("config.toml")).expect("load config");
+    let canon_common = canonical(common_dir);
+    cfg.repos
+        .iter()
+        .find(|(_, e)| canonical(&e.canonical_common_dir) == canon_common)
+        .map(|(id, _)| id.clone())
+        .expect("enrolled repo id")
+}
+
+fn find_worktree_gitdir(git: &GitRunner, repo_path: &Path, wt_path: &Path) -> PathBuf {
+    let canon_wt = canonical(wt_path);
+    list_worktrees(git, repo_path)
+        .expect("list_worktrees")
+        .into_iter()
+        .find(|w| w.path == canon_wt)
+        .expect("find registered worktree")
+        .gitdir
+}
+
+fn set_mtime_secs_ago(path: &Path, secs_ago: u64) {
+    let target_time = SystemTime::now()
+        .checked_sub(Duration::from_secs(secs_ago))
+        .unwrap_or(UNIX_EPOCH);
+    let dur = target_time
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or(Duration::ZERO);
+    let ts = libc::timespec {
+        tv_sec: dur.as_secs() as libc::time_t,
+        tv_nsec: dur.subsec_nanos() as libc::c_long,
+    };
+    let times = [ts, ts];
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).expect("cstr path");
+    let rc = unsafe {
+        libc::utimensat(
+            libc::AT_FDCWD,
+            c_path.as_ptr(),
+            times.as_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    assert_eq!(
+        rc,
+        0,
+        "utimensat failed on {}: {}",
+        path.display(),
+        std::io::Error::last_os_error()
+    );
+}
+
+fn backdate_tree_secs_ago(root: &Path, secs_ago: u64) {
+    fn walk(dir: &Path, secs_ago: u64) {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                let Ok(meta) = fs::symlink_metadata(&p) else {
+                    continue;
+                };
+                if meta.is_dir() && !meta.file_type().is_symlink() {
+                    walk(&p, secs_ago);
+                }
+                set_mtime_secs_ago(&p, secs_ago);
+            }
+        }
+        set_mtime_secs_ago(dir, secs_ago);
+    }
+    walk(root, secs_ago);
+}
+
+fn backdate_worktree_secs_ago(wt: &Path, gitdir: &Path, secs_ago: u64) {
+    backdate_tree_secs_ago(wt, secs_ago);
+    backdate_tree_secs_ago(gitdir, secs_ago);
+}
+
+fn collect_relative_files(root: &Path) -> BTreeSet<PathBuf> {
+    fn walk(base: &Path, dir: &Path, out: &mut BTreeSet<PathBuf>) {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                let rel = p.strip_prefix(base).expect("strip prefix").to_path_buf();
+                let Ok(meta) = fs::symlink_metadata(&p) else {
+                    continue;
+                };
+                if meta.is_dir() && !meta.file_type().is_symlink() {
+                    walk(base, &p, out);
+                } else {
+                    out.insert(rel);
+                }
+            }
+        }
+    }
+    let mut out = BTreeSet::new();
+    walk(root, root, &mut out);
+    out
+}
+
+fn install_mock_gh(bin_dir: &Path, script_body: &str) {
+    fs::create_dir_all(bin_dir).expect("create mock bin_dir");
+    let gh_path = bin_dir.join("gh");
+    fs::write(&gh_path, script_body).expect("write mock gh");
+    fs::set_permissions(&gh_path, fs::Permissions::from_mode(0o755)).expect("chmod mock gh");
+}
+
+#[test]
+fn sync_dry_run_performs_zero_writes_no_lockfiles_and_rejects_dry_run_fetch() {
+    let (_tmp, home_dir, grove_home, home, locks) = init_env();
+    let repo = TestRepo::new_with_origin("main");
+
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+
+    // Create a worktree via `grove new`, make a commit, and squash-merge into `main` (pushed to origin).
+    let out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["new", "feat/squash-ro"])
+        .output()
+        .expect("grove new feat/squash-ro");
+    assert!(
+        out.status.success(),
+        "grove new failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let wt_path = canonical(Path::new(String::from_utf8_lossy(&out.stdout).trim()));
+    fs::write(wt_path.join("feature.txt"), "squash payload\n").expect("write feature");
+    git_cmd(&wt_path, &["add", "feature.txt"]);
+    let commit_out = git_cmd(&wt_path, &["commit", "-m", "feat: squash payload"]);
+    assert!(commit_out.status.success());
+
+    repo.git(&["merge", "--squash", "feat/squash-ro"]);
+    repo.git(&["commit", "-m", "squash feat/squash-ro"]);
+    repo.git(&["push", "origin", "main"]);
+
+    let git = GitRunner::new();
+    let wt_gitdir = find_worktree_gitdir(&git, &repo.common_dir(), &wt_path);
+    backdate_worktree_secs_ago(&wt_path, &wt_gitdir, 10 * 60);
+
+    // Record index mtimes, objects, and lockfiles BEFORE making trees strictly read-only.
+    let main_index_mtime_before = fs::metadata(repo.common_dir().join("index"))
+        .expect("main index stat")
+        .modified()
+        .expect("main index mtime");
+    let wt_index_mtime_before = fs::metadata(wt_gitdir.join("index"))
+        .expect("wt index stat")
+        .modified()
+        .expect("wt index mtime");
+    let objects_before = collect_relative_files(&repo.common_dir().join("objects"));
+    let locks_before = collect_relative_files(&grove_home.join("locks"));
+
+    let _ro_grove = ReadOnlyGuard::make_readonly_recursive(&grove_home);
+    let _ro_git = ReadOnlyGuard::make_readonly_recursive(&repo.common_dir());
+
+    // 1. `--dry-run --fetch` MUST exit 2 via CLI and return GroveError::Usage via library.
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["sync", "--dry-run", "--fetch"])
+        .assert()
+        .code(2);
+
+    let lib_err = run_sync(
+        &home,
+        &locks,
+        &git,
+        &repo.path,
+        &SyncOptions {
+            dry_run: true,
+            fetch: Some(true),
+            ..SyncOptions::default()
+        },
+    )
+    .expect_err("dry_run && fetch=Some(true) must return Usage");
+    assert!(matches!(lib_err, GroveError::Usage(_)));
+
+    // 2. `grove sync --dry-run` MUST succeed with zero writes, zero lockfiles, unchanged index mtime,
+    //    and zero new objects in `.git/objects`, while still detecting the squash merge via temp objdir.
+    let dry_out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["sync", "--dry-run"])
+        .output()
+        .expect("grove sync --dry-run");
+    assert!(
+        dry_out.status.success(),
+        "grove sync --dry-run failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&dry_out.stdout),
+        String::from_utf8_lossy(&dry_out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&dry_out.stdout);
+    assert!(
+        stdout.contains("would remove") && stdout.contains(&wt_path.display().to_string()),
+        "expected `would remove` for {} in stdout, got:\n{stdout}",
+        wt_path.display()
+    );
+    assert!(wt_path.is_dir(), "--dry-run must NOT delete the worktree");
+
+    let main_index_mtime_after = fs::metadata(repo.common_dir().join("index"))
+        .expect("main index stat after")
+        .modified()
+        .expect("main index mtime after");
+    let wt_index_mtime_after = fs::metadata(wt_gitdir.join("index"))
+        .expect("wt index stat after")
+        .modified()
+        .expect("wt index mtime after");
+    assert_eq!(
+        main_index_mtime_after, main_index_mtime_before,
+        "main .git/index mtime must not change"
+    );
+    assert_eq!(
+        wt_index_mtime_after, wt_index_mtime_before,
+        "worktree index mtime must not change"
+    );
+    assert_eq!(
+        collect_relative_files(&repo.common_dir().join("objects")),
+        objects_before,
+        "zero new objects may be written to .git/objects during dry-run merge-tree"
+    );
+    assert_eq!(
+        collect_relative_files(&grove_home.join("locks")),
+        locks_before,
+        "zero new lockfiles may be created during --dry-run"
+    );
+}
+
+#[test]
+fn sync_evaluates_all_finished_evidence_tiers_and_respects_idle_floors() {
+    let (tmp, home_dir, grove_home, home, locks) = init_env();
+    let repo = TestRepo::new_with_origin("main");
+    let git = GitRunner::new();
+
+    // Point origin at a GitHub remote URL so `gh pr list` tier activates.
+    repo.git(&[
+        "remote",
+        "set-url",
+        "origin",
+        "https://github.com/acme/demo.git",
+    ]);
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+
+    let repo_id = enrolled_repo_id(&grove_home, &repo.common_dir());
+
+    // Tier 1a: PR-confirmed merge (unmerged in git locally, but GH says MERGED + no OPEN PR at tip).
+    let wt_pr_merged = repo.add_worktree("wt-pr-merged", "feat/pr-merged");
+    fs::write(wt_pr_merged.join("pr1.txt"), "pr1\n").unwrap();
+    git_ok(&wt_pr_merged, &["add", "pr1.txt"]);
+    git_ok(&wt_pr_merged, &["commit", "-m", "pr1"]);
+    let tip_pr_merged = git_ok(&wt_pr_merged, &["rev-parse", "HEAD"]);
+
+    // Tier 1b: PR matched in merged list, BUT also has an OPEN PR at the same tip -> MUST KEEP!
+    let wt_pr_reopened = repo.add_worktree("wt-pr-open", "feat/pr-open");
+    fs::write(wt_pr_reopened.join("pr_open.txt"), "open\n").unwrap();
+    git_ok(&wt_pr_reopened, &["add", "pr_open.txt"]);
+    git_ok(&wt_pr_reopened, &["commit", "-m", "pr open"]);
+    let tip_pr_open = git_ok(&wt_pr_reopened, &["rev-parse", "HEAD"]);
+
+    // Tier 1c: Fallback targeted `--head <branch>` merged PR (omitted from initial batched `--limit 100`).
+    let wt_pr_fallback = repo.add_worktree("wt-pr-fallback", "feat/pr-fallback");
+    fs::write(wt_pr_fallback.join("pr_fb.txt"), "fb\n").unwrap();
+    git_ok(&wt_pr_fallback, &["add", "pr_fb.txt"]);
+    git_ok(&wt_pr_fallback, &["commit", "-m", "pr fallback"]);
+    let tip_pr_fallback = git_ok(&wt_pr_fallback, &["rev-parse", "HEAD"]);
+
+    // Tier 5: Closed unmerged PR -> MUST KEEP with `grove rm <branch>` hint!
+    let wt_pr_closed = repo.add_worktree("wt-pr-closed", "feat/pr-closed");
+    fs::write(wt_pr_closed.join("pr_closed.txt"), "closed\n").unwrap();
+    git_ok(&wt_pr_closed, &["add", "pr_closed.txt"]);
+    git_ok(&wt_pr_closed, &["commit", "-m", "pr closed"]);
+    let tip_pr_closed = git_ok(&wt_pr_closed, &["rev-parse", "HEAD"]);
+
+    // Tier 3a: Fast-forward merge via `last_unmerged_sha` in `grove-start.json` (run before main diverges)
+    let wt_ff_marker = canonical(Path::new(
+        String::from_utf8_lossy(
+            &grove_cmd(&home_dir, &grove_home, &repo.path)
+                .args(["new", "feat/ff-marker"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .trim(),
+    ));
+    fs::write(wt_ff_marker.join("ff1.txt"), "ff1\n").unwrap();
+    git_ok(&wt_ff_marker, &["add", "ff1.txt"]);
+    git_ok(&wt_ff_marker, &["commit", "-m", "ff1 commit"]);
+    // Run `grove hydrate` so `last_unmerged_sha` is recorded while unmerged!
+    grove_cmd(&home_dir, &grove_home, &wt_ff_marker)
+        .arg("hydrate")
+        .assert()
+        .success();
+    let ff_marker_gitdir = find_worktree_gitdir(&git, &repo.common_dir(), &wt_ff_marker);
+    let start_after_hydrate: StartMarker =
+        read_json(&ff_marker_gitdir.join("grove-start.json")).expect("read grove-start.json");
+    assert!(
+        start_after_hydrate.last_unmerged_sha.is_some(),
+        "hydrate must update last_unmerged_sha when HEAD is not on baseline"
+    );
+    repo.git(&["merge", "--ff-only", "feat/ff-marker"]);
+    let head1 = repo.head_oid();
+    repo.git(&["update-ref", "refs/remotes/origin/main", &head1]);
+
+    // Tier 3b: Fast-forward merge via reflog fallback (`last_unmerged_sha == null`, `tip != start_sha`)
+    let wt_ff_reflog = canonical(Path::new(
+        String::from_utf8_lossy(
+            &grove_cmd(&home_dir, &grove_home, &repo.path)
+                .args(["new", "feat/ff-reflog"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .trim(),
+    ));
+    fs::write(wt_ff_reflog.join("ff2.txt"), "ff2\n").unwrap();
+    git_ok(&wt_ff_reflog, &["add", "ff2.txt"]);
+    git_ok(&wt_ff_reflog, &["commit", "-m", "ff2 commit"]);
+    repo.git(&["merge", "--ff-only", "feat/ff-reflog"]);
+    let head2 = repo.head_oid();
+    repo.git(&["update-ref", "refs/remotes/origin/main", &head2]);
+
+    // Tier 2: True merge (`--no-ff`)
+    let wt_noff = canonical(Path::new(
+        String::from_utf8_lossy(
+            &grove_cmd(&home_dir, &grove_home, &repo.path)
+                .args(["new", "feat/noff"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .trim(),
+    ));
+    fs::write(wt_noff.join("noff.txt"), "noff\n").unwrap();
+    git_ok(&wt_noff, &["add", "noff.txt"]);
+    git_ok(&wt_noff, &["commit", "-m", "noff commit"]);
+    repo.git(&["merge", "--no-ff", "-m", "merge feat/noff", "feat/noff"]);
+    let head3 = repo.head_oid();
+    repo.git(&["update-ref", "refs/remotes/origin/main", &head3]);
+
+    // Tier 4a: Squash/rebase merge via isolated temp-objdir merge-tree
+    let wt_squash = canonical(Path::new(
+        String::from_utf8_lossy(
+            &grove_cmd(&home_dir, &grove_home, &repo.path)
+                .args(["new", "feat/squash"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .trim(),
+    ));
+    fs::write(wt_squash.join("sq.txt"), "sq\n").unwrap();
+    git_ok(&wt_squash, &["add", "sq.txt"]);
+    git_ok(&wt_squash, &["commit", "-m", "squash commit"]);
+    repo.git(&["merge", "--squash", "feat/squash"]);
+    repo.git(&["commit", "-m", "squash feat/squash"]);
+
+    // Tier 4b: Squash merge skipped when `.gitattributes` defines a custom `merge=` driver!
+    repo.commit_file(
+        ".gitattributes",
+        "*.drv merge=customdrv\n",
+        "add custom merge driver",
+    );
+    let wt_attr = canonical(Path::new(
+        String::from_utf8_lossy(
+            &grove_cmd(&home_dir, &grove_home, &repo.path)
+                .args(["new", "feat/attr-drv"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .trim(),
+    ));
+    fs::write(wt_attr.join("data.drv"), "custom-merged\n").unwrap();
+    git_ok(&wt_attr, &["add", "data.drv"]);
+    git_ok(&wt_attr, &["commit", "-m", "commit custom driver file"]);
+    repo.git(&["merge", "--squash", "feat/attr-drv"]);
+    repo.git(&["commit", "-m", "squash feat/attr-drv"]);
+
+    // Tier 6: Never-committed / empty branch (`start_sha == tip`, on baseline) & detached orphan
+    let wt_empty = canonical(Path::new(
+        String::from_utf8_lossy(
+            &grove_cmd(&home_dir, &grove_home, &repo.path)
+                .args(["new", "feat/empty-branch"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .trim(),
+    ));
+    let wt_orphan = repo.add_worktree_detached("wt-orphan", "main");
+
+    // Advance `refs/remotes/origin/main` to match local `main`.
+    let main_oid = repo.head_oid();
+    repo.git(&["update-ref", "refs/remotes/origin/main", &main_oid]);
+
+    // Mark PR worktrees as `grove` or `claude` harness origins so default sync evaluates them.
+    let claude_wt_base = home_dir.join(".claude/worktrees");
+    fs::create_dir_all(&claude_wt_base).unwrap();
+    for p in [
+        &wt_pr_merged,
+        &wt_pr_reopened,
+        &wt_pr_fallback,
+        &wt_pr_closed,
+    ] {
+        let gd = find_worktree_gitdir(&git, &repo.common_dir(), p);
+        fs::write(gd.join("grove-origin"), "grove\n").unwrap();
+    }
+
+    // Also add a `claude`-origin merged worktree for background harness idle floor checks.
+    let wt_claude = claude_wt_base.join("feat-claude-merged");
+    repo.git(&[
+        "worktree",
+        "add",
+        "-b",
+        "feat/claude-merged",
+        wt_claude.to_str().unwrap(),
+        "main",
+    ]);
+    let wt_claude = canonical(&wt_claude);
+    fs::write(wt_claude.join("claude.txt"), "claude\n").unwrap();
+    git_ok(&wt_claude, &["add", "claude.txt"]);
+    git_ok(&wt_claude, &["commit", "-m", "claude commit"]);
+    repo.git(&[
+        "merge",
+        "--no-ff",
+        "-m",
+        "merge claude",
+        "feat/claude-merged",
+    ]);
+    let new_main = repo.head_oid();
+    repo.git(&["update-ref", "refs/remotes/origin/main", &new_main]);
+
+    // Install mock `gh` binary in `tmp.path()/mock-bin`.
+    let mock_bin = tmp.path().join("mock-bin");
+    let gh_script = format!(
+        r#"#!/bin/sh
+args="$*"
+case "$args" in
+  *"--state merged"*)
+    printf '[{{"baseRefName":"main","headRefName":"feat/pr-merged","headRefOid":"{tip_pr_merged}"}},{{"baseRefName":"main","headRefName":"feat/pr-open","headRefOid":"{tip_pr_open}"}}]\n'
+    ;;
+  *"--state open"*"--head feat/pr-open"*)
+    printf '[{{"baseRefName":"main","headRefName":"feat/pr-open","headRefOid":"{tip_pr_open}"}}]\n'
+    ;;
+  *"--state open"*)
+    printf '[]\n'
+    ;;
+  *"--head feat/pr-fallback"*)
+    printf '[{{"baseRefName":"main","headRefName":"feat/pr-fallback","headRefOid":"{tip_pr_fallback}","state":"MERGED"}}]\n'
+    ;;
+  *"--head feat/pr-closed"*)
+    printf '[{{"baseRefName":"main","headRefName":"feat/pr-closed","headRefOid":"{tip_pr_closed}","state":"CLOSED"}}]\n'
+    ;;
+  *)
+    printf '[]\n'
+    ;;
+esac
+"#
+    );
+    install_mock_gh(&mock_bin, &gh_script);
+
+    let orig_path = std::env::var_os("PATH").unwrap_or_default();
+    let mut path_entries = vec![mock_bin.clone()];
+    path_entries.extend(std::env::split_paths(&orig_path));
+    let test_path = std::env::join_paths(path_entries).unwrap();
+
+    // Check manual 5m idle floor: right now all worktrees are ~0s old -> manual `sync` (without `--now`) MUST keep them!
+    let early_out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .env("PATH", &test_path)
+        .args(["sync", "--no-fetch"])
+        .output()
+        .expect("manual sync without --now");
+    assert!(early_out.status.success());
+    assert!(
+        wt_squash.is_dir(),
+        "manual 5m idle floor must keep fresh merged worktree without --now"
+    );
+
+    // Check background idle floors (`30m` grove, `24h` harness):
+    // Backdate `wt_squash` by 10m and `wt_claude` by 2h -> BOTH must be kept in `--background`!
+    let wt_squash_gd = find_worktree_gitdir(&git, &repo.common_dir(), &wt_squash);
+    let wt_claude_gd = find_worktree_gitdir(&git, &repo.common_dir(), &wt_claude);
+    backdate_worktree_secs_ago(&wt_squash, &wt_squash_gd, 10 * 60);
+    backdate_worktree_secs_ago(&wt_claude, &wt_claude_gd, 2 * 3600);
+
+    let bg1 = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .env("PATH", &test_path)
+        .args(["sync", "--no-fetch", "--background"])
+        .output()
+        .expect("bg sync 1");
+    assert!(bg1.status.success());
+    assert!(
+        wt_squash.is_dir(),
+        "background 30m floor must keep 10m-old grove worktree"
+    );
+    assert!(
+        wt_claude.is_dir(),
+        "background 24h floor must keep 2h-old claude worktree"
+    );
+
+    // Backdate `wt_squash` to 40m (> 30m) and keep `wt_claude` at 2h (< 24h) -> `wt_squash` removed, `wt_claude` kept!
+    backdate_worktree_secs_ago(&wt_squash, &wt_squash_gd, 40 * 60);
+    let bg2 = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .env("PATH", &test_path)
+        .args(["sync", "--no-fetch", "--background"])
+        .output()
+        .expect("bg sync 2");
+    assert!(bg2.status.success());
+    assert!(
+        !wt_squash.exists(),
+        "background sync must remove 40m-old merged grove worktree"
+    );
+    assert!(
+        wt_claude.is_dir(),
+        "background sync must still keep 2h-old claude worktree"
+    );
+
+    // Backdate `wt_claude` to 25h (> 24h) -> background sync removes `wt_claude`!
+    backdate_worktree_secs_ago(&wt_claude, &wt_claude_gd, 25 * 3600);
+    let bg3 = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .env("PATH", &test_path)
+        .args(["sync", "--no-fetch", "--background"])
+        .output()
+        .expect("bg sync 3");
+    assert!(bg3.status.success());
+    assert!(
+        !wt_claude.exists(),
+        "background sync must remove 25h-old merged claude worktree"
+    );
+
+    // Now test `--now` (`0m`) for Tiers 1, 2, 3a, 3b while keeping Tier 1b (open PR), Tier 4b (custom merge= driver),
+    // Tier 5 (closed PR with `grove rm` hint), Tier 6 (< 72h empty / < 24h orphan).
+    // NOTE: restore PATH in current process only via child Command? Wait: `run_sync` uses std::env::var_os("PATH"),
+    // so run via CLI with `PATH=&test_path`!
+    let now_out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .env("PATH", &test_path)
+        .args(["sync", "--no-fetch", "--now"])
+        .output()
+        .expect("grove sync --no-fetch --now");
+    assert!(
+        now_out.status.success(),
+        "sync --now failed: {}",
+        String::from_utf8_lossy(&now_out.stderr)
+    );
+    let now_stdout = String::from_utf8_lossy(&now_out.stdout);
+
+    assert!(
+        !wt_pr_merged.exists(),
+        "Tier 1a PR-confirmed merge must be removed; stdout:\n{now_stdout}"
+    );
+    assert!(
+        !wt_pr_fallback.exists(),
+        "Tier 1c fallback PR-confirmed merge must be removed; stdout:\n{now_stdout}"
+    );
+    assert!(
+        !wt_noff.exists(),
+        "Tier 2 true --no-ff merge must be removed; stdout:\n{now_stdout}"
+    );
+    assert!(
+        !wt_ff_marker.exists(),
+        "Tier 3a FF merge (last_unmerged_sha) must be removed; stdout:\n{now_stdout}"
+    );
+    assert!(
+        !wt_ff_reflog.exists(),
+        "Tier 3b FF merge (reflog fallback) must be removed; stdout:\n{now_stdout}"
+    );
+
+    assert!(
+        wt_pr_reopened.is_dir(),
+        "Tier 1b PR with OPEN PR at tip must be KEPT"
+    );
+    assert!(
+        wt_attr.is_dir(),
+        "Tier 4b custom merge= driver in .gitattributes must be KEPT"
+    );
+    assert!(
+        wt_pr_closed.is_dir(),
+        "Tier 5 closed unmerged PR must be KEPT"
+    );
+    assert!(
+        now_stdout.contains("grove rm feat/pr-closed"),
+        "Tier 5 closed unmerged PR must report `grove rm <branch>` hint; stdout:\n{now_stdout}"
+    );
+    assert!(
+        wt_empty.is_dir(),
+        "Tier 6 empty branch < 72h must be KEPT even with --now"
+    );
+    assert!(
+        wt_orphan.is_dir(),
+        "Tier 6 detached orphan < 24h must be KEPT even with --now"
+    );
+
+    // Backdate `wt_orphan` (marked grove-origin) to 25h and test `--no-orphans` vs default:
+    let wt_orphan_gd = find_worktree_gitdir(&git, &repo.common_dir(), &wt_orphan);
+    fs::write(wt_orphan_gd.join("grove-origin"), "grove\n").unwrap();
+    backdate_worktree_secs_ago(&wt_orphan, &wt_orphan_gd, 25 * 3600);
+    let no_orphans_out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["sync", "--no-fetch", "--now", "--no-orphans"])
+        .output()
+        .expect("sync --no-orphans");
+    assert!(no_orphans_out.status.success());
+    assert!(
+        wt_orphan.is_dir(),
+        "--no-orphans must keep detached orphan >= 24h"
+    );
+
+    // Manual worktree (no grove-origin, outside harness dirs): kept by default, removed with `--include-manual`!
+    let wt_manual = repo.add_worktree("wt-manual-merged", "feat/manual-merged");
+    fs::write(wt_manual.join("manual.txt"), "manual\n").unwrap();
+    git_ok(&wt_manual, &["add", "manual.txt"]);
+    git_ok(&wt_manual, &["commit", "-m", "manual commit"]);
+    repo.git(&[
+        "merge",
+        "--no-ff",
+        "-m",
+        "merge manual",
+        "feat/manual-merged",
+    ]);
+    let cur_main = repo.head_oid();
+    repo.git(&["update-ref", "refs/remotes/origin/main", &cur_main]);
+
+    // Backdate `wt_empty` to 73h (> 72h) and run without `--no-orphans`: both `wt_empty` and `wt_orphan` removed, `wt_manual` kept!
+    let wt_empty_gd = find_worktree_gitdir(&git, &repo.common_dir(), &wt_empty);
+    backdate_worktree_secs_ago(&wt_empty, &wt_empty_gd, 73 * 3600);
+    let stale_out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["sync", "--no-fetch", "--now"])
+        .output()
+        .expect("sync stale empty & orphan");
+    assert!(stale_out.status.success());
+    assert!(
+        !wt_empty.exists(),
+        "Tier 6 empty branch >= 72h must be removed"
+    );
+    assert!(
+        !wt_orphan.exists(),
+        "Tier 6 detached orphan >= 24h must be removed"
+    );
+    assert!(
+        wt_manual.is_dir(),
+        "manual worktree must be kept without --include-manual"
+    );
+    assert!(
+        String::from_utf8_lossy(&stale_out.stdout).contains(&wt_manual.display().to_string()),
+        "manual worktree must still be reported in sync output"
+    );
+
+    // Passing `--include-manual` removes `wt_manual`.
+    let manual_out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["sync", "--no-fetch", "--now", "--include-manual"])
+        .output()
+        .expect("sync --include-manual");
+    assert!(manual_out.status.success());
+    assert!(
+        !wt_manual.exists(),
+        "--include-manual must remove clean merged manual worktree"
+    );
+    let _ = (home, locks, repo_id);
+}
+
+#[test]
+fn sync_keep_guards_and_late_writer_atomic_quarantine_rollback() {
+    let (_tmp, home_dir, grove_home, home, locks) = init_env();
+    let repo = TestRepo::new_local("main");
+    let git = GitRunner::new();
+
+    // Seed `.env.local` in main so Bucket 2 vs Bucket 3 can be tested cleanly.
+    fs::write(
+        repo.path.join(".gitignore"),
+        ".env*\nprisma/\n.claude/\nnested-sub/\n",
+    )
+    .unwrap();
+    repo.commit_file(
+        ".gitignore",
+        ".env*\nprisma/\n.claude/\nnested-sub/\n",
+        "ignore patterns",
+    );
+    fs::write(repo.path.join(".env.local"), "MAIN_SECRET=1\n").unwrap();
+    fs::create_dir_all(repo.path.join(".claude")).unwrap();
+    fs::write(
+        repo.path.join(".claude/settings.local.json"),
+        "{\"main\":true}\n",
+    )
+    .unwrap();
+
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+    let repo_id = enrolled_repo_id(&grove_home, &repo.common_dir());
+
+    // Helper closure to create a merged `grove new` worktree.
+    let make_merged_wt = |branch: &str, file: &str| -> PathBuf {
+        let out = grove_cmd(&home_dir, &grove_home, &repo.path)
+            .args(["new", branch])
+            .output()
+            .expect("grove new");
+        assert!(out.status.success());
+        let wt = canonical(Path::new(String::from_utf8_lossy(&out.stdout).trim()));
+        fs::write(wt.join(file), format!("content {branch}\n")).unwrap();
+        git_ok(&wt, &["add", file]);
+        git_ok(&wt, &["commit", "-m", branch]);
+        repo.git(&["merge", "--no-ff", "-m", branch, branch]);
+        wt
+    };
+
+    // Guard 1: In-progress Git op (`MERGE_HEAD`)
+    let wt_g1 = make_merged_wt("feat/guard1", "g1.txt");
+    let wt_g1_gd = find_worktree_gitdir(&git, &repo.common_dir(), &wt_g1);
+    fs::write(
+        wt_g1_gd.join("MERGE_HEAD"),
+        format!("{}\n", repo.head_oid()),
+    )
+    .unwrap();
+
+    // Guard 2: Dirty / untracked file
+    let wt_g2 = make_merged_wt("feat/guard2", "g2.txt");
+    fs::write(wt_g2.join("untracked.txt"), "dirty\n").unwrap();
+
+    // Guard 3a: Bucket-4 ignored file (`prisma/dev.db`) -> MUST KEEP
+    let wt_g3_keep = make_merged_wt("feat/guard3-keep", "g3k.txt");
+    fs::create_dir_all(wt_g3_keep.join("prisma")).unwrap();
+    fs::write(wt_g3_keep.join("prisma/dev.db"), "sqlite data\n").unwrap();
+
+    // Guard 3b: Bucket-3 `.claude/settings.local.json` differing from `env_source` -> ARCHIVED & REMOVED
+    let wt_g3_archive = make_merged_wt("feat/guard3-archive", "g3a.txt");
+    fs::create_dir_all(wt_g3_archive.join(".claude")).unwrap();
+    fs::write(
+        wt_g3_archive.join(".claude/settings.local.json"),
+        "{\"worktree\":\"edited\"}\n",
+    )
+    .unwrap();
+
+    // Guard 4: `flagged_edits()` (`assume-unchanged` modified tracked file)
+    let wt_g4 = make_merged_wt("feat/guard4", "g4.txt");
+    git_ok(&wt_g4, &["update-index", "--assume-unchanged", "g4.txt"]);
+    fs::write(wt_g4.join("g4.txt"), "secret local edit\n").unwrap();
+
+    // Guard 5a: Unreachable detached HEAD -> MUST KEEP with `grove rm` hint
+    let wt_g5_keep = repo.add_worktree_detached("wt-g5-detached", "main");
+    fs::write(wt_g5_keep.join("detached.txt"), "unreachable commit\n").unwrap();
+    git_ok(&wt_g5_keep, &["add", "detached.txt"]);
+    git_ok(&wt_g5_keep, &["commit", "-m", "unreachable detached"]);
+    let wt_g5_keep_gd = find_worktree_gitdir(&git, &repo.common_dir(), &wt_g5_keep);
+    fs::write(wt_g5_keep_gd.join("grove-origin"), "grove\n").unwrap();
+    backdate_worktree_secs_ago(&wt_g5_keep, &wt_g5_keep_gd, 30 * 3600);
+
+    // Guard 5b: Worktree-only detached reflog commit on a named merged branch -> ARCHIVED & REMOVED
+    let wt_g5_archive = make_merged_wt("feat/guard5-reflog", "g5a.txt");
+    let branch_oid = git_ok(&wt_g5_archive, &["rev-parse", "HEAD"]);
+    git_ok(&wt_g5_archive, &["checkout", "--detach"]);
+    fs::write(wt_g5_archive.join("lost_experiment.txt"), "experiment\n").unwrap();
+    git_ok(&wt_g5_archive, &["add", "lost_experiment.txt"]);
+    git_ok(
+        &wt_g5_archive,
+        &["commit", "-m", "worktree-only detached reflog commit"],
+    );
+    let lost_reflog_oid = git_ok(&wt_g5_archive, &["rev-parse", "HEAD"]);
+    git_ok(&wt_g5_archive, &["checkout", "feat/guard5-reflog"]);
+    assert_eq!(git_ok(&wt_g5_archive, &["rev-parse", "HEAD"]), branch_oid);
+
+    // Guard 6: Nested `.git` repo & `git worktree lock`
+    let wt_g6_nested = make_merged_wt("feat/guard6-nested", "g6n.txt");
+    let nested_dir = wt_g6_nested.join("nested-sub");
+    fs::create_dir_all(&nested_dir).unwrap();
+    git_ok(&nested_dir, &["init"]);
+    fs::write(nested_dir.join("n.txt"), "nested\n").unwrap();
+    git_ok(&nested_dir, &["add", "n.txt"]);
+    git_ok(&nested_dir, &["commit", "-m", "nested init"]);
+
+    let wt_g6_locked = make_merged_wt("feat/guard6-locked", "g6l.txt");
+    repo.git(&[
+        "worktree",
+        "lock",
+        "--reason",
+        "pinned by user",
+        wt_g6_locked.to_str().unwrap(),
+    ]);
+
+    // Late-writer test candidate: clean merged worktree where concurrent writer injects a file
+    // right between initial check / quarantine rename and post-quarantine re-verify!
+    let wt_race = make_merged_wt("feat/late-writer", "race.txt");
+
+    let mut race_triggered = false;
+    let outcome = run_sync_with_hook(
+        &home,
+        &locks,
+        &git,
+        &repo.path,
+        &SyncOptions {
+            fetch: Some(false),
+            now: true,
+            ..SyncOptions::default()
+        },
+        |quarantine_dir| {
+            // Only inject once when `wt_race` enters quarantine (detect by `race.txt` presence).
+            if quarantine_dir.join("race.txt").is_file() && !race_triggered {
+                race_triggered = true;
+                fs::write(quarantine_dir.join("late-write.txt"), "concurrent edit\n")
+                    .expect("inject concurrent file in quarantine_dir");
+            }
+        },
+    )
+    .expect("run_sync_with_hook");
+
+    assert!(race_triggered, "hook must fire for wt_race");
+    assert!(wt_g1.is_dir(), "Guard 1 MERGE_HEAD must keep worktree");
+    assert!(wt_g2.is_dir(), "Guard 2 dirty/untracked must keep worktree");
+    assert!(
+        wt_g3_keep.is_dir(),
+        "Guard 3 Bucket-4 prisma/dev.db must keep worktree"
+    );
+    assert!(
+        !wt_g3_archive.exists(),
+        "Bucket-3 .claude/settings.local.json must archive and remove worktree"
+    );
+    assert!(
+        wt_g4.is_dir(),
+        "Guard 4 assume-unchanged modified must keep worktree"
+    );
+    assert!(
+        wt_g5_keep.is_dir(),
+        "Guard 5 unreachable detached HEAD must keep worktree"
+    );
+    assert!(
+        !wt_g5_archive.exists(),
+        "Named merged branch with worktree-only reflog must archive and remove worktree"
+    );
+    assert!(
+        wt_g6_nested.is_dir(),
+        "Guard 6 nested .git repo must keep worktree"
+    );
+    assert!(
+        wt_g6_locked.is_dir(),
+        "Guard 6 locked worktree must keep worktree"
+    );
+
+    // Verify atomic rollback of `wt_race` and `"kept: modified concurrently"`:
+    assert!(
+        wt_race.is_dir(),
+        "late-writer race must atomically roll back worktree to original_path"
+    );
+    assert_eq!(
+        fs::read_to_string(wt_race.join("late-write.txt")).unwrap(),
+        "concurrent edit\n"
+    );
+    let wt_race_gd = find_worktree_gitdir(&git, &repo.common_dir(), &wt_race);
+    assert!(
+        !wt_race_gd.join("locked").exists(),
+        "rolled-back worktree must be unlocked"
+    );
+    assert!(
+        grove::quarantine::list_quarantine_records(&home, Some(&repo_id))
+            .unwrap()
+            .is_empty(),
+        "quarantine record must be cleaned up after atomic rollback"
+    );
+    assert!(
+        outcome
+            .kept
+            .iter()
+            .any(|(p, r)| p == &wt_race && r.contains("kept: modified concurrently")),
+        "expected `kept: modified concurrently` for {}, got: {:?}",
+        wt_race.display(),
+        outcome.kept
+    );
+    assert!(
+        outcome
+            .kept
+            .iter()
+            .any(|(p, r)| p == &wt_g3_keep && r.contains("prisma/dev.db")),
+        "expected Bucket-4 exact path `prisma/dev.db` in kept reason: {:?}",
+        outcome.kept
+    );
+    assert!(
+        outcome
+            .kept
+            .iter()
+            .any(|(p, r)| p == &wt_g5_keep && r.contains("grove rm")),
+        "expected Guard 5 `grove rm` hint in kept reason: {:?}",
+        outcome.kept
+    );
+
+    // Verify archived snapshots exist for BOTH Bucket-3 and worktree-only reflog commits!
+    let snaps =
+        list_snapshots(&home, &git, Some(&repo.path), None, false, None).expect("list_snapshots");
+    assert!(
+        snaps.iter().any(|s| s
+            .manifest
+            .rescued_files
+            .contains(&".claude/settings.local.json".to_string())),
+        "expected Bucket-3 .claude/settings.local.json snapshot in saved/"
+    );
+    assert!(
+        snaps.iter().any(|s| s
+            .manifest
+            .bundle_refs
+            .values()
+            .any(|oid| oid == &lost_reflog_oid)),
+        "expected worktree-only reflog commit {lost_reflog_oid} archived in saved/"
+    );
+}
+
+#[test]
+fn sync_handles_single_entry_prunable_with_mount_root_and_staged_index_rescue() {
+    let (_tmp, home_dir, grove_home, home, locks) = init_env();
+    let repo = TestRepo::new_local("main");
+    let git = GitRunner::new();
+
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+
+    // 1. Expired prunable worktree with detached unreachable commit AND staged-only index change.
+    let wt_prunable = repo.add_worktree_detached("wt-prunable", "main");
+    fs::write(wt_prunable.join("unreach.txt"), "unreachable commit\n").unwrap();
+    git_ok(&wt_prunable, &["add", "unreach.txt"]);
+    git_ok(&wt_prunable, &["commit", "-m", "prunable detached commit"]);
+    let unreach_oid = git_ok(&wt_prunable, &["rev-parse", "HEAD"]);
+    fs::write(
+        wt_prunable.join("staged_only.txt"),
+        "staged before rm -rf\n",
+    )
+    .unwrap();
+    git_ok(&wt_prunable, &["add", "staged_only.txt"]);
+    let gd_prunable = find_worktree_gitdir(&git, &repo.common_dir(), &wt_prunable);
+    fs::remove_dir_all(&wt_prunable).unwrap();
+
+    // 2. Young prunable worktree (< 14d): must be skipped!
+    let wt_young = repo.add_worktree_detached("wt-young", "main");
+    let gd_young = find_worktree_gitdir(&git, &repo.common_dir(), &wt_young);
+    fs::remove_dir_all(&wt_young).unwrap();
+
+    // 3. Locked expired prunable worktree: must be skipped!
+    let wt_locked = repo.add_worktree_detached("wt-locked", "main");
+    let gd_locked = find_worktree_gitdir(&git, &repo.common_dir(), &wt_locked);
+    repo.git(&[
+        "worktree",
+        "lock",
+        "--reason",
+        "keep",
+        wt_locked.to_str().unwrap(),
+    ]);
+    fs::remove_dir_all(&wt_locked).unwrap();
+
+    // 4. Expired prunable worktree under missing external mount root `/Volumes/...`: must be skipped!
+    let wt_mount = repo.add_worktree_detached("wt-mount", "main");
+    let gd_mount = find_worktree_gitdir(&git, &repo.common_dir(), &wt_mount);
+    fs::remove_dir_all(&wt_mount).unwrap();
+    fs::write(
+        gd_mount.join("gitdir"),
+        "/Volumes/GroveMissingExternalDrive999/wt-mount/.git\n",
+    )
+    .unwrap();
+
+    // Background sync MUST NEVER prune any prunable registrations (even expired ones).
+    backdate_tree_secs_ago(&gd_prunable, 15 * 86_400);
+    backdate_tree_secs_ago(&gd_locked, 15 * 86_400);
+    backdate_tree_secs_ago(&gd_mount, 15 * 86_400);
+
+    let bg_outcome = run_sync(
+        &home,
+        &locks,
+        &git,
+        &repo.path,
+        &SyncOptions {
+            fetch: Some(false),
+            background: true,
+            ..SyncOptions::default()
+        },
+    )
+    .expect("bg sync");
+    assert!(
+        bg_outcome.pruned.is_empty(),
+        "background sync must never prune prunable entries"
+    );
+    assert!(
+        gd_prunable.is_dir(),
+        "gd_prunable must remain after background sync"
+    );
+
+    // Manual `sync` evaluates `prunable` one at a time:
+    // - rescues `wt_prunable` (detached commit + staged index) and deletes `gd_prunable` + frees slot!
+    // - keeps `wt_young`, `wt_locked`, `wt_mount`!
+    let manual_outcome = run_sync(
+        &home,
+        &locks,
+        &git,
+        &repo.path,
+        &SyncOptions {
+            fetch: Some(false),
+            now: true,
+            ..SyncOptions::default()
+        },
+    )
+    .expect("manual sync");
+
+    assert_eq!(manual_outcome.pruned, vec![wt_prunable.clone()]);
+    assert!(
+        !gd_prunable.exists(),
+        "expired unlocked prunable gitdir must be deleted"
+    );
+    assert!(
+        gd_young.is_dir(),
+        "prunable younger than prune_expire_days (14d) must be kept"
+    );
+    assert!(gd_locked.is_dir(), "locked prunable must be kept");
+    assert!(
+        gd_mount.is_dir(),
+        "prunable with absent mount root must be kept"
+    );
+
+    // Verify rescue snapshot saved BOTH the detached commit AND the staged-only index change,
+    // and that the pruned worktree's port slot was freed.
+    let slots_after: SlotsState = read_json(&grove_home.join("slots.json")).unwrap_or_default();
+    assert!(
+        !slots_after
+            .entries
+            .contains_key(&gd_prunable.to_string_lossy().into_owned()),
+        "pruned worktree slot must be freed"
+    );
+    let snaps =
+        list_snapshots(&home, &git, Some(&repo.path), None, false, None).expect("list_snapshots");
+    assert!(
+        !snaps.is_empty(),
+        "expected rescued snapshot for prunable worktree"
+    );
+    let snap = &snaps[0];
+    assert!(snap.manifest.has_git_bundle);
+
+    let apply_dir = repo.root.join("restored-prunable");
+    let applied = grove::restore::apply_snapshot(
+        &home,
+        &locks,
+        &git,
+        &repo.path,
+        &RestoreApplyOptions {
+            snapshot_id: snap.manifest.snapshot_id.clone(),
+            repo_id: None,
+            path: Some(apply_dir.clone()),
+            branch: None,
+            in_place: false,
+            force: false,
+            overwrite: false,
+            with_nested: false,
+        },
+    )
+    .expect("restore rescued prunable snapshot");
+    assert_eq!(
+        git_ok(&applied.worktree_path, &["rev-parse", "HEAD"]),
+        unreach_oid,
+        "restored prunable HEAD must match unreachable detached commit"
+    );
+    assert_eq!(
+        fs::read_to_string(applied.worktree_path.join("staged_only.txt")).unwrap(),
+        "staged before rm -rf\n",
+        "staged-only index change must be rescued and restored"
+    );
+}
+
+#[test]
+fn hydrate_auto_rolls_back_dead_quarantine_and_uninstall_with_worktrees_removes_linked_worktrees() {
+    let (_tmp, home_dir, grove_home, home, locks) = init_env();
+    let repo = TestRepo::new_local("main");
+    let git = GitRunner::new();
+
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+    let repo_id = enrolled_repo_id(&grove_home, &repo.common_dir());
+
+    // 1. Dead-PID `quarantined` record auto-rollback via `grove hydrate`.
+    let wt_q_out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["new", "feat/dead-quarantine"])
+        .output()
+        .unwrap();
+    assert!(wt_q_out.status.success());
+    let wt_q = canonical(Path::new(String::from_utf8_lossy(&wt_q_out.stdout).trim()));
+    let wt_q_gd = find_worktree_gitdir(&git, &repo.common_dir(), &wt_q);
+
+    // Enter quarantine cleanly, then rewrite PID/started_at_os to a dead PID to simulate crash!
+    let mut aq = {
+        let _lk = locks.acquire_worktree_path(&wt_q_gd, None).unwrap();
+        enter_quarantine(
+            &home,
+            &git,
+            &repo_id,
+            &wt_q,
+            &wt_q_gd,
+            QuarantineMode::Sync,
+            true,
+        )
+        .expect("enter_quarantine")
+    };
+    let q_dir = PathBuf::from(&aq.record.quarantine_path);
+    assert!(!wt_q.exists());
+    assert!(q_dir.is_dir());
+    aq.record.pid = 999_998;
+    aq.record.started_at_os = "1:1".to_string();
+    write_json_atomic(&aq.record_path, &aq.record, 0o600).unwrap();
+
+    // Running `grove hydrate <wt_q>` must roll back under `worktree.lock`!
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["hydrate", wt_q.to_str().unwrap()])
+        .assert()
+        .success();
+    assert!(
+        wt_q.is_dir(),
+        "dead-PID quarantined worktree must be rolled back by hydrate"
+    );
+    assert!(!q_dir.exists(), "quarantine directory must be moved back");
+    assert!(
+        !wt_q_gd.join("locked").exists(),
+        "gitdir must be unlocked after rollback"
+    );
+    assert!(
+        grove::quarantine::list_quarantine_records(&home, Some(&repo_id))
+            .unwrap()
+            .is_empty(),
+        "quarantine record must be deleted after hydrate auto-rollback"
+    );
+
+    // 2. `grove uninstall --with-worktrees`:
+    // Create a second Grove linked worktree and inject an active `MERGE_HEAD` on `wt_q` so `rm` fails on first failure.
+    let wt_dirty_out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["new", "feat/uninstall-dirty"])
+        .output()
+        .unwrap();
+    assert!(wt_dirty_out.status.success());
+    let wt_dirty = canonical(Path::new(
+        String::from_utf8_lossy(&wt_dirty_out.stdout).trim(),
+    ));
+    fs::write(wt_dirty.join("unsaved.txt"), "important rescue data\n").unwrap();
+
+    fs::write(wt_q_gd.join("MERGE_HEAD"), format!("{}\n", repo.head_oid())).unwrap();
+
+    let fail_uninst = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["uninstall", "--with-worktrees"])
+        .output()
+        .expect("uninstall --with-worktrees failure case");
+    assert!(
+        !fail_uninst.status.success(),
+        "uninstall --with-worktrees must stop on rm failure"
+    );
+    let fail_stderr = String::from_utf8_lossy(&fail_uninst.stderr);
+    assert!(
+        fail_stderr.contains(&wt_q.display().to_string())
+            || fail_stderr.contains(&wt_dirty.display().to_string()),
+        "failure output must report remaining worktrees, got:\n{fail_stderr}"
+    );
+    assert!(
+        repo.common_dir().join("grove/id").is_file(),
+        "config/enrollment must remain intact when --with-worktrees fails BEFORE config.lock"
+    );
+
+    // Clear the blocker and add a quarantine-referenced snapshot to test `--purge-saved` protection.
+    fs::remove_file(wt_q_gd.join("MERGE_HEAD")).unwrap();
+
+    let saved_root = grove_home.join("saved");
+    DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&saved_root)
+        .unwrap();
+    let snaps_dir = saved_root.join(&repo_id).join("feat-prot");
+    let prot_snap_id = "20261208T010101Z-42-aaaaaa";
+    let drop_snap_id = "20261208T010102Z-42-bbbbbb";
+    DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(snaps_dir.join(prot_snap_id))
+        .unwrap();
+    DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(snaps_dir.join(drop_snap_id))
+        .unwrap();
+    fs::write(snaps_dir.join(prot_snap_id).join("keep.txt"), "protected\n").unwrap();
+    fs::write(snaps_dir.join(drop_snap_id).join("drop.txt"), "purgeable\n").unwrap();
+
+    let prot_q_rec = QuarantineRecord {
+        version: STATE_SCHEMA_VERSION,
+        repo_id: repo_id.clone(),
+        original_path: "/tmp/nonexistent-orig".to_string(),
+        quarantine_path: "/tmp/nonexistent-quar".to_string(),
+        gitdir: "/tmp/nonexistent-gd".to_string(),
+        admin_backup_dir: "/tmp/nonexistent-admin".to_string(),
+        was_already_locked: false,
+        mode: QuarantineMode::Rm,
+        phase: QuarantinePhase::Deleting,
+        snapshot_id: Some(prot_snap_id.to_string()),
+        pid: 42,
+        started_at_os: "1:1".to_string(),
+    };
+    let q_rec_path = home
+        .quarantine_record_path(&repo_id, "deadbeef01234567")
+        .unwrap();
+    DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(q_rec_path.parent().unwrap())
+        .unwrap();
+    write_json_atomic(&q_rec_path, &prot_q_rec, 0o600).unwrap();
+
+    let ok_uninst = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["uninstall", "--with-worktrees", "--purge-saved"])
+        .output()
+        .expect("uninstall --with-worktrees --purge-saved");
+    assert!(
+        ok_uninst.status.success(),
+        "uninstall --with-worktrees --purge-saved failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&ok_uninst.stdout),
+        String::from_utf8_lossy(&ok_uninst.stderr)
+    );
+    let ok_stderr = String::from_utf8_lossy(&ok_uninst.stderr);
+    assert!(!wt_q.exists(), "wt_q must be removed by --with-worktrees");
+    assert!(
+        !wt_dirty.exists(),
+        "wt_dirty must be removed by --with-worktrees"
+    );
+    assert!(
+        !repo.common_dir().join("grove/id").exists(),
+        "grove/id must be removed"
+    );
+    assert!(
+        snaps_dir.join(prot_snap_id).join("keep.txt").is_file(),
+        "quarantine-referenced snapshot must be preserved during --purge-saved"
+    );
+    assert!(
+        !snaps_dir.join(drop_snap_id).exists(),
+        "unreferenced snapshot must be purged during --purge-saved"
+    );
+    assert!(
+        ok_stderr.contains(prot_snap_id),
+        "skipped protected snapshot must be reported cleanly; stderr:\n{ok_stderr}"
+    );
+    // Verify slots were freed for removed worktrees!
+    let slots_after_uninst: SlotsState =
+        read_json(&grove_home.join("slots.json")).unwrap_or_default();
+    assert!(
+        !slots_after_uninst
+            .entries
+            .values()
+            .any(|e| e.repo_id == repo_id),
+        "all repo slots must be freed after uninstall --with-worktrees"
+    );
+}
+
+#[test]
+fn background_sync_trigger_respects_throttle_and_opt_outs() {
+    let (_tmp, home_dir, grove_home, home, _locks) = init_env();
+    let repo = TestRepo::new_local("main");
+
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+    let repo_id = enrolled_repo_id(&grove_home, &repo.common_dir());
+    let throttle_path = home.sync_throttle_path(&repo_id).unwrap();
+
+    // 1. With GROVE_DISABLE_BG_SYNC=1, `grove new` skips creating throttle or spawning background sync.
+    let mut cmd_disabled = AssertCommand::new(env!("CARGO_BIN_EXE_grove"));
+    cmd_disabled
+        .env("HOME", &home_dir)
+        .env("GROVE_HOME", &grove_home)
+        .env("GROVE_DISABLE_BG_SYNC", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .current_dir(&repo.path)
+        .args(["new", "feat/bg-disabled"])
+        .assert()
+        .success();
+    assert!(
+        !throttle_path.exists(),
+        "GROVE_DISABLE_BG_SYNC=1 must skip background sync"
+    );
+
+    // 2. Normal `grove new` (without GROVE_DISABLE_BG_SYNC) spawns detached background sync and records throttle!
+    let mut cmd_enabled = AssertCommand::new(env!("CARGO_BIN_EXE_grove"));
+    let out = cmd_enabled
+        .env("HOME", &home_dir)
+        .env("GROVE_HOME", &grove_home)
+        .env_remove("GROVE_DISABLE_BG_SYNC")
+        .env_remove("GROVE_AUTO_SYNC")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .current_dir(&repo.path)
+        .args(["new", "feat/bg-enabled"])
+        .output()
+        .expect("grove new with bg sync enabled");
+    assert!(
+        out.status.success(),
+        "grove new failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let first_throttle: SyncThrottleState =
+        read_json(&throttle_path).expect("sync-throttle-<repo-id>.json must be created");
+    assert!(first_throttle.last_run_epoch_secs > 0);
+
+    // 3. Re-calling `spawn_background_sync_if_due` within interval does not advance timestamp.
+    std::thread::sleep(Duration::from_millis(20));
+    spawn_background_sync_if_due(&home, &repo_id, &repo.common_dir(), 15);
+    let second_throttle: SyncThrottleState =
+        read_json(&throttle_path).expect("sync-throttle-<repo-id>.json must remain");
+    assert_eq!(
+        second_throttle.last_run_epoch_secs,
+        first_throttle.last_run_epoch_secs
+    );
+
+    // 4. `GROVE_AUTO_SYNC=0` opt-out also suppresses `--session-start` background sync trigger.
+    fs::remove_file(&throttle_path).unwrap();
+    let mut cmd_session_optout = AssertCommand::new(env!("CARGO_BIN_EXE_grove"));
+    cmd_session_optout
+        .env("HOME", &home_dir)
+        .env("GROVE_HOME", &grove_home)
+        .env("GROVE_AUTO_SYNC", "0")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .current_dir(&repo.path)
+        .args(["--grove-v2", "hydrate", "--quiet", "--session-start"])
+        .assert()
+        .success();
+    assert!(
+        !throttle_path.exists(),
+        "GROVE_AUTO_SYNC=0 must suppress --session-start background sync"
+    );
+
+    // 5. `--session-start` without opt-out triggers background sync and creates throttle file.
+    let mut cmd_session_on = AssertCommand::new(env!("CARGO_BIN_EXE_grove"));
+    cmd_session_on
+        .env("HOME", &home_dir)
+        .env("GROVE_HOME", &grove_home)
+        .env_remove("GROVE_DISABLE_BG_SYNC")
+        .env_remove("GROVE_AUTO_SYNC")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .current_dir(&repo.path)
+        .args(["--grove-v2", "hydrate", "--quiet", "--session-start"])
+        .assert()
+        .success();
+    assert!(
+        throttle_path.is_file(),
+        "--session-start on enrolled repo must trigger background sync"
+    );
+}

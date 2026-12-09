@@ -846,7 +846,10 @@ fn query_is_shallow_in_wt(
     Ok(out.stdout_lossy().trim() == "true")
 }
 
-fn query_is_partial_clone(git: &GitRunner, common_dir: &Path) -> Result<bool, GroveError> {
+pub(crate) fn query_is_partial_clone(
+    git: &GitRunner,
+    common_dir: &Path,
+) -> Result<bool, GroveError> {
     let ext = git.run(
         GitMode::ReadOnly,
         common_dir,

@@ -781,7 +781,7 @@ fn check_unborn_head_clean(
     Ok(())
 }
 
-fn check_index_utf8_and_unmerged(
+pub(crate) fn check_index_utf8_and_unmerged(
     git: &GitRunner,
     gitdir: &Path,
     work_tree: Option<&Path>,
@@ -887,7 +887,7 @@ fn validate_flagged_utf8(flagged: &FlaggedEditsReport) -> Result<(), GroveError>
     Ok(())
 }
 
-fn ensure_utf8_path(path: &Path, label: &str) -> Result<(), GroveError> {
+pub(crate) fn ensure_utf8_path(path: &Path, label: &str) -> Result<(), GroveError> {
     if path.to_str().is_none() {
         return Err(GroveError::SafetyRefusal(format!(
             "refusing non-UTF-8 {label} that cannot round-trip in manifest.json: {}",
@@ -919,7 +919,7 @@ fn check_open_processes(canon_wt: &Path) -> Result<(), GroveError> {
     }
 }
 
-fn check_prunable_mount_root(wt_path: &Path) -> Result<(), GroveError> {
+pub(crate) fn check_prunable_mount_root(wt_path: &Path) -> Result<(), GroveError> {
     if let Some(mount_root) = detect_mount_root(wt_path) {
         let mount_parent = mount_root.parent();
         let mount_meta = lstat_optional(&mount_root)?;
@@ -1027,7 +1027,7 @@ fn resolve_target_worktree(
     Ok(None)
 }
 
-fn find_active_quarantine_for_worktree(
+pub(crate) fn find_active_quarantine_for_worktree(
     home: &GroveHome,
     repo_id: &str,
     wt: &WorktreeInfo,

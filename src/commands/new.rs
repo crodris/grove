@@ -333,6 +333,13 @@ pub fn exec(
     }
 
     // Print ONLY the canonical checkout path on stdout (§6.2).
+    let interval_minutes = outcome
+        .effective_config
+        .as_ref()
+        .map(|c| c.sync.auto_sync_interval_minutes)
+        .unwrap_or(prelim_effective.sync.auto_sync_interval_minutes);
+    crate::sync::spawn_background_sync_if_due(&home, &repo_id, &common_dir, interval_minutes);
+
     println!("{}", canon_wt.display());
     Ok(())
 }

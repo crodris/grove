@@ -591,7 +591,7 @@ pub fn detect_flagged_edits(
 // Harness Origin & Protection Helpers
 // ---------------------------------------------------------------------------
 
-fn has_grove_origin_marker(gitdir: &Path) -> bool {
+pub(crate) fn has_grove_origin_marker(gitdir: &Path) -> bool {
     let Ok(root) = SafeRoot::open(gitdir) else {
         return false;
     };
@@ -1110,7 +1110,7 @@ fn is_protected_leaf(rel: &Path, ignore_matcher: &PathPatternMatcher) -> bool {
     true
 }
 
-struct DisposableMatcher {
+pub(crate) struct DisposableMatcher {
     basename_exact: HashSet<String>,
     basename_globs: Vec<GlobMatcher>,
     path_exact: HashSet<String>,
@@ -1118,7 +1118,7 @@ struct DisposableMatcher {
 }
 
 impl DisposableMatcher {
-    fn new(user_patterns: &[String]) -> Self {
+    pub(crate) fn new(user_patterns: &[String]) -> Self {
         let mut seen = HashSet::new();
         let mut basename_exact = HashSet::new();
         let mut basename_globs = Vec::new();
@@ -1167,7 +1167,7 @@ impl DisposableMatcher {
         }
     }
 
-    fn matches(&self, rel: &Path) -> bool {
+    pub(crate) fn matches(&self, rel: &Path) -> bool {
         let Some(rel_str) = rel.to_str() else {
             return false;
         };
@@ -1263,7 +1263,7 @@ impl PathPatternMatcher {
         }
     }
 
-    fn matches(&self, rel: &Path) -> bool {
+    pub(crate) fn matches(&self, rel: &Path) -> bool {
         let Some(rel_str) = rel.to_str() else {
             return false;
         };

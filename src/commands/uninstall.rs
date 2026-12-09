@@ -1,12 +1,18 @@
+use crate::classifier::{has_grove_origin_marker, is_protected_worktree};
 use crate::config::{read_json_optional, write_json_atomic, GroveHome, SlotsState, UserConfig};
 use crate::exit::GroveError;
 use crate::gate::{find_enrollment_by_id, read_grove_id};
-use crate::git::{discover_repo_pretrust, list_worktrees, GitRunner};
+use crate::git::{
+    bare_primary_worktrees, discover_repo_pretrust, list_worktrees, resolve_baseline,
+    resolved_env_source, GitRunner, WorktreeInfo,
+};
 use crate::hooks::{
     discover_common_dir_best_effort, is_grove_launcher_script, remove_claude_session_start,
     remove_skill_files_for_home, restore_or_remove_post_checkout_hook, HookUninstallOutcome,
 };
 use crate::locks::LockManager;
+use crate::quarantine::lstat_optional;
+use crate::rm::{run_rm, RmOptions};
 use crate::safe_fs::SafeRoot;
 use crate::{canonicalize_best_effort, home_dir, resolve_target_dir};
 use fs2::FileExt;
@@ -36,20 +42,7 @@ pub fn exec(
     let common_dir = resolve_common_dir_for_uninstall(&target_dir)?;
 
     if with_worktrees {
-        let git = GitRunner::new();
-        let worktrees = list_worktrees(&git, &common_dir).unwrap_or_default();
-        let has_grove_linked = worktrees.iter().skip(1).any(|wt| {
-            !wt.is_bare
-                && fs::read_to_string(wt.gitdir.join("grove-origin"))
-                    .map(|s| s.trim() == "grove")
-                    .unwrap_or(false)
-        });
-        if has_grove_linked {
-            return Err(GroveError::Operational(
-                "`grove uninstall --with-worktrees` requires Slice 2 `grove rm`; remove linked worktrees first or omit `--with-worktrees`"
-                    .into(),
-            ));
-        }
+        remove_grove_linked_worktrees_before_config_lock(&common_dir)?;
     }
 
     let home = GroveHome::ensure_initialized()?;
@@ -248,6 +241,7 @@ fn purge_saved_snapshots(home: &GroveHome, repo_id: &str) -> Result<(), GroveErr
                     let snap_name = snap.file_name();
                     let snap_id = snap_name.to_string_lossy();
                     if protected.contains(snap_id.as_ref()) {
+                        eprintln!("grove: preserved quarantine-referenced snapshot {snap_id}");
                         continue;
                     }
                     let rel = Path::new(&branch_name).join(&snap_name);
@@ -317,17 +311,24 @@ fn collect_quarantine_referenced_snapshots(
     repo_id: &str,
 ) -> Result<HashSet<String>, GroveError> {
     let mut protected = HashSet::new();
-    let q_dir = home.quarantine_dir().join(repo_id);
-    let entries = match fs::read_dir(&q_dir) {
-        Ok(entries) => entries,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(protected),
-        Err(err) => {
-            return Err(GroveError::Operational(format!(
-                "refusing to purge saved snapshots: cannot read quarantine directory {}: {err}",
-                q_dir.display()
-            )));
+    let q_dir = home.quarantine_repo_dir(repo_id)?;
+    match lstat_optional(&q_dir)? {
+        None => return Ok(protected),
+        Some(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(GroveError::Operational(format!(
+                    "refusing to purge saved snapshots: quarantine path is a symlink or not a directory {}",
+                    q_dir.display()
+                )));
+            }
         }
-    };
+    }
+    let entries = fs::read_dir(&q_dir).map_err(|err| {
+        GroveError::Operational(format!(
+            "refusing to purge saved snapshots: cannot read quarantine directory {}: {err}",
+            q_dir.display()
+        ))
+    })?;
     for entry in entries {
         let entry = entry.map_err(|err| {
             GroveError::Operational(format!(
@@ -373,11 +374,26 @@ fn collect_quarantine_referenced_snapshots(
                 p.display()
             ))
         })?;
+        if let Some(ver) = val.get("version") {
+            if ver.as_u64() != Some(u64::from(crate::config::STATE_SCHEMA_VERSION)) {
+                return Err(GroveError::Operational(format!(
+                    "refusing to purge saved snapshots: quarantine record {} has unsupported version {ver}",
+                    p.display()
+                )));
+            }
+        }
         match val.get("snapshot_id") {
             Some(serde_json::Value::Null) => {
                 // `pre_rename` phase records legitimately have `snapshot_id: null` (§6.6).
             }
-            Some(serde_json::Value::String(sid)) if !sid.is_empty() => {
+            Some(serde_json::Value::String(sid))
+                if !sid.is_empty()
+                    && sid != "."
+                    && sid != ".."
+                    && !sid.contains('/')
+                    && !sid.contains('\\')
+                    && !sid.contains('\0') =>
+            {
                 protected.insert(sid.clone());
             }
             _ => {
@@ -389,4 +405,89 @@ fn collect_quarantine_referenced_snapshots(
         }
     }
     Ok(protected)
+}
+
+fn remove_grove_linked_worktrees_before_config_lock(common_dir: &Path) -> Result<(), GroveError> {
+    let git = GitRunner::new();
+    let worktrees = list_worktrees(&git, common_dir)?;
+    let home_ro = GroveHome::resolve_readonly()?;
+    let user_config = UserConfig::load_or_default(&home_ro.config_path())?;
+    let existing_nonce = read_grove_id(common_dir)?;
+    let matched_enrollment =
+        find_repo_id_to_remove(&user_config, common_dir, existing_nonce.as_deref())?
+            .and_then(|rid| user_config.repos.get(&rid));
+
+    let env_source = resolved_env_source(
+        &worktrees,
+        matched_enrollment.and_then(|e| e.env_source.as_deref()),
+    );
+    let bare_primaries = match resolve_baseline(
+        &git,
+        common_dir,
+        matched_enrollment.and_then(|e| e.default_branch.as_deref()),
+    ) {
+        Ok(baseline) => bare_primary_worktrees(
+            &worktrees,
+            &baseline,
+            matched_enrollment.and_then(|e| e.env_source.as_deref()),
+        ),
+        Err(_) => Vec::new(),
+    };
+
+    let grove_linked: Vec<WorktreeInfo> = worktrees
+        .iter()
+        .filter(|wt| {
+            !wt.is_bare
+                && !is_protected_worktree(wt, &worktrees, env_source.as_deref(), &bare_primaries)
+                && has_grove_origin_marker(&wt.gitdir)
+        })
+        .cloned()
+        .collect();
+
+    if grove_linked.is_empty() {
+        return Ok(());
+    }
+
+    let home = GroveHome::ensure_initialized()?;
+    let locks = LockManager::from_home(&home);
+
+    for (idx, wt) in grove_linked.iter().enumerate() {
+        let rm_opts = RmOptions {
+            target: wt.path.to_string_lossy().into_owned(),
+            force: false,
+            allow_large_rescue: false,
+            skip_special_files: false,
+        };
+        match run_rm(&home, &locks, &git, common_dir, &rm_opts) {
+            Ok(outcome) => {
+                if let Some(sid) = outcome.snapshot_id {
+                    eprintln!(
+                        "grove: removed worktree {} (rescued snapshot {sid})",
+                        wt.path.display()
+                    );
+                } else {
+                    eprintln!("grove: removed worktree {}", wt.path.display());
+                }
+            }
+            Err(err) => {
+                let remaining: Vec<String> = grove_linked[idx..]
+                    .iter()
+                    .map(|w| w.path.display().to_string())
+                    .collect();
+                let msg = format!(
+                    "failed to remove Grove worktree {}: {err}; remaining Grove worktree(s): {}",
+                    wt.path.display(),
+                    remaining.join(", ")
+                );
+                return Err(match err {
+                    GroveError::SafetyRefusal(_) => GroveError::SafetyRefusal(msg),
+                    GroveError::TrustRefusal(_) => GroveError::TrustRefusal(msg),
+                    GroveError::Usage(_) => GroveError::Usage(msg),
+                    _ => GroveError::Operational(msg),
+                });
+            }
+        }
+    }
+
+    Ok(())
 }
