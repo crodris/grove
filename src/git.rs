@@ -282,17 +282,19 @@ impl GitRunner {
         &self,
         repo_or_git_dir: &Path,
     ) -> Result<Vec<String>, GroveError> {
-        let output = self.run_strs(
-            GitMode::ReadOnly,
-            repo_or_git_dir,
-            &[
-                "config",
-                "--name-only",
-                "-z",
-                "--get-regexp",
-                r"^filter\..*\.(smudge|process|clean)$",
-            ],
-        )?;
+        let mut args: Vec<&std::ffi::OsStr> = Vec::with_capacity(7);
+        if repo_or_git_dir.join(".git").exists() {
+            args.push(std::ffi::OsStr::new("--work-tree"));
+            args.push(repo_or_git_dir.as_os_str());
+        }
+        args.extend([
+            std::ffi::OsStr::new("config"),
+            std::ffi::OsStr::new("--name-only"),
+            std::ffi::OsStr::new("-z"),
+            std::ffi::OsStr::new("--get-regexp"),
+            std::ffi::OsStr::new(r"^filter\..*\.(smudge|process|clean)$"),
+        ]);
+        let output = self.run(GitMode::ReadOnly, repo_or_git_dir, &args)?;
 
         let mut drivers = BTreeSet::new();
         match output.status.code() {
@@ -1036,19 +1038,31 @@ pub(crate) fn resolve_head_oid_pretrust(
     git: &GitRunner,
     gitdir: &Path,
 ) -> Result<Option<String>, GroveError> {
-    let out = git.run(
-        GitMode::PreTrust,
-        gitdir,
-        &[
-            OsStr::new("--no-replace-objects"),
-            OsStr::new("--git-dir"),
-            gitdir.as_os_str(),
-            OsStr::new("rev-parse"),
-            OsStr::new("--verify"),
-            OsStr::new("--quiet"),
-            OsStr::new("HEAD^{commit}"),
-        ],
-    )?;
+    resolve_head_oid_pretrust_in_wt(git, gitdir, None)
+}
+
+pub(crate) fn resolve_head_oid_pretrust_in_wt(
+    git: &GitRunner,
+    gitdir: &Path,
+    work_tree: Option<&Path>,
+) -> Result<Option<String>, GroveError> {
+    let cwd = work_tree.unwrap_or(gitdir);
+    let mut args = vec![
+        OsStr::new("--no-replace-objects"),
+        OsStr::new("--git-dir"),
+        gitdir.as_os_str(),
+    ];
+    if let Some(wt) = work_tree {
+        args.push(OsStr::new("--work-tree"));
+        args.push(wt.as_os_str());
+    }
+    args.extend([
+        OsStr::new("rev-parse"),
+        OsStr::new("--verify"),
+        OsStr::new("--quiet"),
+        OsStr::new("HEAD^{commit}"),
+    ]);
+    let out = git.run(GitMode::PreTrust, cwd, &args)?;
     if !out.status.success() {
         return Ok(None);
     }
@@ -1117,7 +1131,7 @@ fn parse_leading_u32(segment: Option<&str>) -> Option<u32> {
     digits.parse().ok()
 }
 
-fn normalize_lexical(path: &Path) -> PathBuf {
+pub(crate) fn normalize_lexical(path: &Path) -> PathBuf {
     use std::path::Component;
     let mut out = PathBuf::new();
     for comp in path.components() {

@@ -1421,7 +1421,7 @@ fn verify_private_dir_meta(
     Ok(())
 }
 
-fn remove_dir_if_exists(dir: &Path) -> Result<(), GroveError> {
+pub(crate) fn remove_dir_if_exists(dir: &Path) -> Result<(), GroveError> {
     if lstat_optional(dir)?.is_none() {
         return Ok(());
     }
@@ -1441,7 +1441,7 @@ fn unlink_if_exists(path: &Path) -> Result<(), GroveError> {
     Ok(())
 }
 
-fn lstat_optional(path: &Path) -> Result<Option<fs::Metadata>, GroveError> {
+pub(crate) fn lstat_optional(path: &Path) -> Result<Option<fs::Metadata>, GroveError> {
     match fs::symlink_metadata(path) {
         Ok(meta) => Ok(Some(meta)),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),

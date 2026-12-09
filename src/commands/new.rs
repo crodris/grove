@@ -337,7 +337,7 @@ pub fn exec(
     Ok(())
 }
 
-fn default_worktrees_dir(common_dir: &Path) -> PathBuf {
+pub(crate) fn default_worktrees_dir(common_dir: &Path) -> PathBuf {
     if common_dir.file_name() == Some(OsStr::new(".git")) {
         if let Some(repo_dir) = common_dir.parent() {
             let parent = repo_dir.parent().unwrap_or_else(|| Path::new("/"));
@@ -359,7 +359,7 @@ fn default_worktrees_dir(common_dir: &Path) -> PathBuf {
     parent.join(format!("{name}-worktrees"))
 }
 
-fn sanitize_branch_slug(branch: &str) -> String {
+pub(crate) fn sanitize_branch_slug(branch: &str) -> String {
     let mut out = String::new();
     let mut prev_dash = false;
     for ch in branch.chars() {
@@ -473,7 +473,7 @@ fn ref_resolves_to_commit(
     Ok(out.status.success())
 }
 
-fn resolve_worktree_gitdir(wt_path: &Path) -> Result<PathBuf, GroveError> {
+pub(crate) fn resolve_worktree_gitdir(wt_path: &Path) -> Result<PathBuf, GroveError> {
     let wt_root = SafeRoot::open(wt_path)?;
     let raw = wt_root.read_capped(Path::new(".git"), 64 * 1024)?;
     let target = parse_gitdir_pointer(&raw).ok_or_else(|| {
@@ -490,7 +490,7 @@ fn resolve_worktree_gitdir(wt_path: &Path) -> Result<PathBuf, GroveError> {
     Ok(canonicalize_best_effort(&resolved))
 }
 
-fn uses_git_lfs(wt_path: &Path) -> bool {
+pub(crate) fn uses_git_lfs(wt_path: &Path) -> bool {
     let Ok(root) = SafeRoot::open(wt_path) else {
         return false;
     };

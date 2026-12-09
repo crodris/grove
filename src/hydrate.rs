@@ -8591,7 +8591,7 @@ fn compute_wall_clock_deadline(
     start_time + Duration::from_secs(effective_secs.max(1))
 }
 
-fn detect_in_progress_git_op(gitdir: &Path) -> Option<&'static str> {
+pub(crate) fn detect_in_progress_git_op(gitdir: &Path) -> Option<&'static str> {
     IN_PROGRESS_GIT_OPS
         .iter()
         .copied()

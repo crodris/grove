@@ -309,27 +309,107 @@ impl SafeRoot {
         let leaf_cstr = os_str_to_cstr(leaf)?;
 
         match lstat_at(parent_fd.as_raw_fd(), &leaf_cstr) {
+            Ok(st) => ensure_regular_lstat(&st, dst_rel, "replace")?,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+
+        let (tmp_cstr, copied, mut guard) = self.stream_to_staged_temp(
+            parent_fd.as_raw_fd(),
+            &mut src_file,
+            effective_mode,
+            is_secret,
+            running_total,
+            cap_bytes,
+            cap_description,
+        )?;
+
+        let rc = unsafe {
+            libc::renameat(
+                parent_fd.as_raw_fd(),
+                tmp_cstr.as_ptr(),
+                parent_fd.as_raw_fd(),
+                leaf_cstr.as_ptr(),
+            )
+        };
+        if rc < 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        guard.disarm();
+        fsync_dir_fd(parent_fd.as_raw_fd())?;
+        Ok(copied)
+    }
+
+    /// Streams a regular file from `src_root/src_rel` into `self/dst_rel` via an `O_CREAT | O_EXCL`
+    /// staged temp file + `fsync` + atomic no-replace rename without overwriting existing entries.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stream_copy_from_root_noreplace(
+        &self,
+        dst_rel: &Path,
+        src_root: &SafeRoot,
+        src_rel: &Path,
+        mode: u32,
+        is_secret: bool,
+        running_total: &mut u64,
+        cap_bytes: Option<u64>,
+        cap_description: &str,
+    ) -> Result<WriteOutcome, GroveError> {
+        let mut src_file = src_root.open_regular_file(src_rel)?;
+        let effective_mode = validate_write_mode(mode, is_secret)?;
+        let components = validate_non_empty_rel_path(dst_rel)?;
+        let (parents, leaf) = split_parent_leaf(&components);
+        let parent_fd = self.ensure_parent_dirs(parents, dst_rel)?;
+        let leaf_cstr = os_str_to_cstr(leaf)?;
+
+        match lstat_at(parent_fd.as_raw_fd(), &leaf_cstr) {
             Ok(st) => {
-                let kind = st.st_mode & libc::S_IFMT;
-                if kind == libc::S_IFLNK {
-                    return Err(GroveError::SafetyRefusal(format!(
-                        "refusing to replace symlink at {}",
-                        dst_rel.display()
-                    )));
-                }
-                if kind != libc::S_IFREG {
-                    return Err(GroveError::SafetyRefusal(format!(
-                        "refusing to replace non-regular entry at {}",
-                        dst_rel.display()
-                    )));
-                }
+                ensure_regular_lstat(&st, dst_rel, "replace")?;
+                return Ok(WriteOutcome::AlreadyExists);
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => return Err(err.into()),
         }
 
-        let (tmp_cstr, mut dst_file, mut guard) =
-            self.open_staged_temp_writer(parent_fd.as_raw_fd(), effective_mode, is_secret)?;
+        let (tmp_cstr, _copied, mut guard) = self.stream_to_staged_temp(
+            parent_fd.as_raw_fd(),
+            &mut src_file,
+            effective_mode,
+            is_secret,
+            running_total,
+            cap_bytes,
+            cap_description,
+        )?;
+
+        if rename_noreplace_at(parent_fd.as_raw_fd(), &tmp_cstr, &leaf_cstr)? {
+            guard.disarm();
+            fsync_dir_fd(parent_fd.as_raw_fd())?;
+            return Ok(WriteOutcome::Created);
+        }
+
+        drop(guard);
+        match lstat_at(parent_fd.as_raw_fd(), &leaf_cstr) {
+            Ok(st) => {
+                ensure_regular_lstat(&st, dst_rel, "replace")?;
+                Ok(WriteOutcome::AlreadyExists)
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(WriteOutcome::AlreadyExists),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stream_to_staged_temp(
+        &self,
+        parent_fd: RawFd,
+        src_file: &mut File,
+        effective_mode: u32,
+        is_secret: bool,
+        running_total: &mut u64,
+        cap_bytes: Option<u64>,
+        cap_description: &str,
+    ) -> Result<(CString, u64, TempFileGuard), GroveError> {
+        let (tmp_cstr, mut dst_file, guard) =
+            self.open_staged_temp_writer(parent_fd, effective_mode, is_secret)?;
         let mut buf = [0u8; 64 * 1024];
         let mut copied = 0u64;
         loop {
@@ -353,21 +433,7 @@ impl SafeRoot {
 
         fsync_file_fd(dst_file.as_raw_fd())?;
         drop(dst_file);
-
-        let rc = unsafe {
-            libc::renameat(
-                parent_fd.as_raw_fd(),
-                tmp_cstr.as_ptr(),
-                parent_fd.as_raw_fd(),
-                leaf_cstr.as_ptr(),
-            )
-        };
-        if rc < 0 {
-            return Err(io::Error::last_os_error().into());
-        }
-        guard.disarm();
-        fsync_dir_fd(parent_fd.as_raw_fd())?;
-        Ok(copied)
+        Ok((tmp_cstr, copied, guard))
     }
 
     /// Calls `fsync()` on a regular file beneath the root without following symlinks.
@@ -1244,6 +1310,23 @@ fn validate_non_empty_rel_path(rel: &Path) -> Result<Vec<OsString>, GroveError> 
         )));
     }
     Ok(components)
+}
+
+fn ensure_regular_lstat(st: &libc::stat, rel: &Path, verb: &str) -> Result<(), GroveError> {
+    let kind = st.st_mode & libc::S_IFMT;
+    if kind == libc::S_IFLNK {
+        return Err(GroveError::SafetyRefusal(format!(
+            "refusing to {verb} symlink at {}",
+            rel.display()
+        )));
+    }
+    if kind != libc::S_IFREG {
+        return Err(GroveError::SafetyRefusal(format!(
+            "refusing to {verb} non-regular entry at {}",
+            rel.display()
+        )));
+    }
+    Ok(())
 }
 
 fn validate_write_mode(mode: u32, is_secret: bool) -> Result<u32, GroveError> {

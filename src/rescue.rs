@@ -9,7 +9,8 @@ use crate::config::{
 use crate::env_sync::is_secret_path;
 use crate::exit::GroveError;
 use crate::git::{
-    canonicalize_best_effort, resolve_head_oid_pretrust, GitMode, GitRunner, ResolvedBaseline,
+    canonicalize_best_effort, resolve_head_oid_pretrust, resolve_head_oid_pretrust_in_wt, GitMode,
+    GitRunner, ResolvedBaseline,
 };
 use crate::hydrate::is_process_active;
 use crate::locks::LockManager;
@@ -818,18 +819,30 @@ fn query_object_format(git: &GitRunner, repo_gitdir: &Path) -> Result<String, Gr
     Ok("sha1".to_string())
 }
 
-fn query_is_shallow(git: &GitRunner, gitdir: &Path) -> Result<bool, GroveError> {
-    let out = git.run_checked(
-        GitMode::ReadOnly,
-        gitdir,
-        &[
-            OsStr::new("--no-replace-objects"),
-            OsStr::new("--git-dir"),
-            gitdir.as_os_str(),
-            OsStr::new("rev-parse"),
-            OsStr::new("--is-shallow-repository"),
-        ],
-    )?;
+pub(crate) fn query_is_shallow(git: &GitRunner, gitdir: &Path) -> Result<bool, GroveError> {
+    query_is_shallow_in_wt(git, gitdir, None)
+}
+
+fn query_is_shallow_in_wt(
+    git: &GitRunner,
+    gitdir: &Path,
+    work_tree: Option<&Path>,
+) -> Result<bool, GroveError> {
+    let cwd = work_tree.unwrap_or(gitdir);
+    let mut args = vec![
+        OsStr::new("--no-replace-objects"),
+        OsStr::new("--git-dir"),
+        gitdir.as_os_str(),
+    ];
+    if let Some(wt) = work_tree {
+        args.push(OsStr::new("--work-tree"));
+        args.push(wt.as_os_str());
+    }
+    args.extend([
+        OsStr::new("rev-parse"),
+        OsStr::new("--is-shallow-repository"),
+    ]);
+    let out = git.run_checked(GitMode::ReadOnly, cwd, &args)?;
     Ok(out.stdout_lossy().trim() == "true")
 }
 
@@ -942,22 +955,34 @@ fn copy_and_parse_shallow(
     Ok(boundaries)
 }
 
-fn query_symbolic_head_branch(
+pub(crate) fn query_symbolic_head_branch(
     git: &GitRunner,
     gitdir: &Path,
 ) -> Result<Option<String>, GroveError> {
-    let out = git.run(
-        GitMode::ReadOnly,
-        gitdir,
-        &[
-            OsStr::new("--no-replace-objects"),
-            OsStr::new("--git-dir"),
-            gitdir.as_os_str(),
-            OsStr::new("symbolic-ref"),
-            OsStr::new("--quiet"),
-            OsStr::new("HEAD"),
-        ],
-    )?;
+    query_symbolic_head_branch_in_wt(git, gitdir, None)
+}
+
+fn query_symbolic_head_branch_in_wt(
+    git: &GitRunner,
+    gitdir: &Path,
+    work_tree: Option<&Path>,
+) -> Result<Option<String>, GroveError> {
+    let cwd = work_tree.unwrap_or(gitdir);
+    let mut args = vec![
+        OsStr::new("--no-replace-objects"),
+        OsStr::new("--git-dir"),
+        gitdir.as_os_str(),
+    ];
+    if let Some(wt) = work_tree {
+        args.push(OsStr::new("--work-tree"));
+        args.push(wt.as_os_str());
+    }
+    args.extend([
+        OsStr::new("symbolic-ref"),
+        OsStr::new("--quiet"),
+        OsStr::new("HEAD"),
+    ]);
+    let out = git.run(GitMode::ReadOnly, cwd, &args)?;
     if !out.status.success() {
         return Ok(None);
     }
@@ -975,23 +1000,32 @@ fn query_symbolic_head_branch(
     }
 }
 
-fn commit_exists(git: &GitRunner, gitdir: &Path, oid: &str) -> Result<bool, GroveError> {
+pub(crate) fn commit_exists(git: &GitRunner, gitdir: &Path, oid: &str) -> Result<bool, GroveError> {
+    commit_exists_in_wt(git, gitdir, None, oid)
+}
+
+fn commit_exists_in_wt(
+    git: &GitRunner,
+    gitdir: &Path,
+    work_tree: Option<&Path>,
+    oid: &str,
+) -> Result<bool, GroveError> {
     if oid.is_empty() || oid.starts_with('-') || oid.bytes().all(|b| b == b'0') {
         return Ok(false);
     }
+    let cwd = work_tree.unwrap_or(gitdir);
     let spec = format!("{oid}^{{commit}}");
-    let out = git.run(
-        GitMode::ReadOnly,
-        gitdir,
-        &[
-            OsStr::new("--no-replace-objects"),
-            OsStr::new("--git-dir"),
-            gitdir.as_os_str(),
-            OsStr::new("cat-file"),
-            OsStr::new("-e"),
-            OsStr::new(&spec),
-        ],
-    )?;
+    let mut args = vec![
+        OsStr::new("--no-replace-objects"),
+        OsStr::new("--git-dir"),
+        gitdir.as_os_str(),
+    ];
+    if let Some(wt) = work_tree {
+        args.push(OsStr::new("--work-tree"));
+        args.push(wt.as_os_str());
+    }
+    args.extend([OsStr::new("cat-file"), OsStr::new("-e"), OsStr::new(&spec)]);
+    let out = git.run(GitMode::ReadOnly, cwd, &args)?;
     Ok(out.status.success())
 }
 
@@ -1620,6 +1654,7 @@ fn collect_diff_files_paths(
             wt.as_os_str(),
             OsStr::new("diff-files"),
             OsStr::new("--name-only"),
+            OsStr::new("--ignore-submodules=all"),
             OsStr::new("-z"),
         ],
     )?;
@@ -1874,16 +1909,18 @@ fn is_commit_reachable_from_any(
     Ok(out.stdout_lossy().trim().is_empty())
 }
 
-fn filter_unreachable_commits(
+fn filter_unreachable_commits_in_wt(
     git: &GitRunner,
     gitdir: &Path,
+    work_tree: Option<&Path>,
     candidates: &[String],
     surviving_oids: &BTreeSet<String>,
 ) -> Result<Vec<String>, GroveError> {
+    let cwd = work_tree.unwrap_or(gitdir);
     let mut valid_candidates = Vec::new();
     let mut seen = HashSet::new();
     for oid in candidates {
-        if seen.insert(oid.clone()) && commit_exists(git, gitdir, oid)? {
+        if seen.insert(oid.clone()) && commit_exists_in_wt(git, gitdir, work_tree, oid)? {
             valid_candidates.push(oid.clone());
         }
     }
@@ -1904,18 +1941,17 @@ fn filter_unreachable_commits(
         stdin.push_str(s);
         stdin.push('\n');
     }
-    let out = git.run_with_stdin(
-        GitMode::ReadOnly,
-        gitdir,
-        &[
-            OsStr::new("--no-replace-objects"),
-            OsStr::new("--git-dir"),
-            gitdir.as_os_str(),
-            OsStr::new("rev-list"),
-            OsStr::new("--stdin"),
-        ],
-        stdin.as_bytes(),
-    )?;
+    let mut args = vec![
+        OsStr::new("--no-replace-objects"),
+        OsStr::new("--git-dir"),
+        gitdir.as_os_str(),
+    ];
+    if let Some(wt) = work_tree {
+        args.push(OsStr::new("--work-tree"));
+        args.push(wt.as_os_str());
+    }
+    args.extend([OsStr::new("rev-list"), OsStr::new("--stdin")]);
+    let out = git.run_with_stdin(GitMode::ReadOnly, cwd, &args, stdin.as_bytes())?;
     if !out.status.success() {
         return Err(GroveError::Operational(format!(
             "git rev-list unreachable filter failed: {}",
@@ -1985,6 +2021,7 @@ fn run_merge_base_independent(
     Ok(tips)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_unreachable_reflog_and_worktree_refs(
     git: &GitRunner,
     active_gitdir: &Path,
@@ -1994,22 +2031,49 @@ fn collect_unreachable_reflog_and_worktree_refs(
     surviving_oids: &BTreeSet<String>,
     candidate_refs: &mut BTreeMap<String, String>,
 ) -> Result<(), GroveError> {
+    collect_unreachable_reflog_and_worktree_refs_in_wt(
+        git,
+        active_gitdir,
+        None,
+        admin_backup_dir,
+        tmp_bare_dir,
+        head_oid,
+        surviving_oids,
+        candidate_refs,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_unreachable_reflog_and_worktree_refs_in_wt(
+    git: &GitRunner,
+    active_gitdir: &Path,
+    work_tree: Option<&Path>,
+    admin_backup_dir: Option<&Path>,
+    tmp_bare_dir: &Path,
+    head_oid: Option<&str>,
+    surviving_oids: &BTreeSet<String>,
+    candidate_refs: &mut BTreeMap<String, String>,
+) -> Result<(), GroveError> {
+    let cwd = work_tree.unwrap_or(active_gitdir);
     let mut reflog_candidates = Vec::new();
     if head_oid.is_some() {
-        let out = git.run(
-            GitMode::ReadOnly,
-            active_gitdir,
-            &[
-                OsStr::new("--no-replace-objects"),
-                OsStr::new("--git-dir"),
-                active_gitdir.as_os_str(),
-                OsStr::new("reflog"),
-                OsStr::new("show"),
-                OsStr::new("--format=%H"),
-                OsStr::new("HEAD"),
-                OsStr::new("--"),
-            ],
-        )?;
+        let mut args = vec![
+            OsStr::new("--no-replace-objects"),
+            OsStr::new("--git-dir"),
+            active_gitdir.as_os_str(),
+        ];
+        if let Some(wt) = work_tree {
+            args.push(OsStr::new("--work-tree"));
+            args.push(wt.as_os_str());
+        }
+        args.extend([
+            OsStr::new("reflog"),
+            OsStr::new("show"),
+            OsStr::new("--format=%H"),
+            OsStr::new("HEAD"),
+            OsStr::new("--"),
+        ]);
+        let out = git.run(GitMode::ReadOnly, cwd, &args)?;
         if out.status.success() {
             for line in out.stdout_lossy().lines() {
                 let oid = line.trim();
@@ -2021,18 +2085,21 @@ fn collect_unreachable_reflog_and_worktree_refs(
     }
 
     let mut worktree_ref_pairs: BTreeMap<String, String> = BTreeMap::new();
-    let wt_refs_out = git.run(
-        GitMode::ReadOnly,
-        active_gitdir,
-        &[
-            OsStr::new("--no-replace-objects"),
-            OsStr::new("--git-dir"),
-            active_gitdir.as_os_str(),
-            OsStr::new("for-each-ref"),
-            OsStr::new("--format=%(objectname)%00%(refname)"),
-            OsStr::new("refs/worktree"),
-        ],
-    )?;
+    let mut wt_ref_args = vec![
+        OsStr::new("--no-replace-objects"),
+        OsStr::new("--git-dir"),
+        active_gitdir.as_os_str(),
+    ];
+    if let Some(wt) = work_tree {
+        wt_ref_args.push(OsStr::new("--work-tree"));
+        wt_ref_args.push(wt.as_os_str());
+    }
+    wt_ref_args.extend([
+        OsStr::new("for-each-ref"),
+        OsStr::new("--format=%(objectname)%00%(refname)"),
+        OsStr::new("refs/worktree"),
+    ]);
+    let wt_refs_out = git.run(GitMode::ReadOnly, cwd, &wt_ref_args)?;
     if wt_refs_out.status.success() {
         parse_worktree_ref_dump(&wt_refs_out.stdout, &mut worktree_ref_pairs);
     }
@@ -2071,7 +2138,7 @@ fn collect_unreachable_reflog_and_worktree_refs(
     // Check `refs/worktree/*` first.
     let wt_oids: Vec<String> = worktree_ref_pairs.values().cloned().collect();
     let unreachable_wt_oids: HashSet<String> =
-        filter_unreachable_commits(git, tmp_bare_dir, &wt_oids, surviving_oids)?
+        filter_unreachable_commits_in_wt(git, tmp_bare_dir, None, &wt_oids, surviving_oids)?
             .into_iter()
             .collect();
     for (refname, oid) in worktree_ref_pairs {
@@ -2090,8 +2157,13 @@ fn collect_unreachable_reflog_and_worktree_refs(
     for oid in candidate_refs.values() {
         reflog_excl.insert(oid.clone());
     }
-    let unreachable_reflog =
-        filter_unreachable_commits(git, tmp_bare_dir, &reflog_candidates, &reflog_excl)?;
+    let unreachable_reflog = filter_unreachable_commits_in_wt(
+        git,
+        tmp_bare_dir,
+        None,
+        &reflog_candidates,
+        &reflog_excl,
+    )?;
     let independent_tips = reduce_independent_tips(git, tmp_bare_dir, &unreachable_reflog)?;
     for (idx, tip) in independent_tips.into_iter().enumerate() {
         candidate_refs.insert(format!("refs/grove/reflog/{idx}"), tip);
@@ -2549,13 +2621,14 @@ fn rescue_submodules_and_nested_repos(
             rescued_symlinks,
         )?;
 
-        let remote_url = query_nested_remote_url(req.git, &sub_gitdir)?;
+        let remote_url = query_nested_remote_url(req.git, &sub_gitdir, &sub_wt)?;
         let bundle_rel = encode_nested_bundle_rel(rel_str);
         nested_idx += 1;
 
         let exported = export_and_verify_nested_bundle(
             req.git,
             &sub_gitdir,
+            &sub_wt,
             kind,
             tmp_work_dir,
             nested_idx,
@@ -2576,7 +2649,7 @@ fn rescue_submodules_and_nested_repos(
     Ok(())
 }
 
-fn discover_initialized_submodules(
+pub(crate) fn discover_initialized_submodules(
     git: &GitRunner,
     active_gitdir: &Path,
     wt: &Path,
@@ -2628,7 +2701,7 @@ fn discover_initialized_submodules(
     Ok(subs)
 }
 
-fn resolve_nested_gitdir(
+pub(crate) fn resolve_nested_gitdir(
     wt: &Path,
     wt_root: &SafeRoot,
     rel: &Path,
@@ -2667,7 +2740,7 @@ fn resolve_nested_gitdir(
     }
 }
 
-fn ensure_nested_repo_clean(
+pub(crate) fn ensure_nested_repo_clean(
     git: &GitRunner,
     sub_gitdir: &Path,
     sub_wt: &Path,
@@ -2706,14 +2779,17 @@ fn ensure_nested_repo_clean(
 fn query_nested_remote_url(
     git: &GitRunner,
     sub_gitdir: &Path,
+    sub_wt: &Path,
 ) -> Result<Option<String>, GroveError> {
     let origin_out = git.run(
         GitMode::ReadOnly,
-        sub_gitdir,
+        sub_wt,
         &[
             OsStr::new("--no-replace-objects"),
             OsStr::new("--git-dir"),
             sub_gitdir.as_os_str(),
+            OsStr::new("--work-tree"),
+            sub_wt.as_os_str(),
             OsStr::new("config"),
             OsStr::new("--get"),
             OsStr::new("remote.origin.url"),
@@ -2728,11 +2804,13 @@ fn query_nested_remote_url(
 
     let remotes_out = git.run(
         GitMode::ReadOnly,
-        sub_gitdir,
+        sub_wt,
         &[
             OsStr::new("--no-replace-objects"),
             OsStr::new("--git-dir"),
             sub_gitdir.as_os_str(),
+            OsStr::new("--work-tree"),
+            sub_wt.as_os_str(),
             OsStr::new("remote"),
         ],
     )?;
@@ -2746,11 +2824,13 @@ fn query_nested_remote_url(
             let key = format!("remote.{first_remote}.url");
             let out = git.run(
                 GitMode::ReadOnly,
-                sub_gitdir,
+                sub_wt,
                 &[
                     OsStr::new("--no-replace-objects"),
                     OsStr::new("--git-dir"),
                     sub_gitdir.as_os_str(),
+                    OsStr::new("--work-tree"),
+                    sub_wt.as_os_str(),
                     OsStr::new("config"),
                     OsStr::new("--get"),
                     OsStr::new(&key),
@@ -2772,6 +2852,7 @@ fn query_nested_remote_url(
 fn export_and_verify_nested_bundle(
     git: &GitRunner,
     sub_gitdir: &Path,
+    sub_wt: &Path,
     kind: NestedKind,
     tmp_work_dir: &Path,
     idx: usize,
@@ -2781,11 +2862,13 @@ fn export_and_verify_nested_bundle(
 ) -> Result<bool, GroveError> {
     let sub_common_out = git.run_checked(
         GitMode::ReadOnly,
-        sub_gitdir,
+        sub_wt,
         &[
             OsStr::new("--no-replace-objects"),
             OsStr::new("--git-dir"),
             sub_gitdir.as_os_str(),
+            OsStr::new("--work-tree"),
+            sub_wt.as_os_str(),
             OsStr::new("rev-parse"),
             OsStr::new("--path-format=absolute"),
             OsStr::new("--git-common-dir"),
@@ -2796,8 +2879,8 @@ fn export_and_verify_nested_bundle(
         canonicalize_best_effort(Path::new(sub_common_raw.trim_end_matches(['\r', '\n'])));
     let sub_objects_dir = sub_common_dir.join("objects");
 
-    let sub_head_oid = resolve_head_oid_pretrust(git, sub_gitdir)?;
-    let sub_refs = list_all_refs_in_repo(git, sub_gitdir)?;
+    let sub_head_oid = resolve_head_oid_pretrust_in_wt(git, sub_gitdir, Some(sub_wt))?;
+    let sub_refs = list_all_refs_in_repo(git, sub_gitdir, Some(sub_wt))?;
 
     if kind == NestedKind::Submodule {
         let mut remote_oids = BTreeSet::new();
@@ -2814,11 +2897,13 @@ fn export_and_verify_nested_bundle(
         }
         let reflog_out = git.run(
             GitMode::ReadOnly,
-            sub_gitdir,
+            sub_wt,
             &[
                 OsStr::new("--no-replace-objects"),
                 OsStr::new("--git-dir"),
                 sub_gitdir.as_os_str(),
+                OsStr::new("--work-tree"),
+                sub_wt.as_os_str(),
                 OsStr::new("reflog"),
                 OsStr::new("show"),
                 OsStr::new("--format=%H"),
@@ -2835,8 +2920,13 @@ fn export_and_verify_nested_bundle(
             }
         }
         if !remote_oids.is_empty() {
-            let unpushed =
-                filter_unreachable_commits(git, sub_gitdir, &local_candidates, &remote_oids)?;
+            let unpushed = filter_unreachable_commits_in_wt(
+                git,
+                sub_gitdir,
+                Some(sub_wt),
+                &local_candidates,
+                &remote_oids,
+            )?;
             if unpushed.is_empty() {
                 return Ok(false);
             }
@@ -2848,7 +2938,7 @@ fn export_and_verify_nested_bundle(
     }
 
     let object_format = query_object_format(git, &sub_common_dir)?;
-    let is_shallow = query_is_shallow(git, sub_gitdir)?;
+    let is_shallow = query_is_shallow_in_wt(git, sub_gitdir, Some(sub_wt))?;
     let is_partial = query_is_partial_clone(git, &sub_common_dir)?;
 
     let nested_bare = tmp_work_dir.join(format!("nested-{idx}.git"));
@@ -2885,7 +2975,7 @@ fn export_and_verify_nested_bundle(
     }
 
     if let Some(ref h) = sub_head_oid {
-        if let Some(sym_branch) = query_symbolic_head_branch(git, sub_gitdir)? {
+        if let Some(sym_branch) = query_symbolic_head_branch_in_wt(git, sub_gitdir, Some(sub_wt))? {
             let full_branch = if sym_branch.starts_with("refs/") {
                 sym_branch
             } else {
@@ -2941,9 +3031,10 @@ fn export_and_verify_nested_bundle(
     }
 
     let mut extra_refs = BTreeMap::new();
-    collect_unreachable_reflog_and_worktree_refs(
+    collect_unreachable_reflog_and_worktree_refs_in_wt(
         git,
         sub_gitdir,
+        Some(sub_wt),
         None,
         &nested_bare,
         sub_head_oid.as_deref(),
@@ -3030,18 +3121,23 @@ fn export_and_verify_nested_bundle(
 fn list_all_refs_in_repo(
     git: &GitRunner,
     gitdir: &Path,
+    work_tree: Option<&Path>,
 ) -> Result<BTreeMap<String, String>, GroveError> {
-    let out = git.run_checked(
-        GitMode::ReadOnly,
-        gitdir,
-        &[
-            OsStr::new("--no-replace-objects"),
-            OsStr::new("--git-dir"),
-            gitdir.as_os_str(),
-            OsStr::new("for-each-ref"),
-            OsStr::new("--format=%(objectname)%00%(refname)"),
-        ],
-    )?;
+    let cwd = work_tree.unwrap_or(gitdir);
+    let mut args = vec![
+        OsStr::new("--no-replace-objects"),
+        OsStr::new("--git-dir"),
+        gitdir.as_os_str(),
+    ];
+    if let Some(wt) = work_tree {
+        args.push(OsStr::new("--work-tree"));
+        args.push(wt.as_os_str());
+    }
+    args.extend([
+        OsStr::new("for-each-ref"),
+        OsStr::new("--format=%(objectname)%00%(refname)"),
+    ]);
+    let out = git.run_checked(GitMode::ReadOnly, cwd, &args)?;
     let mut map = BTreeMap::new();
     for line in out.stdout.split(|&b| b == b'\n') {
         if line.is_empty() {

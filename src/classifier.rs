@@ -319,6 +319,7 @@ pub fn classify_ignored_files(
             OsStr::new("-z"),
             OsStr::new("--untracked-files=all"),
             OsStr::new("--ignored=matching"),
+            OsStr::new("--ignore-submodules=all"),
         ],
     )?;
 
@@ -450,8 +451,8 @@ pub fn detect_flagged_edits(
         return Ok(FlaggedEditsReport::default());
     }
 
-    let filemode_enabled = query_core_filemode(git, &gitdir_canon)?;
-    let non_lfs_clean_drivers = query_non_lfs_clean_drivers(git, &gitdir_canon)?;
+    let filemode_enabled = query_core_filemode(git, &gitdir_canon, &wt_canon)?;
+    let non_lfs_clean_drivers = query_non_lfs_clean_drivers(git, &gitdir_canon, &wt_canon)?;
 
     let filtered_paths = if non_lfs_clean_drivers.is_empty() {
         HashSet::new()
@@ -1349,13 +1350,19 @@ fn parse_ls_files_vs_z(stdout: &[u8]) -> Vec<IndexEntry> {
     entries
 }
 
-fn query_core_filemode(git: &GitRunner, gitdir: &Path) -> Result<bool, GroveError> {
+fn query_core_filemode(
+    git: &GitRunner,
+    gitdir: &Path,
+    worktree_path: &Path,
+) -> Result<bool, GroveError> {
     let out = git.run(
         GitMode::ReadOnly,
-        gitdir,
+        worktree_path,
         &[
             OsStr::new("--git-dir"),
             gitdir.as_os_str(),
+            OsStr::new("--work-tree"),
+            worktree_path.as_os_str(),
             OsStr::new("config"),
             OsStr::new("--bool"),
             OsStr::new("--get"),
@@ -1376,13 +1383,16 @@ fn query_core_filemode(git: &GitRunner, gitdir: &Path) -> Result<bool, GroveErro
 fn query_non_lfs_clean_drivers(
     git: &GitRunner,
     gitdir: &Path,
+    worktree_path: &Path,
 ) -> Result<HashSet<String>, GroveError> {
     let out = git.run(
         GitMode::ReadOnly,
-        gitdir,
+        worktree_path,
         &[
             OsStr::new("--git-dir"),
             gitdir.as_os_str(),
+            OsStr::new("--work-tree"),
+            worktree_path.as_os_str(),
             OsStr::new("config"),
             OsStr::new("--name-only"),
             OsStr::new("-z"),
