@@ -1,4 +1,9 @@
-use crate::config::{CliOverrides, EffectiveConfig, GroveHome, RepoGroveToml, UserConfig};
+use crate::classifier::{classify_harness_origin, HarnessOrigin};
+use crate::commands::ls::{format_bytes, summarize_saved_snapshots};
+use crate::config::{
+    CliOverrides, EffectiveConfig, GroveHome, QuarantineMode, QuarantinePhase, RepoGroveToml,
+    UserConfig,
+};
 use crate::env_sync::{check_denylist, DenylistVerdict};
 use crate::exit::GroveError;
 use crate::gate::{check_gate0_pure_rust, check_remote_url_pin, Gate0Result, RemotePinStatus};
@@ -10,9 +15,11 @@ use crate::hooks::{
     GROVE_HOOK_SENTINEL,
 };
 use crate::hydrate::SanitizedToolEnv;
+use crate::proc_scan::is_pid_start_alive;
+use crate::quarantine::list_quarantine_records;
 use crate::safe_fs::SafeRoot;
 use crate::{canonicalize_best_effort, home_dir, resolve_target_dir};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::ffi::{CString, OsStr};
 use std::fs;
 use std::io::Write;
@@ -210,6 +217,11 @@ pub fn run_doctor_to_writer(
                 target_dir.display()
             )));
         }
+        report_recovery_health(&home_ro, &[], out)?;
+        let saved_summary = summarize_saved_snapshots(&home_ro);
+        if let Some(ref notice) = saved_summary.retention_notice {
+            writeln!(out, "Notice: {notice}")?;
+        }
         writeln!(out, "Repository: none detected at {}", target_dir.display())?;
         return Ok(());
     };
@@ -391,7 +403,12 @@ pub fn run_doctor_to_writer(
         }
     }
 
+    let saved_summary = summarize_saved_snapshots(&home_ro);
+
     if !scan {
+        if let Some(ref notice) = saved_summary.retention_notice {
+            writeln!(out, "Notice: {notice}")?;
+        }
         return Ok(());
     }
 
@@ -585,15 +602,42 @@ pub fn run_doctor_to_writer(
 
     // 4. Worktree Sprawl & Recovery Store Summary
     writeln!(out, "\n[Worktree Sprawl & Recovery Disk Usage]")?;
-    let mut counts: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let user_home = home_dir();
+    let t3_worktrees_dir = std::env::var_os("T3_WORKTREES_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+
+    let mut sprawl = [0usize; 6];
+    let mut prunable_count = 0usize;
     for wt in &worktrees {
-        let origin = classify_harness_origin(wt);
-        *counts.entry(origin).or_insert(0) += 1;
+        if wt.is_prunable || (!wt.is_bare && fs::symlink_metadata(&wt.path).is_err()) {
+            prunable_count += 1;
+        }
+        let origin = classify_harness_origin(wt, user_home.as_deref(), t3_worktrees_dir.as_deref());
+        sprawl[harness_index(origin)] += 1;
     }
-    if counts.is_empty() {
-        writeln!(out, "  Worktrees: 0")?;
+
+    let ordered_origins = [
+        HarnessOrigin::T3,
+        HarnessOrigin::Claude,
+        HarnessOrigin::Codex,
+        HarnessOrigin::Fathom,
+        HarnessOrigin::Grove,
+        HarnessOrigin::Manual,
+    ];
+    let summary: Vec<String> = ordered_origins
+        .iter()
+        .map(|origin| format!("{}={}", origin.as_str(), sprawl[harness_index(*origin)]))
+        .collect();
+    if prunable_count > 0 {
+        writeln!(
+            out,
+            "  Worktrees ({} total, {} prunable): {}",
+            worktrees.len(),
+            prunable_count,
+            summary.join(", ")
+        )?;
     } else {
-        let summary: Vec<String> = counts.iter().map(|(k, v)| format!("{k}={v}")).collect();
         writeln!(
             out,
             "  Worktrees ({} total): {}",
@@ -602,13 +646,17 @@ pub fn run_doctor_to_writer(
         )?;
     }
 
-    let saved_bytes = dir_size_readonly(&home_ro.saved_dir());
     writeln!(
         out,
-        "  Saved snapshots ({}): {} bytes",
-        home_ro.saved_dir().display(),
-        saved_bytes
+        "  Saved snapshots ({}): {} snapshot(s), {} ({} bytes)",
+        saved_summary.dir.display(),
+        saved_summary.count,
+        format_bytes(saved_summary.total_bytes),
+        saved_summary.total_bytes
     )?;
+    if let Some(ref notice) = saved_summary.retention_notice {
+        writeln!(out, "  Notice: {notice}")?;
+    }
 
     Ok(())
 }
@@ -694,24 +742,49 @@ fn report_recovery_health(
     worktrees: &[WorktreeInfo],
     out: &mut dyn Write,
 ) -> Result<(), GroveError> {
-    let mut quarantine_records = 0usize;
-    if let Ok(repo_dirs) = fs::read_dir(home_ro.quarantine_dir()) {
-        for repo_dir in repo_dirs.flatten() {
-            if let Ok(entries) = fs::read_dir(repo_dir.path()) {
-                for entry in entries.flatten() {
-                    if entry.path().extension().and_then(|e| e.to_str()) == Some("json") {
-                        quarantine_records += 1;
-                    }
+    match list_quarantine_records(home_ro, None) {
+        Ok(records) => {
+            for aq in records {
+                let id = aq
+                    .record_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("unknown");
+                let rec = &aq.record;
+                let liveness = if is_pid_start_alive(rec.pid, &rec.started_at_os) {
+                    "ACTIVE PID"
+                } else {
+                    "DEAD PID"
+                };
+                let phase_str = quarantine_phase_str(rec.phase);
+                let mode_str = quarantine_mode_str(rec.mode);
+                let snapshot_part = match rec.snapshot_id.as_deref() {
+                    Some(sid) => format!(", snapshot={sid}"),
+                    None => String::new(),
+                };
+
+                if rec.phase == QuarantinePhase::Deleting {
+                    writeln!(
+                        out,
+                        "WARNING: quarantine record {id} (repo={}, phase={phase_str}, mode={mode_str}, pid={}, {liveness}, path={}{snapshot_part}): run `grove restore --recover-quarantine {id} --finish` (--rollback is unavailable in deleting phase)",
+                        rec.repo_id, rec.pid, rec.original_path
+                    )?;
+                } else {
+                    writeln!(
+                        out,
+                        "WARNING: quarantine record {id} (repo={}, phase={phase_str}, mode={mode_str}, pid={}, {liveness}, path={}{snapshot_part}): run `grove restore --recover-quarantine {id} --rollback|--finish`",
+                        rec.repo_id, rec.pid, rec.original_path
+                    )?;
                 }
             }
         }
-    }
-    if quarantine_records > 0 {
-        writeln!(
-            out,
-            "WARNING: found {quarantine_records} active/dead quarantine record(s) in {}; inspect via `grove restore --recover-quarantine`",
-            home_ro.quarantine_dir().display()
-        )?;
+        Err(err) => {
+            writeln!(
+                out,
+                "WARNING: failed to inspect quarantine records in {}: {err}",
+                home_ro.quarantine_dir().display()
+            )?;
+        }
     }
 
     for wt in worktrees {
@@ -728,51 +801,29 @@ fn report_recovery_health(
     Ok(())
 }
 
-fn classify_harness_origin(wt: &WorktreeInfo) -> &'static str {
-    if let Ok(origin) = fs::read_to_string(wt.gitdir.join("grove-origin")) {
-        if origin.trim() == "grove" {
-            return "grove";
-        }
+fn quarantine_phase_str(phase: QuarantinePhase) -> &'static str {
+    match phase {
+        QuarantinePhase::PreRename => "pre_rename",
+        QuarantinePhase::Quarantined => "quarantined",
+        QuarantinePhase::Rescued => "rescued",
+        QuarantinePhase::Deleting => "deleting",
     }
-    let path_str = wt.path.to_string_lossy();
-    if let Some(t3_dir) = std::env::var_os("T3_WORKTREES_DIR").filter(|v| !v.is_empty()) {
-        if wt.path.starts_with(Path::new(&t3_dir)) {
-            return "t3";
-        }
-    }
-    if path_str.contains("/.t3/worktrees/") {
-        return "t3";
-    }
-    if path_str.contains("/.claude/worktrees/") {
-        return "claude";
-    }
-    if path_str.contains("/.codex/worktrees/") {
-        return "codex";
-    }
-    if path_str.contains("/.fathom/") {
-        return "fathom";
-    }
-    "manual"
 }
 
-fn dir_size_readonly(dir: &Path) -> u64 {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return 0;
-    };
-    let mut total = 0u64;
-    for entry in entries.flatten() {
-        let p = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&p) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() {
-            continue;
-        }
-        if meta.is_dir() {
-            total = total.saturating_add(dir_size_readonly(&p));
-        } else if meta.is_file() {
-            total = total.saturating_add(meta.len());
-        }
+fn quarantine_mode_str(mode: QuarantineMode) -> &'static str {
+    match mode {
+        QuarantineMode::Rm => "rm",
+        QuarantineMode::Sync => "sync",
     }
-    total
+}
+
+fn harness_index(origin: HarnessOrigin) -> usize {
+    match origin {
+        HarnessOrigin::T3 => 0,
+        HarnessOrigin::Claude => 1,
+        HarnessOrigin::Codex => 2,
+        HarnessOrigin::Fathom => 3,
+        HarnessOrigin::Grove => 4,
+        HarnessOrigin::Manual => 5,
+    }
 }
