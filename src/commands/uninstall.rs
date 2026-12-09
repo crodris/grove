@@ -47,9 +47,11 @@ pub fn exec(
 
     let common_dir = resolve_common_dir_for_uninstall(&target_dir)?;
 
-    if with_worktrees {
-        remove_grove_linked_worktrees_before_config_lock(&common_dir)?;
-    }
+    let rescued_in_this_run = if with_worktrees {
+        remove_grove_linked_worktrees_before_config_lock(&common_dir)?
+    } else {
+        Vec::new()
+    };
 
     let home = GroveHome::ensure_initialized()?;
     let locks = LockManager::from_home(&home);
@@ -67,7 +69,7 @@ pub fn exec(
     if let Some(ref rid) = removed_repo_id {
         if purge_saved {
             let _saved_lock = locks.acquire_saved(rid, None)?;
-            purge_saved_snapshots(&home, rid)?;
+            purge_saved_snapshots(&home, rid, &rescued_in_this_run)?;
         }
 
         let remaining_quarantines = list_quarantine_records(&home, Some(rid))?;
@@ -227,7 +229,11 @@ fn prune_repo_slots(home: &GroveHome, repo_id: &str) -> Result<(), GroveError> {
     Ok(())
 }
 
-fn purge_saved_snapshots(home: &GroveHome, repo_id: &str) -> Result<(), GroveError> {
+fn purge_saved_snapshots(
+    home: &GroveHome,
+    repo_id: &str,
+    extra_protected_snapshots: &[String],
+) -> Result<(), GroveError> {
     let repo_saved_dir = home.saved_dir().join(repo_id);
     let Some(repo_meta) = lstat_optional(&repo_saved_dir)? else {
         return Ok(());
@@ -239,14 +245,17 @@ fn purge_saved_snapshots(home: &GroveHome, repo_id: &str) -> Result<(), GroveErr
         )));
     }
 
-    // Protect any `snapshot_id` referenced by an active `$GROVE_HOME/quarantine/<repo-id>/` record (§6.6).
+    // Protect any `snapshot_id` referenced by an active `$GROVE_HOME/quarantine/<repo-id>/` record (§6.6)
+    // as well as rescue snapshots created during `--with-worktrees` in this same invocation.
     // Fail closed if any quarantine record cannot be read or parsed before deleting any saved snapshot.
-    let protected = collect_quarantine_referenced_snapshots(home, repo_id)?;
-    if protected.is_empty() {
-        let saved_root = SafeRoot::open(&home.saved_dir())?;
-        saved_root.remove_dir_all_beneath(Path::new(repo_id))?;
-        return Ok(());
-    }
+    // Never use a blind `remove_dir_all` fast path so concurrent `.staging-...` directories are preserved.
+    let quarantine_protected = collect_quarantine_referenced_snapshots(home, repo_id)?;
+    let freshly_rescued: HashSet<&str> = extra_protected_snapshots
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let mut protected = quarantine_protected.clone();
+    protected.extend(extra_protected_snapshots.iter().cloned());
 
     for branch_entry in fs::read_dir(&repo_saved_dir)? {
         let branch_entry = branch_entry?;
@@ -303,7 +312,16 @@ fn purge_saved_snapshots(home: &GroveHome, repo_id: &str) -> Result<(), GroveErr
                 || manifest_sid.is_some_and(|sid| protected.contains(sid))
             {
                 let preserved_id = manifest_sid.unwrap_or(snap_name);
-                eprintln!("grove: preserved quarantine-referenced snapshot {preserved_id}");
+                let is_fresh_only = (freshly_rescued.contains(snap_name)
+                    || manifest_sid.is_some_and(|sid| freshly_rescued.contains(sid)))
+                    && !quarantine_protected.contains(preserved_id);
+                if is_fresh_only {
+                    eprintln!(
+                        "grove: preserved rescue snapshot {preserved_id} created during this uninstall"
+                    );
+                } else {
+                    eprintln!("grove: preserved quarantine-referenced snapshot {preserved_id}");
+                }
                 continue;
             }
 
@@ -317,17 +335,52 @@ fn purge_saved_snapshots(home: &GroveHome, repo_id: &str) -> Result<(), GroveErr
             let _ = fs::remove_dir(&branch_path);
         }
     }
+
+    if fs::read_dir(&repo_saved_dir)
+        .map(|mut rd| rd.next().is_none())
+        .unwrap_or(false)
+    {
+        let _ = fs::remove_dir(&repo_saved_dir);
+    }
     Ok(())
+}
+
+fn is_worktree_lock_filename(name: &str) -> bool {
+    let Some(rest) = name
+        .strip_prefix("worktree-")
+        .and_then(|s| s.strip_suffix(".lock"))
+    else {
+        return false;
+    };
+    if let Some(hex) = rest.strip_prefix("id-") {
+        return hex.len() == 32 && hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    let Some((dev_s, ino_s)) = rest.split_once('-') else {
+        return false;
+    };
+    dev_s.parse::<u64>().is_ok() && ino_s.parse::<u64>().is_ok()
 }
 
 fn prune_orphaned_worktree_locks(home: &GroveHome, remaining_config: &UserConfig) {
     let git = GitRunner::new();
-    let mut live_ids: HashSet<(u64, u64)> = HashSet::new();
+    let locks = LockManager::from_home(home);
+    let mut live_lock_names: HashSet<String> = HashSet::new();
     for enrollment in remaining_config.repos.values() {
         if let Ok(wts) = list_worktrees(&git, &enrollment.canonical_common_dir) {
             for wt in wts {
                 if let Ok(meta) = fs::metadata(&wt.gitdir) {
-                    live_ids.insert((meta.dev(), meta.ino()));
+                    if let Some(name) = locks
+                        .worktree_lock_path(meta.dev(), meta.ino())
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                    {
+                        live_lock_names.insert(name.to_string());
+                    }
+                }
+                if let Ok(stable_path) = locks.worktree_lock_path_for_gitdir(&wt.gitdir) {
+                    if let Some(name) = stable_path.file_name().and_then(|n| n.to_str()) {
+                        live_lock_names.insert(name.to_string());
+                    }
                 }
             }
         }
@@ -341,19 +394,7 @@ fn prune_orphaned_worktree_locks(home: &GroveHome, remaining_config: &UserConfig
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        let Some(rest) = name_str
-            .strip_prefix("worktree-")
-            .and_then(|s| s.strip_suffix(".lock"))
-        else {
-            continue;
-        };
-        let Some((dev_s, ino_s)) = rest.split_once('-') else {
-            continue;
-        };
-        let (Ok(dev), Ok(ino)) = (dev_s.parse::<u64>(), ino_s.parse::<u64>()) else {
-            continue;
-        };
-        if live_ids.contains(&(dev, ino)) {
+        if !is_worktree_lock_filename(name_str) || live_lock_names.contains(name_str) {
             continue;
         }
         let path = entry.path();
@@ -447,11 +488,25 @@ fn collect_quarantine_referenced_snapshots(
                 )));
             }
         }
-        match val.get("snapshot_id") {
-            Some(serde_json::Value::Null) => {
+        let record: crate::config::QuarantineRecord =
+            serde_json::from_value(val).map_err(|err| {
+                GroveError::Operational(format!(
+                    "refusing to purge saved snapshots: quarantine record {} does not match the record schema: {err}",
+                    p.display()
+                ))
+            })?;
+        if record.version != crate::config::STATE_SCHEMA_VERSION {
+            return Err(GroveError::Operational(format!(
+                "refusing to purge saved snapshots: quarantine record {} has unsupported version {}",
+                p.display(),
+                record.version
+            )));
+        }
+        match record.snapshot_id {
+            None => {
                 // `pre_rename` phase records legitimately have `snapshot_id: null` (§6.6).
             }
-            Some(serde_json::Value::String(sid))
+            Some(sid)
                 if !sid.is_empty()
                     && sid != "."
                     && sid != ".."
@@ -459,9 +514,9 @@ fn collect_quarantine_referenced_snapshots(
                     && !sid.contains('\\')
                     && !sid.contains('\0') =>
             {
-                protected.insert(sid.clone());
+                protected.insert(sid);
             }
-            _ => {
+            Some(_) => {
                 return Err(GroveError::Operational(format!(
                     "refusing to purge saved snapshots: quarantine record {} has invalid snapshot_id",
                     p.display()
@@ -472,7 +527,9 @@ fn collect_quarantine_referenced_snapshots(
     Ok(protected)
 }
 
-fn remove_grove_linked_worktrees_before_config_lock(common_dir: &Path) -> Result<(), GroveError> {
+fn remove_grove_linked_worktrees_before_config_lock(
+    common_dir: &Path,
+) -> Result<Vec<String>, GroveError> {
     let git = GitRunner::new();
     let home_ro = GroveHome::resolve_readonly()?;
     let user_config = UserConfig::load_or_default(&home_ro.config_path())?;
@@ -538,11 +595,12 @@ fn remove_grove_linked_worktrees_before_config_lock(common_dir: &Path) -> Result
         .collect();
 
     if grove_linked.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
 
     let home = GroveHome::ensure_initialized()?;
     let locks = LockManager::from_home(&home);
+    let mut rescued_snapshots = Vec::new();
 
     for (idx, wt) in grove_linked.iter().enumerate() {
         let rm_opts = RmOptions {
@@ -558,6 +616,7 @@ fn remove_grove_linked_worktrees_before_config_lock(common_dir: &Path) -> Result
                         "grove: removed worktree {} (rescued snapshot {sid})",
                         wt.path.display()
                     );
+                    rescued_snapshots.push(sid);
                 } else {
                     eprintln!("grove: removed worktree {}", wt.path.display());
                 }
@@ -582,5 +641,5 @@ fn remove_grove_linked_worktrees_before_config_lock(common_dir: &Path) -> Result
         }
     }
 
-    Ok(())
+    Ok(rescued_snapshots)
 }

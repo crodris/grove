@@ -3,7 +3,9 @@ use crate::env_sync::{
     is_dotenv_file, is_sync_candidate, load_worktreeinclude_readonly, normalized_sha256_hex,
 };
 use crate::exit::GroveError;
-use crate::git::{canonicalize_best_effort, GitMode, GitRunner, WorktreeInfo};
+use crate::git::{
+    canonicalize_best_effort, resolve_head_oid_pretrust_in_wt, GitMode, GitRunner, WorktreeInfo,
+};
 use crate::safe_fs::{validate_rel_path, SafeFileType, SafeRoot};
 use crate::sha256_hex;
 use globset::{GlobBuilder, GlobMatcher};
@@ -12,11 +14,12 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fmt;
-use std::fs::DirBuilder;
-use std::io::{self, Read};
+use std::fs::{DirBuilder, File};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static TEMP_OBJ_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -60,6 +63,18 @@ const MAX_CLASSIFY_COMPARE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Maximum size of `<gitdir>/grove-origin` read during harness origin discovery.
 const MAX_ORIGIN_FILE_BYTES: u64 = 64;
+
+/// Maximum cumulative `.gitattributes` snapshot size materialized from `HEAD` (16 MiB).
+const MAX_ATTR_SNAPSHOT_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Maximum stdout bytes captured from `git hash-object` OID output.
+const MAX_GIT_OID_STDOUT_BYTES: usize = 1024;
+
+/// Maximum stderr bytes captured from streaming Git child processes.
+const MAX_GIT_STDERR_BYTES: usize = 64 * 1024;
+
+/// Chunk size for streaming file/pipe comparisons.
+const STREAM_BUF_SIZE: usize = 64 * 1024;
 
 /// Built-in package store directory names whose inner files skip protected-leaf checks
 /// (only top-level `.git` and registered worktree checks apply, per §4.5).
@@ -364,7 +379,7 @@ pub fn classify_ignored_files(
             }
             SafeFileType::Regular => ctx.classify_regular_file(&rel, entry.size)?,
             SafeFileType::Symlink => {
-                if has_package_store_ancestor(&rel) {
+                if has_package_store_ancestor(&rel) && ctx.disposable_matcher.matches(&rel) {
                     ctx.out.disposable.push(rel);
                 } else {
                     ctx.record_symlink(&rel)?;
@@ -470,38 +485,13 @@ pub fn detect_flagged_edits_with_trust(
 
     let filemode_enabled = query_core_filemode(git, &gitdir_canon, &wt_canon)?;
 
-    let mut use_clean_filters =
-        clean_filter_aware && are_gitattributes_clean_pretrust(git, &gitdir_canon, &wt_canon)?;
-    if use_clean_filters {
-        for idx_entry in &entries {
-            if idx_entry.mode == "160000" || idx_entry.stage != 0 {
-                continue;
-            }
-            if !(idx_entry.tag == b'h' || matches!(idx_entry.tag, b'S' | b's')) {
-                continue;
-            }
-            if is_gitattributes_path(&idx_entry.rel_path) {
-                match wt_root.lstat_kind(&idx_entry.rel_path)? {
-                    Some((_, SafeFileType::Regular)) => {
-                        let mut f = wt_root.open_regular_file(&idx_entry.rel_path)?;
-                        let mut bytes = Vec::new();
-                        f.read_to_end(&mut bytes)?;
-                        if hash_object_raw(git, &gitdir_canon, &wt_canon, &bytes)? != idx_entry.oid
-                        {
-                            use_clean_filters = false;
-                            break;
-                        }
-                    }
-                    _ => {
-                        use_clean_filters = false;
-                        break;
-                    }
-                }
-            }
-        }
-    }
+    let attr_view = if clean_filter_aware {
+        prepare_verified_attr_view(git, &gitdir_canon, &wt_canon, &wt_root, &entries)?
+    } else {
+        None
+    };
 
-    let filtered_paths = if use_clean_filters {
+    let filtered_paths = if let Some(ref view) = attr_view {
         let non_lfs_clean_drivers = query_non_lfs_clean_drivers(git, &gitdir_canon, &wt_canon)?;
         if non_lfs_clean_drivers.is_empty() {
             HashSet::new()
@@ -509,7 +499,7 @@ pub fn detect_flagged_edits_with_trust(
             query_paths_with_clean_filter(
                 git,
                 &gitdir_canon,
-                &wt_canon,
+                view,
                 &entries,
                 &non_lfs_clean_drivers,
             )?
@@ -553,7 +543,7 @@ pub fn detect_flagged_edits_with_trust(
                     modified = true;
                 } else {
                     let target = wt_root.read_symlink(rel)?;
-                    let disk_oid = hash_object_raw(
+                    let disk_oid = hash_object_raw_bytes(
                         git,
                         &gitdir_canon,
                         &wt_canon,
@@ -578,36 +568,46 @@ pub fn detect_flagged_edits_with_trust(
                     }
 
                     let mut file = wt_root.open_regular_file(rel)?;
-                    let mut raw_bytes = Vec::new();
-                    file.read_to_end(&mut raw_bytes)?;
 
-                    let cleaned_oid = if use_clean_filters && !is_gitattributes_path(rel) {
-                        hash_object_filtered(git, &gitdir_canon, &wt_canon, rel, &raw_bytes)?
+                    let cleaned_oid = if let Some(view) =
+                        attr_view.as_ref().filter(|_| !is_gitattributes_path(rel))
+                    {
+                        hash_object_filtered_file(git, &gitdir_canon, view, rel, &mut file)?
                     } else {
-                        hash_object_raw(git, &gitdir_canon, &wt_canon, &raw_bytes)?
+                        hash_object_raw_file(git, &gitdir_canon, &wt_canon, &mut file)?
                     };
                     if cleaned_oid != idx_entry.oid {
                         modified = true;
                     }
 
-                    if use_clean_filters && has_non_lfs_clean && !is_gitattributes_path(rel) {
-                        let roundtripped = if cleaned_oid == idx_entry.oid {
-                            cat_file_filtered(git, &gitdir_canon, &wt_canon, rel, &idx_entry.oid)?
+                    if let Some(view) = attr_view
+                        .as_ref()
+                        .filter(|_| has_non_lfs_clean && !is_gitattributes_path(rel))
+                    {
+                        let roundtrip_matches = if cleaned_oid == idx_entry.oid {
+                            cat_file_filtered_matches_file(
+                                git,
+                                &gitdir_canon,
+                                view,
+                                rel,
+                                &idx_entry.oid,
+                                &mut file,
+                            )?
                         } else {
                             let (tmp_dir, common_objects) =
                                 ensure_temp_object_ctx(git, &gitdir_canon, &mut temp_obj_ctx)?;
-                            roundtrip_clean_smudge_with_temp_objects(
+                            roundtrip_clean_smudge_matches_file(
                                 git,
                                 &gitdir_canon,
-                                &wt_canon,
+                                view,
                                 tmp_dir.path(),
                                 common_objects,
                                 rel,
-                                &raw_bytes,
+                                &mut file,
                             )?
                         };
 
-                        if roundtripped != raw_bytes {
+                        if !roundtrip_matches {
                             report.lossy_clean_filter_paths.push(rel.clone());
                             modified = true;
                         }
@@ -1137,12 +1137,11 @@ fn is_protected_leaf(rel: &Path, ignore_matcher: &PathPatternMatcher) -> bool {
         .iter()
         .map(u8::to_ascii_lowercase)
         .collect();
-    let matches_protected = lower_bytes.ends_with(b".sqlite")
+    let is_db_leaf = lower_bytes.ends_with(b".sqlite")
         || lower_bytes.ends_with(b".sqlite3")
-        || lower_bytes.ends_with(b".db")
-        || lower_bytes.starts_with(b".env")
-        || lower_bytes.ends_with(b".pem")
-        || lower_bytes.ends_with(b".key");
+        || lower_bytes.ends_with(b".db");
+    let is_key_or_cert_leaf = lower_bytes.ends_with(b".pem") || lower_bytes.ends_with(b".key");
+    let matches_protected = is_db_leaf || lower_bytes.starts_with(b".env") || is_key_or_cert_leaf;
 
     if !matches_protected {
         return false;
@@ -1153,8 +1152,12 @@ fn is_protected_leaf(rel: &Path, ignore_matcher: &PathPatternMatcher) -> bool {
         return false;
     }
 
-    // Exemption 2: `.next/standalone/.env*` (NOT `*.sqlite`/`*.db` under `.next/standalone`!)
-    if lower_bytes.starts_with(b".env") && path_contains_components(rel, &[".next", "standalone"]) {
+    // Exemption 2: `.next/standalone/.env*` (NOT `*.sqlite`/`*.sqlite3`/`*.db` or key/cert leaves under `.next/standalone`!)
+    if lower_bytes.starts_with(b".env")
+        && !is_db_leaf
+        && !is_key_or_cert_leaf
+        && path_contains_components(rel, &[".next", "standalone"])
+    {
         return false;
     }
 
@@ -1417,6 +1420,15 @@ pub(crate) fn are_gitattributes_clean_pretrust(
     gitdir: &Path,
     wt: &Path,
 ) -> Result<bool, GroveError> {
+    are_gitattributes_clean_for_rev_pretrust(git, gitdir, wt, "HEAD")
+}
+
+fn are_gitattributes_clean_for_rev_pretrust(
+    git: &GitRunner,
+    gitdir: &Path,
+    wt: &Path,
+    rev: &str,
+) -> Result<bool, GroveError> {
     let wt_diff = git.run(
         GitMode::PreTrust,
         wt,
@@ -1429,10 +1441,10 @@ pub(crate) fn are_gitattributes_clean_pretrust(
             OsStr::new("diff"),
             OsStr::new("--no-ext-diff"),
             OsStr::new("--quiet"),
-            OsStr::new("HEAD"),
+            OsStr::new(rev),
             OsStr::new("--"),
-            OsStr::new(":(glob)**/.gitattributes"),
-            OsStr::new(".gitattributes"),
+            OsStr::new(":(icase,glob)**/.gitattributes"),
+            OsStr::new(":(icase).gitattributes"),
         ],
     )?;
     if wt_diff.status.code() != Some(0) {
@@ -1451,15 +1463,16 @@ pub(crate) fn are_gitattributes_clean_pretrust(
             OsStr::new("--cached"),
             OsStr::new("--no-ext-diff"),
             OsStr::new("--quiet"),
-            OsStr::new("HEAD"),
+            OsStr::new(rev),
             OsStr::new("--"),
-            OsStr::new(":(glob)**/.gitattributes"),
-            OsStr::new(".gitattributes"),
+            OsStr::new(":(icase,glob)**/.gitattributes"),
+            OsStr::new(":(icase).gitattributes"),
         ],
     )?;
     if idx_diff.status.code() != Some(0) {
         return Ok(false);
     }
+    // Omit `--exclude-standard` so ignored untracked `.gitattributes` files cannot slip past the gate.
     let untracked = git.run(
         GitMode::PreTrust,
         wt,
@@ -1471,14 +1484,270 @@ pub(crate) fn are_gitattributes_clean_pretrust(
             wt.as_os_str(),
             OsStr::new("ls-files"),
             OsStr::new("--others"),
-            OsStr::new("--exclude-standard"),
             OsStr::new("-z"),
             OsStr::new("--"),
-            OsStr::new(":(glob)**/.gitattributes"),
-            OsStr::new(".gitattributes"),
+            OsStr::new(":(icase,glob)**/.gitattributes"),
+            OsStr::new(":(icase).gitattributes"),
         ],
     )?;
     Ok(untracked.status.success() && untracked.stdout.is_empty())
+}
+
+struct VerifiedAttrView {
+    _attr_dir: PrivateTempDir,
+    attr_wt: PathBuf,
+}
+
+fn resolve_common_dir_pretrust(git: &GitRunner, gitdir: &Path) -> Result<PathBuf, GroveError> {
+    let common_out = git.run_checked(
+        GitMode::PreTrust,
+        gitdir,
+        &[
+            OsStr::new("--git-dir"),
+            gitdir.as_os_str(),
+            OsStr::new("rev-parse"),
+            OsStr::new("--path-format=absolute"),
+            OsStr::new("--git-common-dir"),
+        ],
+    )?;
+    let common_raw = common_out.stdout_lossy();
+    Ok(canonicalize_best_effort(Path::new(
+        common_raw.trim_end_matches(['\r', '\n']),
+    )))
+}
+
+fn is_info_attributes_clean(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta.file_type().is_file() && meta.len() == 0,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
+}
+
+fn has_external_attributes_file(
+    git: &GitRunner,
+    gitdir: &Path,
+    wt: &Path,
+) -> Result<bool, GroveError> {
+    let out = git.run(
+        GitMode::ReadOnly,
+        wt,
+        &[
+            OsStr::new("--git-dir"),
+            gitdir.as_os_str(),
+            OsStr::new("--work-tree"),
+            wt.as_os_str(),
+            OsStr::new("-c"),
+            OsStr::new("core.hooksPath=/dev/null"),
+            OsStr::new("config"),
+            OsStr::new("--null"),
+            OsStr::new("--get"),
+            OsStr::new("core.attributesfile"),
+        ],
+    )?;
+    match out.status.code() {
+        Some(0) => {
+            let val = out
+                .stdout
+                .split(|&b| b == 0)
+                .next()
+                .unwrap_or_default()
+                .trim_ascii();
+            Ok(!val.is_empty() && val != b"/dev/null")
+        }
+        Some(1) => Ok(false),
+        _ => Err(GroveError::Operational(format!(
+            "failed to read core.attributesfile in {}: {}",
+            gitdir.display(),
+            out.stderr_lossy().trim()
+        ))),
+    }
+}
+
+/// Verifies `.gitattributes` cleanliness against an immutable `HEAD` commit and
+/// materializes a private `0700` attribute worktree directory containing only those
+/// verified `.gitattributes` blobs. Returns `Ok(None)` when a stable immutable view
+/// cannot be guaranteed (unborn HEAD, non-empty `info/attributes`, configured external
+/// `core.attributesfile`, or dirty/untracked/ignored `.gitattributes`).
+fn prepare_verified_attr_view(
+    git: &GitRunner,
+    gitdir: &Path,
+    wt: &Path,
+    wt_root: &SafeRoot,
+    entries: &[IndexEntry],
+) -> Result<Option<VerifiedAttrView>, GroveError> {
+    let Some(head_oid) = resolve_head_oid_pretrust_in_wt(git, gitdir, Some(wt))? else {
+        return Ok(None);
+    };
+
+    let common_dir = resolve_common_dir_pretrust(git, gitdir)?;
+    if !is_info_attributes_clean(&gitdir.join("info/attributes"))
+        || !is_info_attributes_clean(&common_dir.join("info/attributes"))
+    {
+        return Ok(None);
+    }
+
+    if has_external_attributes_file(git, gitdir, wt)? {
+        return Ok(None);
+    }
+
+    if !are_gitattributes_clean_for_rev_pretrust(git, gitdir, wt, &head_oid)? {
+        return Ok(None);
+    }
+
+    for idx_entry in entries {
+        if idx_entry.mode == "160000" || idx_entry.stage != 0 {
+            continue;
+        }
+        if !(idx_entry.tag == b'h' || matches!(idx_entry.tag, b'S' | b's')) {
+            continue;
+        }
+        if is_gitattributes_path(&idx_entry.rel_path) {
+            match wt_root.lstat_kind(&idx_entry.rel_path)? {
+                Some((_, SafeFileType::Regular)) => {
+                    let mut f = wt_root.open_regular_file(&idx_entry.rel_path)?;
+                    if hash_object_raw_file(git, gitdir, wt, &mut f)? != idx_entry.oid {
+                        return Ok(None);
+                    }
+                }
+                _ => return Ok(None),
+            }
+        }
+    }
+
+    let ls_tree = git.run(
+        GitMode::PreTrust,
+        wt,
+        &[
+            OsStr::new("--no-replace-objects"),
+            OsStr::new("--git-dir"),
+            gitdir.as_os_str(),
+            OsStr::new("ls-tree"),
+            OsStr::new("-r"),
+            OsStr::new("--full-tree"),
+            OsStr::new("-z"),
+            OsStr::new(&head_oid),
+        ],
+    )?;
+    if !ls_tree.status.success() {
+        return Ok(None);
+    }
+
+    let mut attr_entries: Vec<(String, PathBuf)> = Vec::new();
+    let mut seen_lower_paths = HashSet::new();
+
+    for rec in ls_tree.stdout.split(|&b| b == 0) {
+        if rec.is_empty() {
+            continue;
+        }
+        let Some(tab_pos) = rec.iter().position(|&b| b == b'\t') else {
+            return Ok(None);
+        };
+        let meta = &rec[..tab_pos];
+        let path_bytes = &rec[tab_pos + 1..];
+        let Ok(meta_str) = std::str::from_utf8(meta) else {
+            return Ok(None);
+        };
+        let mut parts = meta_str.split_whitespace();
+        let (Some(mode), Some(obj_type), Some(oid), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Ok(None);
+        };
+        let rel_path = Path::new(OsStr::from_bytes(path_bytes));
+        if !is_gitattributes_path(rel_path) {
+            continue;
+        }
+        if obj_type != "blob" || (mode != "100644" && mode != "100755") {
+            return Ok(None);
+        }
+        if validate_rel_path(rel_path).is_err() {
+            return Ok(None);
+        }
+        let lower_key: Vec<u8> = path_bytes.iter().map(u8::to_ascii_lowercase).collect();
+        if !seen_lower_paths.insert(lower_key) {
+            return Ok(None);
+        }
+        attr_entries.push((oid.to_string(), rel_path.to_path_buf()));
+    }
+
+    let attr_dir = PrivateTempDir::new("grove-attr-view")?;
+    let attr_wt = canonicalize_best_effort(attr_dir.path());
+
+    if !attr_entries.is_empty() {
+        let mut batch_stdin = Vec::new();
+        for (oid, _) in &attr_entries {
+            batch_stdin.extend_from_slice(oid.as_bytes());
+            batch_stdin.push(b'\n');
+        }
+        let batch_out = git.run_with_stdin(
+            GitMode::PreTrust,
+            wt,
+            &[
+                OsStr::new("--no-replace-objects"),
+                OsStr::new("--git-dir"),
+                gitdir.as_os_str(),
+                OsStr::new("cat-file"),
+                OsStr::new("--batch"),
+            ],
+            &batch_stdin,
+        )?;
+        if !batch_out.status.success() {
+            return Err(GroveError::Operational(format!(
+                "git cat-file --batch for .gitattributes snapshot failed: {}",
+                batch_out.stderr_lossy().trim()
+            )));
+        }
+
+        let attr_root = SafeRoot::open(&attr_wt)?;
+        let stdout = &batch_out.stdout;
+        let mut pos = 0usize;
+        let mut total_bytes = 0u64;
+
+        for (expected_oid, rel_path) in &attr_entries {
+            let Some(nl_rel) = stdout[pos..].iter().position(|&b| b == b'\n') else {
+                return Ok(None);
+            };
+            let header = std::str::from_utf8(&stdout[pos..pos + nl_rel]).ok();
+            let Some(header_str) = header else {
+                return Ok(None);
+            };
+            let mut h_parts = header_str.split_whitespace();
+            let (Some(got_oid), Some(got_type), Some(size_str), None) = (
+                h_parts.next(),
+                h_parts.next(),
+                h_parts.next(),
+                h_parts.next(),
+            ) else {
+                return Ok(None);
+            };
+            if got_oid != expected_oid || got_type != "blob" {
+                return Ok(None);
+            }
+            let Ok(size) = size_str.parse::<usize>() else {
+                return Ok(None);
+            };
+            total_bytes = total_bytes.saturating_add(size as u64);
+            if total_bytes > MAX_ATTR_SNAPSHOT_BYTES {
+                return Ok(None);
+            }
+            pos += nl_rel + 1;
+            if stdout.len() < pos + size + 1 || stdout[pos + size] != b'\n' {
+                return Ok(None);
+            }
+            let blob_bytes = &stdout[pos..pos + size];
+            attr_root.write_atomic_replace(rel_path, blob_bytes, 0o600, true)?;
+            pos += size + 1;
+        }
+        if pos != stdout.len() {
+            return Ok(None);
+        }
+    }
+
+    Ok(Some(VerifiedAttrView {
+        _attr_dir: attr_dir,
+        attr_wt,
+    }))
 }
 
 fn query_core_filemode(
@@ -1568,7 +1837,7 @@ fn query_non_lfs_clean_drivers(
 fn query_paths_with_clean_filter(
     git: &GitRunner,
     gitdir: &Path,
-    worktree_path: &Path,
+    attr_view: &VerifiedAttrView,
     entries: &[IndexEntry],
     non_lfs_drivers: &HashSet<String>,
 ) -> Result<HashSet<PathBuf>, GroveError> {
@@ -1584,14 +1853,17 @@ fn query_paths_with_clean_filter(
         return Ok(HashSet::new());
     }
 
-    let out = git.run_with_stdin(
+    let out = git.run_with_env_and_stdin(
         GitMode::ReadOnly,
-        worktree_path,
+        &attr_view.attr_wt,
+        &[("GIT_ATTR_NOSYSTEM", OsStr::new("1"))],
         &[
             OsStr::new("--git-dir"),
             gitdir.as_os_str(),
             OsStr::new("--work-tree"),
-            worktree_path.as_os_str(),
+            attr_view.attr_wt.as_os_str(),
+            OsStr::new("-c"),
+            OsStr::new("core.attributesfile=/dev/null"),
             OsStr::new("check-attr"),
             OsStr::new("--stdin"),
             OsStr::new("-z"),
@@ -1604,15 +1876,22 @@ fn query_paths_with_clean_filter(
     if !out.status.success() {
         return Err(GroveError::Operational(format!(
             "git check-attr filter failed in {}: {}",
-            worktree_path.display(),
+            gitdir.display(),
             out.stderr_lossy().trim()
         )));
     }
 
+    Ok(parse_check_attr_filter_z(&out.stdout, non_lfs_drivers))
+}
+
+fn parse_check_attr_filter_z(stdout: &[u8], non_lfs_drivers: &HashSet<String>) -> HashSet<PathBuf> {
     let mut matched = HashSet::new();
-    let fields: Vec<&[u8]> = out.stdout.split(|&b| b == 0).collect();
-    // Each record is 3 NUL-terminated fields: <path>\0<attr>\0<value>\0
-    for [path_bytes, _attr_bytes, val_bytes] in fields.as_chunks::<3>().0 {
+    let fields: Vec<&[u8]> = stdout.split(|&b| b == 0).collect();
+    // Each record is 3 NUL-terminated fields: <path>\0<attr>\0<value>\0.
+    // Use `chunks_exact(3)` rather than `as_chunks::<3>()` (stabilized in Rust 1.88) for Rust 1.80 compatibility.
+    #[allow(unknown_lints, clippy::chunks_exact_to_as_chunks)]
+    for chunk in fields.chunks_exact(3) {
+        let [path_bytes, _attr_bytes, val_bytes] = [chunk[0], chunk[1], chunk[2]];
         if path_bytes.is_empty() {
             continue;
         }
@@ -1622,10 +1901,182 @@ fn query_paths_with_clean_filter(
             }
         }
     }
-    Ok(matched)
+    matched
 }
 
-fn hash_object_raw(
+fn build_git_command(git: &GitRunner, mode: GitMode, cwd: &Path) -> Result<Command, GroveError> {
+    let mut cmd = Command::new(git.git_bin());
+    crate::scrub_git_command_env(&mut cmd);
+    cmd.current_dir(cwd);
+    cmd.env("GIT_OPTIONAL_LOCKS", "0");
+    cmd.args(["--no-optional-locks", "-c", "core.fsmonitor=false"]);
+    if mode == GitMode::PreTrust {
+        let filter_args = git.disable_all_filter_args(cwd)?;
+        cmd.env_remove("GIT_EXTERNAL_DIFF");
+        cmd.args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "diff.external=",
+            "-c",
+            "core.pager=cat",
+        ]);
+        cmd.args(&filter_args);
+    }
+    Ok(cmd)
+}
+
+fn apply_verified_attr_args_and_env(
+    cmd: &mut Command,
+    gitdir: &Path,
+    attr_view: &VerifiedAttrView,
+) {
+    cmd.env("GIT_ATTR_NOSYSTEM", "1");
+    cmd.args([
+        OsStr::new("--git-dir"),
+        gitdir.as_os_str(),
+        OsStr::new("--work-tree"),
+        attr_view.attr_wt.as_os_str(),
+        OsStr::new("-c"),
+        OsStr::new("core.attributesfile=/dev/null"),
+    ]);
+}
+
+fn apply_temp_object_env(cmd: &mut Command, temp_obj_dir: &Path, common_objects_dir: &Path) {
+    cmd.env("GIT_OBJECT_DIRECTORY", temp_obj_dir);
+    if !common_objects_dir.as_os_str().as_bytes().contains(&b':') {
+        cmd.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", common_objects_dir);
+    }
+}
+
+fn read_capped_and_drain<R: Read>(mut reader: R, cap: usize) -> io::Result<(Vec<u8>, bool)> {
+    let mut out = Vec::new();
+    let mut truncated = false;
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if out.len() < cap {
+                    let take = (cap - out.len()).min(n);
+                    out.extend_from_slice(&buf[..take]);
+                    if take < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok((out, truncated))
+}
+
+fn compare_reader_to_file<R: Read>(mut reader: R, file: &mut File) -> io::Result<bool> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut r_buf = vec![0u8; STREAM_BUF_SIZE];
+    let mut f_buf = vec![0u8; STREAM_BUF_SIZE];
+    let mut matches = true;
+
+    loop {
+        let n = match reader.read(&mut r_buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        if matches {
+            let mut filled = 0;
+            while filled < n {
+                match file.read(&mut f_buf[filled..n]) {
+                    Ok(0) => {
+                        matches = false;
+                        break;
+                    }
+                    Ok(m) => filled += m,
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(err) => return Err(err),
+                }
+            }
+            if matches && f_buf[..n] != r_buf[..n] {
+                matches = false;
+            }
+        }
+    }
+
+    if matches {
+        loop {
+            match file.read(&mut f_buf[..1]) {
+                Ok(0) => break,
+                Ok(_) => {
+                    matches = false;
+                    break;
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    Ok(matches)
+}
+
+fn run_hash_object_stream(
+    mut cmd: Command,
+    file: &mut File,
+    label: &str,
+) -> Result<String, GroveError> {
+    file.seek(SeekFrom::Start(0))?;
+    let stdin_file = file.try_clone()?;
+    cmd.stdin(Stdio::from(stdin_file))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn()?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| GroveError::Operational(format!("{label}: missing stdout pipe")))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| GroveError::Operational(format!("{label}: missing stderr pipe")))?;
+
+    let (out_res, err_res) = std::thread::scope(|s| {
+        let err_handle = s.spawn(move || read_capped_and_drain(stderr, MAX_GIT_STDERR_BYTES));
+        let out_res = read_capped_and_drain(stdout, MAX_GIT_OID_STDOUT_BYTES);
+        let err_res = err_handle
+            .join()
+            .unwrap_or_else(|_| Err(io::Error::other("stderr reader thread panicked")));
+        (out_res, err_res)
+    });
+
+    let status = child.wait()?;
+    let (stdout_bytes, stdout_truncated) = out_res?;
+    let (stderr_bytes, _) = err_res?;
+    if !status.success() {
+        return Err(GroveError::Operational(format!(
+            "{label} failed: {}",
+            String::from_utf8_lossy(&stderr_bytes).trim()
+        )));
+    }
+    if stdout_truncated {
+        return Err(GroveError::Operational(format!(
+            "{label} returned unexpectedly large stdout"
+        )));
+    }
+    let oid = String::from_utf8_lossy(&stdout_bytes).trim().to_string();
+    if oid.is_empty() {
+        return Err(GroveError::Operational(format!(
+            "{label} returned empty object id"
+        )));
+    }
+    Ok(oid)
+}
+
+fn hash_object_raw_bytes(
     git: &GitRunner,
     gitdir: &Path,
     worktree_path: &Path,
@@ -1654,62 +2105,134 @@ fn hash_object_raw(
     Ok(out.stdout_lossy().trim().to_string())
 }
 
-fn hash_object_filtered(
+fn hash_object_raw_file(
     git: &GitRunner,
     gitdir: &Path,
     worktree_path: &Path,
-    rel: &Path,
-    bytes: &[u8],
+    file: &mut File,
 ) -> Result<String, GroveError> {
-    let out = git.run_with_stdin(
-        GitMode::ReadOnly,
-        worktree_path,
-        &[
-            OsStr::new("--git-dir"),
-            gitdir.as_os_str(),
-            OsStr::new("--work-tree"),
-            worktree_path.as_os_str(),
-            OsStr::new("hash-object"),
-            OsStr::new("--filters"),
-            OsStr::new("--path"),
-            rel.as_os_str(),
-            OsStr::new("--stdin"),
-        ],
-        bytes,
-    )?;
-    if !out.status.success() {
-        return Err(GroveError::Operational(format!(
-            "git hash-object --filters failed for {}: {}",
-            rel.display(),
-            out.stderr_lossy().trim()
-        )));
-    }
-    Ok(out.stdout_lossy().trim().to_string())
+    let mut cmd = build_git_command(git, GitMode::PreTrust, worktree_path)?;
+    cmd.args([
+        OsStr::new("--git-dir"),
+        gitdir.as_os_str(),
+        OsStr::new("--work-tree"),
+        worktree_path.as_os_str(),
+        OsStr::new("hash-object"),
+        OsStr::new("--no-filters"),
+        OsStr::new("--stdin"),
+    ]);
+    run_hash_object_stream(cmd, file, "git hash-object --no-filters")
 }
 
-fn cat_file_filtered(
+fn run_hash_object_filtered_file(
     git: &GitRunner,
     gitdir: &Path,
-    worktree_path: &Path,
+    attr_view: &VerifiedAttrView,
+    temp_objects: Option<(&Path, &Path)>,
+    rel: &Path,
+    file: &mut File,
+) -> Result<String, GroveError> {
+    let mut cmd = build_git_command(git, GitMode::ReadOnly, &attr_view.attr_wt)?;
+    apply_verified_attr_args_and_env(&mut cmd, gitdir, attr_view);
+    if let Some((temp_obj_dir, common_objects_dir)) = temp_objects {
+        apply_temp_object_env(&mut cmd, temp_obj_dir, common_objects_dir);
+    }
+    cmd.args([OsStr::new("hash-object")]);
+    if temp_objects.is_some() {
+        cmd.arg(OsStr::new("-w"));
+    }
+    cmd.args([
+        OsStr::new("--filters"),
+        OsStr::new("--path"),
+        rel.as_os_str(),
+        OsStr::new("--stdin"),
+    ]);
+    let label = if temp_objects.is_some() {
+        format!(
+            "git hash-object -w --filters (temp objects) for {}",
+            rel.display()
+        )
+    } else {
+        format!("git hash-object --filters for {}", rel.display())
+    };
+    run_hash_object_stream(cmd, file, &label)
+}
+
+fn hash_object_filtered_file(
+    git: &GitRunner,
+    gitdir: &Path,
+    attr_view: &VerifiedAttrView,
+    rel: &Path,
+    file: &mut File,
+) -> Result<String, GroveError> {
+    run_hash_object_filtered_file(git, gitdir, attr_view, None, rel, file)
+}
+
+fn run_cat_file_filtered_and_compare(
+    git: &GitRunner,
+    gitdir: &Path,
+    attr_view: &VerifiedAttrView,
+    temp_objects: Option<(&Path, &Path)>,
     rel: &Path,
     oid: &str,
-) -> Result<Vec<u8>, GroveError> {
-    let out = git.run_checked(
-        GitMode::ReadOnly,
-        worktree_path,
-        &[
-            OsStr::new("--git-dir"),
-            gitdir.as_os_str(),
-            OsStr::new("--work-tree"),
-            worktree_path.as_os_str(),
-            OsStr::new("cat-file"),
-            OsStr::new("--filters"),
-            OsStr::new("--path"),
-            rel.as_os_str(),
-            OsStr::new(oid),
-        ],
-    )?;
-    Ok(out.stdout)
+    file: &mut File,
+) -> Result<bool, GroveError> {
+    let mut cmd = build_git_command(git, GitMode::ReadOnly, &attr_view.attr_wt)?;
+    apply_verified_attr_args_and_env(&mut cmd, gitdir, attr_view);
+    if let Some((temp_obj_dir, common_objects_dir)) = temp_objects {
+        apply_temp_object_env(&mut cmd, temp_obj_dir, common_objects_dir);
+    }
+    cmd.args([
+        OsStr::new("cat-file"),
+        OsStr::new("--filters"),
+        OsStr::new("--path"),
+        rel.as_os_str(),
+        OsStr::new(oid),
+    ]);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn()?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| GroveError::Operational("missing git cat-file stdout pipe".into()))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| GroveError::Operational("missing git cat-file stderr pipe".into()))?;
+
+    let (cmp_res, stderr_res) = std::thread::scope(|s| {
+        let err_handle = s.spawn(move || read_capped_and_drain(stderr, MAX_GIT_STDERR_BYTES));
+        let cmp_res = compare_reader_to_file(stdout, file);
+        let stderr_res = err_handle
+            .join()
+            .unwrap_or_else(|_| Err(io::Error::other("stderr reader thread panicked")));
+        (cmp_res, stderr_res)
+    });
+
+    let status = child.wait()?;
+    let (stderr_bytes, _) = stderr_res?;
+    if !status.success() {
+        return Err(GroveError::Operational(format!(
+            "git cat-file --filters failed for {}: {}",
+            rel.display(),
+            String::from_utf8_lossy(&stderr_bytes).trim()
+        )));
+    }
+    Ok(cmp_res?)
+}
+
+fn cat_file_filtered_matches_file(
+    git: &GitRunner,
+    gitdir: &Path,
+    attr_view: &VerifiedAttrView,
+    rel: &Path,
+    oid: &str,
+    file: &mut File,
+) -> Result<bool, GroveError> {
+    run_cat_file_filtered_and_compare(git, gitdir, attr_view, None, rel, oid, file)
 }
 
 fn ensure_temp_object_ctx<'a>(
@@ -1718,88 +2241,58 @@ fn ensure_temp_object_ctx<'a>(
     slot: &'a mut Option<(PrivateTempDir, PathBuf)>,
 ) -> Result<&'a (PrivateTempDir, PathBuf), GroveError> {
     if slot.is_none() {
-        let common_out = git.run_checked(
-            GitMode::ReadOnly,
-            gitdir,
-            &[
-                OsStr::new("--git-dir"),
-                gitdir.as_os_str(),
-                OsStr::new("rev-parse"),
-                OsStr::new("--path-format=absolute"),
-                OsStr::new("--git-common-dir"),
-            ],
-        )?;
-        let common_raw = common_out.stdout_lossy();
-        let common_dir =
-            canonicalize_best_effort(Path::new(common_raw.trim_end_matches(['\r', '\n'])));
+        let common_dir = resolve_common_dir_pretrust(git, gitdir)?;
         let common_objects = common_dir.join("objects");
+        let alt_bytes = common_objects.as_os_str().as_bytes();
+        if alt_bytes.contains(&b'\n') || alt_bytes.contains(&b'\r') || alt_bytes.contains(&0) {
+            return Err(GroveError::SafetyRefusal(format!(
+                "cannot configure temp alternates with newline/NUL in path: {}",
+                common_objects.display()
+            )));
+        }
         let tmp = PrivateTempDir::new("grove-filter-obj")?;
+        let info_dir = tmp.path().join("info");
+        DirBuilder::new().mode(0o700).create(&info_dir)?;
+        let obj_root = SafeRoot::open(tmp.path())?;
+        let mut alternates_payload = alt_bytes.to_vec();
+        alternates_payload.push(b'\n');
+        obj_root.write_atomic_replace(
+            Path::new("info/alternates"),
+            &alternates_payload,
+            0o600,
+            true,
+        )?;
         *slot = Some((tmp, common_objects));
     }
     Ok(slot.as_ref().expect("initialized temp object ctx"))
 }
 
-fn roundtrip_clean_smudge_with_temp_objects(
+fn roundtrip_clean_smudge_matches_file(
     git: &GitRunner,
     gitdir: &Path,
-    worktree_path: &Path,
+    attr_view: &VerifiedAttrView,
     temp_obj_dir: &Path,
     common_objects_dir: &Path,
     rel: &Path,
-    raw_bytes: &[u8],
-) -> Result<Vec<u8>, GroveError> {
-    let ho_out = git.run_readonly_with_temp_objects_stdin(
-        worktree_path,
-        temp_obj_dir,
-        common_objects_dir,
-        &[
-            OsStr::new("--git-dir"),
-            gitdir.as_os_str(),
-            OsStr::new("--work-tree"),
-            worktree_path.as_os_str(),
-            OsStr::new("hash-object"),
-            OsStr::new("-w"),
-            OsStr::new("--filters"),
-            OsStr::new("--path"),
-            rel.as_os_str(),
-            OsStr::new("--stdin"),
-        ],
-        raw_bytes,
+    file: &mut File,
+) -> Result<bool, GroveError> {
+    let tmp_oid = run_hash_object_filtered_file(
+        git,
+        gitdir,
+        attr_view,
+        Some((temp_obj_dir, common_objects_dir)),
+        rel,
+        file,
     )?;
-    if !ho_out.status.success() {
-        return Err(GroveError::Operational(format!(
-            "git hash-object -w --filters (temp objects) failed for {}: {}",
-            rel.display(),
-            ho_out.stderr_lossy().trim()
-        )));
-    }
-    let tmp_oid = ho_out.stdout_lossy().trim().to_string();
-
-    let cf_out = git.run_readonly_with_temp_objects_stdin(
-        worktree_path,
-        temp_obj_dir,
-        common_objects_dir,
-        &[
-            OsStr::new("--git-dir"),
-            gitdir.as_os_str(),
-            OsStr::new("--work-tree"),
-            worktree_path.as_os_str(),
-            OsStr::new("cat-file"),
-            OsStr::new("--filters"),
-            OsStr::new("--path"),
-            rel.as_os_str(),
-            OsStr::new(&tmp_oid),
-        ],
-        &[],
-    )?;
-    if !cf_out.status.success() {
-        return Err(GroveError::Operational(format!(
-            "git cat-file --filters (temp objects) failed for {}: {}",
-            rel.display(),
-            cf_out.stderr_lossy().trim()
-        )));
-    }
-    Ok(cf_out.stdout)
+    run_cat_file_filtered_and_compare(
+        git,
+        gitdir,
+        attr_view,
+        Some((temp_obj_dir, common_objects_dir)),
+        rel,
+        &tmp_oid,
+        file,
+    )
 }
 
 #[cfg(test)]
@@ -1853,6 +2346,27 @@ mod tests {
             Path::new(".next/standalone/dev.db"),
             &ignore
         ));
+        assert!(is_protected_leaf(
+            Path::new(".next/standalone/.env-cache.sqlite"),
+            &ignore
+        ));
+        assert!(is_protected_leaf(
+            Path::new(".next/standalone/.env.sqlite3"),
+            &ignore
+        ));
+        assert!(is_protected_leaf(
+            Path::new(".next/standalone/.env.db"),
+            &ignore
+        ));
+        assert!(is_protected_leaf(
+            Path::new(".next/standalone/.env.key"),
+            &ignore
+        ));
+        assert!(is_protected_leaf(
+            Path::new(".next/standalone/.env.pem"),
+            &ignore
+        ));
+        assert!(is_protected_leaf(Path::new("data/dev.sqlite"), &ignore));
 
         // Exact exemptions
         assert!(!is_protected_leaf(
@@ -1941,5 +2455,17 @@ mod tests {
             is_nested_git_or_registered_wt_raw(&root, Path::new("linked_nm"), &HashSet::new())
                 .expect_err("symlinked dir must fail closed");
         assert!(matches!(sym_err, GroveError::SafetyRefusal(_)));
+    }
+
+    #[test]
+    fn parse_check_attr_filter_z_handles_complete_triples_and_trailing_incomplete_group() {
+        let drivers = HashSet::from(["custom".to_string()]);
+        let raw =
+            b"a.txt\0filter\0custom\0b.txt\0filter\0lfs\0c.txt\0filter\0custom\0trailing\0partial";
+        let matched = parse_check_attr_filter_z(raw, &drivers);
+        assert_eq!(
+            matched,
+            HashSet::from([PathBuf::from("a.txt"), PathBuf::from("c.txt")])
+        );
     }
 }

@@ -56,15 +56,20 @@ fn spawn_ready_sleep_child(cwd: &Path, stdin: Stdio) -> ChildGuard {
     ChildGuard::new(child)
 }
 
+fn scrubbed_git_command(repo_dir: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    grove::scrub_git_command_env(&mut cmd);
+    cmd.env("GIT_TERMINAL_PROMPT", "0").arg("-C").arg(repo_dir);
+    cmd
+}
+
 struct FsmonitorGuard {
     repo_dir: std::path::PathBuf,
 }
 
 impl Drop for FsmonitorGuard {
     fn drop(&mut self) {
-        let _ = Command::new("git")
-            .arg("-C")
-            .arg(&self.repo_dir)
+        let _ = scrubbed_git_command(&self.repo_dir)
             .args(["fsmonitor--daemon", "stop"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -247,17 +252,13 @@ fn proc_scan_ignores_git_fsmonitor_daemon() {
     let repo = temp.path().join("repo");
     fs::create_dir_all(&repo).expect("create repo");
 
-    let init = Command::new("git")
-        .arg("-C")
-        .arg(&repo)
+    let init = scrubbed_git_command(&repo)
         .args(["init", "-q"])
         .status()
         .expect("git init");
     assert!(init.success(), "git init failed");
 
-    let start = Command::new("git")
-        .arg("-C")
-        .arg(&repo)
+    let start = scrubbed_git_command(&repo)
         .args(["fsmonitor--daemon", "start"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())

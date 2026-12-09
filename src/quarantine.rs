@@ -19,6 +19,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 /// Filename inside `admin_backup_dir` holding the backend-aware `git reflog show` dump.
 pub const REFLOG_DUMP_FILENAME: &str = "grove-reflog-HEAD.dump";
@@ -54,7 +55,7 @@ pub fn worktree_quarantine_hash(gitdir: &Path) -> String {
 
 /// Enters atomic quarantine for `wt_path` / `gitdir` (§6.6 Steps 2–3).
 ///
-/// Caller **MUST** hold `worktree-<dev>-<ino>.lock` for `gitdir`.
+/// Caller **MUST** hold the rank-2 worktree lock (`worktree-id-<hash>.lock`) for `gitdir`.
 ///
 /// Sequence:
 /// 1. Populates and `fsync`s `admin_backup_dir` (`HEAD`, `index`, `commondir`, `gitdir`,
@@ -223,7 +224,7 @@ pub fn enter_quarantine(
     // Step 3: Lock worktree unless already locked (handling external prune race right before lock).
     if !was_already_locked {
         if let Err(lock_err) = git_worktree_lock(git, &canon_gitdir, &canon_wt_path, pid) {
-            if !canon_gitdir.exists() {
+            if lstat_optional(&canon_gitdir)?.is_none() {
                 if let Err(rec_err) = reconstruct_gitdir_from_admin_backup(&record) {
                     let _ = unlink_if_exists(&record_path);
                     let _ = remove_dir_if_exists(&admin_backup_dir);
@@ -290,7 +291,7 @@ pub fn enter_quarantine(
 
     if !renamed {
         if !was_already_locked {
-            let _ = unlock_gitdir_if_present(git, &canon_gitdir, &canon_wt_path);
+            let _ = unlock_gitdir_if_present(git, &canon_gitdir, &canon_wt_path, Some(pid));
         }
         let _ = unlink_if_exists(&record_path);
         let _ = remove_dir_if_exists(&admin_backup_dir);
@@ -609,23 +610,14 @@ pub fn rollback_quarantine(git: &GitRunner, aq: &ActiveQuarantine) -> Result<(),
                     orig.display()
                 )));
             }
-            let backup_exists = lstat_optional(Path::new(&aq.record.admin_backup_dir))?.is_some();
-            let gd_meta_opt = lstat_optional(gitdir)?;
-            if backup_exists || gd_meta_opt.is_none() {
+            if !is_gitdir_intact_for_worktree(gitdir, orig)? {
                 reconstruct_gitdir_from_admin_backup(&aq.record)?;
-            } else if let Some(gd_meta) = gd_meta_opt {
-                if gd_meta.file_type().is_symlink() || !gd_meta.is_dir() {
-                    return Err(GroveError::SafetyRefusal(format!(
-                        "refusing quarantine rollback: worktree gitdir {} is a symlink or not a directory",
-                        gitdir.display()
-                    )));
-                }
             }
         }
     }
 
     if !aq.record.was_already_locked {
-        unlock_gitdir_if_present(git, gitdir, orig)?;
+        unlock_gitdir_if_present(git, gitdir, orig, None)?;
     }
 
     finalize_quarantine_cleanup(aq)
@@ -849,6 +841,19 @@ pub fn try_locked_dead_quarantine_rollback(
     aq: &ActiveQuarantine,
     non_blocking: bool,
 ) -> Result<bool, GroveError> {
+    try_locked_dead_quarantine_rollback_with_deadline(home, locks, git, aq, non_blocking, None)
+}
+
+/// Variant of [`try_locked_dead_quarantine_rollback`] that bounds blocking `worktree.lock`
+/// acquisition by `lock_deadline` (useful for hook budgets).
+pub fn try_locked_dead_quarantine_rollback_with_deadline(
+    home: &GroveHome,
+    locks: &LockManager,
+    git: &GitRunner,
+    aq: &ActiveQuarantine,
+    non_blocking: bool,
+    lock_deadline: Option<Instant>,
+) -> Result<bool, GroveError> {
     let Some(rec_meta) = lstat_optional(&aq.record_path)? else {
         return Ok(false);
     };
@@ -871,16 +876,26 @@ pub fn try_locked_dead_quarantine_rollback(
 
     let gd = PathBuf::from(&fresh.gitdir);
     for attempt in 0..2 {
-        match lstat_optional(&gd)? {
-            Some(gd_meta) => {
-                if gd_meta.file_type().is_symlink() || !gd_meta.is_dir() {
-                    return Err(GroveError::SafetyRefusal(format!(
-                        "worktree gitdir is a symlink or non-directory: {}",
-                        gd.display()
-                    )));
-                }
+        if let Some(gd_meta) = lstat_optional(&gd)? {
+            if gd_meta.file_type().is_symlink() || !gd_meta.is_dir() {
+                return Err(GroveError::SafetyRefusal(format!(
+                    "worktree gitdir is a symlink or non-directory: {}",
+                    gd.display()
+                )));
             }
-            None => {
+        }
+
+        let lock_res = if non_blocking {
+            locks.try_acquire_worktree_path(&gd)
+        } else {
+            locks.acquire_worktree_path(&gd, lock_deadline).map(Some)
+        };
+        let _wt_lock = match lock_res {
+            Ok(Some(lock)) => lock,
+            Ok(None) => return Ok(false),
+            Err(GroveError::Io(ref err))
+                if err.kind() == io::ErrorKind::NotFound && attempt == 0 =>
+            {
                 let backup_dir = Path::new(&fresh.admin_backup_dir);
                 let Some(backup_meta) = lstat_optional(backup_dir)? else {
                     return Err(GroveError::SafetyRefusal(format!(
@@ -913,31 +928,6 @@ pub fn try_locked_dead_quarantine_rollback(
                     return Ok(false);
                 }
                 reconstruct_gitdir_from_admin_backup(&recheck)?;
-            }
-        }
-
-        let lock_res = if non_blocking {
-            locks.try_acquire_worktree_path(&gd)
-        } else {
-            locks.acquire_worktree_path(&gd, None).map(Some)
-        };
-        let _wt_lock = match lock_res {
-            Ok(Some(lock)) => lock,
-            Ok(None) => return Ok(false),
-            Err(GroveError::Io(ref err))
-                if err.kind() == io::ErrorKind::NotFound && attempt == 0 =>
-            {
-                if lstat_optional(&aq.record_path)?.is_none() {
-                    return Ok(false);
-                }
-                let retry_rec: QuarantineRecord = read_json(&aq.record_path)?;
-                if !matches!(
-                    retry_rec.phase,
-                    QuarantinePhase::PreRename | QuarantinePhase::Quarantined
-                ) || is_pid_start_alive(retry_rec.pid, &retry_rec.started_at_os)
-                {
-                    return Ok(false);
-                }
                 continue;
             }
             Err(err) => return Err(err),
@@ -1192,6 +1182,8 @@ fn should_backup_gitdir_entry(rel: &Path, file_type: SafeFileType) -> bool {
             | "grove-hydrated.json"
             | "grove-local-sums.json"
             | "grove-trusted.json"
+            | "grove-port-targets.json"
+            | "grove-port-patch-recovery.json"
     ) || name.starts_with("sharedindex.")
 }
 
@@ -1277,17 +1269,74 @@ fn git_worktree_lock(
     Ok(())
 }
 
+fn is_gitdir_intact_for_worktree(gitdir: &Path, worktree_path: &Path) -> Result<bool, GroveError> {
+    let Some(gd_meta) = lstat_optional(gitdir)? else {
+        return Ok(false);
+    };
+    if gd_meta.file_type().is_symlink() || !gd_meta.is_dir() {
+        return Err(GroveError::SafetyRefusal(format!(
+            "refusing quarantine rollback: worktree gitdir {} is a symlink or not a directory",
+            gitdir.display()
+        )));
+    }
+    let gd_root = SafeRoot::open(gitdir)?;
+    for required in ["HEAD", "commondir", "gitdir"] {
+        if !matches!(
+            gd_root.lstat_kind(Path::new(required))?,
+            Some((_, SafeFileType::Regular))
+        ) {
+            return Ok(false);
+        }
+    }
+    let head_bytes = gd_root.read_capped(Path::new("HEAD"), MAX_LOCK_FILE_BYTES)?;
+    if crate::trim_line_endings(&head_bytes).is_empty() {
+        return Ok(false);
+    }
+    let raw_backlink = gd_root.read_capped(Path::new("gitdir"), MAX_LOCK_FILE_BYTES)?;
+    let trimmed = crate::trim_line_endings(&raw_backlink);
+    if trimmed.is_empty() {
+        return Ok(false);
+    }
+    let target = Path::new(OsStr::from_bytes(trimmed));
+    let resolved = if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        gitdir.join(target)
+    };
+    let Some(resolved_meta) = lstat_optional(&resolved)? else {
+        return Ok(false);
+    };
+    if resolved_meta.file_type().is_symlink() {
+        return Ok(false);
+    }
+    let expected = canonicalize_best_effort(&worktree_path.join(".git"));
+    Ok(canonicalize_best_effort(&resolved) == expected)
+}
+
 fn unlock_gitdir_if_present(
     git: &GitRunner,
     gitdir: &Path,
     wt_path: &Path,
+    expected_pid: Option<u32>,
 ) -> Result<(), GroveError> {
     let Ok(gd_root) = SafeRoot::open(gitdir) else {
         return Ok(());
     };
-    match gd_root.lstat_kind(Path::new("locked"))? {
+    let lock_rel = Path::new("locked");
+    match gd_root.lstat_kind(lock_rel)? {
         None => return Ok(()),
-        Some((_, SafeFileType::Regular)) => {}
+        Some((entry, SafeFileType::Regular)) => {
+            if entry.size > MAX_LOCK_FILE_BYTES {
+                return Ok(());
+            }
+            let bytes = gd_root.read_capped(lock_rel, MAX_LOCK_FILE_BYTES)?;
+            let Ok(text) = std::str::from_utf8(&bytes) else {
+                return Ok(());
+            };
+            if !parse_grove_quarantine_lock_content(text, expected_pid) {
+                return Ok(());
+            }
+        }
         Some((_, other)) => {
             return Err(GroveError::SafetyRefusal(format!(
                 "refusing non-regular lock entry at {}/locked ({other:?})",

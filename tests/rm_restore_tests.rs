@@ -2,17 +2,20 @@ mod support;
 
 use assert_cmd::Command as AssertCommand;
 use grove::config::{
-    read_json, write_json_atomic, GroveHome, QuarantineMode, QuarantinePhase, QuarantineRecord,
-    SavedManifest, SlotsState, UserConfig, STATE_SCHEMA_VERSION,
+    read_json, write_json_atomic, CleanupConfig, GroveHome, QuarantineMode, QuarantinePhase,
+    QuarantineRecord, SavedManifest, SlotsState, UserConfig, STATE_SCHEMA_VERSION,
 };
 use grove::exit::GroveError;
-use grove::git::{list_worktrees, GitRunner};
+use grove::git::{list_worktrees, resolve_baseline, GitRunner};
 use grove::locks::LockManager;
 use grove::quarantine::{advance_quarantine_phase, enter_quarantine, worktree_quarantine_hash};
+use grove::rescue::{
+    create_and_verify_snapshot, create_and_verify_snapshot_with_hook, RescueRequest,
+};
 use grove::restore::{
     apply_snapshot, list_snapshots, prune_saved_snapshots, recover_quarantine, RestoreApplyOptions,
 };
-use grove::rm::{run_rm, RmOptions};
+use grove::rm::{run_rm, run_rm_with_prelock_hook, RmOptions};
 use grove::SCRUBBED_GIT_ENV_VARS;
 use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder};
@@ -2013,4 +2016,1052 @@ fn rm_resolves_deleted_prunable_worktree_via_symlinked_parent_and_filters_bare_i
         .args(["rm", "main"])
         .assert()
         .code(3);
+}
+
+#[test]
+fn restore_apply_unborn_head_preserves_staged_unstaged_deleted_and_untracked_separately() {
+    let (_tmp, home_dir, grove_home, home, locks) = init_env();
+    let repo = TestRepo::new_with_origin("main");
+    let git = GitRunner::new();
+    repo.commit_file(".gitignore", "ignored-existing.txt\n", "gitignore");
+    repo.git(&["push", "origin", "main"]);
+
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+    let repo_id = enrolled_repo_id(&grove_home, &repo.common_dir());
+    let common_dir = repo.common_dir();
+    let baseline = resolve_baseline(&git, &common_dir, None).expect("baseline");
+    let cleanup = CleanupConfig::default();
+
+    // 1. Staged-only unborn HEAD -> rescue & restore (fresh worktree)
+    let wt_staged = repo.add_worktree("wt-unborn-staged-only", "feat/unborn-staged-tmp");
+    git_ok(&wt_staged, &["checkout", "--orphan", "feat/unborn-staged"]);
+    git_ok(&wt_staged, &["rm", "-rf", "."]);
+    let gd_staged = find_worktree_gitdir(&git, &repo.path, &wt_staged);
+    fs::write(wt_staged.join("staged_only.txt"), "staged v1\n").unwrap();
+    git_ok(&wt_staged, &["add", "staged_only.txt"]);
+
+    let snap_staged = create_and_verify_snapshot(&RescueRequest {
+        home: &home,
+        locks: &locks,
+        git: &git,
+        repo_id: &repo_id,
+        common_dir: &common_dir,
+        baseline: &baseline,
+        baseline_remote_url_normalized: None,
+        gitdir: &gd_staged,
+        admin_backup_dir: None,
+        work_tree: Some(&wt_staged),
+        branch: Some("feat/unborn-staged"),
+        cleanup: &cleanup,
+        secret_mode: 0o600,
+        allow_large_rescue: false,
+        skip_special_files: false,
+        registered_worktree_paths: &[repo.path.clone(), wt_staged.clone()],
+        classified: None,
+        flagged: None,
+        clean_filter_aware: false,
+        sync_archive_only: false,
+    })
+    .expect("rescue staged unborn")
+    .expect("snapshot");
+
+    let dest_staged = repo.root.join("restored-unborn-staged");
+    apply_snapshot(
+        &home,
+        &locks,
+        &git,
+        &repo.path,
+        &RestoreApplyOptions {
+            snapshot_id: snap_staged.manifest.snapshot_id,
+            repo_id: None,
+            path: Some(dest_staged.clone()),
+            branch: None,
+            in_place: false,
+            force: false,
+            overwrite: false,
+            with_nested: false,
+        },
+    )
+    .expect("restore staged unborn");
+
+    assert!(!git_cmd(&dest_staged, &["rev-parse", "--verify", "HEAD"])
+        .status
+        .success());
+    assert_eq!(
+        git_ok(&dest_staged, &["diff", "--cached", "--name-only"]),
+        "staged_only.txt"
+    );
+    assert_eq!(
+        git_ok(&dest_staged, &["show", ":staged_only.txt"]),
+        "staged v1"
+    );
+    assert_eq!(
+        fs::read_to_string(dest_staged.join("staged_only.txt")).unwrap(),
+        "staged v1\n"
+    );
+    let status_staged =
+        String::from_utf8_lossy(&git_cmd(&dest_staged, &["status", "--porcelain=v1"]).stdout)
+            .into_owned();
+    assert!(
+        status_staged.contains("A  staged_only.txt"),
+        "status_staged={status_staged:?}"
+    );
+
+    // 2. Unborn HEAD with staged + unstaged edit + staged-then-deleted + untracked + intent-to-add
+    let wt_mix = repo.add_worktree("wt-unborn-mix-restore", "feat/unborn-mix-tmp");
+    git_ok(&wt_mix, &["checkout", "--orphan", "feat/unborn-mix-r"]);
+    git_ok(&wt_mix, &["rm", "-rf", "."]);
+    let gd_mix = find_worktree_gitdir(&git, &repo.path, &wt_mix);
+
+    fs::write(wt_mix.join("a.txt"), "staged a\n").unwrap();
+    fs::write(wt_mix.join("deleted_after_stage.txt"), "staged del\n").unwrap();
+    git_ok(&wt_mix, &["add", "a.txt", "deleted_after_stage.txt"]);
+    fs::write(wt_mix.join("a.txt"), "unstaged a\n").unwrap();
+    fs::remove_file(wt_mix.join("deleted_after_stage.txt")).unwrap();
+    fs::write(wt_mix.join("ita.txt"), "ita payload\n").unwrap();
+    git_ok(&wt_mix, &["add", "-N", "ita.txt"]);
+    fs::write(wt_mix.join("u.txt"), "untracked u\n").unwrap();
+
+    let snap_mix = create_and_verify_snapshot(&RescueRequest {
+        home: &home,
+        locks: &locks,
+        git: &git,
+        repo_id: &repo_id,
+        common_dir: &common_dir,
+        baseline: &baseline,
+        baseline_remote_url_normalized: None,
+        gitdir: &gd_mix,
+        admin_backup_dir: None,
+        work_tree: Some(&wt_mix),
+        branch: Some("feat/unborn-mix-r"),
+        cleanup: &cleanup,
+        secret_mode: 0o600,
+        allow_large_rescue: false,
+        skip_special_files: false,
+        registered_worktree_paths: &[repo.path.clone(), wt_mix.clone()],
+        classified: None,
+        flagged: None,
+        clean_filter_aware: false,
+        sync_archive_only: false,
+    })
+    .expect("rescue mixed unborn")
+    .expect("mixed snapshot");
+
+    let dest_mix = repo.root.join("restored-unborn-mix");
+    apply_snapshot(
+        &home,
+        &locks,
+        &git,
+        &repo.path,
+        &RestoreApplyOptions {
+            snapshot_id: snap_mix.manifest.snapshot_id.clone(),
+            repo_id: None,
+            path: Some(dest_mix.clone()),
+            branch: None,
+            in_place: false,
+            force: false,
+            overwrite: false,
+            with_nested: false,
+        },
+    )
+    .expect("restore mixed unborn");
+
+    assert!(!git_cmd(&dest_mix, &["rev-parse", "--verify", "HEAD"])
+        .status
+        .success());
+    assert_eq!(git_ok(&dest_mix, &["show", ":a.txt"]), "staged a");
+    assert_eq!(
+        fs::read_to_string(dest_mix.join("a.txt")).unwrap(),
+        "unstaged a\n"
+    );
+    assert_eq!(
+        git_ok(&dest_mix, &["show", ":deleted_after_stage.txt"]),
+        "staged del"
+    );
+    assert!(!dest_mix.join("deleted_after_stage.txt").exists());
+    assert_eq!(
+        fs::read_to_string(dest_mix.join("u.txt")).unwrap(),
+        "untracked u\n"
+    );
+    assert_eq!(
+        fs::read_to_string(dest_mix.join("ita.txt")).unwrap(),
+        "ita payload\n"
+    );
+
+    let status_mix =
+        String::from_utf8_lossy(&git_cmd(&dest_mix, &["status", "--porcelain=v1"]).stdout)
+            .into_owned();
+    assert!(
+        status_mix.contains("AM a.txt"),
+        "expected AM a.txt in status={status_mix:?}"
+    );
+    assert!(
+        status_mix.contains("AD deleted_after_stage.txt"),
+        "expected AD deleted_after_stage.txt in status={status_mix:?}"
+    );
+    assert!(
+        status_mix.contains(" A ita.txt"),
+        "expected ' A ita.txt' in status={status_mix:?}"
+    );
+    assert!(
+        status_mix.contains("?? u.txt"),
+        "expected '?? u.txt' in status={status_mix:?}"
+    );
+    assert!(
+        git_ok(&dest_mix, &["for-each-ref", "refs/grove/"]).is_empty(),
+        "temporary refs/grove/* must not remain in target gitdir"
+    );
+
+    // 3. `--in-place` conflict handling on unborn target: never silently overwrite existing files
+    let wt_inplace = repo.add_worktree("wt-unborn-inplace", "feat/unborn-inplace-tmp");
+    git_ok(
+        &wt_inplace,
+        &["checkout", "--orphan", "feat/unborn-inplace"],
+    );
+    git_ok(&wt_inplace, &["rm", "-rf", "."]);
+    // Ignore `a.txt` and `u.txt` in target's local exclude so target looks clean while files exist on disk.
+    fs::write(common_dir.join("info/exclude"), "a.txt\nu.txt\n").unwrap();
+    fs::write(wt_inplace.join("a.txt"), "existing unrelated a\n").unwrap();
+
+    let collision_err = apply_snapshot(
+        &home,
+        &locks,
+        &git,
+        &wt_inplace,
+        &RestoreApplyOptions {
+            snapshot_id: snap_mix.manifest.snapshot_id.clone(),
+            repo_id: None,
+            path: None,
+            branch: None,
+            in_place: true,
+            force: false,
+            overwrite: false,
+            with_nested: false,
+        },
+    )
+    .expect_err(
+        "unborn --in-place must refuse overwriting existing file a.txt without --overwrite",
+    );
+    assert!(matches!(collision_err, GroveError::SafetyRefusal(_)));
+    assert_eq!(
+        fs::read_to_string(wt_inplace.join("a.txt")).unwrap(),
+        "existing unrelated a\n"
+    );
+
+    // Remove `a.txt`, leave `u.txt` on disk -> untracked file gets conflict sidecar without overwriting `u.txt`.
+    fs::remove_file(wt_inplace.join("a.txt")).unwrap();
+    fs::write(wt_inplace.join("u.txt"), "existing unrelated u\n").unwrap();
+    let inplace_ok = apply_snapshot(
+        &home,
+        &locks,
+        &git,
+        &wt_inplace,
+        &RestoreApplyOptions {
+            snapshot_id: snap_mix.manifest.snapshot_id,
+            repo_id: None,
+            path: None,
+            branch: None,
+            in_place: true,
+            force: false,
+            overwrite: false,
+            with_nested: false,
+        },
+    )
+    .expect("unborn --in-place with untracked sidecar");
+    assert_eq!(
+        fs::read_to_string(wt_inplace.join("u.txt")).unwrap(),
+        "existing unrelated u\n"
+    );
+    assert_eq!(inplace_ok.conflict_sidecars.len(), 1);
+    assert!(inplace_ok.conflict_sidecars[0]
+        .to_string_lossy()
+        .ends_with("u.txt.grove-restored.1"));
+    assert_eq!(
+        fs::read_to_string(&inplace_ok.conflict_sidecars[0]).unwrap(),
+        "untracked u\n"
+    );
+}
+
+#[test]
+fn rm_prunable_refuses_in_progress_git_op_even_with_force() {
+    let (_tmp, home_dir, grove_home, _home, _locks) = init_env();
+    let repo = TestRepo::new_with_origin("main");
+    let git = GitRunner::new();
+
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+
+    let wt = repo.add_worktree("wt-rebase-prunable", "feat/rebase-prunable");
+    let wt_gitdir = find_worktree_gitdir(&git, &repo.path, &wt);
+
+    // Create 2 commits and start an interactive rebase stopped for `edit` (zero unmerged entries!).
+    fs::write(wt.join("f1.txt"), "one\n").unwrap();
+    git_ok(&wt, &["add", "f1.txt"]);
+    git_ok(&wt, &["commit", "-m", "commit 1"]);
+    fs::write(wt.join("f2.txt"), "two\n").unwrap();
+    git_ok(&wt, &["add", "f2.txt"]);
+    git_ok(&wt, &["commit", "-m", "commit 2"]);
+
+    let rebase_status = Command::new("git")
+        .current_dir(&wt)
+        .env("GIT_SEQUENCE_EDITOR", "sed -i.bak '1s/^pick/edit/'")
+        .args(["rebase", "-i", "HEAD~2"])
+        .output()
+        .expect("run git rebase -i");
+    assert!(
+        rebase_status.status.success(),
+        "rebase -i failed: {}",
+        String::from_utf8_lossy(&rebase_status.stderr)
+    );
+    assert!(wt_gitdir.join("rebase-merge").is_dir());
+    assert!(git_ok(&wt, &["ls-files", "-u"]).is_empty());
+
+    // Delete checkout directory so the registration is now `prunable`.
+    fs::remove_dir_all(&wt).unwrap();
+
+    // `grove rm --force` must refuse with exit code 3 and leave `rebase-merge` intact.
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["rm", wt.to_str().unwrap(), "--force"])
+        .assert()
+        .code(3);
+    assert!(
+        wt_gitdir.join("rebase-merge").is_dir(),
+        "rebase-merge administrative state must not be deleted"
+    );
+}
+
+#[test]
+fn rm_refuses_when_worktree_path_moved_while_waiting_for_lock() {
+    let (_tmp, home_dir, grove_home, home, locks) = init_env();
+    let repo = TestRepo::new_with_origin("main");
+    let git = GitRunner::new();
+
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+
+    let wt_a = repo.add_worktree("wt-move-a", "feat/move-race");
+    let wt_b = repo.root.join("wt-move-b");
+    let wt_gitdir = find_worktree_gitdir(&git, &repo.path, &wt_a);
+    fs::write(wt_a.join("wip.txt"), "keep me\n").unwrap();
+
+    let repo_move = repo.path.clone();
+    let wt_a_move = wt_a.clone();
+    let wt_b_move = wt_b.clone();
+    let err = run_rm_with_prelock_hook(
+        &home,
+        &locks,
+        &git,
+        &repo.path,
+        &RmOptions {
+            target: wt_a.to_string_lossy().into_owned(),
+            force: false,
+            allow_large_rescue: false,
+            skip_special_files: false,
+        },
+        move || {
+            git_ok(
+                &repo_move,
+                &[
+                    "worktree",
+                    "move",
+                    wt_a_move.to_str().unwrap(),
+                    wt_b_move.to_str().unwrap(),
+                ],
+            );
+            Ok(())
+        },
+    )
+    .expect_err("rm must refuse when worktree moved before lock acquisition");
+
+    assert!(matches!(err, GroveError::SafetyRefusal(_)), "err={err:?}");
+    assert!(
+        wt_b.is_dir() && wt_gitdir.is_dir(),
+        "moved worktree at B and its gitdir must survive"
+    );
+    assert_eq!(
+        fs::read_to_string(wt_b.join("wip.txt")).unwrap(),
+        "keep me\n"
+    );
+}
+
+#[test]
+fn rm_protects_snapshot_while_saved_lock_held_and_frees_slot_before_dropping_worktree_lock() {
+    let (_tmp, home_dir, grove_home, home, locks) = init_env();
+    let repo = TestRepo::new_with_origin("main");
+    let git = GitRunner::new();
+    repo.commit_file("README.md", "base\n", "base");
+    repo.git(&["push", "origin", "main"]);
+
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+    let repo_id = enrolled_repo_id(&grove_home, &repo.common_dir());
+    let common_dir = repo.common_dir();
+    let baseline = resolve_baseline(&git, &common_dir, None).expect("baseline");
+    let cleanup = CleanupConfig::default();
+
+    // 1. Verify `create_and_verify_snapshot_with_hook` holds `saved.lock` across `on_published` so
+    //    recording `snapshot_id` in quarantine prevents a concurrent `prune --older-than 0d` from deleting it.
+    let wt_hook = repo.add_worktree("wt-hook-prot", "feat/hook-prot");
+    let gd_hook = find_worktree_gitdir(&git, &repo.path, &wt_hook);
+    fs::write(wt_hook.join("unsaved.txt"), "protected edit\n").unwrap();
+
+    let mut aq = enter_quarantine(
+        &home,
+        &git,
+        &repo_id,
+        &wt_hook,
+        &gd_hook,
+        QuarantineMode::Rm,
+        false,
+    )
+    .expect("enter quarantine");
+    let q_path = PathBuf::from(&aq.record.quarantine_path);
+    let q_admin = PathBuf::from(&aq.record.admin_backup_dir);
+
+    let prune_started = Arc::new(Barrier::new(2));
+    let prune_started_bg = Arc::clone(&prune_started);
+    let home_bg = home.clone();
+    let repo_id_bg = repo_id.clone();
+
+    let mut prune_handle: Option<std::thread::JoinHandle<usize>> = None;
+    let published = create_and_verify_snapshot_with_hook(
+        &RescueRequest {
+            home: &home,
+            locks: &locks,
+            git: &git,
+            repo_id: &repo_id,
+            common_dir: &common_dir,
+            baseline: &baseline,
+            baseline_remote_url_normalized: None,
+            gitdir: &gd_hook,
+            admin_backup_dir: Some(&q_admin),
+            work_tree: Some(&q_path),
+            branch: Some("feat/hook-prot"),
+            cleanup: &cleanup,
+            secret_mode: 0o600,
+            allow_large_rescue: false,
+            skip_special_files: false,
+            registered_worktree_paths: &[repo.path.clone(), wt_hook.clone()],
+            classified: None,
+            flagged: None,
+            clean_filter_aware: false,
+            sync_archive_only: false,
+        },
+        |snap_id| {
+            // Spawn `prune_saved_snapshots(..., 0d)` while `saved.lock` is still held by rescue!
+            let h = std::thread::spawn(move || {
+                let locks_bg = LockManager::from_home(&home_bg);
+                prune_started_bg.wait();
+                prune_saved_snapshots(&home_bg, &locks_bg, &repo_id_bg, Duration::ZERO)
+                    .expect("prune 0d")
+            });
+            prune_started.wait();
+            std::thread::sleep(Duration::from_millis(60));
+            advance_quarantine_phase(&mut aq, QuarantinePhase::Rescued, Some(snap_id.to_string()))?;
+            prune_handle = Some(h);
+            Ok(())
+        },
+    )
+    .expect("rescue with hook")
+    .expect("published snapshot");
+
+    let pruned = prune_handle
+        .expect("prune spawned")
+        .join()
+        .expect("join prune");
+    assert_eq!(
+        pruned, 0,
+        "concurrent prune 0d must not delete protected snapshot"
+    );
+    assert!(
+        published.snapshot_dir.join("manifest.json").is_file(),
+        "snapshot must still exist on disk"
+    );
+
+    // Clean up quarantine manually so we can test `run_rm` slot-lock ordering cleanly.
+    grove::quarantine::rollback_quarantine(&git, &aq).expect("rollback test quarantine");
+
+    // 2. Verify live `run_rm` calls `free_slot_for_gitdir` BEFORE dropping `worktree.lock`:
+    //    Hold `slots.lock`, run `run_rm` in bg until `gd_live` is removed, and assert `worktree.lock` is STILL held.
+    let wt_live_out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["new", "feat/slot-order-live"])
+        .output()
+        .expect("grove new live");
+    assert!(wt_live_out.status.success());
+    let wt_live = canonical(Path::new(
+        String::from_utf8_lossy(&wt_live_out.stdout).trim(),
+    ));
+    let gd_live = find_worktree_gitdir(&git, &repo.path, &wt_live);
+
+    let slots_guard = locks.acquire_slots(None).expect("hold slots lock");
+    let home_rm = home.clone();
+    let repo_rm = repo.path.clone();
+    let wt_live_rm = wt_live.clone();
+    let rm_thread = std::thread::spawn(move || {
+        let locks_rm = LockManager::from_home(&home_rm);
+        let git_rm = GitRunner::new();
+        run_rm(
+            &home_rm,
+            &locks_rm,
+            &git_rm,
+            &repo_rm,
+            &RmOptions {
+                target: wt_live_rm.to_string_lossy().into_owned(),
+                force: false,
+                allow_large_rescue: false,
+                skip_special_files: false,
+            },
+        )
+    });
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while gd_live.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for rm to delete gitdir"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Give `run_rm` a moment to reach `free_slot_for_gitdir` (blocked on `slots_guard`).
+    std::thread::sleep(Duration::from_millis(50));
+    let probe_locks = LockManager::from_home(&home);
+    assert!(
+        probe_locks
+            .try_acquire_worktree_path(&gd_live)
+            .expect("try_acquire_worktree_path")
+            .is_none(),
+        "worktree.lock must STILL be held while free_slot_for_gitdir waits on slots.lock"
+    );
+    drop(slots_guard);
+
+    rm_thread
+        .join()
+        .expect("join rm_thread")
+        .expect("run_rm live ok");
+    let slots_after: SlotsState = read_json(&home.slots_path()).expect("slots after live rm");
+    assert!(
+        !slots_after
+            .entries
+            .keys()
+            .any(|k| canonical(Path::new(k)) == gd_live),
+        "slot must be released after live rm"
+    );
+
+    // 3. Verify prunable `run_rm` ALSO holds `worktree.lock` across `free_slot_for_gitdir` and removes
+    //    `canon_gitdir` before releasing `saved.lock`.
+    let wt_prun_out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["new", "feat/slot-order-prunable"])
+        .output()
+        .expect("grove new prunable");
+    assert!(wt_prun_out.status.success());
+    let wt_prun = canonical(Path::new(
+        String::from_utf8_lossy(&wt_prun_out.stdout).trim(),
+    ));
+    let gd_prun = find_worktree_gitdir(&git, &repo.path, &wt_prun);
+    fs::write(wt_prun.join("staged_prun.txt"), "staged\n").unwrap();
+    git_ok(&wt_prun, &["add", "staged_prun.txt"]);
+    fs::remove_dir_all(&wt_prun).unwrap();
+
+    let slots_guard2 = locks.acquire_slots(None).expect("hold slots lock 2");
+    let home_pr = home.clone();
+    let repo_pr = repo.path.clone();
+    let wt_prun_target = wt_prun.clone();
+    let pr_thread = std::thread::spawn(move || {
+        let locks_pr = LockManager::from_home(&home_pr);
+        let git_pr = GitRunner::new();
+        run_rm(
+            &home_pr,
+            &locks_pr,
+            &git_pr,
+            &repo_pr,
+            &RmOptions {
+                target: wt_prun_target.to_string_lossy().into_owned(),
+                force: false,
+                allow_large_rescue: false,
+                skip_special_files: false,
+            },
+        )
+    });
+
+    let deadline2 = std::time::Instant::now() + Duration::from_secs(10);
+    while gd_prun.exists() {
+        assert!(
+            std::time::Instant::now() < deadline2,
+            "timed out waiting for prunable rm to delete gitdir"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    let probe_locks2 = LockManager::from_home(&home);
+    assert!(
+        probe_locks2
+            .try_acquire_worktree_path(&gd_prun)
+            .expect("try_acquire_worktree_path prunable")
+            .is_none(),
+        "worktree.lock must STILL be held while prunable free_slot_for_gitdir waits on slots.lock"
+    );
+    drop(slots_guard2);
+
+    let pr_outcome = pr_thread
+        .join()
+        .expect("join pr_thread")
+        .expect("run_rm prunable ok");
+    assert!(pr_outcome.was_prunable);
+    assert!(pr_outcome.snapshot_id.is_some());
+    let slots_after2: SlotsState = read_json(&home.slots_path()).expect("slots after prunable rm");
+    assert!(
+        !slots_after2
+            .entries
+            .keys()
+            .any(|k| canonical(Path::new(k)) == gd_prun),
+        "slot must be released after prunable rm"
+    );
+}
+
+#[test]
+fn restore_apply_fails_when_manifest_lists_files_or_raw_filtered_but_payload_dir_missing() {
+    let (_tmp, home_dir, grove_home, home, locks) = init_env();
+    let repo = TestRepo::new_with_origin("main");
+    let git = GitRunner::new();
+
+    repo.git(&["config", "filter.stripsecret.clean", "grep -v '^SECRET='"]);
+    repo.git(&["config", "filter.stripsecret.smudge", "cat"]);
+    repo.commit_file(".gitignore", "prisma/\n", "gitignore");
+    repo.commit_file(
+        ".gitattributes",
+        "*.env.clean filter=stripsecret\n",
+        "attrs",
+    );
+    repo.commit_file("app.env.clean", "PUBLIC=1\n", "clean file");
+    repo.git(&["push", "origin", "main"]);
+
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+
+    // 1. Snapshot with rescued `files/` entry (`prisma/dev.db`)
+    let wt_files = repo.add_worktree("wt-missing-files", "feat/missing-files");
+    fs::create_dir_all(wt_files.join("prisma")).unwrap();
+    fs::write(wt_files.join("prisma/dev.db"), b"db-bytes").unwrap();
+    let rm_files = run_rm(
+        &home,
+        &locks,
+        &git,
+        &repo.path,
+        &RmOptions {
+            target: "feat/missing-files".to_string(),
+            force: false,
+            allow_large_rescue: false,
+            skip_special_files: false,
+        },
+    )
+    .expect("rm wt_files");
+    let snap_files_id = rm_files.snapshot_id.expect("snap_files_id");
+
+    let snap_files_entry = list_snapshots(&home, &git, Some(&repo.path), None, false, None)
+        .unwrap()
+        .into_iter()
+        .find(|s| s.manifest.snapshot_id == snap_files_id)
+        .unwrap();
+    assert_eq!(
+        snap_files_entry.manifest.rescued_files,
+        vec!["prisma/dev.db".to_string()]
+    );
+    fs::remove_dir_all(snap_files_entry.snapshot_dir.join("files")).unwrap();
+
+    let fresh_files_dest = repo.root.join("fresh-missing-files");
+    let err_files_fresh = apply_snapshot(
+        &home,
+        &locks,
+        &git,
+        &repo.path,
+        &RestoreApplyOptions {
+            snapshot_id: snap_files_id.clone(),
+            repo_id: None,
+            path: Some(fresh_files_dest.clone()),
+            branch: None,
+            in_place: false,
+            force: false,
+            overwrite: false,
+            with_nested: false,
+        },
+    )
+    .expect_err("restore must fail when files/ is missing with non-empty rescued_files");
+    assert!(matches!(err_files_fresh, GroveError::Operational(_)));
+    assert!(
+        !fresh_files_dest.exists(),
+        "destination must not be created on missing files/ error"
+    );
+
+    let wt_inplace = repo.add_worktree("wt-missing-inplace", "feat/missing-inplace");
+    let inplace_head_before = git_ok(&wt_inplace, &["rev-parse", "HEAD"]);
+    let err_files_inplace = apply_snapshot(
+        &home,
+        &locks,
+        &git,
+        &wt_inplace,
+        &RestoreApplyOptions {
+            snapshot_id: snap_files_id,
+            repo_id: None,
+            path: None,
+            branch: None,
+            in_place: true,
+            force: false,
+            overwrite: false,
+            with_nested: false,
+        },
+    )
+    .expect_err("in-place restore must fail when files/ is missing");
+    assert!(matches!(err_files_inplace, GroveError::Operational(_)));
+    assert_eq!(
+        git_ok(&wt_inplace, &["rev-parse", "HEAD"]),
+        inplace_head_before
+    );
+    assert!(git_ok(&wt_inplace, &["status", "--porcelain=v1"]).is_empty());
+
+    // 2. Snapshot with `raw-filtered/` entry (`app.env.clean`)
+    let wt_raw = repo.add_worktree("wt-missing-raw", "feat/missing-raw");
+    fs::write(wt_raw.join("app.env.clean"), "PUBLIC=1\nSECRET=topsecret\n").unwrap();
+    let rm_raw = run_rm(
+        &home,
+        &locks,
+        &git,
+        &repo.path,
+        &RmOptions {
+            target: "feat/missing-raw".to_string(),
+            force: false,
+            allow_large_rescue: false,
+            skip_special_files: false,
+        },
+    )
+    .expect("rm wt_raw");
+    let snap_raw_id = rm_raw.snapshot_id.expect("snap_raw_id");
+
+    let snap_raw_entry = list_snapshots(&home, &git, Some(&repo.path), None, false, None)
+        .unwrap()
+        .into_iter()
+        .find(|s| s.manifest.snapshot_id == snap_raw_id)
+        .unwrap();
+    assert_eq!(
+        snap_raw_entry.manifest.raw_filtered_files,
+        vec!["app.env.clean".to_string()]
+    );
+    fs::remove_dir_all(snap_raw_entry.snapshot_dir.join("raw-filtered")).unwrap();
+
+    let fresh_raw_dest = repo.root.join("fresh-missing-raw");
+    let err_raw_fresh = apply_snapshot(
+        &home,
+        &locks,
+        &git,
+        &repo.path,
+        &RestoreApplyOptions {
+            snapshot_id: snap_raw_id.clone(),
+            repo_id: None,
+            path: Some(fresh_raw_dest.clone()),
+            branch: None,
+            in_place: false,
+            force: false,
+            overwrite: false,
+            with_nested: false,
+        },
+    )
+    .expect_err(
+        "restore must fail when raw-filtered/ is missing with non-empty raw_filtered_files",
+    );
+    assert!(matches!(err_raw_fresh, GroveError::Operational(_)));
+    assert!(
+        !fresh_raw_dest.exists(),
+        "destination must not be created on missing raw-filtered/ error"
+    );
+
+    let err_raw_inplace = apply_snapshot(
+        &home,
+        &locks,
+        &git,
+        &wt_inplace,
+        &RestoreApplyOptions {
+            snapshot_id: snap_raw_id,
+            repo_id: None,
+            path: None,
+            branch: None,
+            in_place: true,
+            force: false,
+            overwrite: false,
+            with_nested: false,
+        },
+    )
+    .expect_err("in-place restore must fail when raw-filtered/ is missing");
+    assert!(matches!(err_raw_inplace, GroveError::Operational(_)));
+    assert_eq!(
+        fs::read_to_string(wt_inplace.join("app.env.clean")).unwrap(),
+        "PUBLIC=1\n"
+    );
+    assert!(git_ok(&wt_inplace, &["status", "--porcelain=v1"]).is_empty());
+
+    // 3. Snapshot with empty `rescued_files` and `raw_filtered_files` succeeds when those dirs are absent.
+    let wt_empty_dirs = repo.add_worktree("wt-empty-payload-dirs", "feat/empty-payload-dirs");
+    fs::write(wt_empty_dirs.join("README.md"), "# just tracked edit\n").unwrap();
+    let rm_empty = run_rm(
+        &home,
+        &locks,
+        &git,
+        &repo.path,
+        &RmOptions {
+            target: "feat/empty-payload-dirs".to_string(),
+            force: false,
+            allow_large_rescue: false,
+            skip_special_files: false,
+        },
+    )
+    .expect("rm wt_empty_dirs");
+    let snap_empty_id = rm_empty.snapshot_id.expect("snap_empty_id");
+    let snap_empty_entry = list_snapshots(&home, &git, Some(&repo.path), None, false, None)
+        .unwrap()
+        .into_iter()
+        .find(|s| s.manifest.snapshot_id == snap_empty_id)
+        .unwrap();
+    assert!(snap_empty_entry.manifest.rescued_files.is_empty());
+    assert!(snap_empty_entry.manifest.raw_filtered_files.is_empty());
+    assert!(!snap_empty_entry.snapshot_dir.join("files").exists());
+    assert!(!snap_empty_entry.snapshot_dir.join("raw-filtered").exists());
+
+    let ok_empty = apply_snapshot(
+        &home,
+        &locks,
+        &git,
+        &wt_inplace,
+        &RestoreApplyOptions {
+            snapshot_id: snap_empty_id,
+            repo_id: None,
+            path: None,
+            branch: None,
+            in_place: true,
+            force: false,
+            overwrite: false,
+            with_nested: false,
+        },
+    )
+    .expect("empty manifest lists must allow missing files/ and raw-filtered/ dirs");
+    assert_eq!(
+        fs::read_to_string(ok_empty.worktree_path.join("README.md")).unwrap(),
+        "# just tracked edit\n"
+    );
+}
+
+#[test]
+fn restore_apply_with_nested_refuses_symlinked_ancestor_without_writing_outside_checkout() {
+    let (_tmp, home_dir, grove_home, home, locks) = init_env();
+    let repo = TestRepo::new_with_origin("main");
+    let git = GitRunner::new();
+    repo.commit_file(".gitignore", "tools/\n", "ignore tools");
+    repo.git(&["push", "origin", "main"]);
+
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+
+    // Source worktree with nested repo at `tools/local-repo`
+    let wt_src = repo.add_worktree("wt-nested-src", "feat/nested-sym-src");
+    let nested_src = wt_src.join("tools/local-repo");
+    fs::create_dir_all(&nested_src).unwrap();
+    git_ok(&nested_src, &["init", "-b", "main"]);
+    git_ok(&nested_src, &["config", "user.name", "Test"]);
+    git_ok(&nested_src, &["config", "user.email", "test@example.com"]);
+    fs::write(nested_src.join("tool.txt"), "nested tool\n").unwrap();
+    git_ok(&nested_src, &["add", "tool.txt"]);
+    git_ok(&nested_src, &["commit", "-m", "nested init"]);
+
+    let rm_out = run_rm(
+        &home,
+        &locks,
+        &git,
+        &repo.path,
+        &RmOptions {
+            target: "feat/nested-sym-src".to_string(),
+            force: false,
+            allow_large_rescue: false,
+            skip_special_files: false,
+        },
+    )
+    .expect("rm wt_src");
+    let snap_id = rm_out.snapshot_id.expect("snap_id");
+
+    // Target worktree where `tools` is a symlink pointing to an external directory outside checkout!
+    let wt_dst = repo.add_worktree("wt-nested-dst", "feat/nested-sym-dst");
+    let outside_dir = repo.root.join("outside-target");
+    fs::create_dir_all(&outside_dir).unwrap();
+    std::os::unix::fs::symlink(&outside_dir, wt_dst.join("tools")).unwrap();
+
+    for force in [false, true] {
+        let err = apply_snapshot(
+            &home,
+            &locks,
+            &git,
+            &wt_dst,
+            &RestoreApplyOptions {
+                snapshot_id: snap_id.clone(),
+                repo_id: None,
+                path: None,
+                branch: None,
+                in_place: true,
+                force,
+                overwrite: false,
+                with_nested: true,
+            },
+        )
+        .expect_err("restore --with-nested must refuse symlinked ancestor");
+        assert!(matches!(err, GroveError::SafetyRefusal(_)), "err={err:?}");
+        assert!(
+            !outside_dir.join("local-repo").exists(),
+            "nested restore must never write outside checkout through symlinked ancestor"
+        );
+    }
+}
+
+#[test]
+fn restore_recover_quarantine_finish_captures_late_tracked_edit_in_sync_quarantine() {
+    let (_tmp, home_dir, grove_home, home, locks) = init_env();
+    let repo = TestRepo::new_with_origin("main");
+    let git = GitRunner::new();
+
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+    let repo_id = enrolled_repo_id(&grove_home, &repo.common_dir());
+
+    // 1. Interrupted `QuarantineMode::Sync` in `Quarantined` phase with a late tracked edit and untracked file.
+    let wt_sync = repo.add_worktree("wt-sync-late", "feat/sync-late");
+    let wt_sync_gitdir = find_worktree_gitdir(&git, &repo.path, &wt_sync);
+    let wt_sync_hash = worktree_quarantine_hash(&wt_sync_gitdir);
+
+    let aq = enter_quarantine(
+        &home,
+        &git,
+        &repo_id,
+        &wt_sync,
+        &wt_sync_gitdir,
+        QuarantineMode::Sync,
+        false,
+    )
+    .expect("enter sync quarantine");
+    assert_eq!(aq.record.phase, QuarantinePhase::Quarantined);
+    {
+        let mut rec = aq.record.clone();
+        rec.pid = 999_999;
+        write_json_atomic(&aq.record_path, &rec, 0o600).unwrap();
+    }
+
+    let quar_path = PathBuf::from(&aq.record.quarantine_path);
+    fs::write(
+        quar_path.join("README.md"),
+        "# late tracked edit after quarantine\n",
+    )
+    .unwrap();
+    fs::write(
+        quar_path.join("late-untracked.txt"),
+        "late untracked payload\n",
+    )
+    .unwrap();
+
+    let finish_msg = recover_quarantine(
+        &home,
+        &locks,
+        &git,
+        &repo_id,
+        Some(&wt_sync_hash),
+        false,
+        true,
+    )
+    .expect("finish sync quarantine with late edit");
+
+    assert!(
+        finish_msg.contains("grove restore --apply "),
+        "expected snapshot restore hint in finish_msg={finish_msg:?}"
+    );
+    let snap_id = finish_msg
+        .split("grove restore --apply ")
+        .nth(1)
+        .expect("snapshot id in message")
+        .trim()
+        .trim_end_matches('`')
+        .to_string();
+
+    assert!(!quar_path.exists());
+    assert!(!wt_sync_gitdir.exists());
+    assert!(!aq.record_path.exists());
+
+    let restored = apply_snapshot(
+        &home,
+        &locks,
+        &git,
+        &repo.path,
+        &RestoreApplyOptions {
+            snapshot_id: snap_id,
+            repo_id: None,
+            path: None,
+            branch: None,
+            in_place: false,
+            force: false,
+            overwrite: false,
+            with_nested: false,
+        },
+    )
+    .expect("apply snapshot captured by sync --finish");
+
+    assert_eq!(
+        fs::read_to_string(restored.worktree_path.join("README.md")).unwrap(),
+        "# late tracked edit after quarantine\n"
+    );
+    assert_eq!(
+        fs::read_to_string(restored.worktree_path.join("late-untracked.txt")).unwrap(),
+        "late untracked payload\n"
+    );
+
+    // 2. Interrupted `QuarantineMode::Sync` in `Quarantined` phase that is genuinely clean still cleans up without a snapshot.
+    let wt_clean = repo.add_worktree("wt-sync-clean", "feat/sync-clean");
+    let wt_clean_gitdir = find_worktree_gitdir(&git, &repo.path, &wt_clean);
+    let wt_clean_hash = worktree_quarantine_hash(&wt_clean_gitdir);
+
+    let aq_clean = enter_quarantine(
+        &home,
+        &git,
+        &repo_id,
+        &wt_clean,
+        &wt_clean_gitdir,
+        QuarantineMode::Sync,
+        false,
+    )
+    .expect("enter clean sync quarantine");
+    {
+        let mut rec = aq_clean.record.clone();
+        rec.pid = 999_999;
+        write_json_atomic(&aq_clean.record_path, &rec, 0o600).unwrap();
+    }
+
+    let clean_msg = recover_quarantine(
+        &home,
+        &locks,
+        &git,
+        &repo_id,
+        Some(&wt_clean_hash),
+        false,
+        true,
+    )
+    .expect("finish genuinely clean sync quarantine");
+    assert!(!clean_msg.contains("grove restore --apply"));
+    assert!(!Path::new(&aq_clean.record.quarantine_path).exists());
+    assert!(!wt_clean_gitdir.exists());
+    assert!(!aq_clean.record_path.exists());
 }

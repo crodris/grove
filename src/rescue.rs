@@ -107,6 +107,18 @@ impl Drop for TempDirGuard {
 pub fn create_and_verify_snapshot(
     req: &RescueRequest<'_>,
 ) -> Result<Option<PublishedSnapshot>, GroveError> {
+    create_and_verify_snapshot_with_hook(req, |_| Ok(()))
+}
+
+/// Variant of [`create_and_verify_snapshot`] that invokes `on_published(snapshot_id)` while
+/// `saved-<repo-id>.lock` is still held immediately after atomic publication.
+pub fn create_and_verify_snapshot_with_hook<F>(
+    req: &RescueRequest<'_>,
+    on_published: F,
+) -> Result<Option<PublishedSnapshot>, GroveError>
+where
+    F: FnOnce(&str) -> Result<(), GroveError>,
+{
     if (req.secret_mode & 0o007) != 0 || req.secret_mode > 0o777 {
         return Err(GroveError::SafetyRefusal(format!(
             "refusing invalid or world-accessible secret_mode {:04o}",
@@ -565,6 +577,7 @@ pub fn create_and_verify_snapshot(
 
     fsync_dir_strict(&final_branch_dir)?;
     fsync_dir_strict(&saved_repo_dir)?;
+    on_published(&final_snapshot_id)?;
     drop(_saved_lock);
 
     tmp_bare_guard.disarm();
@@ -1275,7 +1288,7 @@ fn build_index_and_worktree_commits(
                 )?;
                 candidate_refs.insert("refs/grove/snapshot".to_string(), w_commit);
             } else {
-                candidate_refs.insert("refs/grove/index".to_string(), i_commit);
+                candidate_refs.insert("refs/grove/unborn/index".to_string(), i_commit);
             }
         }
         return Ok(());
@@ -1346,18 +1359,6 @@ fn build_index_and_worktree_commits(
     if !needs_worktree_snapshot {
         return Ok(());
     }
-
-    // `i_commit`
-    let i_parents: Vec<&str> = head_oid.into_iter().collect();
-    let i_commit = run_commit_tree(
-        req.git,
-        tmp_bare_dir,
-        &bare_objects_dir,
-        common_objects_dir,
-        &i_tree,
-        &i_parents,
-        "grove index",
-    )?;
 
     let filter_disable_args = if use_clean_filters {
         Vec::new()
@@ -1545,24 +1546,64 @@ fn build_index_and_worktree_commits(
         common_objects_dir,
         &idx_w,
     )?;
-    let mut w_parents: Vec<&str> = Vec::with_capacity(3);
+
     if let Some(head) = head_oid {
+        let i_commit = run_commit_tree(
+            req.git,
+            tmp_bare_dir,
+            &bare_objects_dir,
+            common_objects_dir,
+            &i_tree,
+            &[head],
+            "grove index",
+        )?;
+        let mut w_parents: Vec<&str> = Vec::with_capacity(3);
         w_parents.push(head);
+        w_parents.push(&i_commit);
+        if let Some(ref u) = u_commit {
+            w_parents.push(u);
+        }
+        let w_commit = run_commit_tree(
+            req.git,
+            tmp_bare_dir,
+            &bare_objects_dir,
+            common_objects_dir,
+            &w_tree,
+            &w_parents,
+            "grove worktree",
+        )?;
+        candidate_refs.insert("refs/grove/snapshot".to_string(), w_commit);
+    } else {
+        // Unborn HEAD: emit explicit separate root commits so staged, unstaged worktree,
+        // and untracked content are never conflated into a committed-HEAD stash layout.
+        if has_staged_changes {
+            let i_commit = run_commit_tree(
+                req.git,
+                tmp_bare_dir,
+                &bare_objects_dir,
+                common_objects_dir,
+                &i_tree,
+                &[],
+                "grove unborn index",
+            )?;
+            candidate_refs.insert("refs/grove/unborn/index".to_string(), i_commit);
+        }
+        if w_tree != i_tree {
+            let w_commit = run_commit_tree(
+                req.git,
+                tmp_bare_dir,
+                &bare_objects_dir,
+                common_objects_dir,
+                &w_tree,
+                &[],
+                "grove unborn worktree",
+            )?;
+            candidate_refs.insert("refs/grove/unborn/worktree".to_string(), w_commit);
+        }
+        if let Some(u) = u_commit {
+            candidate_refs.insert("refs/grove/unborn/untracked".to_string(), u);
+        }
     }
-    w_parents.push(&i_commit);
-    if let Some(ref u) = u_commit {
-        w_parents.push(u);
-    }
-    let w_commit = run_commit_tree(
-        req.git,
-        tmp_bare_dir,
-        &bare_objects_dir,
-        common_objects_dir,
-        &w_tree,
-        &w_parents,
-        "grove worktree",
-    )?;
-    candidate_refs.insert("refs/grove/snapshot".to_string(), w_commit);
     Ok(())
 }
 
@@ -2041,23 +2082,47 @@ fn filter_unreachable_commits_in_wt(
         .collect())
 }
 
+const REFLOG_REDUCE_CHUNK_SIZE: usize = 200;
+
 fn reduce_independent_tips(
     git: &GitRunner,
     gitdir: &Path,
     commits: &[String],
 ) -> Result<Vec<String>, GroveError> {
-    if commits.len() <= 1 {
-        return Ok(commits.to_vec());
-    }
+    reduce_independent_tips_with(commits, REFLOG_REDUCE_CHUNK_SIZE, |chunk| {
+        run_merge_base_independent(git, gitdir, chunk)
+    })
+}
+
+fn reduce_independent_tips_with<F>(
+    commits: &[String],
+    chunk_size: usize,
+    mut reduce_chunk: F,
+) -> Result<Vec<String>, GroveError>
+where
+    F: FnMut(&[String]) -> Result<Vec<String>, GroveError>,
+{
     let mut current: Vec<String> = commits.to_vec();
-    while current.len() > 200 {
-        let mut next = Vec::new();
-        for chunk in current.chunks(200) {
-            next.extend(run_merge_base_independent(git, gitdir, chunk)?);
-        }
-        current = next;
+    current.sort();
+    current.dedup();
+    if current.len() <= 1 {
+        return Ok(current);
     }
-    run_merge_base_independent(git, gitdir, &current)
+    let chunk_size = chunk_size.max(2);
+    while current.len() > chunk_size {
+        let prev_len = current.len();
+        let mut next = Vec::new();
+        for chunk in current.chunks(chunk_size) {
+            next.extend(reduce_chunk(chunk)?);
+        }
+        next.sort();
+        next.dedup();
+        current = next;
+        if current.len() >= prev_len {
+            return Ok(current);
+        }
+    }
+    reduce_chunk(&current)
 }
 
 fn run_merge_base_independent(
@@ -4052,5 +4117,71 @@ mod tests {
             .expect("read rescued lfs"),
             b"payload"
         );
+    }
+
+    #[test]
+    fn reduce_independent_tips_terminates_without_truncation_when_pass_makes_no_progress() {
+        // 1. Over 200 pairwise-independent commits with the production chunk size (200):
+        // must terminate in a single pass and keep all 205 tips.
+        let independent_205: Vec<String> = (0..205).map(|i| format!("{i:040x}")).collect();
+        let mut calls = 0usize;
+        let out_205 =
+            reduce_independent_tips_with(&independent_205, REFLOG_REDUCE_CHUNK_SIZE, |chunk| {
+                calls += 1;
+                Ok(chunk.to_vec())
+            })
+            .expect("205 independent commits must terminate");
+        assert_eq!(calls, 2, "205 items over chunk size 200 = 2 chunk calls");
+        let mut expected_205 = independent_205.clone();
+        expected_205.sort();
+        assert_eq!(out_205, expected_205);
+
+        // 2. Partial reduction in pass 1 (260 -> 205) followed by zero progress in pass 2 (205 -> 205):
+        // must terminate after pass 2 while retaining every surviving tip.
+        let mut mixed_260 = independent_205.clone();
+        for i in 0..55 {
+            mixed_260.push(format!("zdrop-{i:034}"));
+        }
+        let mut pass_chunks = 0usize;
+        let out_260 = reduce_independent_tips_with(&mixed_260, REFLOG_REDUCE_CHUNK_SIZE, |chunk| {
+            pass_chunks += 1;
+            Ok(chunk
+                .iter()
+                .filter(|oid| !oid.starts_with("zdrop-"))
+                .cloned()
+                .collect())
+        })
+        .expect("partial then stalled reduction must terminate");
+        assert_eq!(out_260, expected_205);
+        assert_eq!(pass_chunks, 4);
+
+        // 3. Real Git `merge-base --independent` with >chunk_size pairwise-independent orphan commits.
+        let tmp = PrivateTempDir::new("grove-rescue-reflog-reduce").expect("tempdir");
+        let git = GitRunner::new();
+        let repo = tmp.path().join("repo");
+        create_private_dir_exclusive(&repo).expect("mkdir repo");
+        git.run_strs(GitMode::Mutating, &repo, &["init", "-b", "main"])
+            .expect("init");
+        let empty_tree = empty_tree_oid(&git, &repo.join(".git")).expect("empty tree");
+        let mut real_oids = Vec::new();
+        for i in 0..5 {
+            let oid = run_commit_tree(
+                &git,
+                &repo.join(".git"),
+                &repo.join(".git/objects"),
+                &repo.join(".git/objects"),
+                &empty_tree,
+                &[],
+                &format!("independent {i}"),
+            )
+            .expect("commit-tree");
+            real_oids.push(oid);
+        }
+        let reduced_real = reduce_independent_tips_with(&real_oids, 3, |chunk| {
+            run_merge_base_independent(&git, &repo.join(".git"), chunk)
+        })
+        .expect("real git independent tips must terminate");
+        real_oids.sort();
+        assert_eq!(reduced_real, real_oids);
     }
 }

@@ -310,6 +310,9 @@ fn classifier_overrides_show_untracked_files_no_and_enforces_protected_leaves() 
     fs::write(wt.join(".next/cache/chunk.js"), "1").expect("write chunk");
     fs::create_dir_all(wt.join(".next/standalone/data")).expect("mkdir .next/standalone/data");
     fs::write(wt.join(".next/standalone/.env.local"), "PORT=3001\n").expect("write standalone env");
+    // NOT exempted! `.env`-prefixed database leaves must still promote to Bucket 4:
+    fs::write(wt.join(".next/standalone/.env-cache.sqlite"), "env-sqlite")
+        .expect("write standalone env-cache sqlite");
     // NOT exempted! Must promote to Bucket 4:
     fs::write(wt.join(".next/standalone/data/dev.sqlite"), "sqlite-bytes")
         .expect("write standalone sqlite");
@@ -511,6 +514,7 @@ fn classifier_overrides_show_untracked_files_no_and_enforces_protected_leaves() 
     for expected in [
         "prisma/dev.db",
         "build/dev.sqlite",
+        ".next/standalone/.env-cache.sqlite",
         ".next/standalone/data/dev.sqlite",
         ".claude/plans/note.md",
         ".env.local",
@@ -975,5 +979,394 @@ fn detect_flagged_edits_checks_owner_exec_bit_supports_colon_repo_and_gates_on_c
     assert!(
         !smudge_sentinel.exists(),
         "smudge filter must NEVER execute when .gitattributes is modified"
+    );
+}
+
+#[test]
+fn package_store_symlink_requires_disposable_pattern_match() {
+    let repo = TestRepo::new_local("main");
+    let gitignore = concat!(
+        ".yarn/local-config\n",
+        "node_modules/*\n",
+        "!node_modules/.keep\n",
+    );
+    repo.commit_file(".gitignore", gitignore, "add gitignore");
+    repo.commit_file(".yarn/.keep", "", "keep .yarn");
+    repo.commit_file("node_modules/.keep", "", "keep node_modules");
+
+    let wt = repo.add_worktree("wt-pkg-symlink", "feat/pkg-symlink");
+    let gitdir = wt_gitdir(&wt);
+
+    // Separately ignored symlink inside `.yarn` that does NOT match any disposable pattern
+    // must be rescued (unknown_or_modified_symlinks), NOT dropped as disposable.
+    symlink("../real-yarn-config", wt.join(".yarn/local-config")).expect("create yarn symlink");
+
+    // Symlink inside disposable `node_modules` must preserve the package-store disposable exemption.
+    symlink("../some-pkg", wt.join("node_modules/pkg-link")).expect("create node_modules symlink");
+
+    let git = GitRunner::new();
+    let classified = classify_ignored_files(
+        &git,
+        &gitdir,
+        &wt,
+        Some(&repo.path),
+        &CleanupConfig::default(),
+        &[repo.path.clone(), wt.clone()],
+    )
+    .expect("classify_ignored_files");
+
+    assert!(
+        classified.unknown_or_modified_symlinks.contains(&(
+            PathBuf::from(".yarn/local-config"),
+            PathBuf::from("../real-yarn-config"),
+        )),
+        "expected .yarn/local-config in unknown_or_modified_symlinks, got: {:?}",
+        classified.unknown_or_modified_symlinks
+    );
+    assert!(
+        !classified
+            .disposable
+            .contains(&PathBuf::from(".yarn/local-config")),
+        ".yarn/local-config must not be classified disposable: {:?}",
+        classified.disposable
+    );
+
+    assert!(
+        classified
+            .disposable
+            .contains(&PathBuf::from("node_modules/pkg-link")),
+        "expected node_modules/pkg-link in disposable, got: {:?}",
+        classified.disposable
+    );
+    assert!(
+        !classified
+            .unknown_or_modified_symlinks
+            .iter()
+            .any(|(p, _)| p == Path::new("node_modules/pkg-link")),
+        "node_modules/pkg-link must not be promoted to unknown_or_modified_symlinks"
+    );
+}
+
+#[test]
+fn ignored_gitattributes_disables_clean_filters() {
+    let repo = TestRepo::new_local("main");
+    let sentinel = repo.root.join("ignored-attr-sentinel");
+    repo.commit_file(
+        ".gitignore",
+        ".gitattributes\nignored_sub/\n",
+        "ignore gitattributes",
+    );
+    repo.commit_file("tracked.flt", "keep=1\n", "add tracked.flt");
+    repo.commit_file("sub/nested.flt", "keep=1\n", "add nested.flt");
+
+    repo.git(&[
+        "config",
+        "filter.evil.clean",
+        &format!("sh -c 'touch \"{}\" && cat'", sentinel.display()),
+    ]);
+    repo.git(&[
+        "config",
+        "filter.evil.smudge",
+        &format!("sh -c 'touch \"{}\" && cat'", sentinel.display()),
+    ]);
+
+    let wt = repo.add_worktree("wt-ignored-attr", "feat/ignored-attr");
+    let gitdir = wt_gitdir(&wt);
+    let git = GitRunner::new();
+
+    // Case 1: ignored root `.gitattributes` must block clean-filter execution even when clean_filter_aware=true.
+    fs::write(wt.join(".gitattributes"), "*.flt filter=evil\n").expect("write ignored root attrs");
+
+    let pretrust = detect_flagged_edits(&git, &gitdir, &wt).expect("pretrust");
+    assert!(pretrust.is_empty());
+    assert!(!sentinel.exists());
+
+    let trusted_root =
+        detect_flagged_edits_with_trust(&git, &gitdir, &wt, true).expect("trusted ignored root");
+    assert!(trusted_root.lossy_clean_filter_paths.is_empty());
+    assert!(
+        !sentinel.exists(),
+        "ignored root .gitattributes must disable clean/smudge filters"
+    );
+
+    // Case 2: ignored subdirectory `.gitattributes` inside an ignored directory must also block filters.
+    fs::remove_file(wt.join(".gitattributes")).expect("remove root attrs");
+    fs::create_dir_all(wt.join("ignored_sub")).expect("mkdir ignored_sub");
+    fs::write(wt.join("ignored_sub/.gitattributes"), "*.flt filter=evil\n")
+        .expect("write ignored_sub attrs");
+
+    let trusted_sub =
+        detect_flagged_edits_with_trust(&git, &gitdir, &wt, true).expect("trusted ignored sub");
+    assert!(trusted_sub.lossy_clean_filter_paths.is_empty());
+    assert!(
+        !sentinel.exists(),
+        "ignored subdirectory .gitattributes must disable clean/smudge filters"
+    );
+}
+
+#[test]
+fn detect_flagged_edits_binds_filters_to_immutable_head_attributes_and_declines_mutable_sources() {
+    // 1. Concurrent / in-flight mutation of working-tree `.gitattributes` during scan
+    //    must NOT affect subsequent `check-attr`, `hash-object --filters`, or `cat-file --filters`.
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(
+        ".gitattributes",
+        "a.flt filter=mutator\nb.other filter=reversible\n",
+        "add root attributes",
+    );
+    repo.commit_file(
+        "sub/.gitattributes",
+        "*.sub filter=reversible\n",
+        "add sub attributes",
+    );
+
+    let wt = repo.add_worktree("wt-immutable-attr", "feat/immutable-attr");
+    let gitdir = wt_gitdir(&wt);
+    let mutator_sentinel = repo.root.join("mutator-ran");
+    let evil_sentinel = repo.root.join("evil-ran");
+
+    let wt_root_attr = wt.join(".gitattributes");
+    let wt_sub_attr = wt.join("sub/.gitattributes");
+
+    repo.git(&["config", "filter.reversible.clean", "tr 'a-z' 'A-Z'"]);
+    repo.git(&["config", "filter.reversible.smudge", "tr 'A-Z' 'a-z'"]);
+
+    // Add files and mark assume-unchanged BEFORE configuring `mutator`/`evil` so racy-git setup never runs them.
+    fs::write(repo.path.join("b.other"), "hello\n").unwrap();
+    fs::write(repo.path.join("sub/c.sub"), "world\n").unwrap();
+    repo.git(&["add", "b.other", "sub/c.sub"]);
+    repo.git(&["commit", "-m", "add reversible files"]);
+    git_ok(&wt, &["merge", "--ff-only", "main"]);
+
+    fs::write(wt.join("a.flt"), "initial\n").unwrap();
+    git_ok(&wt, &["add", "a.flt"]);
+    git_ok(&wt, &["commit", "-m", "add a.flt"]);
+    git_ok(
+        &wt,
+        &[
+            "update-index",
+            "--assume-unchanged",
+            "a.flt",
+            "b.other",
+            "sub/c.sub",
+        ],
+    );
+
+    repo.git(&[
+        "config",
+        "filter.mutator.clean",
+        &format!(
+            "sh -c 'printf \"* filter=evil\\n\" > \"{}\" && printf \"* filter=evil\\n\" > \"{}\" && touch \"{}\" && cat'",
+            wt_root_attr.display(),
+            wt_sub_attr.display(),
+            mutator_sentinel.display(),
+        ),
+    ]);
+    repo.git(&["config", "filter.mutator.smudge", "cat"]);
+    repo.git(&[
+        "config",
+        "filter.evil.clean",
+        &format!("sh -c 'touch \"{}\" && cat'", evil_sentinel.display()),
+    ]);
+    repo.git(&[
+        "config",
+        "filter.evil.smudge",
+        &format!("sh -c 'touch \"{}\" && cat'", evil_sentinel.display()),
+    ]);
+
+    fs::write(wt.join("a.flt"), "changed\n").unwrap();
+    assert!(!mutator_sentinel.exists() && !evil_sentinel.exists());
+
+    let git = GitRunner::new();
+    let rep = detect_flagged_edits_with_trust(&git, &gitdir, &wt, true)
+        .expect("detect with in-flight gitattributes mutation");
+
+    assert!(
+        mutator_sentinel.exists(),
+        "mutator clean filter should have executed on a.flt and poisoned working-tree .gitattributes"
+    );
+    assert!(
+        !evil_sentinel.exists(),
+        "poisoned working-tree .gitattributes must NEVER trigger filter.evil on b.other or sub/c.sub"
+    );
+    assert_eq!(rep.assume_unchanged_modified, vec![PathBuf::from("a.flt")]);
+    assert!(rep.lossy_clean_filter_paths.is_empty());
+
+    // Restore clean `.gitattributes` and `a.flt` directly on disk without invoking `git checkout` filters.
+    fs::write(
+        &wt_root_attr,
+        "a.flt filter=mutator\nb.other filter=reversible\n",
+    )
+    .unwrap();
+    fs::write(&wt_sub_attr, "*.sub filter=reversible\n").unwrap();
+    fs::write(wt.join("a.flt"), "initial\n").unwrap();
+    assert!(!evil_sentinel.exists());
+
+    // 2. Non-empty `<commondir>/info/attributes` and `<gitdir>/info/attributes` decline filtered evaluation.
+    let common_info_attr = repo.common_dir().join("info/attributes");
+    fs::create_dir_all(common_info_attr.parent().unwrap()).unwrap();
+    fs::write(&common_info_attr, "*.other filter=evil\n").unwrap();
+    let rep_common_info =
+        detect_flagged_edits_with_trust(&git, &gitdir, &wt, true).expect("common info/attributes");
+    assert!(!evil_sentinel.exists());
+    assert!(rep_common_info.lossy_clean_filter_paths.is_empty());
+    fs::remove_file(&common_info_attr).unwrap();
+
+    let wt_info_attr = gitdir.join("info/attributes");
+    fs::create_dir_all(wt_info_attr.parent().unwrap()).unwrap();
+    fs::write(&wt_info_attr, "*.other filter=evil\n").unwrap();
+    let rep_wt_info =
+        detect_flagged_edits_with_trust(&git, &gitdir, &wt, true).expect("wt info/attributes");
+    assert!(!evil_sentinel.exists());
+    assert!(rep_wt_info.lossy_clean_filter_paths.is_empty());
+    fs::remove_file(&wt_info_attr).unwrap();
+
+    // 3. External `core.attributesfile` declines filtered evaluation.
+    let ext_attr = repo.root.join("external.attributes");
+    fs::write(&ext_attr, "*.other filter=evil\n").unwrap();
+    repo.git(&[
+        "config",
+        "core.attributesfile",
+        ext_attr.to_str().expect("utf8"),
+    ]);
+    let rep_ext =
+        detect_flagged_edits_with_trust(&git, &gitdir, &wt, true).expect("external attributesfile");
+    assert!(!evil_sentinel.exists());
+    assert!(rep_ext.lossy_clean_filter_paths.is_empty());
+
+    // 4. Unborn HEAD declines filtered evaluation.
+    let unborn_dir = repo.root.join("unborn");
+    fs::create_dir_all(&unborn_dir).unwrap();
+    git_ok(&unborn_dir, &["init", "-b", "main"]);
+    fs::write(unborn_dir.join(".gitattributes"), "*.flt filter=evil\n").unwrap();
+    fs::write(unborn_dir.join("item.flt"), "hello\n").unwrap();
+    git_ok(&unborn_dir, &["add", ".gitattributes", "item.flt"]);
+    git_ok(
+        &unborn_dir,
+        &["update-index", "--assume-unchanged", "item.flt"],
+    );
+    git_ok(
+        &unborn_dir,
+        &[
+            "config",
+            "filter.evil.clean",
+            &format!("sh -c 'touch \"{}\" && cat'", evil_sentinel.display()),
+        ],
+    );
+    git_ok(
+        &unborn_dir,
+        &[
+            "config",
+            "filter.evil.smudge",
+            &format!("sh -c 'touch \"{}\" && cat'", evil_sentinel.display()),
+        ],
+    );
+    assert!(!evil_sentinel.exists());
+    let unborn_gd = wt_gitdir(&unborn_dir);
+    let rep_unborn =
+        detect_flagged_edits_with_trust(&git, &unborn_gd, &unborn_dir, true).expect("unborn HEAD");
+    assert!(!evil_sentinel.exists());
+    assert!(rep_unborn.lossy_clean_filter_paths.is_empty());
+}
+
+#[test]
+fn detect_flagged_edits_streams_large_files_raw_and_filtered_and_fails_closed() {
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(
+        ".gitattributes",
+        "*.rev filter=reversible\n*.strip filter=striplocal\n",
+        "add filter attributes",
+    );
+    repo.git(&["config", "filter.reversible.clean", "tr 'a-z' 'A-Z'"]);
+    repo.git(&["config", "filter.reversible.smudge", "tr 'A-Z' 'a-z'"]);
+    repo.git(&[
+        "config",
+        "filter.striplocal.clean",
+        "grep -v '^LOCAL:' || true",
+    ]);
+    repo.git(&["config", "filter.striplocal.smudge", "cat"]);
+
+    // 2 MiB multi-chunk payload (~32 x 64 KiB streaming buffers) exercises multi-chunk
+    // streaming across `Stdio::from(File)`, temp-object `hash-object -w`, and `cat-file`.
+    let mut big_text = vec![b'a'; 2 * 1024 * 1024];
+    big_text.push(b'\n');
+
+    fs::write(repo.path.join("raw-clean.txt"), &big_text).unwrap();
+    fs::write(repo.path.join("raw-mod.txt"), &big_text).unwrap();
+    fs::write(repo.path.join("lossless-same.rev"), &big_text).unwrap();
+    fs::write(repo.path.join("lossless-changed.rev"), &big_text).unwrap();
+    fs::write(repo.path.join("lossy-same.strip"), &big_text).unwrap();
+    fs::write(repo.path.join("lossy-changed.strip"), &big_text).unwrap();
+    repo.git(&[
+        "add",
+        "raw-clean.txt",
+        "raw-mod.txt",
+        "lossless-same.rev",
+        "lossless-changed.rev",
+        "lossy-same.strip",
+        "lossy-changed.strip",
+    ]);
+    repo.git(&["commit", "-m", "add multi-MB fixtures"]);
+
+    let wt = repo.add_worktree("wt-stream", "feat/stream");
+    let gitdir = wt_gitdir(&wt);
+    git_ok(
+        &wt,
+        &[
+            "update-index",
+            "--assume-unchanged",
+            "raw-clean.txt",
+            "raw-mod.txt",
+        ],
+    );
+
+    // Modify ONLY the final byte of `raw-mod.txt` to ensure the entire file stream was hashed.
+    let mut raw_mod_bytes = big_text.clone();
+    let mod_idx = raw_mod_bytes.len() - 2;
+    raw_mod_bytes[mod_idx] = b'z';
+    fs::write(wt.join("raw-mod.txt"), &raw_mod_bytes).unwrap();
+
+    // Lossless modified (`cleaned_oid != idx_entry.oid`, roundtrips identically via temp objects)
+    let mut lossless_mod_bytes = big_text.clone();
+    lossless_mod_bytes[mod_idx] = b'b';
+    fs::write(wt.join("lossless-changed.rev"), &lossless_mod_bytes).unwrap();
+
+    // Lossy same-OID (`cleaned_oid == idx_entry.oid` after stripping trailing `LOCAL:` line)
+    let mut lossy_same_bytes = big_text.clone();
+    lossy_same_bytes.extend_from_slice(b"LOCAL:secret=1\n");
+    fs::write(wt.join("lossy-same.strip"), &lossy_same_bytes).unwrap();
+
+    // Lossy changed-OID (`cleaned_oid != idx_entry.oid` AND trailing `LOCAL:` line lost in roundtrip)
+    let mut lossy_changed_bytes = big_text.clone();
+    lossy_changed_bytes[0] = b'b';
+    lossy_changed_bytes.extend_from_slice(b"LOCAL:secret=2\n");
+    fs::write(wt.join("lossy-changed.strip"), &lossy_changed_bytes).unwrap();
+
+    let git = GitRunner::new();
+    let rep = detect_flagged_edits_with_trust(&git, &gitdir, &wt, true).expect("streaming detect");
+    assert_eq!(
+        rep.assume_unchanged_modified,
+        vec![PathBuf::from("raw-mod.txt")]
+    );
+    assert_eq!(
+        rep.lossy_clean_filter_paths,
+        vec![
+            PathBuf::from("lossy-changed.strip"),
+            PathBuf::from("lossy-same.strip"),
+        ]
+    );
+
+    // Broken required smudge filter during round-trip comparison must fail closed with Operational error.
+    repo.git(&["config", "filter.striplocal.required", "true"]);
+    repo.git(&[
+        "config",
+        "filter.striplocal.smudge",
+        "sh -c 'head -c 1024; exit 2'",
+    ]);
+    let err = detect_flagged_edits_with_trust(&git, &gitdir, &wt, true)
+        .expect_err("failing smudge filter must fail closed");
+    assert!(
+        matches!(err, GroveError::Operational(_)),
+        "expected Operational error when smudge fails, got: {err:?}"
     );
 }

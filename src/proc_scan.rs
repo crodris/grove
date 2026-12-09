@@ -788,6 +788,61 @@ fn scan_open_processes_under_canonical(canonical_target: &Path) -> ProcScanResul
 // ---------------------------------------------------------------------------
 
 #[cfg(any(target_os = "linux", test))]
+fn parse_linux_proc_stat_state_bytes(stat: &[u8]) -> Option<char> {
+    // Linux `/proc/<pid>/stat` encloses `comm` in `(...)`, and `comm` can contain
+    // spaces, parentheses, and arbitrary non-UTF-8 bytes. Find the LAST `')'` so
+    // any embedded parens inside `comm` are skipped, then read the state field after it.
+    let close_paren = stat.iter().rposition(|&b| b == b')')?;
+    let after_paren = &stat[close_paren + 1..];
+    if !after_paren.first().is_some_and(u8::is_ascii_whitespace) {
+        return None;
+    }
+    let start = after_paren.iter().position(|b| !b.is_ascii_whitespace())?;
+    let tail = &after_paren[start..];
+    let end = tail
+        .iter()
+        .position(|b| b.is_ascii_whitespace())
+        .unwrap_or(tail.len());
+    let token = &tail[..end];
+    if token.len() == 1 && token[0].is_ascii_alphabetic() {
+        Some(token[0] as char)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+fn parse_linux_proc_stat_state(stat: &str) -> Option<char> {
+    parse_linux_proc_stat_state_bytes(stat.as_bytes())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_linux_zombie_or_dead_state(state: char) -> bool {
+    matches!(state, 'Z' | 'X' | 'x')
+}
+
+#[cfg(any(target_os = "linux", test))]
+enum LinuxStatRead {
+    DeadOrZombie,
+    Live,
+    NotFound,
+    Error(io::Error),
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn read_linux_stat_state(stat_path: &Path) -> LinuxStatRead {
+    match fs::read(stat_path) {
+        Ok(bytes) => match parse_linux_proc_stat_state_bytes(&bytes) {
+            Some(state) if is_linux_zombie_or_dead_state(state) => LinuxStatRead::DeadOrZombie,
+            // Fail closed on unparseable stat contents by treating as live.
+            Some(_) | None => LinuxStatRead::Live,
+        },
+        Err(err) if is_not_found_or_esrch(&err) => LinuxStatRead::NotFound,
+        Err(err) => LinuxStatRead::Error(err),
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
 fn parse_linux_cmdline_args(cmdline: &[u8]) -> Vec<&[u8]> {
     let mut args: Vec<&[u8]> = cmdline.split(|&b| b == 0).collect();
     while matches!(args.last(), Some(last) if last.is_empty()) {
@@ -821,6 +876,406 @@ fn record_linux_perm_if_same_uid(
 }
 
 #[cfg(any(target_os = "linux", test))]
+fn confirm_linux_task_live_same_uid(proc_dir: &Path, task_dir: &Path, euid: u32) -> bool {
+    match read_linux_stat_state(&task_dir.join("stat")) {
+        LinuxStatRead::DeadOrZombie | LinuxStatRead::NotFound => false,
+        LinuxStatRead::Live | LinuxStatRead::Error(_) => {
+            confirm_same_uid_linux(task_dir, euid) || confirm_same_uid_linux(proc_dir, euid)
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+enum LinuxFdCheckOutcome {
+    Done,
+    NotFound,
+    PermissionDenied(io::Error),
+    OtherError(io::Error),
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn scan_linux_fd_dir(
+    fd_dir: &Path,
+    pid: u32,
+    canonical_target: &Path,
+    collector: &mut ScanCollector,
+) -> LinuxFdCheckOutcome {
+    let fd_entries = match fs::read_dir(fd_dir) {
+        Ok(rd) => rd,
+        Err(err) if is_not_found_or_esrch(&err) => return LinuxFdCheckOutcome::NotFound,
+        Err(err) if is_permission_denied(&err) => {
+            return LinuxFdCheckOutcome::PermissionDenied(err);
+        }
+        Err(err) => return LinuxFdCheckOutcome::OtherError(err),
+    };
+
+    let mut first_other_err: Option<io::Error> = None;
+    for fd_res in fd_entries {
+        let fd_entry = match fd_res {
+            Ok(e) => e,
+            Err(err) if is_not_found_or_esrch(&err) => continue,
+            Err(err) if is_permission_denied(&err) => {
+                return LinuxFdCheckOutcome::PermissionDenied(err);
+            }
+            Err(err) => return LinuxFdCheckOutcome::OtherError(err),
+        };
+
+        match fs::read_link(fd_entry.path()) {
+            Ok(fd_path) => {
+                if path_matches_target(&fd_path, canonical_target, true) {
+                    collector.record_hit(pid, "fd", fd_path);
+                }
+            }
+            Err(err) if is_not_found_or_esrch(&err) => continue,
+            Err(err) if is_permission_denied(&err) => {
+                return LinuxFdCheckOutcome::PermissionDenied(err);
+            }
+            Err(err) => {
+                if first_other_err.is_none() {
+                    first_other_err = Some(err);
+                }
+            }
+        }
+    }
+
+    match first_other_err {
+        Some(err) => LinuxFdCheckOutcome::OtherError(err),
+        None => LinuxFdCheckOutcome::Done,
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+struct LinuxScanTarget<'a> {
+    proc_dir: &'a Path,
+    pid: u32,
+    euid: u32,
+    canonical_target: &'a Path,
+}
+
+#[cfg(any(target_os = "linux", test))]
+enum LeaderFallbackReason<'a> {
+    DeadOrNotFound,
+    PermissionDenied { what: &'a str, err: &'a io::Error },
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn record_missing_or_empty_tasks_fallback(
+    target: &LinuxScanTarget<'_>,
+    leader_confirmed_dead: bool,
+    fallback_reason: &LeaderFallbackReason<'_>,
+    collector: &mut ScanCollector,
+) {
+    if leader_confirmed_dead {
+        return;
+    }
+    if let LeaderFallbackReason::PermissionDenied { what, err } = fallback_reason {
+        if !matches!(
+            read_linux_stat_state(&target.proc_dir.join("stat")),
+            LinuxStatRead::DeadOrZombie
+        ) {
+            record_linux_perm_if_same_uid(
+                target.proc_dir,
+                target.pid,
+                target.euid,
+                what,
+                err,
+                collector,
+            );
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn read_linux_task_cmdline(
+    target: &LinuxScanTarget<'_>,
+    task_dir: &Path,
+    tid: u32,
+    leader_cmdline_checked: bool,
+    collector: &mut ScanCollector,
+) -> Option<Vec<u8>> {
+    if leader_cmdline_checked {
+        return None;
+    }
+    match fs::read(task_dir.join("cmdline")) {
+        Ok(bytes) if !bytes.is_empty() => return Some(bytes),
+        Ok(_) => {}
+        Err(err) if is_not_found_or_esrch(&err) => {}
+        Err(err) if is_permission_denied(&err) => {
+            if confirm_linux_task_live_same_uid(target.proc_dir, task_dir, target.euid) {
+                collector.record_permission_denied(format!(
+                    "permission denied reading /proc/{}/task/{tid}/cmdline for same-UID process: {err}",
+                    target.pid
+                ));
+            }
+            return None;
+        }
+        Err(err) => {
+            collector.record_permission_denied(format!(
+                "failed to read /proc/{}/task/{tid}/cmdline for same-UID process: {err}",
+                target.pid
+            ));
+            return None;
+        }
+    }
+
+    match fs::read(target.proc_dir.join("cmdline")) {
+        Ok(bytes) if !bytes.is_empty() => Some(bytes),
+        Ok(_) => None,
+        Err(err) if is_not_found_or_esrch(&err) => None,
+        Err(err) if is_permission_denied(&err) => {
+            if confirm_linux_task_live_same_uid(target.proc_dir, task_dir, target.euid) {
+                collector.record_permission_denied(format!(
+                    "permission denied reading /proc/{}/cmdline for same-UID process: {err}",
+                    target.pid
+                ));
+            }
+            None
+        }
+        Err(err) => {
+            collector.record_permission_denied(format!(
+                "failed to read /proc/{}/cmdline for same-UID process: {err}",
+                target.pid
+            ));
+            None
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn inspect_linux_live_task(
+    target: &LinuxScanTarget<'_>,
+    task_dir: &Path,
+    tid: u32,
+    leader_exe: Option<&Path>,
+    leader_cmdline_checked: bool,
+    collector: &mut ScanCollector,
+) {
+    let pid = target.pid;
+    let euid = target.euid;
+    match read_linux_stat_state(&task_dir.join("stat")) {
+        LinuxStatRead::DeadOrZombie | LinuxStatRead::NotFound => return,
+        LinuxStatRead::Live => {}
+        LinuxStatRead::Error(err) => {
+            if is_permission_denied(&err) {
+                if confirm_same_uid_linux(task_dir, euid)
+                    || confirm_same_uid_linux(target.proc_dir, euid)
+                {
+                    collector.record_permission_denied(format!(
+                        "permission denied reading /proc/{pid}/task/{tid}/stat for same-UID process: {err}"
+                    ));
+                }
+            } else {
+                collector.record_permission_denied(format!(
+                    "failed to read /proc/{pid}/task/{tid}/stat for same-UID process: {err}"
+                ));
+            }
+            return;
+        }
+    }
+
+    let task_exe = match fs::read_link(task_dir.join("exe")) {
+        Ok(path) => Some(path),
+        Err(err) if is_not_found_or_esrch(&err) => leader_exe.map(Path::to_path_buf),
+        Err(err) if is_permission_denied(&err) => {
+            if confirm_linux_task_live_same_uid(target.proc_dir, task_dir, euid) {
+                collector.record_permission_denied(format!(
+                    "permission denied reading /proc/{pid}/task/{tid}/exe for same-UID process: {err}"
+                ));
+            }
+            return;
+        }
+        Err(err) => {
+            collector.record_permission_denied(format!(
+                "failed to read /proc/{pid}/task/{tid}/exe for same-UID process: {err}"
+            ));
+            None
+        }
+    };
+
+    if let Some(cmdline_bytes) =
+        read_linux_task_cmdline(target, task_dir, tid, leader_cmdline_checked, collector)
+    {
+        let args = parse_linux_cmdline_args(&cmdline_bytes);
+        if is_git_fsmonitor_daemon_cmdline(task_exe.as_deref(), &args) {
+            return;
+        }
+    }
+
+    if let Some(ref exe_path) = task_exe {
+        if path_matches_target(exe_path, target.canonical_target, true) {
+            collector.record_hit(pid, "exe", exe_path.clone());
+        }
+    }
+
+    match fs::read_link(task_dir.join("cwd")) {
+        Ok(cwd_path) => {
+            if path_matches_target(&cwd_path, target.canonical_target, true) {
+                collector.record_hit(pid, "cwd", cwd_path);
+            }
+        }
+        Err(err) if is_not_found_or_esrch(&err) => {}
+        Err(err) if is_permission_denied(&err) => {
+            if confirm_linux_task_live_same_uid(target.proc_dir, task_dir, euid) {
+                collector.record_permission_denied(format!(
+                    "permission denied reading /proc/{pid}/task/{tid}/cwd for same-UID process: {err}"
+                ));
+            }
+            return;
+        }
+        Err(err) => {
+            collector.record_permission_denied(format!(
+                "failed to read /proc/{pid}/task/{tid}/cwd for same-UID process: {err}"
+            ));
+        }
+    }
+
+    match scan_linux_fd_dir(
+        &task_dir.join("fd"),
+        pid,
+        target.canonical_target,
+        collector,
+    ) {
+        LinuxFdCheckOutcome::Done | LinuxFdCheckOutcome::NotFound => {}
+        LinuxFdCheckOutcome::PermissionDenied(err) => {
+            if confirm_linux_task_live_same_uid(target.proc_dir, task_dir, euid) {
+                collector.record_permission_denied(format!(
+                    "permission denied reading /proc/{pid}/task/{tid}/fd for same-UID process: {err}"
+                ));
+            }
+        }
+        LinuxFdCheckOutcome::OtherError(err) => {
+            collector.record_permission_denied(format!(
+                "failed to read /proc/{pid}/task/{tid}/fd for same-UID process: {err}"
+            ));
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn inspect_linux_tasks(
+    target: &LinuxScanTarget<'_>,
+    leader_confirmed_dead: bool,
+    leader_exe: Option<&Path>,
+    leader_cmdline_checked: bool,
+    fallback_reason: LeaderFallbackReason<'_>,
+    collector: &mut ScanCollector,
+) {
+    let pid = target.pid;
+    let euid = target.euid;
+    let task_entries = match fs::read_dir(target.proc_dir.join("task")) {
+        Ok(rd) => rd,
+        Err(err) if is_not_found_or_esrch(&err) => {
+            record_missing_or_empty_tasks_fallback(
+                target,
+                leader_confirmed_dead,
+                &fallback_reason,
+                collector,
+            );
+            return;
+        }
+        Err(err) if is_permission_denied(&err) => {
+            record_linux_perm_if_same_uid(target.proc_dir, pid, euid, "task", &err, collector);
+            return;
+        }
+        Err(err) => {
+            collector.record_permission_denied(format!(
+                "failed to read /proc/{pid}/task for same-UID process: {err}"
+            ));
+            return;
+        }
+    };
+
+    let mut saw_task_entry = false;
+    for task_res in task_entries {
+        let task_entry = match task_res {
+            Ok(e) => e,
+            Err(err) if is_not_found_or_esrch(&err) => continue,
+            Err(err) if is_permission_denied(&err) => {
+                record_linux_perm_if_same_uid(target.proc_dir, pid, euid, "task", &err, collector);
+                return;
+            }
+            Err(err) => {
+                collector.record_permission_denied(format!(
+                    "failed enumerating /proc/{pid}/task for same-UID process: {err}"
+                ));
+                return;
+            }
+        };
+
+        let Some(tid) = task_entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if tid == 0 {
+            continue;
+        }
+        saw_task_entry = true;
+        inspect_linux_live_task(
+            target,
+            &task_entry.path(),
+            tid,
+            leader_exe,
+            leader_cmdline_checked,
+            collector,
+        );
+    }
+
+    if !saw_task_entry {
+        record_missing_or_empty_tasks_fallback(
+            target,
+            leader_confirmed_dead,
+            &fallback_reason,
+            collector,
+        );
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn handle_linux_leader_fd_outcome(
+    target: &LinuxScanTarget<'_>,
+    leader_exe: Option<&Path>,
+    leader_cmdline_checked: bool,
+    outcome: LinuxFdCheckOutcome,
+    collector: &mut ScanCollector,
+) {
+    match outcome {
+        LinuxFdCheckOutcome::Done => {}
+        LinuxFdCheckOutcome::NotFound => {
+            inspect_linux_tasks(
+                target,
+                false,
+                leader_exe,
+                leader_cmdline_checked,
+                LeaderFallbackReason::DeadOrNotFound,
+                collector,
+            );
+        }
+        LinuxFdCheckOutcome::PermissionDenied(err) => {
+            inspect_linux_tasks(
+                target,
+                false,
+                leader_exe,
+                leader_cmdline_checked,
+                LeaderFallbackReason::PermissionDenied {
+                    what: "fd",
+                    err: &err,
+                },
+                collector,
+            );
+        }
+        LinuxFdCheckOutcome::OtherError(err) => {
+            collector.record_permission_denied(format!(
+                "failed to read /proc/{}/fd for same-UID process: {err}",
+                target.pid
+            ));
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
 fn inspect_linux_proc_dir(
     proc_dir: &Path,
     pid: u32,
@@ -830,9 +1285,15 @@ fn inspect_linux_proc_dir(
 ) {
     let meta = match fs::metadata(proc_dir) {
         Ok(m) => m,
-        Err(_) => {
+        Err(err) if is_not_found_or_esrch(&err) || is_permission_denied(&err) => {
             // Skip exited processes (ENOENT/ESRCH) or entries whose owner cannot be verified
             // as same-UID (for example, restricted PID 1 / other-UID entries in containers).
+            return;
+        }
+        Err(err) => {
+            collector.record_permission_denied(format!(
+                "failed to stat /proc/{pid} for same-UID process: {err}"
+            ));
             return;
         }
     };
@@ -840,30 +1301,107 @@ fn inspect_linux_proc_dir(
         return;
     }
 
+    let target = LinuxScanTarget {
+        proc_dir,
+        pid,
+        euid,
+        canonical_target,
+    };
+
+    match read_linux_stat_state(&proc_dir.join("stat")) {
+        LinuxStatRead::DeadOrZombie => {
+            inspect_linux_tasks(
+                &target,
+                true,
+                None,
+                false,
+                LeaderFallbackReason::DeadOrNotFound,
+                collector,
+            );
+            return;
+        }
+        LinuxStatRead::Error(err) => {
+            if is_permission_denied(&err) {
+                record_linux_perm_if_same_uid(proc_dir, pid, euid, "stat", &err, collector);
+            } else {
+                collector.record_permission_denied(format!(
+                    "failed to read /proc/{pid}/stat for same-UID process: {err}"
+                ));
+            }
+            return;
+        }
+        LinuxStatRead::Live | LinuxStatRead::NotFound => {}
+    }
+
     let exe = match fs::read_link(proc_dir.join("exe")) {
         Ok(path) => Some(path),
         Err(err) if is_not_found_or_esrch(&err) => None,
         Err(err) if is_permission_denied(&err) => {
-            record_linux_perm_if_same_uid(proc_dir, pid, euid, "exe", &err, collector);
+            inspect_linux_tasks(
+                &target,
+                false,
+                None,
+                false,
+                LeaderFallbackReason::PermissionDenied {
+                    what: "exe",
+                    err: &err,
+                },
+                collector,
+            );
             return;
         }
-        Err(_) => None,
+        Err(err) => {
+            collector.record_permission_denied(format!(
+                "failed to read /proc/{pid}/exe for same-UID process: {err}"
+            ));
+            None
+        }
     };
 
-    match fs::read(proc_dir.join("cmdline")) {
+    let leader_cmdline_checked = match fs::read(proc_dir.join("cmdline")) {
         Ok(cmdline) => {
-            let args = parse_linux_cmdline_args(&cmdline);
-            if is_git_fsmonitor_daemon_cmdline(exe.as_deref(), &args) {
-                return;
+            if !cmdline.is_empty() {
+                let args = parse_linux_cmdline_args(&cmdline);
+                if is_git_fsmonitor_daemon_cmdline(exe.as_deref(), &args) {
+                    return;
+                }
+                true
+            } else {
+                false
             }
         }
-        Err(err) if is_not_found_or_esrch(&err) => return,
-        Err(err) if is_permission_denied(&err) => {
-            record_linux_perm_if_same_uid(proc_dir, pid, euid, "cmdline", &err, collector);
+        Err(err) if is_not_found_or_esrch(&err) => {
+            inspect_linux_tasks(
+                &target,
+                false,
+                exe.as_deref(),
+                false,
+                LeaderFallbackReason::DeadOrNotFound,
+                collector,
+            );
             return;
         }
-        Err(_) => {}
-    }
+        Err(err) if is_permission_denied(&err) => {
+            inspect_linux_tasks(
+                &target,
+                false,
+                exe.as_deref(),
+                false,
+                LeaderFallbackReason::PermissionDenied {
+                    what: "cmdline",
+                    err: &err,
+                },
+                collector,
+            );
+            return;
+        }
+        Err(err) => {
+            collector.record_permission_denied(format!(
+                "failed to read /proc/{pid}/cmdline for same-UID process: {err}"
+            ));
+            false
+        }
+    };
 
     if let Some(ref exe_path) = exe {
         if path_matches_target(exe_path, canonical_target, true) {
@@ -877,49 +1415,46 @@ fn inspect_linux_proc_dir(
                 collector.record_hit(pid, "cwd", cwd_path);
             }
         }
-        Err(err) if is_not_found_or_esrch(&err) => return,
-        Err(err) if is_permission_denied(&err) => {
-            record_linux_perm_if_same_uid(proc_dir, pid, euid, "cwd", &err, collector);
+        Err(err) if is_not_found_or_esrch(&err) => {
+            inspect_linux_tasks(
+                &target,
+                false,
+                exe.as_deref(),
+                leader_cmdline_checked,
+                LeaderFallbackReason::DeadOrNotFound,
+                collector,
+            );
             return;
         }
-        Err(_) => {}
-    }
-
-    let fd_entries = match fs::read_dir(proc_dir.join("fd")) {
-        Ok(rd) => rd,
-        Err(err) if is_not_found_or_esrch(&err) => return,
         Err(err) if is_permission_denied(&err) => {
-            record_linux_perm_if_same_uid(proc_dir, pid, euid, "fd", &err, collector);
+            inspect_linux_tasks(
+                &target,
+                false,
+                exe.as_deref(),
+                leader_cmdline_checked,
+                LeaderFallbackReason::PermissionDenied {
+                    what: "cwd",
+                    err: &err,
+                },
+                collector,
+            );
             return;
         }
-        Err(_) => return,
-    };
-
-    for fd_res in fd_entries {
-        let fd_entry = match fd_res {
-            Ok(e) => e,
-            Err(err) if is_not_found_or_esrch(&err) => continue,
-            Err(err) if is_permission_denied(&err) => {
-                record_linux_perm_if_same_uid(proc_dir, pid, euid, "fd", &err, collector);
-                break;
-            }
-            Err(_) => continue,
-        };
-
-        match fs::read_link(fd_entry.path()) {
-            Ok(fd_path) => {
-                if path_matches_target(&fd_path, canonical_target, true) {
-                    collector.record_hit(pid, "fd", fd_path);
-                }
-            }
-            Err(err) if is_not_found_or_esrch(&err) => continue,
-            Err(err) if is_permission_denied(&err) => {
-                record_linux_perm_if_same_uid(proc_dir, pid, euid, "fd", &err, collector);
-                break;
-            }
-            Err(_) => continue,
+        Err(err) => {
+            collector.record_permission_denied(format!(
+                "failed to read /proc/{pid}/cwd for same-UID process: {err}"
+            ));
         }
     }
+
+    let fd_outcome = scan_linux_fd_dir(&proc_dir.join("fd"), pid, canonical_target, collector);
+    handle_linux_leader_fd_outcome(
+        &target,
+        exe.as_deref(),
+        leader_cmdline_checked,
+        fd_outcome,
+        collector,
+    );
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -943,13 +1478,19 @@ fn scan_linux_proc_root(
     for entry_res in entries {
         let entry = match entry_res {
             Ok(e) => e,
+            Err(err) if is_not_found_or_esrch(&err) => continue,
+            Err(err) if is_permission_denied(&err) => {
+                collector.record_permission_denied(format!(
+                    "permission denied enumerating {} entries: {err}",
+                    proc_root.display()
+                ));
+                continue;
+            }
             Err(err) => {
-                if is_permission_denied(&err) {
-                    collector.record_permission_denied(format!(
-                        "permission denied enumerating {} entries: {err}",
-                        proc_root.display()
-                    ));
-                }
+                collector.record_permission_denied(format!(
+                    "failed enumerating {} entries: {err}",
+                    proc_root.display()
+                ));
                 continue;
             }
         };
@@ -1172,6 +1713,68 @@ mod tests {
         );
     }
 
+    struct ChmodRestore(PathBuf);
+
+    impl Drop for ChmodRestore {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    #[test]
+    fn parse_linux_proc_stat_state_handles_spaces_parens_and_non_utf8() {
+        assert_eq!(
+            parse_linux_proc_stat_state("1234 (git) S 1 1234 1234 0 -1 4194304"),
+            Some('S')
+        );
+        assert_eq!(
+            parse_linux_proc_stat_state("1234 (npm (ci) worker) R 1 1234 1234"),
+            Some('R')
+        );
+        assert_eq!(
+            parse_linux_proc_stat_state("1234 (foo) ) bar) Z 100 1234 1234"),
+            Some('Z')
+        );
+        assert_eq!(
+            parse_linux_proc_stat_state("1234 (weird ) X ) x 100 1234"),
+            Some('x')
+        );
+        assert_eq!(
+            parse_linux_proc_stat_state("1234 (dead) X 100 1234"),
+            Some('X')
+        );
+        assert_eq!(
+            parse_linux_proc_stat_state("1234 (kworker/0:1-events) I 2 0"),
+            Some('I')
+        );
+        assert_eq!(
+            parse_linux_proc_stat_state("1234 (stopped) T 1 1234"),
+            Some('T')
+        );
+        assert_eq!(
+            parse_linux_proc_stat_state_bytes(b"1234 (bad-\xff-\xfe) ) Z 1 2"),
+            Some('Z')
+        );
+
+        assert_eq!(parse_linux_proc_stat_state(""), None);
+        assert_eq!(parse_linux_proc_stat_state("corrupt"), None);
+        assert_eq!(parse_linux_proc_stat_state("1234 (unterminated S 1"), None);
+        assert_eq!(parse_linux_proc_stat_state("1234 (no-space)Z 1"), None);
+        assert_eq!(parse_linux_proc_stat_state("1234 (comm)   "), None);
+        assert_eq!(parse_linux_proc_stat_state("1234 (comm) 123"), None);
+        assert_eq!(parse_linux_proc_stat_state("1234 (comm) ZZ 1"), None);
+
+        assert!(is_linux_zombie_or_dead_state('Z'));
+        assert!(is_linux_zombie_or_dead_state('X'));
+        assert!(is_linux_zombie_or_dead_state('x'));
+        for live in ['R', 'S', 'D', 'T', 't', 'I', 'W', 'P'] {
+            assert!(
+                !is_linux_zombie_or_dead_state(live),
+                "state {live} must be classified as live"
+            );
+        }
+    }
+
     #[test]
     fn synthetic_linux_proc_root_reports_same_uid_permission_denied() {
         let euid: u32 = unsafe { libc::geteuid() };
@@ -1191,13 +1794,6 @@ mod tests {
         symlink("/bin/sleep", pid_dir.join("exe")).expect("exe");
         symlink("/", pid_dir.join("cwd")).expect("cwd");
         fs::set_permissions(&fd_dir, fs::Permissions::from_mode(0o000)).expect("chmod 000");
-
-        struct ChmodRestore(PathBuf);
-        impl Drop for ChmodRestore {
-            fn drop(&mut self) {
-                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
-            }
-        }
         let _restore = ChmodRestore(fd_dir.clone());
 
         let res = scan_linux_proc_root(&proc_root, euid, 100, &canonical_target);
@@ -1205,6 +1801,351 @@ mod tests {
             matches!(res, ProcScanResult::SameUidPermissionDenied(_)),
             "expected SameUidPermissionDenied, got {res:?}"
         );
+    }
+
+    #[test]
+    fn synthetic_linux_proc_root_ignores_zombie_and_dead_processes_even_with_eacces() {
+        let euid: u32 = unsafe { libc::geteuid() };
+        if euid == 0 {
+            return;
+        }
+        let temp = TempDir::new().expect("tempdir");
+        let proc_root = temp.path().join("proc");
+        let target = temp.path().join("wt");
+        fs::create_dir_all(&target).expect("target");
+        let canonical_target = fs::canonicalize(&target).expect("canonical target");
+
+        let mut guards = Vec::new();
+        for (pid, state) in [(401u32, "Z"), (402u32, "X"), (403u32, "x")] {
+            let pid_dir = proc_root.join(pid.to_string());
+            let fd_dir = pid_dir.join("fd");
+            let task_dir = pid_dir.join("task").join(pid.to_string());
+            fs::create_dir_all(&fd_dir).expect("fd_dir");
+            fs::create_dir_all(&task_dir).expect("task_dir");
+            let stat_line = format!("{pid} (git (sub) ) helper) {state} 100 {pid} {pid} 0 -1\n");
+            fs::write(pid_dir.join("stat"), &stat_line).expect("leader stat");
+            fs::write(task_dir.join("stat"), &stat_line).expect("task stat");
+            fs::write(pid_dir.join("cmdline"), b"").expect("cmdline");
+            fs::set_permissions(&fd_dir, fs::Permissions::from_mode(0o000)).expect("chmod fd 000");
+            guards.push(ChmodRestore(fd_dir));
+        }
+
+        // Also test race where leader stat starts Live ('S'), fd is unreadable, and task stat is 'Z'.
+        let race_pid_dir = proc_root.join("404");
+        let race_fd_dir = race_pid_dir.join("fd");
+        let race_task_dir = race_pid_dir.join("task").join("404");
+        fs::create_dir_all(&race_fd_dir).expect("race fd_dir");
+        fs::create_dir_all(&race_task_dir).expect("race task_dir");
+        fs::write(race_pid_dir.join("stat"), "404 (git) S 100 404 404\n").expect("race stat");
+        fs::write(race_task_dir.join("stat"), "404 (git) Z 100 404 404\n").expect("race task stat");
+        fs::write(race_pid_dir.join("cmdline"), b"git\0status\0").expect("race cmdline");
+        symlink("/usr/bin/git", race_pid_dir.join("exe")).expect("race exe");
+        symlink("/", race_pid_dir.join("cwd")).expect("race cwd");
+        fs::set_permissions(&race_fd_dir, fs::Permissions::from_mode(0o000))
+            .expect("chmod race fd 000");
+        guards.push(ChmodRestore(race_fd_dir));
+
+        assert_eq!(
+            scan_linux_proc_root(&proc_root, euid, 100, &canonical_target),
+            ProcScanResult::Clear,
+            "confirmed zombie/dead single-thread processes must not trigger SameUidPermissionDenied"
+        );
+    }
+
+    #[test]
+    fn synthetic_linux_proc_root_detects_live_worker_tasks_when_leader_exited_or_missing_cwd() {
+        let euid: u32 = unsafe { libc::geteuid() };
+        let temp = TempDir::new().expect("tempdir");
+        let proc_root = temp.path().join("proc");
+        let target = temp.path().join("wt");
+        fs::create_dir_all(&target).expect("target");
+        let canonical_target = fs::canonicalize(&target).expect("canonical target");
+
+        // Case 1: Leader is zombie ('Z') with missing leader cwd/fd, while worker task 502 is live ('S')
+        // and holds an open FD under target.
+        let pid1 = proc_root.join("501");
+        fs::create_dir_all(pid1.join("task/501")).expect("501 task");
+        fs::create_dir_all(pid1.join("task/502/fd")).expect("502 fd");
+        fs::write(pid1.join("stat"), "501 (worker (main)) Z 1 501 501\n").expect("501 stat");
+        fs::write(
+            pid1.join("task/501/stat"),
+            "501 (worker (main)) Z 1 501 501\n",
+        )
+        .expect("501 task stat");
+        fs::write(pid1.join("task/502/stat"), "502 (worker-bg) S 1 501 501\n")
+            .expect("502 task stat");
+        fs::write(pid1.join("task/502/cmdline"), b"worker\0--bg\0").expect("502 cmdline");
+        symlink("/usr/bin/worker", pid1.join("task/502/exe")).expect("502 exe");
+        symlink("/", pid1.join("task/502/cwd")).expect("502 cwd");
+        symlink(
+            canonical_target.join("held.txt"),
+            pid1.join("task/502/fd/7"),
+        )
+        .expect("502 fd");
+
+        // Case 2: Leader is live ('S') but leader cwd returns ENOENT (Major #10), while worker task 602
+        // holds cwd inside target.
+        let pid2 = proc_root.join("601");
+        fs::create_dir_all(pid2.join("fd")).expect("601 fd");
+        fs::create_dir_all(pid2.join("task/601/fd")).expect("601 task fd");
+        fs::create_dir_all(pid2.join("task/602/fd")).expect("602 task fd");
+        fs::write(pid2.join("stat"), "601 (app) S 1 601 601\n").expect("601 stat");
+        fs::write(pid2.join("cmdline"), b"app\0").expect("601 cmdline");
+        symlink("/usr/bin/app", pid2.join("exe")).expect("601 exe");
+        // Intentionally omit pid2/cwd to simulate ENOENT on leader cwd.
+        fs::write(pid2.join("task/601/stat"), "601 (app) Z 1 601 601\n").expect("601 task stat");
+        fs::write(pid2.join("task/602/stat"), "602 (app-io) S 1 601 601\n").expect("602 task stat");
+        symlink(&canonical_target, pid2.join("task/602/cwd")).expect("602 cwd");
+
+        // Case 3: Leader is live ('S') with outer cwd `/`, but leader fd returns ENOENT while
+        // worker task 652 holds an open FD inside target.
+        let pid3 = proc_root.join("651");
+        fs::create_dir_all(pid3.join("task/651")).expect("651 task");
+        fs::create_dir_all(pid3.join("task/652/fd")).expect("652 fd");
+        fs::write(pid3.join("stat"), "651 (app-fd) S 1 651 651\n").expect("651 stat");
+        fs::write(pid3.join("cmdline"), b"app-fd\0").expect("651 cmdline");
+        symlink("/usr/bin/app", pid3.join("exe")).expect("651 exe");
+        symlink("/", pid3.join("cwd")).expect("651 cwd");
+        // Intentionally omit pid3/fd to simulate ENOENT on leader fd.
+        fs::write(pid3.join("task/651/stat"), "651 (app-fd) Z 1 651 651\n").expect("651 task stat");
+        fs::write(pid3.join("task/652/stat"), "652 (app-fd-io) S 1 651 651\n")
+            .expect("652 task stat");
+        symlink("/", pid3.join("task/652/cwd")).expect("652 cwd");
+        symlink(
+            canonical_target.join("worker.lock"),
+            pid3.join("task/652/fd/9"),
+        )
+        .expect("652 fd");
+
+        // Case 4: Leader is zombie ('Z') for git fsmonitor--daemon with a live worker task -> must still skip.
+        let pid4 = proc_root.join("701");
+        fs::create_dir_all(pid4.join("task/701")).expect("701 task");
+        fs::create_dir_all(pid4.join("task/702/fd")).expect("702 fd");
+        fs::write(pid4.join("stat"), "701 (git) Z 1 701 701\n").expect("701 stat");
+        fs::write(pid4.join("task/701/stat"), "701 (git) Z 1 701 701\n").expect("701 task stat");
+        fs::write(pid4.join("task/702/stat"), "702 (git-fsmon) S 1 701 701\n")
+            .expect("702 task stat");
+        fs::write(
+            pid4.join("task/702/cmdline"),
+            b"/usr/bin/git\0fsmonitor--daemon\0run\0",
+        )
+        .expect("702 cmdline");
+        symlink("/usr/bin/git", pid4.join("task/702/exe")).expect("702 exe");
+        symlink(&canonical_target, pid4.join("task/702/cwd")).expect("702 cwd");
+
+        assert_eq!(
+            scan_linux_proc_root(&proc_root, euid, 100, &canonical_target),
+            ProcScanResult::Busy(vec![
+                ActiveProcessHit {
+                    pid: 501,
+                    reason: "fd".to_string(),
+                    path: canonical_target.join("held.txt"),
+                },
+                ActiveProcessHit {
+                    pid: 601,
+                    reason: "cwd".to_string(),
+                    path: canonical_target.clone(),
+                },
+                ActiveProcessHit {
+                    pid: 651,
+                    reason: "fd".to_string(),
+                    path: canonical_target.join("worker.lock"),
+                },
+            ])
+        );
+    }
+
+    #[test]
+    fn synthetic_linux_proc_root_refuses_clearance_on_live_worker_task_eacces() {
+        let euid: u32 = unsafe { libc::geteuid() };
+        if euid == 0 {
+            return;
+        }
+        let temp = TempDir::new().expect("tempdir");
+        let proc_root = temp.path().join("proc");
+        let target = temp.path().join("wt");
+        fs::create_dir_all(&target).expect("target");
+        let canonical_target = fs::canonicalize(&target).expect("canonical target");
+
+        let pid_dir = proc_root.join("801");
+        let worker_fd_dir = pid_dir.join("task/802/fd");
+        fs::create_dir_all(pid_dir.join("task/801")).expect("801 task");
+        fs::create_dir_all(&worker_fd_dir).expect("802 fd");
+        fs::write(pid_dir.join("stat"), "801 (main) Z 1 801 801\n").expect("801 stat");
+        fs::write(pid_dir.join("task/801/stat"), "801 (main) Z 1 801 801\n")
+            .expect("801 task stat");
+        fs::write(pid_dir.join("task/802/stat"), "802 (worker) S 1 801 801\n")
+            .expect("802 task stat");
+        fs::write(pid_dir.join("task/802/cmdline"), b"worker\0").expect("802 cmdline");
+        symlink("/usr/bin/worker", pid_dir.join("task/802/exe")).expect("802 exe");
+        symlink("/", pid_dir.join("task/802/cwd")).expect("802 cwd");
+        fs::set_permissions(&worker_fd_dir, fs::Permissions::from_mode(0o000))
+            .expect("chmod 802 fd 000");
+        let _restore = ChmodRestore(worker_fd_dir);
+
+        let res = scan_linux_proc_root(&proc_root, euid, 100, &canonical_target);
+        assert!(
+            matches!(res, ProcScanResult::SameUidPermissionDenied(_)),
+            "live worker task permission denial must refuse clearance, got {res:?}"
+        );
+    }
+
+    #[test]
+    fn synthetic_linux_proc_root_refuses_clearance_on_non_exit_fd_cwd_and_task_errors() {
+        let euid: u32 = unsafe { libc::geteuid() };
+        let temp = TempDir::new().expect("tempdir");
+        let target = temp.path().join("wt");
+        fs::create_dir_all(&target).expect("target");
+        let canonical_target = fs::canonicalize(&target).expect("canonical target");
+
+        // 1. Leader `fd` cannot be enumerated (regular file -> ENOTDIR).
+        {
+            let proc_root = temp.path().join("proc-fd-notdir");
+            let pid_dir = proc_root.join("901");
+            fs::create_dir_all(&pid_dir).expect("pid_dir");
+            fs::write(pid_dir.join("stat"), "901 (sleep) S 1 901 901\n").expect("stat");
+            fs::write(pid_dir.join("cmdline"), b"sleep\x0030\0").expect("cmdline");
+            symlink("/bin/sleep", pid_dir.join("exe")).expect("exe");
+            symlink("/", pid_dir.join("cwd")).expect("cwd");
+            fs::write(pid_dir.join("fd"), b"not-a-dir").expect("fd regular file");
+
+            let res = scan_linux_proc_root(&proc_root, euid, 100, &canonical_target);
+            assert!(
+                matches!(res, ProcScanResult::SameUidPermissionDenied(_)),
+                "non-exit error opening fd dir must refuse clearance, got {res:?}"
+            );
+        }
+
+        // 2. Individual `fd/3` read_link fails with non-exit error (regular file -> EINVAL).
+        {
+            let proc_root = temp.path().join("proc-fd-link-err");
+            let pid_dir = proc_root.join("902");
+            fs::create_dir_all(pid_dir.join("fd")).expect("fd_dir");
+            fs::write(pid_dir.join("stat"), "902 (sleep) S 1 902 902\n").expect("stat");
+            fs::write(pid_dir.join("cmdline"), b"sleep\x0030\0").expect("cmdline");
+            symlink("/bin/sleep", pid_dir.join("exe")).expect("exe");
+            symlink("/", pid_dir.join("cwd")).expect("cwd");
+            fs::write(pid_dir.join("fd/3"), b"not-a-symlink").expect("fd/3 regular file");
+
+            let res = scan_linux_proc_root(&proc_root, euid, 100, &canonical_target);
+            assert!(
+                matches!(res, ProcScanResult::SameUidPermissionDenied(_)),
+                "non-exit error reading fd symlink must refuse clearance, got {res:?}"
+            );
+
+            // Confirmed hit on another FD still yields Busy rather than hiding the hit.
+            symlink(canonical_target.join("held.txt"), pid_dir.join("fd/4")).expect("fd/4 hit");
+            assert_eq!(
+                scan_linux_proc_root(&proc_root, euid, 100, &canonical_target),
+                ProcScanResult::Busy(vec![ActiveProcessHit {
+                    pid: 902,
+                    reason: "fd".to_string(),
+                    path: canonical_target.join("held.txt"),
+                }])
+            );
+        }
+
+        // 3. Leader `cwd` read_link fails with non-exit error (regular file -> EINVAL).
+        {
+            let proc_root = temp.path().join("proc-cwd-err");
+            let pid_dir = proc_root.join("903");
+            fs::create_dir_all(pid_dir.join("fd")).expect("fd_dir");
+            fs::write(pid_dir.join("stat"), "903 (sleep) S 1 903 903\n").expect("stat");
+            fs::write(pid_dir.join("cmdline"), b"sleep\x0030\0").expect("cmdline");
+            symlink("/bin/sleep", pid_dir.join("exe")).expect("exe");
+            fs::write(pid_dir.join("cwd"), b"not-a-symlink").expect("cwd regular file");
+
+            let res = scan_linux_proc_root(&proc_root, euid, 100, &canonical_target);
+            assert!(
+                matches!(res, ProcScanResult::SameUidPermissionDenied(_)),
+                "non-exit error reading cwd symlink must refuse clearance, got {res:?}"
+            );
+        }
+
+        // 4. Zombie leader where `task` cannot be enumerated (regular file -> ENOTDIR).
+        {
+            let proc_root = temp.path().join("proc-task-notdir");
+            let pid_dir = proc_root.join("904");
+            fs::create_dir_all(&pid_dir).expect("pid_dir");
+            fs::write(pid_dir.join("stat"), "904 (app) Z 1 904 904\n").expect("stat");
+            fs::write(pid_dir.join("task"), b"not-a-dir").expect("task regular file");
+
+            let res = scan_linux_proc_root(&proc_root, euid, 100, &canonical_target);
+            assert!(
+                matches!(res, ProcScanResult::SameUidPermissionDenied(_)),
+                "non-exit error reading task dir must refuse clearance, got {res:?}"
+            );
+        }
+
+        // 4b. Zombie leader with live worker task whose `fd` cannot be enumerated (regular file -> ENOTDIR).
+        {
+            let proc_root = temp.path().join("proc-worker-fd-notdir");
+            let pid_dir = proc_root.join("906");
+            fs::create_dir_all(pid_dir.join("task/906")).expect("906 task");
+            fs::create_dir_all(pid_dir.join("task/907")).expect("907 task");
+            fs::write(pid_dir.join("stat"), "906 (app) Z 1 906 906\n").expect("stat");
+            fs::write(pid_dir.join("task/906/stat"), "906 (app) Z 1 906 906\n").expect("906 stat");
+            fs::write(pid_dir.join("task/907/stat"), "907 (bg) S 1 906 906\n").expect("907 stat");
+            fs::write(pid_dir.join("task/907/cmdline"), b"app\0").expect("907 cmdline");
+            symlink("/usr/bin/app", pid_dir.join("task/907/exe")).expect("907 exe");
+            symlink("/", pid_dir.join("task/907/cwd")).expect("907 cwd");
+            fs::write(pid_dir.join("task/907/fd"), b"not-a-dir").expect("907 fd regular file");
+
+            let res = scan_linux_proc_root(&proc_root, euid, 100, &canonical_target);
+            assert!(
+                matches!(res, ProcScanResult::SameUidPermissionDenied(_)),
+                "non-exit error reading live worker task fd dir must refuse clearance, got {res:?}"
+            );
+        }
+
+        // 5. Direct EMFILE / ENFILE / ENOMEM / EIO FD-enumeration error outcomes refuse clearance.
+        let dummy_dir = temp.path().join("dummy-proc");
+        fs::create_dir_all(&dummy_dir).expect("dummy_dir");
+        let scan_target = LinuxScanTarget {
+            proc_dir: &dummy_dir,
+            pid: 905,
+            euid,
+            canonical_target: &canonical_target,
+        };
+        for raw_err in [libc::EMFILE, libc::ENFILE, libc::ENOMEM, libc::EIO] {
+            let mut collector = ScanCollector::default();
+            handle_linux_leader_fd_outcome(
+                &scan_target,
+                None,
+                true,
+                LinuxFdCheckOutcome::OtherError(io::Error::from_raw_os_error(raw_err)),
+                &mut collector,
+            );
+            assert!(
+                matches!(
+                    collector.finish(),
+                    ProcScanResult::SameUidPermissionDenied(_)
+                ),
+                "errno {raw_err} on /proc/<pid>/fd must refuse clearance"
+            );
+        }
+
+        // Confirmed hit wins over EMFILE, while NotFound on exited process returns Clear.
+        let mut busy_collector = ScanCollector::default();
+        busy_collector.record_hit(905, "cwd", canonical_target.clone());
+        handle_linux_leader_fd_outcome(
+            &scan_target,
+            None,
+            true,
+            LinuxFdCheckOutcome::OtherError(io::Error::from_raw_os_error(libc::EMFILE)),
+            &mut busy_collector,
+        );
+        assert!(matches!(busy_collector.finish(), ProcScanResult::Busy(_)));
+
+        let mut exited_collector = ScanCollector::default();
+        handle_linux_leader_fd_outcome(
+            &scan_target,
+            None,
+            true,
+            LinuxFdCheckOutcome::NotFound,
+            &mut exited_collector,
+        );
+        assert_eq!(exited_collector.finish(), ProcScanResult::Clear);
     }
 
     #[cfg(target_os = "macos")]

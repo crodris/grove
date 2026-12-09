@@ -18,7 +18,7 @@ use grove::quarantine::{
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use support::{canonical, git_ok, TestRepo};
@@ -785,4 +785,256 @@ fn try_locked_dead_quarantine_rollback_with_pruned_gitdir_respects_lock_and_dele
     assert!(gd2.is_dir(), "gd2 must be reconstructed");
     assert!(!gd2.join("locked").exists(), "gd2 must be unlocked");
     assert!(!aq2.record_path.exists(), "record must be cleaned up");
+}
+
+#[test]
+fn worktree_lock_remains_valid_across_gitdir_prune_and_reconstruction() {
+    let (_home_tmp, home) = init_test_home();
+    let locks = LockManager::from_home(&home);
+    let peer_locks = LockManager::new(home.locks_dir());
+    let repo = TestRepo::new_local("main");
+    let git = GitRunner::new();
+
+    let wt1 = repo.add_worktree("wt-lock-stable", "feat/lock-stable");
+    let gd1 = find_worktree_gitdir(&git, &repo.path, &wt1);
+    let wt2 = repo.add_worktree("wt-lock-other", "feat/lock-other");
+    let gd2 = find_worktree_gitdir(&git, &repo.path, &wt2);
+
+    let wt_lock = locks
+        .acquire_worktree_path(&gd1, None)
+        .expect("acquire initial worktree lock");
+    let orig_ino = fs::metadata(&gd1).expect("stat orig gd1").ino();
+
+    let aq = enter_quarantine(&home, &git, "repo1", &wt1, &gd1, QuarantineMode::Rm, false)
+        .expect("enter quarantine");
+
+    // Simulate external `git worktree prune` removing `<gitdir>`, plus a sibling dir so
+    // the reconstructed `<gitdir>` gets a fresh inode.
+    fs::remove_dir_all(&gd1).expect("simulate external git worktree prune");
+    fs::create_dir_all(gd1.parent().unwrap().join("inode-bump")).expect("create inode bump");
+    reconstruct_gitdir_from_admin_backup(&aq.record).expect("reconstruct gitdir");
+    let new_ino = fs::metadata(&gd1).expect("stat reconstructed gd1").ino();
+    assert_ne!(
+        new_ino, orig_ino,
+        "reconstructed gitdir must have new inode"
+    );
+
+    // Peer process MUST still see contention on `gd1` while `wt_lock` is held!
+    assert!(
+        peer_locks
+            .try_acquire_worktree_path(&gd1)
+            .expect("peer try_acquire gd1")
+            .is_none(),
+        "worktree lock must stay contended after gitdir prune and reconstruction"
+    );
+
+    // Independent second worktree remains independently lockable.
+    let other_lock = peer_locks
+        .try_acquire_worktree_path(&gd2)
+        .expect("peer try_acquire gd2")
+        .expect("independent second worktree must remain lockable");
+    drop(other_lock);
+
+    // After releasing `wt_lock`, peer can acquire `gd1` cleanly and roll back.
+    drop(wt_lock);
+    let reacquired = peer_locks
+        .try_acquire_worktree_path(&gd1)
+        .expect("peer re-acquire gd1")
+        .expect("gd1 lock must succeed after release");
+    drop(reacquired);
+
+    rollback_quarantine(&git, &aq).expect("rollback quarantine");
+    assert!(wt1.is_dir());
+}
+
+#[test]
+fn rollback_resumes_after_partial_backup_removal_when_gitdir_intact_but_refuses_when_gitdir_missing(
+) {
+    let (_home_tmp, home) = init_test_home();
+    let repo = TestRepo::new_local("main");
+    let git = GitRunner::new();
+
+    // Case 1: Original worktree restored and gitdir intact; admin backup partially removed
+    // (`admin_backup_dir/HEAD` already deleted before crash). Retry MUST succeed and clean up.
+    let wt1 = repo.add_worktree("wt-partial-ok", "feat/partial-ok");
+    let gd1 = find_worktree_gitdir(&git, &repo.path, &wt1);
+    let aq1 = enter_quarantine(&home, &git, "repo1", &wt1, &gd1, QuarantineMode::Rm, false)
+        .expect("enter quarantine 1");
+
+    fs::rename(&aq1.record.quarantine_path, &wt1).expect("simulate rename-back");
+    git_ok(&repo.path, &["worktree", "unlock", wt1.to_str().unwrap()]);
+    let backup1 = PathBuf::from(&aq1.record.admin_backup_dir);
+    fs::remove_file(backup1.join("HEAD")).expect("simulate partial admin backup deletion");
+    assert!(backup1.is_dir(), "backup dir itself still exists partially");
+
+    rollback_quarantine(&git, &aq1)
+        .expect("rollback must resume cleanup when restored worktree and gitdir are intact");
+    assert!(wt1.is_dir());
+    assert!(
+        !backup1.exists(),
+        "partial admin backup dir must be cleaned up"
+    );
+    assert!(
+        !aq1.record_path.exists(),
+        "quarantine record must be removed"
+    );
+
+    // Case 2: Same partial backup (`HEAD` deleted) PLUS missing `<gitdir>` -> reconstruction IS
+    // required and MUST fail closed because the backup is incomplete.
+    let wt2 = repo.add_worktree("wt-partial-missing-gd", "feat/partial-missing-gd");
+    let gd2 = find_worktree_gitdir(&git, &repo.path, &wt2);
+    let aq2 = enter_quarantine(&home, &git, "repo1", &wt2, &gd2, QuarantineMode::Rm, false)
+        .expect("enter quarantine 2");
+
+    fs::rename(&aq2.record.quarantine_path, &wt2).expect("simulate rename-back 2");
+    fs::remove_dir_all(&gd2).expect("remove gitdir so reconstruction is required");
+    let backup2 = PathBuf::from(&aq2.record.admin_backup_dir);
+    fs::remove_file(backup2.join("HEAD")).expect("corrupt admin backup 2");
+
+    let err = rollback_quarantine(&git, &aq2).expect_err(
+        "incomplete admin backup must fail closed when gitdir reconstruction is needed",
+    );
+    assert!(
+        matches!(err, GroveError::SafetyRefusal(_)),
+        "expected SafetyRefusal, got {err:?}"
+    );
+    assert!(
+        aq2.record_path.is_file(),
+        "record must be retained on error"
+    );
+}
+
+#[test]
+fn rollback_preserves_user_lock_added_after_pre_rename_while_removing_grove_lock() {
+    let (_home_tmp, home) = init_test_home();
+    let repo = TestRepo::new_local("main");
+    let git = GitRunner::new();
+
+    // Case 1: Stop after writing PreRename (was_already_locked = false), user adds a custom lock
+    // with reason, then rollback runs -> user lock MUST be preserved.
+    let wt1 = repo.add_worktree("wt-user-post-prerename", "feat/user-post-prerename");
+    let gd1 = find_worktree_gitdir(&git, &repo.path, &wt1);
+    let mut aq1 = enter_quarantine(&home, &git, "repo1", &wt1, &gd1, QuarantineMode::Rm, false)
+        .expect("enter quarantine 1");
+    assert!(!aq1.record.was_already_locked);
+    assert!(is_grove_quarantine_lock(&gd1, Some(std::process::id())));
+
+    // Simulate crash right after writing PreRename before Grove locked or renamed:
+    fs::rename(&aq1.record.quarantine_path, &wt1).expect("undo rename");
+    git_ok(&repo.path, &["worktree", "unlock", wt1.to_str().unwrap()]);
+    aq1.record.phase = QuarantinePhase::PreRename;
+    write_json_atomic(&aq1.record_path, &aq1.record, 0o600).expect("write pre_rename");
+    git_ok(
+        &repo.path,
+        &[
+            "worktree",
+            "lock",
+            "--reason",
+            "user added after pre_rename",
+            wt1.to_str().unwrap(),
+        ],
+    );
+
+    rollback_quarantine(&git, &aq1).expect("rollback preserves user lock");
+    assert!(
+        gd1.join("locked").is_file(),
+        "user lock added after PreRename must be preserved on rollback"
+    );
+    assert_eq!(
+        fs::read_to_string(gd1.join("locked")).unwrap().trim(),
+        "user added after pre_rename"
+    );
+    assert!(!aq1.record_path.exists());
+
+    // Case 2: Empty user lock (`git worktree lock` without `--reason`) added after PreRename
+    // MUST also be preserved on rollback.
+    let wt2 = repo.add_worktree("wt-user-empty-lock", "feat/user-empty-lock");
+    let gd2 = find_worktree_gitdir(&git, &repo.path, &wt2);
+    let mut aq2 = enter_quarantine(&home, &git, "repo1", &wt2, &gd2, QuarantineMode::Rm, false)
+        .expect("enter quarantine 2");
+    fs::rename(&aq2.record.quarantine_path, &wt2).expect("undo rename 2");
+    git_ok(&repo.path, &["worktree", "unlock", wt2.to_str().unwrap()]);
+    aq2.record.phase = QuarantinePhase::PreRename;
+    write_json_atomic(&aq2.record_path, &aq2.record, 0o600).expect("write pre_rename 2");
+    git_ok(&repo.path, &["worktree", "lock", wt2.to_str().unwrap()]);
+
+    rollback_quarantine(&git, &aq2).expect("rollback preserves empty user lock");
+    assert!(
+        gd2.join("locked").is_file(),
+        "empty user lock added after PreRename must be preserved on rollback"
+    );
+
+    // Case 3: Grove's own quarantine lock IS removed on normal rollback.
+    let wt3 = repo.add_worktree("wt-grove-own-lock", "feat/grove-own-lock");
+    let gd3 = find_worktree_gitdir(&git, &repo.path, &wt3);
+    let aq3 = enter_quarantine(&home, &git, "repo1", &wt3, &gd3, QuarantineMode::Rm, false)
+        .expect("enter quarantine 3");
+    assert!(is_grove_quarantine_lock(&gd3, Some(std::process::id())));
+    rollback_quarantine(&git, &aq3).expect("rollback removes Grove's own lock");
+    assert!(
+        !gd3.join("locked").exists(),
+        "Grove's own quarantine lock must be removed on rollback"
+    );
+}
+
+#[test]
+fn quarantine_backs_up_and_restores_port_recovery_metadata_across_gitdir_prune() {
+    let (_home_tmp, home) = init_test_home();
+    let repo = TestRepo::new_local("main");
+    let git = GitRunner::new();
+
+    let wt = repo.add_worktree("wt-port-recovery", "feat/port-recovery");
+    let gd = find_worktree_gitdir(&git, &repo.path, &wt);
+
+    let targets_payload =
+        "{\n  \"version\": 1,\n  \"files\": [\".env.local\", \"retired/.env\"]\n}\n";
+    let recovery_payload =
+        "{\n  \"version\": 1,\n  \"target_slot\": 2,\n  \"entries\": [],\n  \"managed_targets\": [\"retired/.env\"]\n}\n";
+    fs::write(gd.join("grove-port-targets.json"), targets_payload)
+        .expect("write grove-port-targets.json");
+    fs::write(gd.join("grove-port-patch-recovery.json"), recovery_payload)
+        .expect("write grove-port-patch-recovery.json");
+
+    let aq = enter_quarantine(&home, &git, "repo1", &wt, &gd, QuarantineMode::Rm, false)
+        .expect("enter quarantine");
+    let backup_dir = PathBuf::from(&aq.record.admin_backup_dir);
+    assert_eq!(
+        fs::read_to_string(backup_dir.join("grove-port-targets.json")).unwrap(),
+        targets_payload
+    );
+    assert_eq!(
+        fs::read_to_string(backup_dir.join("grove-port-patch-recovery.json")).unwrap(),
+        recovery_payload
+    );
+
+    // Externally prune `<gitdir>`, then roll back: both port recovery files must be restored.
+    fs::remove_dir_all(&gd).expect("externally prune gitdir");
+    rollback_quarantine(&git, &aq).expect("rollback reconstructs gitdir with port metadata");
+
+    let restored_targets = gd.join("grove-port-targets.json");
+    let restored_recovery = gd.join("grove-port-patch-recovery.json");
+    assert_eq!(
+        fs::read_to_string(&restored_targets).unwrap(),
+        targets_payload
+    );
+    assert_eq!(
+        fs::read_to_string(&restored_recovery).unwrap(),
+        recovery_payload
+    );
+    assert_eq!(
+        fs::metadata(&restored_targets)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    assert_eq!(
+        fs::metadata(&restored_recovery)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
 }

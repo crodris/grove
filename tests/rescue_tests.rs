@@ -1591,3 +1591,161 @@ fn rescue_handles_partial_promisor_clone_with_lfs_objects_and_missing_blob() {
     .expect_err("non-partial repo must reject missing blob");
     assert_eq!(non_partial_err.exit_code(), ExitCode::Operational);
 }
+
+#[test]
+fn rescue_unborn_head_uses_separate_unborn_refs_for_staged_worktree_and_untracked() {
+    let (_home_tmp, home, locks) = init_test_home();
+    let repo = TestRepo::new_with_origin("main");
+    let git = GitRunner::new();
+    let common_dir = repo.common_dir();
+    let baseline = resolve_baseline(&git, &common_dir, None).expect("resolve baseline");
+    let cleanup = CleanupConfig::default();
+
+    // 1. Unborn HEAD with staged-only change (`A  staged_only.txt`)
+    let wt_staged = repo.add_worktree("wt-unborn-staged", "feat/unborn-tmp-1");
+    git_ok(&wt_staged, &["checkout", "--orphan", "feat/unborn-staged"]);
+    git_ok(&wt_staged, &["rm", "-rf", "."]);
+    let gd_staged = find_worktree_gitdir(&git, &repo.path, &wt_staged);
+    fs::write(wt_staged.join("staged_only.txt"), "staged v1\n").expect("write staged_only");
+    git_ok(&wt_staged, &["add", "staged_only.txt"]);
+
+    let reg_staged = vec![repo.path.clone(), wt_staged.clone()];
+    let snap_staged = create_and_verify_snapshot(&RescueRequest {
+        home: &home,
+        locks: &locks,
+        git: &git,
+        repo_id: "demo-unborn",
+        common_dir: &common_dir,
+        baseline: &baseline,
+        baseline_remote_url_normalized: None,
+        gitdir: &gd_staged,
+        admin_backup_dir: None,
+        work_tree: Some(&wt_staged),
+        branch: Some("feat/unborn-staged"),
+        cleanup: &cleanup,
+        secret_mode: 0o600,
+        allow_large_rescue: false,
+        skip_special_files: false,
+        registered_worktree_paths: &reg_staged,
+        classified: None,
+        flagged: None,
+        clean_filter_aware: false,
+        sync_archive_only: false,
+    })
+    .expect("unborn staged rescue ok")
+    .expect("unborn staged snapshot must publish");
+
+    assert!(snap_staged.manifest.unborn_head);
+    assert_eq!(snap_staged.manifest.head_sha, None);
+    assert!(snap_staged.manifest.has_git_bundle);
+    assert!(
+        snap_staged
+            .manifest
+            .bundle_refs
+            .contains_key("refs/grove/unborn/index"),
+        "expected refs/grove/unborn/index in {:?}",
+        snap_staged.manifest.bundle_refs
+    );
+    assert!(
+        !snap_staged
+            .manifest
+            .bundle_refs
+            .contains_key("refs/grove/snapshot"),
+        "unborn snapshot must never use committed-HEAD refs/grove/snapshot: {:?}",
+        snap_staged.manifest.bundle_refs
+    );
+    assert!(!snap_staged
+        .manifest
+        .bundle_refs
+        .contains_key("refs/grove/unborn/worktree"));
+    assert!(!snap_staged
+        .manifest
+        .bundle_refs
+        .contains_key("refs/grove/unborn/untracked"));
+
+    verify_bundle_deep(
+        &git,
+        &common_dir,
+        &snap_staged.snapshot_dir.join("git-snapshot.bundle"),
+        &snap_staged.manifest.bundle_refs,
+        &snap_staged.manifest.prerequisite_oids,
+        false,
+    )
+    .expect("unborn staged bundle must pass verify_bundle_deep");
+
+    // 2. Unborn HEAD with staged file + unstaged edit to that staged file + staged-then-deleted +
+    //    intent-to-add + untracked file
+    let wt_mix = repo.add_worktree("wt-unborn-mix", "feat/unborn-tmp-2");
+    git_ok(&wt_mix, &["checkout", "--orphan", "feat/unborn-mix"]);
+    git_ok(&wt_mix, &["rm", "-rf", "."]);
+    let gd_mix = find_worktree_gitdir(&git, &repo.path, &wt_mix);
+
+    fs::write(wt_mix.join("a.txt"), "staged a\n").expect("write staged a");
+    fs::write(wt_mix.join("deleted_after_stage.txt"), "staged del\n").expect("write del");
+    git_ok(&wt_mix, &["add", "a.txt", "deleted_after_stage.txt"]);
+    fs::write(wt_mix.join("a.txt"), "unstaged a\n").expect("modify a on disk");
+    fs::remove_file(wt_mix.join("deleted_after_stage.txt")).expect("delete staged file on disk");
+    fs::write(wt_mix.join("ita.txt"), "ita payload\n").expect("write ita");
+    git_ok(&wt_mix, &["add", "-N", "ita.txt"]);
+    fs::write(wt_mix.join("u.txt"), "untracked u\n").expect("write untracked u");
+
+    let reg_mix = vec![repo.path.clone(), wt_mix.clone()];
+    let snap_mix = create_and_verify_snapshot(&RescueRequest {
+        home: &home,
+        locks: &locks,
+        git: &git,
+        repo_id: "demo-unborn",
+        common_dir: &common_dir,
+        baseline: &baseline,
+        baseline_remote_url_normalized: None,
+        gitdir: &gd_mix,
+        admin_backup_dir: None,
+        work_tree: Some(&wt_mix),
+        branch: Some("feat/unborn-mix"),
+        cleanup: &cleanup,
+        secret_mode: 0o600,
+        allow_large_rescue: false,
+        skip_special_files: false,
+        registered_worktree_paths: &reg_mix,
+        classified: None,
+        flagged: None,
+        clean_filter_aware: false,
+        sync_archive_only: false,
+    })
+    .expect("unborn mix rescue ok")
+    .expect("unborn mix snapshot must publish");
+
+    assert!(snap_mix.manifest.unborn_head);
+    assert_eq!(snap_mix.manifest.head_sha, None);
+    assert!(snap_mix.manifest.has_git_bundle);
+    assert!(!snap_mix
+        .manifest
+        .bundle_refs
+        .contains_key("refs/grove/snapshot"));
+    assert!(snap_mix
+        .manifest
+        .bundle_refs
+        .contains_key("refs/grove/unborn/index"));
+    assert!(snap_mix
+        .manifest
+        .bundle_refs
+        .contains_key("refs/grove/unborn/worktree"));
+    assert!(snap_mix
+        .manifest
+        .bundle_refs
+        .contains_key("refs/grove/unborn/untracked"));
+    assert_eq!(
+        snap_mix.manifest.intent_to_add_paths,
+        vec!["ita.txt".to_string()]
+    );
+
+    verify_bundle_deep(
+        &git,
+        &common_dir,
+        &snap_mix.snapshot_dir.join("git-snapshot.bundle"),
+        &snap_mix.manifest.bundle_refs,
+        &snap_mix.manifest.prerequisite_oids,
+        false,
+    )
+    .expect("unborn mix bundle must pass verify_bundle_deep");
+}

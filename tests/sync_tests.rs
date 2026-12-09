@@ -1744,3 +1744,639 @@ fn sync_idle_skips_disposable_files_and_continues_past_corrupt_prunable_worktree
         "remaining valid prunable worktree must still be pruned; outcome={outcome:?}"
     );
 }
+
+#[test]
+fn sync_dry_run_partial_clone_never_fetches_promisor_or_writes_objects() {
+    let tmp = TempDir::new().expect("tempdir");
+    let root = canonical(tmp.path());
+    let origin = root.join("origin.git");
+    let seed = root.join("seed");
+    let clone = root.join("partial-clone");
+    let home_dir = root.join("home");
+    let grove_home = home_dir.join(".grove");
+
+    fs::create_dir_all(&origin).expect("mkdir origin");
+    fs::create_dir_all(&seed).expect("mkdir seed");
+    fs::create_dir_all(&home_dir).expect("mkdir home");
+
+    git_ok(&origin, &["init", "--bare", "-b", "main"]);
+    git_ok(&origin, &["config", "uploadpack.allowfilter", "true"]);
+    git_ok(
+        &origin,
+        &["config", "uploadpack.allowanysha1inwant", "true"],
+    );
+
+    git_ok(&seed, &["init", "-b", "main"]);
+    git_ok(&seed, &["config", "user.name", "Grove Test"]);
+    git_ok(&seed, &["config", "user.email", "grove-test@example.com"]);
+    git_ok(&seed, &["config", "commit.gpgsign", "false"]);
+    fs::write(seed.join("README.md"), "# partial clone\n").unwrap();
+    fs::write(seed.join("shared.txt"), "base line\n").unwrap();
+    git_ok(&seed, &["add", "README.md", "shared.txt"]);
+    git_ok(&seed, &["commit", "-m", "initial commit"]);
+    git_ok(
+        &seed,
+        &["push", origin.to_str().unwrap(), "HEAD:refs/heads/main"],
+    );
+
+    let origin_url = format!("file://{}", origin.display());
+    git_ok(
+        &root,
+        &[
+            "clone",
+            "--filter=blob:none",
+            &origin_url,
+            clone.to_str().unwrap(),
+        ],
+    );
+    git_ok(&clone, &["config", "user.name", "Grove Test"]);
+    git_ok(&clone, &["config", "user.email", "grove-test@example.com"]);
+    git_ok(&clone, &["config", "commit.gpgsign", "false"]);
+
+    grove_cmd(&home_dir, &grove_home, &clone)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+
+    let git = GitRunner::new();
+    let clone_common = canonical(&clone.join(".git"));
+
+    // Create three worktrees before origin/main advances:
+    // 1. Divergent branch that will hit Tier 4 when baseline has a missing `.gitattributes` blob.
+    let wt_div_attr = canonical(Path::new(
+        String::from_utf8_lossy(
+            &grove_cmd(&home_dir, &grove_home, &clone)
+                .args(["new", "feat/div-attr"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .trim(),
+    ));
+    fs::write(wt_div_attr.join("README.md"), "# diverged branch\n").unwrap();
+    git_ok(&wt_div_attr, &["add", "README.md"]);
+    git_ok(&wt_div_attr, &["commit", "-m", "div attr"]);
+    let wt_div_attr_gd = find_worktree_gitdir(&git, &clone_common, &wt_div_attr);
+    backdate_worktree_secs_ago(&wt_div_attr, &wt_div_attr_gd, 60 * 60);
+
+    // 2. Branch modifying `shared.txt` (whose baseline blob will be missing locally in Case 2).
+    let wt_div_shared = canonical(Path::new(
+        String::from_utf8_lossy(
+            &grove_cmd(&home_dir, &grove_home, &clone)
+                .args(["new", "feat/div-shared"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .trim(),
+    ));
+    fs::write(wt_div_shared.join("shared.txt"), "base line\nbranch edit\n").unwrap();
+    git_ok(&wt_div_shared, &["add", "shared.txt"]);
+    git_ok(&wt_div_shared, &["commit", "-m", "div shared"]);
+    let wt_div_shared_gd = find_worktree_gitdir(&git, &clone_common, &wt_div_shared);
+    backdate_worktree_secs_ago(&wt_div_shared, &wt_div_shared_gd, 60 * 60);
+
+    // 3. Branch adding `local_only.txt` whose blob IS locally present and matches the squash on main.
+    let wt_local_squash = canonical(Path::new(
+        String::from_utf8_lossy(
+            &grove_cmd(&home_dir, &grove_home, &clone)
+                .args(["new", "feat/local-squash"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .trim(),
+    ));
+    fs::write(
+        wt_local_squash.join("local_only.txt"),
+        "local squash payload\n",
+    )
+    .unwrap();
+    git_ok(&wt_local_squash, &["add", "local_only.txt"]);
+    git_ok(&wt_local_squash, &["commit", "-m", "local squash"]);
+    let wt_local_squash_gd = find_worktree_gitdir(&git, &clone_common, &wt_local_squash);
+    backdate_worktree_secs_ago(&wt_local_squash, &wt_local_squash_gd, 60 * 60);
+
+    // Case 1: Push a baseline-only `.gitattributes` to origin/main and fetch into the partial clone.
+    // Because `--filter=blob:none`, the `.gitattributes` blob is NOT downloaded locally.
+    fs::write(seed.join(".gitattributes"), "*.drv merge=custom\n").unwrap();
+    git_ok(&seed, &["add", ".gitattributes"]);
+    git_ok(&seed, &["commit", "-m", "add baseline .gitattributes"]);
+    git_ok(
+        &seed,
+        &["push", origin.to_str().unwrap(), "HEAD:refs/heads/main"],
+    );
+    git_ok(&clone, &["fetch", "origin"]);
+
+    let attr_ls_tree = git_ok(
+        &clone,
+        &[
+            "ls-tree",
+            "refs/remotes/origin/main",
+            "--",
+            ".gitattributes",
+        ],
+    );
+    let attr_blob_oid = attr_ls_tree
+        .split_whitespace()
+        .nth(2)
+        .expect(".gitattributes blob oid")
+        .to_string();
+    let missing_before = git_ok(
+        &clone,
+        &[
+            "rev-list",
+            "--objects",
+            "--missing=print",
+            "refs/remotes/origin/main",
+        ],
+    );
+    assert!(
+        missing_before
+            .lines()
+            .any(|l| l.trim() == format!("?{attr_blob_oid}")),
+        "expected .gitattributes blob {attr_blob_oid} missing locally before dry-run:\n{missing_before}"
+    );
+
+    // Install upload-pack trap recording any promisor fetch attempt.
+    let upload_pack_sentinel = root.join("upload-pack-invoked");
+    let upload_pack_wrapper = root.join("trap-upload-pack.sh");
+    fs::write(
+        &upload_pack_wrapper,
+        format!(
+            "#!/bin/sh\ntouch '{}'\nexec git-upload-pack \"$@\"\n",
+            upload_pack_sentinel.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&upload_pack_wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    git_ok(
+        &clone,
+        &[
+            "config",
+            "remote.origin.uploadpack",
+            upload_pack_wrapper.to_str().unwrap(),
+        ],
+    );
+
+    let objects_dir = clone_common.join("objects");
+    let locks_dir = grove_home.join("locks");
+    let objects_before = collect_relative_files(&objects_dir);
+    let locks_before = collect_relative_files(&locks_dir);
+
+    let dry1 = grove_cmd(&home_dir, &grove_home, &clone)
+        .args(["sync", "--dry-run"])
+        .output()
+        .expect("grove sync --dry-run case 1");
+    assert!(
+        dry1.status.success(),
+        "grove sync --dry-run must succeed on partial clone with missing .gitattributes blob;\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&dry1.stdout),
+        String::from_utf8_lossy(&dry1.stderr)
+    );
+    let dry1_stdout = String::from_utf8_lossy(&dry1.stdout);
+    assert!(
+        dry1_stdout.contains(&wt_div_attr.display().to_string())
+            && dry1_stdout.contains("missing local objects"),
+        "expected kept missing-local-objects reason for {}, got:\n{dry1_stdout}",
+        wt_div_attr.display()
+    );
+    assert!(
+        !upload_pack_sentinel.exists(),
+        "sync --dry-run MUST NOT trigger any promisor fetch when .gitattributes blob is missing"
+    );
+    assert_eq!(
+        collect_relative_files(&objects_dir),
+        objects_before,
+        "sync --dry-run MUST NOT write any objects/packs to .git/objects"
+    );
+    assert_eq!(
+        collect_relative_files(&locks_dir),
+        locks_before,
+        "sync --dry-run MUST NOT create any lockfiles"
+    );
+    let missing_after = git_ok(
+        &clone,
+        &[
+            "rev-list",
+            "--objects",
+            "--missing=print",
+            "refs/remotes/origin/main",
+        ],
+    );
+    assert!(
+        missing_after
+            .lines()
+            .any(|l| l.trim() == format!("?{attr_blob_oid}")),
+        ".gitattributes blob {attr_blob_oid} must remain missing locally after dry-run"
+    );
+
+    // Case 2: Remove `.gitattributes` on seed, push a baseline commit modifying `shared.txt`
+    // (missing blob in clone) AND squash-merging `local_only.txt` (locally present blob in clone).
+    git_ok(&seed, &["rm", ".gitattributes"]);
+    fs::write(seed.join("shared.txt"), "base line\norigin main edit\n").unwrap();
+    fs::write(seed.join("local_only.txt"), "local squash payload\n").unwrap();
+    git_ok(&seed, &["add", "shared.txt", "local_only.txt"]);
+    git_ok(
+        &seed,
+        &[
+            "commit",
+            "-m",
+            "modify shared.txt and squash local_only.txt",
+        ],
+    );
+    git_ok(
+        &seed,
+        &["push", origin.to_str().unwrap(), "HEAD:refs/heads/main"],
+    );
+
+    // Temporarily bypass trap only for explicit `git fetch origin`, then re-arm trap.
+    git_ok(&clone, &["config", "--unset", "remote.origin.uploadpack"]);
+    git_ok(&clone, &["fetch", "origin"]);
+    assert!(
+        !upload_pack_sentinel.exists(),
+        "sanity check: sentinel starts clean before Case 2"
+    );
+    git_ok(
+        &clone,
+        &[
+            "config",
+            "remote.origin.uploadpack",
+            upload_pack_wrapper.to_str().unwrap(),
+        ],
+    );
+
+    let shared_ls_tree = git_ok(
+        &clone,
+        &["ls-tree", "refs/remotes/origin/main", "--", "shared.txt"],
+    );
+    let shared_blob_oid = shared_ls_tree
+        .split_whitespace()
+        .nth(2)
+        .expect("shared.txt blob oid")
+        .to_string();
+    let missing_case2_before = git_ok(
+        &clone,
+        &[
+            "rev-list",
+            "--objects",
+            "--missing=print",
+            "refs/remotes/origin/main",
+        ],
+    );
+    assert!(
+        missing_case2_before
+            .lines()
+            .any(|l| l.trim() == format!("?{shared_blob_oid}")),
+        "expected shared.txt blob {shared_blob_oid} missing locally before Case 2"
+    );
+
+    let objects_case2_before = collect_relative_files(&objects_dir);
+    let dry2 = grove_cmd(&home_dir, &grove_home, &clone)
+        .args(["sync", "--dry-run"])
+        .output()
+        .expect("grove sync --dry-run case 2");
+    assert!(
+        dry2.status.success(),
+        "grove sync --dry-run Case 2 failed;\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&dry2.stdout),
+        String::from_utf8_lossy(&dry2.stderr)
+    );
+    let dry2_stdout = String::from_utf8_lossy(&dry2.stdout);
+    assert!(
+        dry2_stdout.contains(&format!("would remove: {}", wt_local_squash.display())),
+        "locally-present squash candidate must still be detected by dry-run; got:\n{dry2_stdout}"
+    );
+    assert!(
+        dry2_stdout.contains(&wt_div_shared.display().to_string())
+            && dry2_stdout.contains("missing local objects"),
+        "candidate requiring missing merge-tree blob must report missing local objects; got:\n{dry2_stdout}"
+    );
+    assert!(
+        !upload_pack_sentinel.exists(),
+        "sync --dry-run Case 2 MUST NOT trigger any promisor fetch"
+    );
+    assert_eq!(
+        collect_relative_files(&objects_dir),
+        objects_case2_before,
+        "sync --dry-run Case 2 MUST NOT write any objects/packs to .git/objects"
+    );
+    assert_eq!(
+        collect_relative_files(&locks_dir),
+        locks_before,
+        "sync --dry-run Case 2 MUST NOT create any lockfiles"
+    );
+}
+
+#[test]
+fn sync_tier4_honors_quoted_patterns_in_baseline_gitattributes() {
+    let (_tmp, home_dir, grove_home, home, locks) = init_env();
+    let repo = TestRepo::new_with_origin("main");
+    let git = GitRunner::new();
+
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+
+    // Branch off BEFORE baseline introduces `.gitattributes`.
+    let wt_out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["new", "feat/quoted-attr"])
+        .output()
+        .unwrap();
+    assert!(wt_out.status.success());
+    let wt_path = canonical(Path::new(String::from_utf8_lossy(&wt_out.stdout).trim()));
+    fs::create_dir_all(wt_path.join("docs")).unwrap();
+    fs::write(wt_path.join("docs/release notes.txt"), "release notes\n").unwrap();
+    git_ok(&wt_path, &["add", "docs/release notes.txt"]);
+    git_ok(&wt_path, &["commit", "-m", "add release notes"]);
+    let wt_gd = find_worktree_gitdir(&git, &repo.common_dir(), &wt_path);
+    backdate_worktree_secs_ago(&wt_path, &wt_gd, 60 * 60);
+
+    // On baseline ONLY (not on candidate!), add a C-style quoted pattern in `.gitattributes`
+    // AND squash-merge the branch so `merge-tree` WOULD equal baseline if not skipped!
+    repo.commit_file(
+        ".gitattributes",
+        "\"docs/release notes.txt\" merge=custom\n",
+        "add quoted merge driver rule on baseline",
+    );
+    repo.git(&["merge", "--squash", "feat/quoted-attr"]);
+    repo.git(&["commit", "-m", "squash feat/quoted-attr"]);
+    let main_oid = repo.head_oid();
+    repo.git(&["update-ref", "refs/remotes/origin/main", &main_oid]);
+
+    assert!(
+        !wt_path.join(".gitattributes").exists(),
+        "candidate worktree must not have .gitattributes"
+    );
+
+    let dry_outcome = run_sync(
+        &home,
+        &locks,
+        &git,
+        &repo.path,
+        &SyncOptions {
+            dry_run: true,
+            now: true,
+            ..SyncOptions::default()
+        },
+    )
+    .expect("dry-run sync");
+    assert!(dry_outcome.removed.is_empty());
+    assert!(
+        dry_outcome.kept.iter().any(|(p, r)| {
+            p == &wt_path && r.contains("custom merge= driver in .gitattributes")
+        }),
+        "Tier 4 must skip squash probe for quoted baseline .gitattributes pattern; kept={:?}",
+        dry_outcome.kept
+    );
+
+    let real_outcome = run_sync(
+        &home,
+        &locks,
+        &git,
+        &repo.path,
+        &SyncOptions {
+            fetch: Some(false),
+            now: true,
+            ..SyncOptions::default()
+        },
+    )
+    .expect("real sync");
+    assert!(
+        wt_path.is_dir(),
+        "worktree must be kept when baseline .gitattributes uses quoted merge=custom pattern"
+    );
+    assert!(
+        real_outcome.kept.iter().any(|(p, r)| {
+            p == &wt_path && r.contains("custom merge= driver in .gitattributes")
+        }),
+        "expected custom merge= driver keep reason, got {:?}",
+        real_outcome.kept
+    );
+}
+
+#[test]
+fn sync_post_quarantine_guard5_keeps_detached_when_sole_ref_deleted() {
+    let (_tmp, home_dir, grove_home, home, locks) = init_env();
+    let repo = TestRepo::new_local("main");
+    let git = GitRunner::new();
+
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+    let repo_id = enrolled_repo_id(&grove_home, &repo.common_dir());
+
+    // Create a detached checkout on a commit NOT reachable from `main`, kept reachable ONLY
+    // by a tag `keep-detached`.
+    let wt_detached = repo.add_worktree_detached("wt-detached-race", "main");
+    fs::write(wt_detached.join("detached_only.txt"), "important\n").unwrap();
+    git_ok(&wt_detached, &["add", "detached_only.txt"]);
+    git_ok(&wt_detached, &["commit", "-m", "detached work"]);
+    let detached_oid = git_ok(&wt_detached, &["rev-parse", "HEAD"]);
+    repo.git(&["tag", "keep-detached", &detached_oid]);
+
+    let wt_gd = find_worktree_gitdir(&git, &repo.common_dir(), &wt_detached);
+    fs::write(wt_gd.join("grove-origin"), "grove\n").unwrap();
+    backdate_worktree_secs_ago(&wt_detached, &wt_gd, 30 * 3600);
+
+    // Pre-loop `surviving_refs` sees `refs/tags/keep-detached`, so the detached checkout passes
+    // pre-quarantine Guard 5 and enters quarantine. Inside the hook (AFTER quarantine and BEFORE
+    // post-quarantine re-verification), delete the sole tag!
+    let mut deleted_tag_in_hook = false;
+    let outcome = run_sync_with_hook(
+        &home,
+        &locks,
+        &git,
+        &repo.path,
+        &SyncOptions {
+            fetch: Some(false),
+            now: true,
+            ..SyncOptions::default()
+        },
+        |quarantine_dir| {
+            if quarantine_dir.join("detached_only.txt").is_file() && !deleted_tag_in_hook {
+                deleted_tag_in_hook = true;
+                repo.git(&["tag", "-d", "keep-detached"]);
+            }
+        },
+    )
+    .expect("run_sync_with_hook");
+
+    assert!(deleted_tag_in_hook, "hook must fire for wt_detached");
+    assert!(
+        outcome.removed.is_empty(),
+        "detached worktree whose sole ref disappeared before post-quarantine reverify must NOT be removed; removed={:?}",
+        outcome.removed
+    );
+    assert!(
+        wt_detached.is_dir(),
+        "quarantine rollback must restore wt_detached to its original path"
+    );
+    assert_eq!(
+        fs::read_to_string(wt_detached.join("detached_only.txt")).unwrap(),
+        "important\n"
+    );
+    assert!(
+        !wt_gd.join("locked").exists(),
+        "rolled-back worktree must be unlocked"
+    );
+    assert!(
+        grove::quarantine::list_quarantine_records(&home, Some(&repo_id))
+            .unwrap()
+            .is_empty(),
+        "quarantine record must be cleaned up on rollback"
+    );
+    assert!(
+        outcome
+            .kept
+            .iter()
+            .any(|(p, r)| p == &wt_detached && r.contains("kept: modified concurrently")),
+        "expected kept rollback notice for wt_detached, got {:?}",
+        outcome.kept
+    );
+}
+
+#[test]
+fn background_sync_failed_spawn_does_not_throttle_next_attempt() {
+    let (tmp, home_dir, grove_home, home, _locks) = init_env();
+    let repo = TestRepo::new_local("main");
+
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+    let repo_id = enrolled_repo_id(&grove_home, &repo.common_dir());
+    let throttle_path = home.sync_throttle_path(&repo_id).unwrap();
+    let launcher_path = home.bin_dir().join("grove");
+
+    // 1. Replace `$GROVE_HOME/bin/grove` with an executable referencing a nonexistent interpreter
+    //    so `Command::spawn()` fails with ENOENT.
+    fs::write(&launcher_path, "#!/nonexistent/grove-missing-interpreter\n").unwrap();
+    fs::set_permissions(&launcher_path, fs::Permissions::from_mode(0o700)).unwrap();
+
+    // No throttle file exists initially -> failed spawn must NOT write a throttle entry!
+    spawn_background_sync_if_due(&home, &repo_id, &repo.common_dir(), 15);
+    assert!(
+        !throttle_path.exists(),
+        "failed background sync spawn must NOT create throttle state"
+    );
+
+    // 2. With an already-expired throttle state (`last_run_epoch_secs = 1`), failed spawn must NOT
+    //    bump `last_run_epoch_secs`.
+    let expired = SyncThrottleState {
+        version: STATE_SCHEMA_VERSION,
+        last_run_epoch_secs: 1,
+    };
+    write_json_atomic(&throttle_path, &expired, 0o600).unwrap();
+    spawn_background_sync_if_due(&home, &repo_id, &repo.common_dir(), 15);
+    let after_fail: SyncThrottleState = read_json(&throttle_path).unwrap();
+    assert_eq!(
+        after_fail.last_run_epoch_secs, 1,
+        "failed background sync spawn must NOT advance throttle timestamp"
+    );
+
+    // 3. Fix `$GROVE_HOME/bin/grove` -> next call immediately spawns (not suppressed!) and updates throttle.
+    let spawned_marker = tmp.path().join("bg-spawn-ran");
+    fs::write(
+        &launcher_path,
+        format!("#!/bin/sh\ntouch '{}'\nexit 0\n", spawned_marker.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&launcher_path, fs::Permissions::from_mode(0o700)).unwrap();
+
+    spawn_background_sync_if_due(&home, &repo_id, &repo.common_dir(), 15);
+    let after_ok: SyncThrottleState = read_json(&throttle_path).unwrap();
+    assert!(
+        after_ok.last_run_epoch_secs > 1,
+        "successful spawn must update throttle timestamp"
+    );
+
+    for _ in 0..40 {
+        if spawned_marker.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        spawned_marker.exists(),
+        "subsequent background sync attempt after failed spawn must execute without throttling"
+    );
+}
+
+#[test]
+fn sync_dry_run_probes_stable_worktree_lock_without_creating_lockfile() {
+    let (_tmp, home_dir, grove_home, home, locks) = init_env();
+    let repo = TestRepo::new_local("main");
+    let git = GitRunner::new();
+
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+
+    let wt_out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["new", "feat/lock-probe"])
+        .output()
+        .unwrap();
+    assert!(wt_out.status.success());
+    let wt = canonical(Path::new(String::from_utf8_lossy(&wt_out.stdout).trim()));
+    let wt_gd = find_worktree_gitdir(&git, &repo.common_dir(), &wt);
+    fs::write(wt.join("done.txt"), "done\n").unwrap();
+    git_ok(&wt, &["add", "done.txt"]);
+    git_ok(&wt, &["commit", "-m", "done"]);
+    repo.git(&[
+        "merge",
+        "--no-ff",
+        "-m",
+        "merge lock-probe",
+        "feat/lock-probe",
+    ]);
+
+    // Acquire the stable `worktree-id-<32hex>.lock` on a peer LockManager while running `--dry-run`.
+    let peer_locks = LockManager::from_home(&home);
+    let held_wt_lock = peer_locks.acquire_worktree_path(&wt_gd, None).unwrap();
+
+    let dry_outcome = run_sync(
+        &home,
+        &locks,
+        &git,
+        &repo.path,
+        &SyncOptions {
+            dry_run: true,
+            now: true,
+            ..SyncOptions::default()
+        },
+    )
+    .expect("dry-run under contended stable worktree lock");
+
+    assert!(
+        dry_outcome
+            .kept
+            .iter()
+            .any(|(p, r)| p == &wt && r == "kept: worktree lock busy"),
+        "dry-run must detect contention on stable worktree-id lock; kept={:?}",
+        dry_outcome.kept
+    );
+    drop(held_wt_lock);
+
+    // Once released, real sync removes the worktree and frees its slot cleanly.
+    let real_outcome = run_sync(
+        &home,
+        &locks,
+        &git,
+        &repo.path,
+        &SyncOptions {
+            fetch: Some(false),
+            now: true,
+            ..SyncOptions::default()
+        },
+    )
+    .expect("real sync after lock released");
+    assert!(real_outcome.removed.contains(&wt));
+    let slots_after: SlotsState = read_json(&grove_home.join("slots.json")).unwrap_or_default();
+    assert!(!slots_after
+        .entries
+        .contains_key(&wt_gd.to_string_lossy().into_owned()));
+}

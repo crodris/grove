@@ -20,7 +20,7 @@ use crate::ports::{
 };
 use crate::quarantine::{
     auto_rollback_dead_quarantines_for_gitdir, list_quarantine_records, lstat_optional,
-    try_locked_dead_quarantine_rollback,
+    try_locked_dead_quarantine_rollback_with_deadline,
 };
 use crate::safe_fs::{validate_rel_path, SafeRoot};
 use crate::trust::{evaluate_trust, prompt_tty_trust, FullTrustSource, TrustContext, TrustState};
@@ -7192,19 +7192,52 @@ fn run_hydrate_with_io_inner(
 
     let mut gate0 = check_gate0_pure_rust(&target_dir, &user_config)?;
     if matches!(gate0, Gate0Result::Unenrolled | Gate0Result::ForgedBacklink) {
-        if let Some((restored_target, note)) = try_rollback_dead_quarantine_for_target(
+        match try_rollback_dead_quarantine_for_target(
             &home_ro,
             overrides.as_ref().and_then(|o| o.grove_home),
             &user_config,
             &target_dir,
             matches!(gate0, Gate0Result::Unenrolled),
-            hook_mode,
+            start_time,
+            opts,
         )? {
-            target_dir = restored_target;
-            if let Some(w) = note {
-                pre_rollback_warnings.push(w);
+            PreRollbackOutcome::None => {}
+            PreRollbackOutcome::RolledBack {
+                restored_target,
+                note,
+            } => {
+                target_dir = restored_target;
+                if let Some(w) = note {
+                    pre_rollback_warnings.push(w);
+                }
+                gate0 = check_gate0_pure_rust(&target_dir, &user_config)?;
             }
-            gate0 = check_gate0_pure_rust(&target_dir, &user_config)?;
+            PreRollbackOutcome::HookLockTimedOut {
+                repo_id,
+                common_dir,
+                warning,
+                effective_config,
+            } => {
+                pre_rollback_warnings.push(warning);
+                return Ok(HydrateOutcome {
+                    trust_state: TrustState::Unverified {
+                        reason: "lock wait timed out".to_string(),
+                    },
+                    trust_evaluated: false,
+                    slot: None,
+                    warnings: pre_rollback_warnings,
+                    is_pass_through_skip: false,
+                    common_dir: Some(common_dir),
+                    gitdir: None,
+                    worktree_root: None,
+                    effective_config: Some(*effective_config),
+                    repo_id: Some(repo_id),
+                    hydrated_ecosystems: Vec::new(),
+                    skipped_ecosystems: Vec::new(),
+                    failed_ecosystems: Vec::new(),
+                    timed_out: true,
+                });
+            }
         }
     }
 
@@ -7453,7 +7486,7 @@ fn run_hydrate_with_io_inner(
     let locks = LockManager::from_home(&home);
     let _wt_lock = match locks.acquire_worktree_path(&gitdir, Some(deadline)) {
         Ok(guard) => guard,
-        Err(err) if hook_mode && err.to_string().contains("timed out waiting for lock") => {
+        Err(err) if hook_mode && is_lock_timeout_error(&err) => {
             warnings.push(err.to_string());
             let mut out = make_outcome(
                 TrustState::Unverified {
@@ -8801,24 +8834,44 @@ fn canonicalize_quarantine_lookup_path(path: &Path) -> PathBuf {
     crate::git::canonicalize_best_effort(&cleaned)
 }
 
+fn is_lock_timeout_error(err: &GroveError) -> bool {
+    matches!(err, GroveError::Operational(ref msg) if msg.contains("timed out waiting for lock"))
+}
+
+enum PreRollbackOutcome {
+    None,
+    RolledBack {
+        restored_target: PathBuf,
+        note: Option<String>,
+    },
+    HookLockTimedOut {
+        repo_id: String,
+        common_dir: PathBuf,
+        warning: String,
+        effective_config: Box<EffectiveConfig>,
+    },
+}
+
 fn try_rollback_dead_quarantine_for_target(
     home_ro: &GroveHome,
     home_override: Option<&Path>,
     user_config: &UserConfig,
     target_dir: &Path,
     target_unenrolled: bool,
-    hook_mode: bool,
-) -> Result<Option<(PathBuf, Option<String>)>, GroveError> {
+    start_time: Instant,
+    opts: &HydrateOptions,
+) -> Result<PreRollbackOutcome, GroveError> {
+    let hook_mode = opts.is_hook_mode();
     let target_lmeta = lstat_optional(target_dir).ok().flatten();
     if target_lmeta
         .as_ref()
         .is_some_and(|m| m.file_type().is_symlink())
     {
-        return Ok(None);
+        return Ok(PreRollbackOutcome::None);
     }
     let target_missing = target_lmeta.is_none();
     let Ok(records) = list_quarantine_records(home_ro, None) else {
-        return Ok(None);
+        return Ok(PreRollbackOutcome::None);
     };
     let canon_target = canonicalize_quarantine_lookup_path(target_dir);
     let matched = records.into_iter().find(|aq| {
@@ -8841,28 +8894,36 @@ fn try_rollback_dead_quarantine_for_target(
     });
 
     let Some(aq) = matched else {
-        return Ok(None);
+        return Ok(PreRollbackOutcome::None);
     };
 
     let Some(enrollment) = user_config.repos.get(&aq.record.repo_id) else {
-        return Ok(None);
+        return Ok(PreRollbackOutcome::None);
     };
     if !matches!(
         check_gate0_pure_rust(&enrollment.canonical_common_dir, user_config)?,
         Gate0Result::Enrolled { .. }
     ) {
-        return Ok(None);
+        return Ok(PreRollbackOutcome::None);
     }
 
     if is_process_instance_active(aq.record.pid, &aq.record.started_at_os) {
         if hook_mode {
-            return Ok(None);
+            return Ok(PreRollbackOutcome::None);
         }
         return Err(GroveError::SafetyRefusal(format!(
             "worktree {} has an active quarantine record (pid {})",
             aq.record.original_path, aq.record.pid
         )));
     }
+
+    let prelim_effective = EffectiveConfig::merge(
+        user_config,
+        Some(&aq.record.repo_id),
+        None,
+        &CliOverrides::default(),
+    );
+    let deadline = compute_wall_clock_deadline(start_time, opts, &prelim_effective);
 
     let home = match home_override {
         Some(path) => GroveHome::ensure_initialized_at(path.to_path_buf())?,
@@ -8871,18 +8932,42 @@ fn try_rollback_dead_quarantine_for_target(
     let locks = LockManager::from_home(&home);
     let git = GitRunner::new();
 
-    let rolled = try_locked_dead_quarantine_rollback(&home, &locks, &git, &aq, false)?;
+    let rolled = match try_locked_dead_quarantine_rollback_with_deadline(
+        &home,
+        &locks,
+        &git,
+        &aq,
+        false,
+        Some(deadline),
+    ) {
+        Ok(rolled) => rolled,
+        Err(err) if hook_mode && is_lock_timeout_error(&err) => {
+            return Ok(PreRollbackOutcome::HookLockTimedOut {
+                repo_id: aq.record.repo_id,
+                common_dir: enrollment.canonical_common_dir.clone(),
+                warning: err.to_string(),
+                effective_config: Box::new(prelim_effective),
+            });
+        }
+        Err(err) => return Err(err),
+    };
     if rolled {
         let note = Some(format!(
             "rolled back interrupted dead-PID quarantine for {}",
             aq.record.original_path
         ));
-        return Ok(Some((PathBuf::from(&aq.record.original_path), note)));
+        return Ok(PreRollbackOutcome::RolledBack {
+            restored_target: PathBuf::from(&aq.record.original_path),
+            note,
+        });
     }
     if lstat_optional(&aq.record_path)?.is_none() && Path::new(&aq.record.original_path).is_dir() {
-        return Ok(Some((PathBuf::from(&aq.record.original_path), None)));
+        return Ok(PreRollbackOutcome::RolledBack {
+            restored_target: PathBuf::from(&aq.record.original_path),
+            note: None,
+        });
     }
-    Ok(None)
+    Ok(PreRollbackOutcome::None)
 }
 
 pub(crate) fn load_tracked_grove_toml(

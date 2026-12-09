@@ -1,4 +1,4 @@
-use crate::classifier::detect_flagged_edits_with_trust;
+use crate::classifier::{classify_ignored_files, detect_flagged_edits_with_trust, PrivateTempDir};
 use crate::commands::ls::parse_iso8601_utc_epoch_secs;
 use crate::commands::new::{
     default_worktrees_dir, resolve_worktree_gitdir, sanitize_branch_slug, uses_git_lfs,
@@ -12,8 +12,8 @@ use crate::exit::GroveError;
 use crate::gate::{check_gate0_pure_rust, normalize_remote_url, Gate0Result};
 use crate::git::{
     canonicalize_best_effort, discover_repo_pretrust, list_worktrees, normalize_lexical,
-    resolve_baseline, resolve_head_oid_pretrust, resolve_worktree_root, validate_branch_name,
-    GitMode, GitRunner, ResolvedBaseline,
+    resolve_baseline, resolve_head_oid_pretrust, resolve_worktree_root, resolved_env_source,
+    validate_branch_name, GitMode, GitRunner, ResolvedBaseline,
 };
 use crate::hydrate::{detect_in_progress_git_op, verify_worktree_identity_locked};
 use crate::locks::{HeldLock, LockManager};
@@ -25,15 +25,16 @@ use crate::quarantine::{
     rollback_quarantine, worktree_quarantine_hash, ActiveQuarantine,
 };
 use crate::rescue::{
-    commit_exists, create_and_verify_snapshot, query_is_shallow, sweep_dead_tmp_dirs,
+    commit_exists, create_and_verify_snapshot_with_hook, query_is_shallow, sweep_dead_tmp_dirs,
     verify_bundle_deep, RescueRequest,
 };
-use crate::safe_fs::{validate_rel_path, SafeRoot, WriteOutcome};
+use crate::safe_fs::{validate_rel_path, SafeFileType, SafeRoot, WriteOutcome};
 use crate::trust::{evaluate_trust, TrustContext, TrustState};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::{OsStr, OsString};
-use std::fs;
+use std::fs::{self, DirBuilder};
 use std::io;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -335,10 +336,19 @@ pub(crate) fn apply_snapshot_with_report(
         )?;
     }
 
+    // Validate required payload directories BEFORE mutating repository or destination checkout.
+    validate_snapshot_payload_dirs(&snapshot_dir, &manifest)?;
+
     // Step 1 — Private Unbundle FIRST (zero shared refs!).
     restore_lfs_objects(home, &snapshot_dir, &common_dir, &manifest)?;
     if manifest.has_git_bundle {
         verify_and_unbundle_snapshot(git, &common_dir, &snapshot_dir, &manifest)?;
+    }
+
+    if let Some((ref target_wt, ref target_gitdir)) = target_inplace_ctx {
+        if !opts.overwrite && is_unborn_manifest(&manifest) {
+            preflight_unborn_worktree_conflicts(git, target_wt, target_gitdir, &manifest)?;
+        }
     }
 
     // Step 2 — Materialize Target Worktree (hooks & filters disabled, detached by default).
@@ -369,7 +379,7 @@ pub(crate) fn apply_snapshot_with_report(
         )?
     };
 
-    let is_full_trust = if manifest.unborn_head {
+    let is_full_trust = if is_unborn_manifest(&manifest) {
         false
     } else {
         evaluate_target_full_trust(
@@ -386,13 +396,17 @@ pub(crate) fn apply_snapshot_with_report(
 
     // Step 3 — Reapply State (nested repos BEFORE `files/`!).
     let mut unpacked_extra_refs = BTreeMap::new();
+    let mut conflict_sidecars = Vec::new();
     apply_bundle_worktree_state(
         git,
         &dest_wt,
+        &dest_gitdir,
         &snapshot_dir,
         &manifest,
         is_full_trust,
         secret_mode,
+        opts.overwrite,
+        &mut conflict_sidecars,
         &mut unpacked_extra_refs,
     )?;
 
@@ -406,7 +420,6 @@ pub(crate) fn apply_snapshot_with_report(
         opts.with_nested,
     )?;
 
-    let mut conflict_sidecars = Vec::new();
     let mut skipped_nested_files = Vec::new();
     copy_rescued_files_safely(
         &snapshot_dir,
@@ -570,9 +583,11 @@ pub fn recover_quarantine(
                             quar_path.display()
                         )));
                     }
-                    if aq.record.phase != QuarantinePhase::Rescued {
-                        let snap_id = finish_quarantine_rescue(home, locks, git, &aq)?;
-                        advance_quarantine_phase(&mut aq, QuarantinePhase::Rescued, snap_id)?;
+                    if aq.record.phase != QuarantinePhase::Rescued
+                        || (aq.record.mode == QuarantineMode::Sync
+                            && aq.record.snapshot_id.is_none())
+                    {
+                        finish_quarantine_rescue(home, locks, git, &mut aq)?;
                     }
                 }
             }
@@ -596,8 +611,8 @@ pub fn recover_quarantine(
     let snapshot_id = aq.record.snapshot_id.clone();
     let mode = aq.record.mode;
     finalize_quarantine_cleanup(&aq)?;
-    drop(_wt_lock);
     free_slot_for_gitdir(home, locks, &gitdir_path, None)?;
+    drop(_wt_lock);
 
     let mut msg = format!("finished quarantine `{selected_hash}`");
     if let Some(ref sid) = snapshot_id {
@@ -958,6 +973,14 @@ fn validate_inplace_target_under_locks(
     force: bool,
     with_nested: bool,
 ) -> Result<(), GroveError> {
+    if with_nested {
+        for nested in &manifest.rescued_nested_repos {
+            let rel = Path::new(&nested.rel_path);
+            let _ = validate_rel_path(rel)?;
+            ensure_nested_rel_safe(target_wt, rel)?;
+        }
+    }
+
     if force {
         return Ok(());
     }
@@ -984,7 +1007,6 @@ fn validate_inplace_target_under_locks(
     if with_nested {
         for nested in &manifest.rescued_nested_repos {
             let rel = Path::new(&nested.rel_path);
-            let _ = validate_rel_path(rel)?;
             let nested_abs = target_wt.join(rel);
             if let Some(nested_gitdir) = resolve_nested_repo_gitdir(&nested_abs)? {
                 ensure_worktree_clean(
@@ -1001,6 +1023,58 @@ fn validate_inplace_target_under_locks(
     Ok(())
 }
 
+fn validate_snapshot_payload_dirs(
+    snapshot_dir: &Path,
+    manifest: &SavedManifest,
+) -> Result<(), GroveError> {
+    validate_required_payload_dir(
+        snapshot_dir,
+        manifest,
+        "files",
+        !manifest.rescued_files.is_empty(),
+    )?;
+    validate_required_payload_dir(
+        snapshot_dir,
+        manifest,
+        "raw-filtered",
+        !manifest.raw_filtered_files.is_empty(),
+    )?;
+    validate_required_payload_dir(
+        snapshot_dir,
+        manifest,
+        "lfs",
+        !manifest.lfs_objects.is_empty(),
+    )?;
+    Ok(())
+}
+
+fn validate_required_payload_dir(
+    snapshot_dir: &Path,
+    manifest: &SavedManifest,
+    dir_name: &str,
+    required: bool,
+) -> Result<PathBuf, GroveError> {
+    let dir = snapshot_dir.join(dir_name);
+    if !required {
+        return Ok(dir);
+    }
+    match lstat_optional(&dir)? {
+        None => Err(GroveError::Operational(format!(
+            "snapshot `{}` lists `{dir_name}` entries but payload directory {} is missing",
+            manifest.snapshot_id,
+            dir.display()
+        ))),
+        Some(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+            Err(GroveError::SafetyRefusal(format!(
+                "snapshot `{}` payload directory {} is a symlink or non-directory",
+                manifest.snapshot_id,
+                dir.display()
+            )))
+        }
+        Some(_) => Ok(dir),
+    }
+}
+
 fn restore_lfs_objects(
     _home: &GroveHome,
     snapshot_dir: &Path,
@@ -1010,14 +1084,7 @@ fn restore_lfs_objects(
     if manifest.lfs_objects.is_empty() {
         return Ok(());
     }
-    let lfs_src_dir = snapshot_dir.join("lfs");
-    if !lfs_src_dir.is_dir() {
-        return Err(GroveError::Operational(format!(
-            "snapshot `{}` lists LFS objects but {} is missing",
-            manifest.snapshot_id,
-            lfs_src_dir.display()
-        )));
-    }
+    let lfs_src_dir = validate_required_payload_dir(snapshot_dir, manifest, "lfs", true)?;
     let lfs_src_root = SafeRoot::open(&lfs_src_dir)?;
     let lfs_dst_dir = common_dir.join("lfs/objects");
     fs::create_dir_all(&lfs_dst_dir)?;
@@ -1437,40 +1504,35 @@ fn run_reset_hard_safely(
     Ok(())
 }
 
+fn is_unborn_manifest(manifest: &SavedManifest) -> bool {
+    manifest.unborn_head
+        || manifest.head_sha.is_none()
+        || manifest
+            .bundle_refs
+            .keys()
+            .any(|k| k.starts_with("refs/grove/unborn/") || k == "refs/grove/index")
+}
+
+#[allow(clippy::too_many_arguments)]
 fn apply_bundle_worktree_state(
     git: &GitRunner,
     dest_wt: &Path,
+    dest_gitdir: &Path,
     snapshot_dir: &Path,
     manifest: &SavedManifest,
     full_trust: bool,
     secret_mode: u32,
+    overwrite: bool,
+    conflict_sidecars: &mut Vec<PathBuf>,
     unpacked_extra_refs: &mut BTreeMap<String, String>,
 ) -> Result<(), GroveError> {
-    if let Some(w_oid) = manifest.bundle_refs.get("refs/grove/snapshot") {
-        let mut args: Vec<OsString> = vec![
-            OsString::from("-c"),
-            OsString::from("core.hooksPath=/dev/null"),
-            OsString::from("-c"),
-            OsString::from("core.fsmonitor=false"),
-            OsString::from("-c"),
-            OsString::from("submodule.recurse=false"),
-        ];
-        if !full_trust {
-            for fa in git.disable_all_filter_args(dest_wt)? {
-                args.push(OsString::from(fa));
-            }
-        }
-        args.extend([
-            OsString::from("stash"),
-            OsString::from("apply"),
-            OsString::from("--index"),
-            OsString::from(w_oid),
-        ]);
-        let refs: Vec<&OsStr> = args.iter().map(OsString::as_os_str).collect();
-        git.run_checked(GitMode::Mutating, dest_wt, &refs)?;
-    } else if manifest.unborn_head {
-        if let Some(i_oid) = manifest.bundle_refs.get("refs/grove/index") {
-            let mut rt_args: Vec<OsString> = vec![
+    let has_unborn_refs = manifest
+        .bundle_refs
+        .keys()
+        .any(|k| k.starts_with("refs/grove/unborn/") || k == "refs/grove/index");
+    if manifest.head_sha.is_some() && !has_unborn_refs {
+        if let Some(w_oid) = manifest.bundle_refs.get("refs/grove/snapshot") {
+            let mut args: Vec<OsString> = vec![
                 OsString::from("-c"),
                 OsString::from("core.hooksPath=/dev/null"),
                 OsString::from("-c"),
@@ -1480,32 +1542,28 @@ fn apply_bundle_worktree_state(
             ];
             if !full_trust {
                 for fa in git.disable_all_filter_args(dest_wt)? {
-                    rt_args.push(OsString::from(fa));
+                    args.push(OsString::from(fa));
                 }
             }
-            rt_args.extend([OsString::from("read-tree"), OsString::from(i_oid)]);
-            let rt_refs: Vec<&OsStr> = rt_args.iter().map(OsString::as_os_str).collect();
-            git.run_checked(GitMode::Mutating, dest_wt, &rt_refs)?;
-
-            let mut co_args: Vec<OsString> = vec![
-                OsString::from("-c"),
-                OsString::from("core.hooksPath=/dev/null"),
-                OsString::from("-c"),
-                OsString::from("core.fsmonitor=false"),
-            ];
-            if !full_trust {
-                for fa in git.disable_all_filter_args(dest_wt)? {
-                    co_args.push(OsString::from(fa));
-                }
-            }
-            co_args.extend([
-                OsString::from("checkout-index"),
-                OsString::from("-a"),
-                OsString::from("-f"),
+            args.extend([
+                OsString::from("stash"),
+                OsString::from("apply"),
+                OsString::from("--index"),
+                OsString::from(w_oid),
             ]);
-            let co_refs: Vec<&OsStr> = co_args.iter().map(OsString::as_os_str).collect();
-            git.run_checked(GitMode::Mutating, dest_wt, &co_refs)?;
+            let refs: Vec<&OsStr> = args.iter().map(OsString::as_os_str).collect();
+            git.run_checked(GitMode::Mutating, dest_wt, &refs)?;
         }
+    } else if is_unborn_manifest(manifest) {
+        apply_unborn_bundle_state(
+            git,
+            dest_wt,
+            dest_gitdir,
+            manifest,
+            secret_mode,
+            overwrite,
+            conflict_sidecars,
+        )?;
     }
 
     if !manifest.intent_to_add_paths.is_empty() {
@@ -1534,27 +1592,25 @@ fn apply_bundle_worktree_state(
     }
 
     if !manifest.raw_filtered_files.is_empty() {
-        let raw_dir = snapshot_dir.join("raw-filtered");
-        if raw_dir.is_dir() {
-            let src_root = SafeRoot::open(&raw_dir)?;
-            let dst_root = SafeRoot::open(dest_wt)?;
-            let mut copied = 0u64;
-            for rel_str in &manifest.raw_filtered_files {
-                let rel = Path::new(rel_str);
-                let _ = validate_rel_path(rel)?;
-                let is_sec = is_secret_path(rel);
-                let mode = if is_sec { secret_mode } else { 0o600 };
-                dst_root.stream_copy_from_root(
-                    rel,
-                    &src_root,
-                    rel,
-                    mode,
-                    true,
-                    &mut copied,
-                    None,
-                    "raw-filtered restore",
-                )?;
-            }
+        let raw_dir = validate_required_payload_dir(snapshot_dir, manifest, "raw-filtered", true)?;
+        let src_root = SafeRoot::open(&raw_dir)?;
+        let dst_root = SafeRoot::open(dest_wt)?;
+        let mut copied = 0u64;
+        for rel_str in &manifest.raw_filtered_files {
+            let rel = Path::new(rel_str);
+            let _ = validate_rel_path(rel)?;
+            let is_sec = is_secret_path(rel);
+            let mode = if is_sec { secret_mode } else { 0o600 };
+            dst_root.stream_copy_from_root(
+                rel,
+                &src_root,
+                rel,
+                mode,
+                true,
+                &mut copied,
+                None,
+                "raw-filtered restore",
+            )?;
         }
     }
 
@@ -1565,6 +1621,521 @@ fn apply_bundle_worktree_state(
         }
     }
 
+    Ok(())
+}
+
+fn list_commit_tree_entries(
+    git: &GitRunner,
+    gitdir: &Path,
+    commit_oid: &str,
+) -> Result<Vec<(String, PathBuf)>, GroveError> {
+    let out = git.run_checked(
+        GitMode::ReadOnly,
+        gitdir,
+        &[
+            OsStr::new("--no-replace-objects"),
+            OsStr::new("--git-dir"),
+            gitdir.as_os_str(),
+            OsStr::new("ls-tree"),
+            OsStr::new("-r"),
+            OsStr::new("-z"),
+            OsStr::new(commit_oid),
+        ],
+    )?;
+
+    let mut entries = Vec::new();
+    for rec in out.stdout.split(|&b| b == 0) {
+        if rec.is_empty() {
+            continue;
+        }
+        let Some(tab_pos) = rec.iter().position(|&b| b == b'\t') else {
+            return Err(GroveError::Operational(format!(
+                "malformed git ls-tree record for {commit_oid}"
+            )));
+        };
+        let meta = std::str::from_utf8(&rec[..tab_pos]).map_err(|_| {
+            GroveError::SafetyRefusal(format!("non-UTF-8 ls-tree metadata in {commit_oid}"))
+        })?;
+        let mode = meta.split_whitespace().next().unwrap_or("").to_string();
+        let path_str = std::str::from_utf8(&rec[tab_pos + 1..]).map_err(|_| {
+            GroveError::SafetyRefusal(format!(
+                "refusing non-UTF-8 path in unborn snapshot tree: {}",
+                String::from_utf8_lossy(&rec[tab_pos + 1..])
+            ))
+        })?;
+        let rel = PathBuf::from(path_str);
+        let comps = validate_rel_path(&rel)?;
+        if comps.is_empty() {
+            continue;
+        }
+        entries.push((mode, rel));
+    }
+    Ok(entries)
+}
+
+fn preflight_unborn_worktree_conflicts(
+    git: &GitRunner,
+    dest_wt: &Path,
+    dest_gitdir: &Path,
+    manifest: &SavedManifest,
+) -> Result<(), GroveError> {
+    let index_oid = manifest
+        .bundle_refs
+        .get("refs/grove/unborn/index")
+        .or_else(|| manifest.bundle_refs.get("refs/grove/index"))
+        .map(String::as_str);
+    let worktree_oid = manifest
+        .bundle_refs
+        .get("refs/grove/unborn/worktree")
+        .map(String::as_str);
+    let Some(tree_commit) = worktree_oid.or(index_oid) else {
+        return Ok(());
+    };
+    let entries = list_commit_tree_entries(git, dest_gitdir, tree_commit)?;
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let dest_root = SafeRoot::open(dest_wt)?;
+    validate_unborn_checkout_targets(dest_wt, &dest_root, &entries, false)
+}
+
+fn validate_unborn_checkout_targets(
+    dest_wt: &Path,
+    dest_root: &SafeRoot,
+    entries: &[(String, PathBuf)],
+    overwrite: bool,
+) -> Result<(), GroveError> {
+    for (mode, rel) in entries {
+        if mode == "160000" {
+            ensure_nested_rel_safe(dest_wt, rel)?;
+            continue;
+        }
+        ensure_file_rel_ancestors_safe(dest_wt, rel)?;
+        if let Some((_, kind)) = dest_root.lstat_kind(rel)? {
+            if !overwrite {
+                return Err(GroveError::SafetyRefusal(format!(
+                    "refusing to overwrite existing file `{}` during unborn snapshot restore (pass --overwrite to replace)",
+                    rel.display()
+                )));
+            }
+            match kind {
+                SafeFileType::Regular => {}
+                SafeFileType::Symlink => dest_root.unlink_file_beneath(rel)?,
+                SafeFileType::Dir => {
+                    return Err(GroveError::SafetyRefusal(format!(
+                        "refusing to overwrite directory `{}` with file during unborn snapshot restore",
+                        rel.display()
+                    )));
+                }
+                SafeFileType::Fifo
+                | SafeFileType::Socket
+                | SafeFileType::Device
+                | SafeFileType::Other => {
+                    return Err(GroveError::SafetyRefusal(format!(
+                        "refusing to overwrite special file `{}` during unborn snapshot restore",
+                        rel.display()
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn apply_unborn_bundle_state(
+    git: &GitRunner,
+    dest_wt: &Path,
+    dest_gitdir: &Path,
+    manifest: &SavedManifest,
+    secret_mode: u32,
+    overwrite: bool,
+    conflict_sidecars: &mut Vec<PathBuf>,
+) -> Result<(), GroveError> {
+    let index_oid = manifest
+        .bundle_refs
+        .get("refs/grove/unborn/index")
+        .or_else(|| manifest.bundle_refs.get("refs/grove/index"))
+        .map(String::as_str);
+    let worktree_oid = manifest
+        .bundle_refs
+        .get("refs/grove/unborn/worktree")
+        .map(String::as_str);
+    let untracked_oid = manifest
+        .bundle_refs
+        .get("refs/grove/unborn/untracked")
+        .map(String::as_str);
+
+    let filter_args = git.disable_all_filter_args(dest_wt)?;
+    let dest_root = SafeRoot::open(dest_wt)?;
+
+    // 1. Materialize worktree tree (or staged index tree if no separate worktree tree) into `dest_wt`
+    // using a temporary index file so the target index is never prematurely mutated.
+    if let Some(wt_commit) = worktree_oid.or(index_oid) {
+        let wt_entries = list_commit_tree_entries(git, dest_gitdir, wt_commit)?;
+        if !wt_entries.is_empty() {
+            validate_unborn_checkout_targets(dest_wt, &dest_root, &wt_entries, overwrite)?;
+
+            let tmp_wt_dir = PrivateTempDir::new("grove-unborn-wt")?;
+            let tmp_wt_idx = tmp_wt_dir.path().join("idx");
+            let envs = [("GIT_INDEX_FILE", tmp_wt_idx.as_os_str())];
+
+            let mut rt_args: Vec<OsString> = vec![
+                OsString::from("--no-replace-objects"),
+                OsString::from("--git-dir"),
+                dest_gitdir.as_os_str().to_os_string(),
+                OsString::from("-c"),
+                OsString::from("core.hooksPath=/dev/null"),
+                OsString::from("-c"),
+                OsString::from("core.fsmonitor=false"),
+                OsString::from("-c"),
+                OsString::from("core.sparseCheckout=false"),
+                OsString::from("-c"),
+                OsString::from("submodule.recurse=false"),
+            ];
+            for fa in &filter_args {
+                rt_args.push(OsString::from(fa));
+            }
+            rt_args.extend([OsString::from("read-tree"), OsString::from(wt_commit)]);
+            let rt_refs: Vec<&OsStr> = rt_args.iter().map(OsString::as_os_str).collect();
+            let rt_out =
+                git.run_with_env_and_stdin(GitMode::Mutating, dest_wt, &envs, &rt_refs, &[])?;
+            if !rt_out.status.success() {
+                return Err(GroveError::Operational(format!(
+                    "git read-tree for unborn worktree restore failed: {}",
+                    rt_out.stderr_lossy().trim()
+                )));
+            }
+
+            let mut co_args: Vec<OsString> = vec![
+                OsString::from("--no-replace-objects"),
+                OsString::from("--git-dir"),
+                dest_gitdir.as_os_str().to_os_string(),
+                OsString::from("--work-tree"),
+                dest_wt.as_os_str().to_os_string(),
+                OsString::from("-c"),
+                OsString::from("core.hooksPath=/dev/null"),
+                OsString::from("-c"),
+                OsString::from("core.fsmonitor=false"),
+                OsString::from("-c"),
+                OsString::from("core.sparseCheckout=false"),
+            ];
+            for fa in &filter_args {
+                co_args.push(OsString::from(fa));
+            }
+            co_args.extend([OsString::from("checkout-index"), OsString::from("-a")]);
+            if overwrite {
+                co_args.push(OsString::from("-f"));
+            }
+            let co_refs: Vec<&OsStr> = co_args.iter().map(OsString::as_os_str).collect();
+            let co_out =
+                git.run_with_env_and_stdin(GitMode::Mutating, dest_wt, &envs, &co_refs, &[])?;
+            if !co_out.status.success() {
+                return Err(GroveError::Operational(format!(
+                    "git checkout-index for unborn worktree restore failed: {}",
+                    co_out.stderr_lossy().trim()
+                )));
+            }
+        }
+    }
+
+    // 2. Restore exact staged index state into `<dest_gitdir>/index` (or keep empty index).
+    let mut idx_args: Vec<OsString> = vec![
+        OsString::from("--no-replace-objects"),
+        OsString::from("--git-dir"),
+        dest_gitdir.as_os_str().to_os_string(),
+        OsString::from("--work-tree"),
+        dest_wt.as_os_str().to_os_string(),
+        OsString::from("-c"),
+        OsString::from("core.hooksPath=/dev/null"),
+        OsString::from("-c"),
+        OsString::from("core.fsmonitor=false"),
+        OsString::from("-c"),
+        OsString::from("core.sparseCheckout=false"),
+        OsString::from("-c"),
+        OsString::from("submodule.recurse=false"),
+    ];
+    for fa in &filter_args {
+        idx_args.push(OsString::from(fa));
+    }
+    if let Some(i_oid) = index_oid {
+        idx_args.extend([OsString::from("read-tree"), OsString::from(i_oid)]);
+    } else {
+        idx_args.extend([OsString::from("read-tree"), OsString::from("--empty")]);
+    }
+    let idx_refs: Vec<&OsStr> = idx_args.iter().map(OsString::as_os_str).collect();
+    git.run_checked(GitMode::Mutating, dest_wt, &idx_refs)?;
+
+    // 3. Materialize untracked files via temporary index + staging dir, writing conflict sidecars
+    // on `--in-place` collisions when `--overwrite` is false.
+    if let Some(u_oid) = untracked_oid {
+        let u_entries = list_commit_tree_entries(git, dest_gitdir, u_oid)?;
+        if !u_entries.is_empty() {
+            let tmp_u_dir = PrivateTempDir::new("grove-unborn-untracked")?;
+            let tmp_u_idx = tmp_u_dir.path().join("idx");
+            let tmp_u_wt = tmp_u_dir.path().join("wt");
+            DirBuilder::new().mode(0o700).create(&tmp_u_wt)?;
+            let envs_u = [("GIT_INDEX_FILE", tmp_u_idx.as_os_str())];
+
+            let mut rt_u: Vec<OsString> = vec![
+                OsString::from("--no-replace-objects"),
+                OsString::from("--git-dir"),
+                dest_gitdir.as_os_str().to_os_string(),
+                OsString::from("-c"),
+                OsString::from("core.hooksPath=/dev/null"),
+                OsString::from("-c"),
+                OsString::from("core.fsmonitor=false"),
+                OsString::from("-c"),
+                OsString::from("core.sparseCheckout=false"),
+                OsString::from("-c"),
+                OsString::from("submodule.recurse=false"),
+            ];
+            for fa in &filter_args {
+                rt_u.push(OsString::from(fa));
+            }
+            rt_u.extend([OsString::from("read-tree"), OsString::from(u_oid)]);
+            let rt_u_refs: Vec<&OsStr> = rt_u.iter().map(OsString::as_os_str).collect();
+            let rt_u_out =
+                git.run_with_env_and_stdin(GitMode::Mutating, dest_wt, &envs_u, &rt_u_refs, &[])?;
+            if !rt_u_out.status.success() {
+                return Err(GroveError::Operational(format!(
+                    "git read-tree for unborn untracked restore failed: {}",
+                    rt_u_out.stderr_lossy().trim()
+                )));
+            }
+
+            let mut co_u: Vec<OsString> = vec![
+                OsString::from("--no-replace-objects"),
+                OsString::from("--git-dir"),
+                dest_gitdir.as_os_str().to_os_string(),
+                OsString::from("--work-tree"),
+                tmp_u_wt.as_os_str().to_os_string(),
+                OsString::from("-c"),
+                OsString::from("core.hooksPath=/dev/null"),
+                OsString::from("-c"),
+                OsString::from("core.fsmonitor=false"),
+                OsString::from("-c"),
+                OsString::from("core.sparseCheckout=false"),
+            ];
+            for fa in &filter_args {
+                co_u.push(OsString::from(fa));
+            }
+            co_u.extend([
+                OsString::from("checkout-index"),
+                OsString::from("-a"),
+                OsString::from("-f"),
+            ]);
+            let co_u_refs: Vec<&OsStr> = co_u.iter().map(OsString::as_os_str).collect();
+            let co_u_out =
+                git.run_with_env_and_stdin(GitMode::Mutating, dest_wt, &envs_u, &co_u_refs, &[])?;
+            if !co_u_out.status.success() {
+                return Err(GroveError::Operational(format!(
+                    "git checkout-index for unborn untracked restore failed: {}",
+                    co_u_out.stderr_lossy().trim()
+                )));
+            }
+
+            let tmp_u_root = SafeRoot::open(&tmp_u_wt)?;
+            let mut walked = tmp_u_root.walk_subtree_with_kind(Path::new("."), |_, _| Ok(false))?;
+            walked.sort_by(|a, b| a.0.rel_path.cmp(&b.0.rel_path));
+            let mut running_bytes = 0u64;
+
+            for (entry, kind) in walked {
+                if kind == SafeFileType::Dir {
+                    continue;
+                }
+                let rel = &entry.rel_path;
+                let _ = validate_rel_path(rel)?;
+                match kind {
+                    SafeFileType::Regular => {
+                        let is_sec = is_secret_path(rel)
+                            || rel.ends_with(Path::new(".claude/settings.local.json"));
+                        let mode = if is_sec {
+                            secret_mode
+                        } else if (entry.mode & 0o111) != 0 {
+                            0o700
+                        } else {
+                            0o600
+                        };
+                        if overwrite {
+                            dest_root.stream_copy_from_root(
+                                rel,
+                                &tmp_u_root,
+                                rel,
+                                mode,
+                                true,
+                                &mut running_bytes,
+                                None,
+                                "restore unborn untracked file",
+                            )?;
+                        } else {
+                            let outcome = dest_root.stream_copy_from_root_noreplace(
+                                rel,
+                                &tmp_u_root,
+                                rel,
+                                mode,
+                                true,
+                                &mut running_bytes,
+                                None,
+                                "restore unborn untracked file",
+                            )?;
+                            if outcome == WriteOutcome::AlreadyExists {
+                                write_conflict_sidecar_file(
+                                    dest_wt,
+                                    &dest_root,
+                                    &tmp_u_root,
+                                    rel,
+                                    mode,
+                                    &mut running_bytes,
+                                    conflict_sidecars,
+                                )?;
+                            }
+                        }
+                    }
+                    SafeFileType::Symlink => {
+                        let target = tmp_u_root.read_symlink(rel)?;
+                        restore_unborn_untracked_symlink(
+                            dest_wt,
+                            &dest_root,
+                            rel,
+                            &target,
+                            overwrite,
+                            conflict_sidecars,
+                        )?;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // 4. Clean up any temporary `refs/grove/unborn/*` (or `refs/grove/index`) refs in target gitdir.
+    cleanup_temp_unborn_refs(git, dest_gitdir)?;
+    Ok(())
+}
+
+fn write_conflict_sidecar_file(
+    dest_wt: &Path,
+    dst_root: &SafeRoot,
+    src_root: &SafeRoot,
+    rel: &Path,
+    mode: u32,
+    running_bytes: &mut u64,
+    conflict_sidecars: &mut Vec<PathBuf>,
+) -> Result<(), GroveError> {
+    for n in 1..10_000u32 {
+        let sidecar_rel = append_sidecar_suffix(rel, n);
+        if dst_root.stream_copy_from_root_noreplace(
+            &sidecar_rel,
+            src_root,
+            rel,
+            mode,
+            true,
+            running_bytes,
+            None,
+            "restore conflict sidecar",
+        )? == WriteOutcome::Created
+        {
+            conflict_sidecars.push(dest_wt.join(&sidecar_rel));
+            return Ok(());
+        }
+    }
+    Err(GroveError::Operational(format!(
+        "exhausted conflict sidecar suffixes for {}",
+        rel.display()
+    )))
+}
+
+fn restore_unborn_untracked_symlink(
+    dest_wt: &Path,
+    dest_root: &SafeRoot,
+    rel: &Path,
+    target: &Path,
+    overwrite: bool,
+    conflict_sidecars: &mut Vec<PathBuf>,
+) -> Result<(), GroveError> {
+    ensure_file_rel_ancestors_safe(dest_wt, rel)?;
+    if let Some(parent_rel) = rel.parent() {
+        if !parent_rel.as_os_str().is_empty() {
+            fs::create_dir_all(dest_wt.join(parent_rel))?;
+        }
+    }
+    if let Some((_, existing_kind)) = dest_root.lstat_kind(rel)? {
+        if overwrite {
+            match existing_kind {
+                SafeFileType::Regular | SafeFileType::Symlink => {
+                    dest_root.unlink_file_beneath(rel)?;
+                    std::os::unix::fs::symlink(target, dest_wt.join(rel))?;
+                    return Ok(());
+                }
+                SafeFileType::Dir => {
+                    return Err(GroveError::SafetyRefusal(format!(
+                        "refusing to overwrite directory `{}` with symlink",
+                        rel.display()
+                    )));
+                }
+                _ => {
+                    return Err(GroveError::SafetyRefusal(format!(
+                        "refusing to overwrite special file `{}` with symlink",
+                        rel.display()
+                    )));
+                }
+            }
+        }
+        for n in 1..10_000u32 {
+            let sidecar_rel = append_sidecar_suffix(rel, n);
+            if dest_root.lstat_kind(&sidecar_rel)?.is_none() {
+                std::os::unix::fs::symlink(target, dest_wt.join(&sidecar_rel))?;
+                conflict_sidecars.push(dest_wt.join(&sidecar_rel));
+                return Ok(());
+            }
+        }
+        return Err(GroveError::Operational(format!(
+            "exhausted conflict sidecar suffixes for {}",
+            rel.display()
+        )));
+    }
+    std::os::unix::fs::symlink(target, dest_wt.join(rel))?;
+    Ok(())
+}
+
+fn cleanup_temp_unborn_refs(git: &GitRunner, dest_gitdir: &Path) -> Result<(), GroveError> {
+    let out = git.run(
+        GitMode::ReadOnly,
+        dest_gitdir,
+        &[
+            OsStr::new("--no-replace-objects"),
+            OsStr::new("--git-dir"),
+            dest_gitdir.as_os_str(),
+            OsStr::new("for-each-ref"),
+            OsStr::new("--format=%(refname)"),
+            OsStr::new("refs/grove/unborn"),
+            OsStr::new("refs/grove/index"),
+        ],
+    )?;
+    if !out.status.success() {
+        return Ok(());
+    }
+    for refname in out
+        .stdout_lossy()
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        git.run_checked(
+            GitMode::Mutating,
+            dest_gitdir,
+            &[
+                OsStr::new("--no-replace-objects"),
+                OsStr::new("--git-dir"),
+                dest_gitdir.as_os_str(),
+                OsStr::new("-c"),
+                OsStr::new("core.hooksPath=/dev/null"),
+                OsStr::new("update-ref"),
+                OsStr::new("-d"),
+                OsStr::new(refname),
+            ],
+        )?;
+    }
     Ok(())
 }
 
@@ -1584,6 +2155,7 @@ fn restore_nested_repos_before_files(
         for nested in &manifest.rescued_nested_repos {
             let rel = Path::new(&nested.rel_path);
             let _ = validate_rel_path(rel)?;
+            ensure_nested_rel_safe(dest_wt, rel)?;
             let bundle_rel = Path::new(&nested.bundle);
             let _ = validate_rel_path(bundle_rel)?;
             let bundle_path = snapshot_dir.join(bundle_rel);
@@ -1634,6 +2206,7 @@ fn restore_nested_repos_before_files(
                 continue;
             }
 
+            ensure_nested_rel_safe(dest_wt, rel)?;
             if let Some(meta) = lstat_optional(&nested_abs)? {
                 if meta.file_type().is_symlink() || !meta.is_dir() {
                     return Err(GroveError::SafetyRefusal(format!(
@@ -1733,6 +2306,7 @@ fn restore_nested_repos_before_files(
         // Also initialize any `160000` submodule in `dest_wt` that wasn't exported as a bundle
         // (because all its commits were already on remote) when rescued files live beneath it.
         for sub_rel in &gitlinks {
+            ensure_nested_rel_safe(dest_wt, sub_rel)?;
             if dest_wt.join(sub_rel).join(".git").exists() {
                 continue;
             }
@@ -1806,10 +2380,7 @@ fn copy_rescued_files_safely(
     if manifest.rescued_files.is_empty() {
         return Ok(());
     }
-    let files_dir = snapshot_dir.join("files");
-    if lstat_optional(&files_dir)?.is_none() {
-        return Ok(());
-    }
+    let files_dir = validate_required_payload_dir(snapshot_dir, manifest, "files", true)?;
 
     let files_root = SafeRoot::open(&files_dir)?;
     let dst_root = SafeRoot::open(dest_wt)?;
@@ -1853,31 +2424,15 @@ fn copy_rescued_files_safely(
                 "restore rescued file",
             )?;
             if outcome == WriteOutcome::AlreadyExists {
-                let mut written = false;
-                for n in 1..10_000u32 {
-                    let sidecar_rel = append_sidecar_suffix(rel, n);
-                    if dst_root.stream_copy_from_root_noreplace(
-                        &sidecar_rel,
-                        &files_root,
-                        rel,
-                        mode,
-                        true,
-                        &mut running_bytes,
-                        None,
-                        "restore conflict sidecar",
-                    )? == WriteOutcome::Created
-                    {
-                        conflict_sidecars.push(dest_wt.join(&sidecar_rel));
-                        written = true;
-                        break;
-                    }
-                }
-                if !written {
-                    return Err(GroveError::Operational(format!(
-                        "exhausted conflict sidecar suffixes for {}",
-                        rel.display()
-                    )));
-                }
+                write_conflict_sidecar_file(
+                    dest_wt,
+                    &dst_root,
+                    &files_root,
+                    rel,
+                    mode,
+                    &mut running_bytes,
+                    conflict_sidecars,
+                )?;
             }
         }
     }
@@ -1908,6 +2463,63 @@ fn append_sidecar_suffix(rel: &Path, n: u32) -> PathBuf {
     let mut os = rel.as_os_str().to_os_string();
     os.push(format!(".grove-restored.{n}"));
     PathBuf::from(os)
+}
+
+fn ensure_nested_rel_safe(base_dir: &Path, rel: &Path) -> Result<(), GroveError> {
+    let comps = validate_rel_path(rel)?;
+    let mut cur = base_dir.to_path_buf();
+    for comp in comps {
+        cur.push(comp.as_os_str());
+        match lstat_optional(&cur)? {
+            None => break,
+            Some(meta) if meta.file_type().is_symlink() => {
+                return Err(GroveError::SafetyRefusal(format!(
+                    "refusing symlinked path component {} beneath {}",
+                    cur.display(),
+                    base_dir.display()
+                )));
+            }
+            Some(meta) if !meta.is_dir() => {
+                return Err(GroveError::SafetyRefusal(format!(
+                    "refusing non-directory path component {} beneath {}",
+                    cur.display(),
+                    base_dir.display()
+                )));
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(())
+}
+
+fn ensure_file_rel_ancestors_safe(base_dir: &Path, rel: &Path) -> Result<(), GroveError> {
+    let comps = validate_rel_path(rel)?;
+    if comps.len() <= 1 {
+        return Ok(());
+    }
+    let mut cur = base_dir.to_path_buf();
+    for comp in &comps[..comps.len() - 1] {
+        cur.push(comp.as_os_str());
+        match lstat_optional(&cur)? {
+            None => break,
+            Some(meta) if meta.file_type().is_symlink() => {
+                return Err(GroveError::SafetyRefusal(format!(
+                    "refusing symlinked ancestor {} beneath {}",
+                    cur.display(),
+                    base_dir.display()
+                )));
+            }
+            Some(meta) if !meta.is_dir() => {
+                return Err(GroveError::SafetyRefusal(format!(
+                    "refusing non-directory ancestor {} beneath {}",
+                    cur.display(),
+                    base_dir.display()
+                )));
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(())
 }
 
 fn resolve_nested_repo_gitdir(nested_abs: &Path) -> Result<Option<PathBuf>, GroveError> {
@@ -2048,11 +2660,13 @@ fn finish_quarantine_rescue(
     home: &GroveHome,
     locks: &LockManager,
     git: &GitRunner,
-    aq: &ActiveQuarantine,
-) -> Result<Option<String>, GroveError> {
+    aq: &mut ActiveQuarantine,
+) -> Result<(), GroveError> {
     let user_config = UserConfig::load_or_default(&home.config_path())?;
     let enrollment = user_config.repos.get(&aq.record.repo_id);
-    let gitdir = Path::new(&aq.record.gitdir);
+    let gitdir = PathBuf::from(&aq.record.gitdir);
+    let quarantine_path = PathBuf::from(&aq.record.quarantine_path);
+    let admin_backup_dir = PathBuf::from(&aq.record.admin_backup_dir);
     let common_dir = resolve_common_dir_for_quarantine(&aq.record, enrollment)?;
     let baseline = resolve_baseline(
         git,
@@ -2075,8 +2689,10 @@ fn finish_quarantine_rescue(
         .collect();
     let branch = worktrees
         .iter()
-        .find(|w| canonicalize_best_effort(&w.gitdir) == canonicalize_best_effort(gitdir))
+        .find(|w| canonicalize_best_effort(&w.gitdir) == canonicalize_best_effort(&gitdir))
         .and_then(|w| w.short_branch().map(ToOwned::to_owned));
+    let env_source =
+        resolved_env_source(&worktrees, enrollment.and_then(|e| e.env_source.as_deref()));
 
     let clean_filter_aware = enrollment.is_some()
         && gitdir.join("HEAD").is_file()
@@ -2085,8 +2701,8 @@ fn finish_quarantine_rescue(
                 git: git.clone(),
                 enrolled: true,
                 common_dir: common_dir.clone(),
-                worktree_path: PathBuf::from(&aq.record.quarantine_path),
-                gitdir: gitdir.to_path_buf(),
+                worktree_path: quarantine_path.clone(),
+                gitdir: gitdir.clone(),
                 trust_config: effective_cfg.trust.clone(),
                 baseline: baseline.clone(),
                 target_head_oid: None,
@@ -2097,30 +2713,60 @@ fn finish_quarantine_rescue(
             Ok(TrustState::FullTrust { .. })
         );
 
-    let published = create_and_verify_snapshot(&RescueRequest {
-        home,
-        locks,
+    let q_classified = classify_ignored_files(
         git,
-        repo_id: &aq.record.repo_id,
-        common_dir: &common_dir,
-        baseline: &baseline,
-        baseline_remote_url_normalized: enrollment
-            .and_then(|e| e.baseline_remote_url_normalized.as_deref()),
-        gitdir,
-        admin_backup_dir: Some(Path::new(&aq.record.admin_backup_dir)),
-        work_tree: Some(Path::new(&aq.record.quarantine_path)),
-        branch: branch.as_deref(),
-        cleanup: &effective_cfg.cleanup,
-        secret_mode,
-        allow_large_rescue: false,
-        skip_special_files: false,
-        registered_worktree_paths: &registered_paths,
-        classified: None,
-        flagged: None,
-        clean_filter_aware,
-        sync_archive_only: aq.record.mode == QuarantineMode::Sync,
-    })?;
-    Ok(published.map(|p| p.snapshot_id))
+        &gitdir,
+        &quarantine_path,
+        env_source.as_deref(),
+        &effective_cfg.cleanup,
+        &registered_paths,
+    )?;
+    if let Some(bad) = q_classified.non_utf8_paths.first() {
+        return Err(GroveError::SafetyRefusal(format!(
+            "refusing non-UTF-8 ignored path in quarantined worktree: {}",
+            bad.to_string_lossy()
+        )));
+    }
+    let q_flagged =
+        detect_flagged_edits_with_trust(git, &gitdir, &quarantine_path, clean_filter_aware)?;
+
+    let repo_id = aq.record.repo_id.clone();
+    let mut rescued_in_hook = false;
+    let _published = create_and_verify_snapshot_with_hook(
+        &RescueRequest {
+            home,
+            locks,
+            git,
+            repo_id: &repo_id,
+            common_dir: &common_dir,
+            baseline: &baseline,
+            baseline_remote_url_normalized: enrollment
+                .and_then(|e| e.baseline_remote_url_normalized.as_deref()),
+            gitdir: &gitdir,
+            admin_backup_dir: Some(&admin_backup_dir),
+            work_tree: Some(&quarantine_path),
+            branch: branch.as_deref(),
+            cleanup: &effective_cfg.cleanup,
+            secret_mode,
+            allow_large_rescue: false,
+            skip_special_files: false,
+            registered_worktree_paths: &registered_paths,
+            classified: Some(&q_classified),
+            flagged: Some(&q_flagged),
+            clean_filter_aware,
+            sync_archive_only: false,
+        },
+        |snap_id| {
+            advance_quarantine_phase(aq, QuarantinePhase::Rescued, Some(snap_id.to_string()))?;
+            rescued_in_hook = true;
+            Ok(())
+        },
+    )?;
+
+    if !rescued_in_hook {
+        advance_quarantine_phase(aq, QuarantinePhase::Rescued, None)?;
+    }
+    Ok(())
 }
 
 fn resolve_common_dir_for_quarantine(

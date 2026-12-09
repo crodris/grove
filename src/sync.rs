@@ -19,7 +19,7 @@ use crate::git::{
 use crate::hydrate::{
     detect_in_progress_git_op, verify_worktree_identity_locked, SanitizedToolEnv,
 };
-use crate::locks::{LockManager, LockRank};
+use crate::locks::{HeldLock, LockManager};
 use crate::ports::free_slot_for_gitdir;
 use crate::proc_scan::{is_pid_start_alive, scan_open_processes_under, ProcScanResult};
 use crate::quarantine::{
@@ -37,7 +37,7 @@ use crate::rm::{
     check_index_utf8_and_unmerged, check_prunable_mount_root, ensure_utf8_path,
     find_active_quarantine_for_worktree,
 };
-use crate::safe_fs::SafeRoot;
+use crate::safe_fs::{validate_rel_path, SafeRoot};
 use crate::trust::{evaluate_trust, TrustContext, TrustState};
 use crate::{home_dir, scrub_git_command_env};
 use globset::{GlobBuilder, GlobMatcher};
@@ -46,7 +46,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::{self, DirBuilder};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -519,39 +519,16 @@ where
     }
 
     // Acquire worktree.lock following §5.2 & §6.6:
-    // - `--dry-run`: NEVER create lockfiles; try_acquire_existing ONLY if lockfile already exists.
+    // - `--dry-run`: NEVER create lockfiles; try_acquire_existing_worktree_path ONLY if lockfile already exists.
     // - real run: `try_acquire_worktree_path`, skipping if contended.
-    let _wt_lock = if opts.dry_run {
-        let meta = fs::metadata(&canon_gitdir)?;
-        let lock_path = locks.worktree_lock_path(meta.dev(), meta.ino());
-        if lstat_optional(&lock_path)?.is_some() {
-            match locks.try_acquire_existing(
-                LockRank::Worktree,
-                &lock_path,
-                Some((meta.dev(), meta.ino())),
-            )? {
-                Some(guard) => Some(guard),
-                None => {
-                    report.outcome.kept.push((
-                        canon_wt.to_path_buf(),
-                        "kept: worktree lock busy".to_string(),
-                    ));
-                    return Ok(());
-                }
-            }
-        } else {
-            None
-        }
-    } else {
-        match locks.try_acquire_worktree_path(&canon_gitdir)? {
-            Some(guard) => Some(guard),
-            None => {
-                report.outcome.kept.push((
-                    canon_wt.to_path_buf(),
-                    "kept: worktree lock busy".to_string(),
-                ));
-                return Ok(());
-            }
+    let _wt_lock = match try_acquire_worktree_lock_for_sync(locks, &canon_gitdir, opts.dry_run)? {
+        SyncWorktreeLock::Acquired(guard) => guard,
+        SyncWorktreeLock::Busy => {
+            report.outcome.kept.push((
+                canon_wt.to_path_buf(),
+                "kept: worktree lock busy".to_string(),
+            ));
+            return Ok(());
         }
     };
 
@@ -648,7 +625,6 @@ where
         git,
         common_dir,
         &canon_gitdir,
-        canon_wt,
         baseline,
         &head_oid,
         current_branch.as_deref(),
@@ -838,7 +814,6 @@ where
         &effective_cfg.cleanup,
         secret_mode,
         registered_paths,
-        surviving_refs,
         clean_filter_aware,
     ) {
         Ok(PostQuarantineStatus::KeepConcurrentlyModified) => {
@@ -893,8 +868,8 @@ where
         ));
     }
 
-    drop(_wt_lock);
     free_slot_for_gitdir(home, locks, &canon_gitdir, None)?;
+    drop(_wt_lock);
 
     report.outcome.removed.push(canon_wt.to_path_buf());
     report.removal_details.push(SyncActionDetail {
@@ -931,7 +906,6 @@ fn reverify_and_rescue_quarantined(
     cleanup: &CleanupConfig,
     secret_mode: u32,
     registered_paths: &[PathBuf],
-    surviving_refs: &BTreeSet<String>,
     clean_filter_aware: bool,
 ) -> Result<PostQuarantineStatus, GroveError> {
     if !matches!(
@@ -950,6 +924,14 @@ fn reverify_and_rescue_quarantined(
     }
 
     let current_wt_list = list_worktrees(git, common_dir)?;
+    // Re-collect surviving ref OIDs AFTER quarantine and BEFORE Guard 5 so any ref
+    // deleted concurrently before/during quarantine cannot mask a detached HEAD becoming unreachable.
+    let fresh_surviving_refs = if is_detached {
+        let live_baseline_oid = resolve_live_baseline_oid(git, common_dir, baseline)?;
+        collect_surviving_ref_oids_for_sync(git, common_dir, &live_baseline_oid)?
+    } else {
+        BTreeSet::new()
+    };
     let (q_classified, q_flagged) = match check_keep_guards(
         git,
         canon_gitdir,
@@ -959,7 +941,7 @@ fn reverify_and_rescue_quarantined(
         env_source,
         cleanup,
         registered_paths,
-        surviving_refs,
+        &fresh_surviving_refs,
         head_oid,
         is_detached,
         true,
@@ -1021,37 +1003,14 @@ fn evaluate_and_prune_prunable(
         return Ok(());
     }
 
-    let _wt_lock = if dry_run {
-        let meta = fs::metadata(&canon_gitdir)?;
-        let lock_path = locks.worktree_lock_path(meta.dev(), meta.ino());
-        if lstat_optional(&lock_path)?.is_some() {
-            match locks.try_acquire_existing(
-                LockRank::Worktree,
-                &lock_path,
-                Some((meta.dev(), meta.ino())),
-            )? {
-                Some(guard) => Some(guard),
-                None => {
-                    report.outcome.kept.push((
-                        canon_wt.to_path_buf(),
-                        "kept: prunable worktree lock busy".to_string(),
-                    ));
-                    return Ok(());
-                }
-            }
-        } else {
-            None
-        }
-    } else {
-        match locks.try_acquire_worktree_path(&canon_gitdir)? {
-            Some(guard) => Some(guard),
-            None => {
-                report.outcome.kept.push((
-                    canon_wt.to_path_buf(),
-                    "kept: prunable worktree lock busy".to_string(),
-                ));
-                return Ok(());
-            }
+    let _wt_lock = match try_acquire_worktree_lock_for_sync(locks, &canon_gitdir, dry_run)? {
+        SyncWorktreeLock::Acquired(guard) => guard,
+        SyncWorktreeLock::Busy => {
+            report.outcome.kept.push((
+                canon_wt.to_path_buf(),
+                "kept: prunable worktree lock busy".to_string(),
+            ));
+            return Ok(());
         }
     };
 
@@ -1157,8 +1116,8 @@ fn evaluate_and_prune_prunable(
 
     let snapshot_id = published.map(|p| p.snapshot_id);
     remove_dir_if_exists(&canon_gitdir)?;
-    drop(_wt_lock);
     free_slot_for_gitdir(home, locks, &canon_gitdir, None)?;
+    drop(_wt_lock);
 
     report.outcome.pruned.push(canon_wt.to_path_buf());
     report.pruned_details.push(SyncActionDetail {
@@ -1170,6 +1129,34 @@ fn evaluate_and_prune_prunable(
     Ok(())
 }
 
+enum SyncWorktreeLock {
+    Acquired(Option<HeldLock>),
+    Busy,
+}
+
+fn try_acquire_worktree_lock_for_sync(
+    locks: &LockManager,
+    canon_gitdir: &Path,
+    dry_run: bool,
+) -> Result<SyncWorktreeLock, GroveError> {
+    if dry_run {
+        let lock_path = locks.worktree_lock_path_for_gitdir(canon_gitdir)?;
+        if lstat_optional(&lock_path)?.is_some() {
+            match locks.try_acquire_existing_worktree_path(canon_gitdir)? {
+                Some(guard) => Ok(SyncWorktreeLock::Acquired(Some(guard))),
+                None => Ok(SyncWorktreeLock::Busy),
+            }
+        } else {
+            Ok(SyncWorktreeLock::Acquired(None))
+        }
+    } else {
+        match locks.try_acquire_worktree_path(canon_gitdir)? {
+            Some(guard) => Ok(SyncWorktreeLock::Acquired(Some(guard))),
+            None => Ok(SyncWorktreeLock::Busy),
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 6-Tier Finished Evidence Evaluation (§6.6)
 // ---------------------------------------------------------------------------
@@ -1179,7 +1166,6 @@ fn evaluate_finished_evidence(
     git: &GitRunner,
     common_dir: &Path,
     gitdir: &Path,
-    wt_path: &Path,
     baseline: &ResolvedBaseline,
     tip: &str,
     branch: Option<&str>,
@@ -1274,48 +1260,31 @@ fn evaluate_finished_evidence(
         ));
     }
 
-    // Tier 4: Squash/rebase merge via isolated temp `GIT_OBJECT_DIRECTORY` `merge-tree`.
+    // Tier 4: Squash/rebase merge via isolated no-fetch bare gitdir & temp `objects`.
     let skip_merge_tree = opts.background && is_partial;
+    let mut tier4_missing_objects = false;
     if !skip_merge_tree && pr_status != PrStatus::OpenAtTip {
-        if let Some(mb) = compute_merge_base(git, common_dir, &baseline.oid, tip)? {
-            if mb != tip {
-                let mb_tree = resolve_tree_oid(git, common_dir, &mb)?;
-                let tip_tree = resolve_tree_oid(git, common_dir, tip)?;
-                if mb_tree != tip_tree {
-                    let has_custom_driver = has_custom_merge_driver_for_changed_paths(
-                        git,
-                        common_dir,
-                        gitdir,
-                        wt_path,
-                        &baseline.oid,
-                        &mb,
-                        tip,
-                    )?;
-                    if has_custom_driver {
-                        return Ok(Err(
-                            "kept: custom merge= driver in .gitattributes skips squash-merge check"
-                                .to_string(),
-                        ));
-                    }
-                    let baseline_tree = resolve_tree_oid(git, common_dir, &baseline.oid)?;
-                    if merge_tree_equals_baseline_isolated(
-                        git,
-                        common_dir,
-                        &baseline.oid,
-                        tip,
-                        &baseline_tree,
-                    )? {
-                        if tip_differs_from_start || idle_duration >= stale_empty_dur {
-                            return Ok(Ok(FinishedEvidence::SquashOrRebaseMerge));
-                        }
-                        return Ok(Err(format!(
-                            "kept: branch HEAD equals start_sha; idle window not met ({} < {})",
-                            format_duration_short(idle_duration),
-                            format_duration_short(stale_empty_dur)
-                        )));
-                    }
+        match evaluate_tier4_squash_merge(git, common_dir, &baseline.oid, tip)? {
+            Tier4Outcome::SquashMerged => {
+                if tip_differs_from_start || idle_duration >= stale_empty_dur {
+                    return Ok(Ok(FinishedEvidence::SquashOrRebaseMerge));
                 }
+                return Ok(Err(format!(
+                    "kept: branch HEAD equals start_sha; idle window not met ({} < {})",
+                    format_duration_short(idle_duration),
+                    format_duration_short(stale_empty_dur)
+                )));
             }
+            Tier4Outcome::CustomMergeDriver => {
+                return Ok(Err(
+                    "kept: custom merge= driver in .gitattributes skips squash-merge check"
+                        .to_string(),
+                ));
+            }
+            Tier4Outcome::MissingLocalObjects => {
+                tier4_missing_objects = true;
+            }
+            Tier4Outcome::NotSquashMerged => {}
         }
     }
 
@@ -1327,6 +1296,12 @@ fn evaluate_finished_evidence(
     }
     if pr_status == PrStatus::OpenAtTip {
         return Ok(Err("kept: open PR at HEAD".to_string()));
+    }
+
+    if tier4_missing_objects {
+        return Ok(Err(
+            "kept: cannot establish squash-merge evidence (missing local objects)".to_string(),
+        ));
     }
 
     Ok(Err("kept: unmerged commits".to_string()))
@@ -1611,12 +1586,7 @@ pub fn spawn_background_sync_if_due(
     let Some(grove_bin) = resolve_grove_binary_for_bg_sync(home) else {
         return;
     };
-
-    let updated_state = SyncThrottleState {
-        version: STATE_SCHEMA_VERSION,
-        last_run_epoch_secs: now_secs,
-    };
-    if write_json_atomic(&throttle_path, &updated_state, 0o600).is_err() {
+    if !is_dir_writable(&home.root) {
         return;
     }
 
@@ -1641,7 +1611,20 @@ pub fn spawn_background_sync_if_due(
         });
     }
 
-    let _ = cmd.spawn();
+    if cmd.spawn().is_ok() {
+        let updated_state = SyncThrottleState {
+            version: STATE_SCHEMA_VERSION,
+            last_run_epoch_secs: now_secs,
+        };
+        let _ = write_json_atomic(&throttle_path, &updated_state, 0o600);
+    }
+}
+
+fn is_dir_writable(path: &Path) -> bool {
+    let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    unsafe { libc::access(c_path.as_ptr(), libc::W_OK) == 0 }
 }
 
 fn resolve_grove_binary_for_bg_sync(home: &GroveHome) -> Option<PathBuf> {
@@ -2200,267 +2183,510 @@ fn reflog_shows_commit_ancestor(
     Ok(false)
 }
 
-fn compute_merge_base(
-    git: &GitRunner,
-    common_dir: &Path,
-    a: &str,
-    b: &str,
-) -> Result<Option<String>, GroveError> {
-    let out = git.run(
-        GitMode::PreTrust,
-        common_dir,
-        &[
-            OsStr::new("--no-replace-objects"),
-            OsStr::new("--git-dir"),
-            common_dir.as_os_str(),
-            OsStr::new("merge-base"),
-            OsStr::new(a),
-            OsStr::new(b),
-        ],
-    )?;
-    if !out.status.success() {
-        return Ok(None);
-    }
-    let mb = out.stdout_lossy().trim().to_string();
-    Ok((!mb.is_empty()).then_some(mb))
+const MAX_GITATTRIBUTES_BYTES: u64 = 16 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tier4Outcome {
+    SquashMerged,
+    CustomMergeDriver,
+    MissingLocalObjects,
+    NotSquashMerged,
 }
 
-fn resolve_tree_oid(
-    git: &GitRunner,
-    common_dir: &Path,
-    commit_oid: &str,
-) -> Result<String, GroveError> {
-    let spec = format!("{commit_oid}^{{tree}}");
-    let out = git.run_checked(
-        GitMode::PreTrust,
-        common_dir,
-        &[
-            OsStr::new("--no-replace-objects"),
-            OsStr::new("--git-dir"),
-            common_dir.as_os_str(),
-            OsStr::new("rev-parse"),
-            OsStr::new("--verify"),
-            OsStr::new(&spec),
-        ],
-    )?;
-    Ok(out.stdout_lossy().trim().to_string())
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TreeAttrCheck {
+    Clear,
+    CustomMergeDriver,
+    Inconclusive,
 }
 
-fn has_custom_merge_driver_for_changed_paths(
-    git: &GitRunner,
-    common_dir: &Path,
-    gitdir: &Path,
-    wt_path: &Path,
-    baseline_oid: &str,
-    merge_base: &str,
-    tip: &str,
-) -> Result<bool, GroveError> {
-    if merge_base.starts_with('-') || tip.starts_with('-') {
-        return Err(GroveError::SafetyRefusal(format!(
-            "refusing invalid commit OID for diff-tree: `{merge_base}` `{tip}`"
-        )));
-    }
-    let diff_out = git.run_checked(
-        GitMode::PreTrust,
-        common_dir,
-        &[
-            OsStr::new("--no-replace-objects"),
-            OsStr::new("--git-dir"),
-            common_dir.as_os_str(),
-            OsStr::new("diff-tree"),
-            OsStr::new("-r"),
-            OsStr::new("--name-only"),
-            OsStr::new("-z"),
-            OsStr::new(merge_base),
-            OsStr::new(tip),
-            OsStr::new("--"),
-        ],
-    )?;
-    if diff_out.stdout.is_empty() {
-        return Ok(false);
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CheckAttrParseResult {
+    Clear,
+    CustomMergeDriver,
+    UnexpectedFormat,
+}
 
-    let attr_out = git.run_with_stdin(
-        GitMode::PreTrust,
-        wt_path,
-        &[
-            OsStr::new("--no-replace-objects"),
-            OsStr::new("--git-dir"),
-            gitdir.as_os_str(),
-            OsStr::new("--work-tree"),
-            wt_path.as_os_str(),
-            OsStr::new("check-attr"),
-            OsStr::new("merge"),
-            OsStr::new("-z"),
-            OsStr::new("--stdin"),
-        ],
-        &diff_out.stdout,
-    )?;
-    if attr_out.status.success() {
-        let fields: Vec<&[u8]> = attr_out.stdout.split(|&b| b == 0).collect();
-        for chunk in fields.chunks(3) {
-            if chunk.len() == 3 {
-                if let Ok(val) = std::str::from_utf8(chunk[2]) {
-                    if val != "unspecified" && val != "set" {
-                        return Ok(true);
-                    }
-                }
+struct TreeGitattributesBlob {
+    rel_path: PathBuf,
+    oid: String,
+}
+
+enum TreeGitattributesDiscovery {
+    Found(Vec<TreeGitattributesBlob>),
+    Inconclusive,
+}
+
+/// Ephemeral bare gitdir under `$TMPDIR` whose `objects/info/alternates` points at
+/// `<common_dir>/objects` and whose config has no remotes or `extensions.partialClone`,
+/// making implicit promisor fetches and `.git/objects` writes impossible on all Git 2.38+
+/// versions.
+struct IsolatedBareRepo<'a> {
+    git: &'a GitRunner,
+    tmp_bare: PrivateTempDir,
+    has_info_attributes: bool,
+}
+
+impl<'a> IsolatedBareRepo<'a> {
+    fn open(git: &'a GitRunner, common_dir: &Path) -> Result<Option<Self>, GroveError> {
+        let common_objects = canonicalize_best_effort(&common_dir.join("objects"));
+        let obj_bytes = common_objects.as_os_str().as_bytes();
+        if !obj_bytes.starts_with(b"/")
+            || obj_bytes.contains(&b'\n')
+            || obj_bytes.contains(&b'\r')
+            || obj_bytes.contains(&0)
+        {
+            return Err(GroveError::SafetyRefusal(format!(
+                "cannot configure isolated probe alternates for objects path: {}",
+                common_objects.display()
+            )));
+        }
+
+        let Some(object_format) = query_object_format_readonly(git, common_dir) else {
+            return Ok(None);
+        };
+
+        let tmp_bare = PrivateTempDir::new("grove-sync-probe")?;
+        let objects_info = tmp_bare.path().join("objects").join("info");
+        let info_dir = tmp_bare.path().join("info");
+        let refs_dir = tmp_bare.path().join("refs");
+        DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&objects_info)?;
+        DirBuilder::new().mode(0o700).create(&info_dir)?;
+        DirBuilder::new().mode(0o700).create(&refs_dir)?;
+
+        let bare_root = SafeRoot::open(tmp_bare.path())?;
+        bare_root.write_atomic_replace(
+            Path::new("HEAD"),
+            b"ref: refs/heads/main\n",
+            0o600,
+            true,
+        )?;
+        let config_bytes: &[u8] = if object_format == "sha256" {
+            b"[core]\n\trepositoryformatversion = 1\n\tfilemode = true\n\tbare = true\n[extensions]\n\tobjectformat = sha256\n"
+        } else {
+            b"[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = true\n"
+        };
+        bare_root.write_atomic_replace(Path::new("config"), config_bytes, 0o600, true)?;
+
+        let mut alternates_payload = obj_bytes.to_vec();
+        alternates_payload.push(b'\n');
+        bare_root.write_atomic_replace(
+            Path::new("objects/info/alternates"),
+            &alternates_payload,
+            0o600,
+            true,
+        )?;
+
+        let mut has_info_attributes = false;
+        let repo_info_attrs = common_dir.join("info/attributes");
+        match lstat_optional(&repo_info_attrs)? {
+            None => {}
+            Some(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+                return Ok(None);
+            }
+            Some(_) => {
+                let common_root = SafeRoot::open(common_dir)?;
+                let Ok(bytes) =
+                    common_root.read_capped(Path::new("info/attributes"), MAX_GITATTRIBUTES_BYTES)
+                else {
+                    return Ok(None);
+                };
+                bare_root.write_atomic_replace(
+                    Path::new("info/attributes"),
+                    &bytes,
+                    0o600,
+                    true,
+                )?;
+                has_info_attributes = true;
             }
         }
+
+        Ok(Some(Self {
+            git,
+            tmp_bare,
+            has_info_attributes,
+        }))
     }
 
-    // Also inspect `.gitattributes` blobs in `baseline_oid` in case a custom `merge=` driver
-    // was introduced on `baseline` after `tip` branched off.
-    let changed_paths: Vec<String> = diff_out
-        .stdout
-        .split(|&b| b == 0)
-        .filter(|s| !s.is_empty())
-        .filter_map(|s| std::str::from_utf8(s).ok().map(ToString::to_string))
-        .collect();
-    if changed_paths.is_empty() {
-        return Ok(false);
-    }
-
-    let tree_out = git.run_checked(
-        GitMode::PreTrust,
-        common_dir,
-        &[
+    fn run(
+        &self,
+        work_tree: Option<&Path>,
+        args: &[&OsStr],
+        stdin: &[u8],
+    ) -> Result<crate::git::GitOutput, GroveError> {
+        let envs = [
+            ("GIT_NO_LAZY_FETCH", OsStr::new("1")),
+            ("GIT_CONFIG_GLOBAL", OsStr::new("/dev/null")),
+            ("GIT_CONFIG_NOSYSTEM", OsStr::new("1")),
+            ("GIT_ATTR_NOSYSTEM", OsStr::new("1")),
+        ];
+        let mut full_args: Vec<&OsStr> = Vec::with_capacity(args.len() + 20);
+        full_args.extend([
+            OsStr::new("-c"),
+            OsStr::new("core.hooksPath=/dev/null"),
+            OsStr::new("-c"),
+            OsStr::new("core.pager=cat"),
+            OsStr::new("-c"),
+            OsStr::new("core.attributesfile=/dev/null"),
+            OsStr::new("-c"),
+            OsStr::new("diff.external="),
+            OsStr::new("-c"),
+            OsStr::new("filter.lfs.smudge=cat"),
+            OsStr::new("-c"),
+            OsStr::new("filter.lfs.process="),
+            OsStr::new("-c"),
+            OsStr::new("filter.lfs.clean=cat"),
+            OsStr::new("-c"),
+            OsStr::new("filter.lfs.required=false"),
             OsStr::new("--no-replace-objects"),
             OsStr::new("--git-dir"),
-            common_dir.as_os_str(),
-            OsStr::new("ls-tree"),
-            OsStr::new("-r"),
-            OsStr::new("--name-only"),
-            OsStr::new("-z"),
-            OsStr::new(baseline_oid),
-        ],
-    )?;
-
-    for raw in tree_out.stdout.split(|&b| b == 0) {
-        let Ok(rel) = std::str::from_utf8(raw) else {
-            continue;
-        };
-        if Path::new(rel).file_name() != Some(OsStr::new(".gitattributes")) {
-            continue;
+            self.tmp_bare.path().as_os_str(),
+        ]);
+        if let Some(wt) = work_tree {
+            full_args.push(OsStr::new("--work-tree"));
+            full_args.push(wt.as_os_str());
         }
-        let spec = format!("{baseline_oid}:{rel}");
-        let show_out = git.run(
-            GitMode::PreTrust,
+        full_args.extend_from_slice(args);
+        let cwd = work_tree.unwrap_or(self.tmp_bare.path());
+        self.git
+            .run_with_env_and_stdin(GitMode::ReadOnly, cwd, &envs, &full_args, stdin)
+    }
+}
+
+fn query_object_format_readonly(git: &GitRunner, common_dir: &Path) -> Option<String> {
+    let out = git
+        .run_with_env_and_stdin(
+            GitMode::ReadOnly,
             common_dir,
+            &[
+                ("GIT_NO_LAZY_FETCH", OsStr::new("1")),
+                ("GIT_CONFIG_GLOBAL", OsStr::new("/dev/null")),
+                ("GIT_CONFIG_NOSYSTEM", OsStr::new("1")),
+            ],
             &[
                 OsStr::new("--no-replace-objects"),
                 OsStr::new("--git-dir"),
                 common_dir.as_os_str(),
-                OsStr::new("show"),
-                OsStr::new(&spec),
+                OsStr::new("rev-parse"),
+                OsStr::new("--show-object-format"),
             ],
-        )?;
-        if !show_out.status.success() {
-            continue;
-        }
-        let parent_prefix = Path::new(rel).parent().unwrap_or_else(|| Path::new(""));
-        let text = String::from_utf8_lossy(&show_out.stdout);
-        if baseline_gitattributes_defines_merge_driver(&text, parent_prefix, &changed_paths) {
-            return Ok(true);
-        }
+            &[],
+        )
+        .ok()?;
+    if !out.status.success() {
+        return Some("sha1".to_string());
     }
-
-    Ok(false)
+    let fmt = out.stdout_lossy().trim().to_string();
+    match fmt.as_str() {
+        "" | "sha1" => Some("sha1".to_string()),
+        "sha256" => Some("sha256".to_string()),
+        _ => None,
+    }
 }
 
-fn baseline_gitattributes_defines_merge_driver(
-    content: &str,
-    attr_dir: &Path,
-    changed_paths: &[String],
-) -> bool {
-    for raw_line in content.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let mut tokens = line.split_whitespace();
-        let Some(pattern) = tokens.next() else {
-            continue;
-        };
-        let defines_custom_merge = tokens.any(|tok| tok.starts_with("merge=") || tok == "-merge");
-        if !defines_custom_merge {
-            continue;
-        }
-        let Ok(glob) = GlobBuilder::new(pattern).literal_separator(true).build() else {
-            continue;
-        };
-        let matcher = glob.compile_matcher();
-        for changed in changed_paths {
-            let rel_to_attr = if attr_dir.as_os_str().is_empty() {
-                Some(changed.as_str())
-            } else {
-                Path::new(changed)
-                    .strip_prefix(attr_dir)
-                    .ok()
-                    .and_then(|p| p.to_str())
-            };
-            if let Some(rel) = rel_to_attr {
-                let basename = Path::new(rel)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or(rel);
-                if matcher.is_match(rel) || (!pattern.contains('/') && matcher.is_match(basename)) {
-                    return true;
-                }
-            }
-        }
+fn validate_oid_arg(oid: &str, label: &str) -> Result<(), GroveError> {
+    if oid.is_empty() || oid.starts_with('-') || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(GroveError::SafetyRefusal(format!(
+            "refusing invalid {label} OID: `{oid}`"
+        )));
     }
-    false
+    Ok(())
 }
 
-/// Runs `git merge-tree --write-tree --no-messages <baseline_oid> <tip>` strictly using a
-/// private temporary `GIT_OBJECT_DIRECTORY` under `$TMPDIR` with `info/alternates` pointing at
-/// `<common-dir>/objects`, guaranteeing zero writes to `.git/objects` (§5.2, §6.6).
-fn merge_tree_equals_baseline_isolated(
+fn evaluate_tier4_squash_merge(
     git: &GitRunner,
     common_dir: &Path,
     baseline_oid: &str,
     tip: &str,
-    baseline_tree_oid: &str,
-) -> Result<bool, GroveError> {
-    let common_objects = canonicalize_best_effort(&common_dir.join("objects"));
-    let obj_bytes = common_objects.as_os_str().as_bytes();
-    if obj_bytes.contains(&b'\n') || obj_bytes.contains(&b'\r') || obj_bytes.contains(&0) {
-        return Err(GroveError::SafetyRefusal(format!(
-            "cannot configure temp alternates with newline/NUL in objects path: {}",
-            common_objects.display()
-        )));
-    }
+) -> Result<Tier4Outcome, GroveError> {
+    validate_oid_arg(baseline_oid, "baseline")?;
+    validate_oid_arg(tip, "candidate tip")?;
 
-    let tmp_obj = PrivateTempDir::new("grove-merge-tree")?;
-    let info_dir = tmp_obj.path().join("info");
-    DirBuilder::new().mode(0o700).create(&info_dir)?;
-    let tmp_root = SafeRoot::open(tmp_obj.path())?;
-    let mut alternates_payload = obj_bytes.to_vec();
-    alternates_payload.push(b'\n');
-    tmp_root.write_atomic_replace(
-        Path::new("info/alternates"),
-        &alternates_payload,
-        0o600,
-        true,
-    )?;
+    let Some(isolated) = IsolatedBareRepo::open(git, common_dir)? else {
+        return Ok(Tier4Outcome::MissingLocalObjects);
+    };
 
-    let mut envs: Vec<(&str, &OsStr)> = vec![("GIT_OBJECT_DIRECTORY", tmp_obj.path().as_os_str())];
-    if !obj_bytes.contains(&b':') {
-        envs.push((
-            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-            common_objects.as_os_str(),
-        ));
-    }
-
-    let out = git.run_with_env_and_stdin(
-        GitMode::PreTrust,
-        common_dir,
-        &envs,
+    let mb_out = isolated.run(
+        None,
         &[
-            OsStr::new("--no-replace-objects"),
-            OsStr::new("--git-dir"),
-            common_dir.as_os_str(),
+            OsStr::new("merge-base"),
+            OsStr::new(baseline_oid),
+            OsStr::new(tip),
+        ],
+        &[],
+    )?;
+    let mb = if mb_out.status.success() {
+        let oid = mb_out.stdout_lossy().trim().to_string();
+        if oid.is_empty() {
+            return Ok(Tier4Outcome::NotSquashMerged);
+        }
+        oid
+    } else if mb_out.status.code() == Some(1)
+        && mb_out.stderr.iter().all(|b| b.is_ascii_whitespace())
+    {
+        return Ok(Tier4Outcome::NotSquashMerged);
+    } else {
+        return Ok(Tier4Outcome::MissingLocalObjects);
+    };
+
+    if mb == tip {
+        return Ok(Tier4Outcome::NotSquashMerged);
+    }
+    validate_oid_arg(&mb, "merge-base")?;
+
+    let Some(mb_tree) = resolve_tree_oid_isolated(&isolated, &mb)? else {
+        return Ok(Tier4Outcome::MissingLocalObjects);
+    };
+    let Some(tip_tree) = resolve_tree_oid_isolated(&isolated, tip)? else {
+        return Ok(Tier4Outcome::MissingLocalObjects);
+    };
+    if mb_tree == tip_tree {
+        return Ok(Tier4Outcome::NotSquashMerged);
+    }
+
+    let Some(baseline_tree) = resolve_tree_oid_isolated(&isolated, baseline_oid)? else {
+        return Ok(Tier4Outcome::MissingLocalObjects);
+    };
+
+    let diff_out = isolated.run(
+        None,
+        &[
+            OsStr::new("diff-tree"),
+            OsStr::new("-r"),
+            OsStr::new("--name-only"),
+            OsStr::new("-z"),
+            OsStr::new(&mb),
+            OsStr::new(tip),
+            OsStr::new("--"),
+        ],
+        &[],
+    )?;
+    if !diff_out.status.success() {
+        return Ok(Tier4Outcome::MissingLocalObjects);
+    }
+    let changed_paths: Vec<Vec<u8>> = diff_out
+        .stdout
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_vec())
+        .collect();
+    if changed_paths.is_empty() {
+        return Ok(Tier4Outcome::NotSquashMerged);
+    }
+
+    for commit_oid in [baseline_oid, tip] {
+        match check_tree_gitattributes_isolated(&isolated, commit_oid, &changed_paths)? {
+            TreeAttrCheck::Clear => {}
+            TreeAttrCheck::CustomMergeDriver => return Ok(Tier4Outcome::CustomMergeDriver),
+            TreeAttrCheck::Inconclusive => return Ok(Tier4Outcome::MissingLocalObjects),
+        }
+    }
+
+    merge_tree_equals_baseline_isolated(&isolated, baseline_oid, tip, &baseline_tree)
+}
+
+fn resolve_tree_oid_isolated(
+    isolated: &IsolatedBareRepo<'_>,
+    commit_oid: &str,
+) -> Result<Option<String>, GroveError> {
+    let spec = format!("{commit_oid}^{{tree}}");
+    let out = isolated.run(
+        None,
+        &[
+            OsStr::new("rev-parse"),
+            OsStr::new("--verify"),
+            OsStr::new(&spec),
+        ],
+        &[],
+    )?;
+    if !out.status.success() {
+        return Ok(None);
+    }
+    let tree_oid = out.stdout_lossy().trim().to_string();
+    if tree_oid.is_empty() {
+        return Ok(None);
+    }
+    let exists_out = isolated.run(
+        None,
+        &[
+            OsStr::new("cat-file"),
+            OsStr::new("-e"),
+            OsStr::new(&tree_oid),
+        ],
+        &[],
+    )?;
+    if !exists_out.status.success() {
+        return Ok(None);
+    }
+    Ok(Some(tree_oid))
+}
+
+fn check_tree_gitattributes_isolated(
+    isolated: &IsolatedBareRepo<'_>,
+    commit_oid: &str,
+    changed_paths: &[Vec<u8>],
+) -> Result<TreeAttrCheck, GroveError> {
+    let ls_out = isolated.run(
+        None,
+        &[
+            OsStr::new("ls-tree"),
+            OsStr::new("-r"),
+            OsStr::new("--full-tree"),
+            OsStr::new("-z"),
+            OsStr::new(commit_oid),
+        ],
+        &[],
+    )?;
+    if !ls_out.status.success() {
+        return Ok(TreeAttrCheck::Inconclusive);
+    }
+
+    let blobs = match parse_ls_tree_gitattributes(&ls_out.stdout) {
+        TreeGitattributesDiscovery::Found(b) => b,
+        TreeGitattributesDiscovery::Inconclusive => return Ok(TreeAttrCheck::Inconclusive),
+    };
+
+    if blobs.is_empty() && !isolated.has_info_attributes {
+        return Ok(TreeAttrCheck::Clear);
+    }
+
+    let attr_dir = PrivateTempDir::new("grove-attr-wt")?;
+    let attr_root = SafeRoot::open(attr_dir.path())?;
+    for entry in &blobs {
+        let blob_out = isolated.run(
+            None,
+            &[
+                OsStr::new("cat-file"),
+                OsStr::new("blob"),
+                OsStr::new(&entry.oid),
+            ],
+            &[],
+        )?;
+        if !blob_out.status.success() || (blob_out.stdout.len() as u64) > MAX_GITATTRIBUTES_BYTES {
+            return Ok(TreeAttrCheck::Inconclusive);
+        }
+        attr_root.write_atomic_replace(&entry.rel_path, &blob_out.stdout, 0o600, true)?;
+    }
+
+    let mut stdin_bytes = Vec::new();
+    for path in changed_paths {
+        stdin_bytes.extend_from_slice(path);
+        stdin_bytes.push(0);
+    }
+
+    let attr_out = isolated.run(
+        Some(attr_dir.path()),
+        &[
+            OsStr::new("check-attr"),
+            OsStr::new("--stdin"),
+            OsStr::new("-z"),
+            OsStr::new("merge"),
+        ],
+        &stdin_bytes,
+    )?;
+    if !attr_out.status.success() {
+        return Ok(TreeAttrCheck::Inconclusive);
+    }
+
+    match parse_check_attr_merge_output(&attr_out.stdout, changed_paths) {
+        CheckAttrParseResult::Clear => Ok(TreeAttrCheck::Clear),
+        CheckAttrParseResult::CustomMergeDriver => Ok(TreeAttrCheck::CustomMergeDriver),
+        CheckAttrParseResult::UnexpectedFormat => Ok(TreeAttrCheck::Inconclusive),
+    }
+}
+
+fn parse_ls_tree_gitattributes(stdout: &[u8]) -> TreeGitattributesDiscovery {
+    let mut out = Vec::new();
+    for record in stdout.split(|&b| b == 0) {
+        if record.is_empty() {
+            continue;
+        }
+        let Some(tab_pos) = record.iter().position(|&b| b == b'\t') else {
+            return TreeGitattributesDiscovery::Inconclusive;
+        };
+        let meta_bytes = &record[..tab_pos];
+        let path_bytes = &record[tab_pos + 1..];
+        let is_gitattributes =
+            path_bytes == b".gitattributes" || path_bytes.ends_with(b"/.gitattributes");
+        if !is_gitattributes {
+            continue;
+        }
+
+        let Ok(meta_str) = std::str::from_utf8(meta_bytes) else {
+            return TreeGitattributesDiscovery::Inconclusive;
+        };
+        let mut parts = meta_str.split_whitespace();
+        let (Some(mode), Some(obj_type), Some(oid), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return TreeGitattributesDiscovery::Inconclusive;
+        };
+        if obj_type != "blob" || (mode != "100644" && mode != "100755") {
+            return TreeGitattributesDiscovery::Inconclusive;
+        }
+        if oid.is_empty() || oid.starts_with('-') || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return TreeGitattributesDiscovery::Inconclusive;
+        }
+
+        let Ok(path_str) = std::str::from_utf8(path_bytes) else {
+            return TreeGitattributesDiscovery::Inconclusive;
+        };
+        let rel_path = PathBuf::from(path_str);
+        let Ok(comps) = validate_rel_path(&rel_path) else {
+            return TreeGitattributesDiscovery::Inconclusive;
+        };
+        if comps.is_empty() || comps.iter().any(|c| c == OsStr::new(".git")) {
+            return TreeGitattributesDiscovery::Inconclusive;
+        }
+        out.push(TreeGitattributesBlob {
+            rel_path,
+            oid: oid.to_string(),
+        });
+    }
+    TreeGitattributesDiscovery::Found(out)
+}
+
+fn parse_check_attr_merge_output(
+    stdout: &[u8],
+    expected_paths: &[Vec<u8>],
+) -> CheckAttrParseResult {
+    let Some(without_trailing_nul) = stdout.strip_suffix(b"\0") else {
+        return CheckAttrParseResult::UnexpectedFormat;
+    };
+    let fields: Vec<&[u8]> = without_trailing_nul.split(|&b| b == 0).collect();
+    let (chunks, rem) = fields.as_chunks::<3>();
+    if !rem.is_empty() || chunks.len() != expected_paths.len() {
+        return CheckAttrParseResult::UnexpectedFormat;
+    }
+    for (idx, chunk) in chunks.iter().enumerate() {
+        if chunk[0] != expected_paths[idx].as_slice() || chunk[1] != b"merge" {
+            return CheckAttrParseResult::UnexpectedFormat;
+        }
+        let Ok(val) = std::str::from_utf8(chunk[2]) else {
+            return CheckAttrParseResult::UnexpectedFormat;
+        };
+        if val != "unspecified" && val != "set" {
+            return CheckAttrParseResult::CustomMergeDriver;
+        }
+    }
+    CheckAttrParseResult::Clear
+}
+
+/// Runs `git merge-tree --write-tree --no-messages <baseline_oid> <tip>` strictly inside
+/// the ephemeral [`IsolatedBareRepo`] under `$TMPDIR` with `objects/info/alternates` pointing at
+/// `<common-dir>/objects`, guaranteeing zero fetches and zero writes to `.git/objects` (§5.2, §6.6).
+fn merge_tree_equals_baseline_isolated(
+    isolated: &IsolatedBareRepo<'_>,
+    baseline_oid: &str,
+    tip: &str,
+    baseline_tree_oid: &str,
+) -> Result<Tier4Outcome, GroveError> {
+    let out = isolated.run(
+        None,
+        &[
             OsStr::new("merge-tree"),
             OsStr::new("--write-tree"),
             OsStr::new("--no-messages"),
@@ -2470,13 +2696,48 @@ fn merge_tree_equals_baseline_isolated(
         &[],
     )?;
 
-    if !out.status.success() {
-        return Ok(false);
+    if out.status.success() {
+        let stdout = out.stdout_lossy();
+        let merged_tree = stdout.lines().next().unwrap_or("").trim();
+        if !merged_tree.is_empty() && merged_tree == baseline_tree_oid {
+            return Ok(Tier4Outcome::SquashMerged);
+        }
+        return Ok(Tier4Outcome::NotSquashMerged);
     }
 
-    let stdout = out.stdout_lossy();
-    let merged_tree = stdout.lines().next().unwrap_or("").trim();
-    Ok(!merged_tree.is_empty() && merged_tree == baseline_tree_oid)
+    if out.status.code() == Some(1) && out.stderr.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(Tier4Outcome::NotSquashMerged);
+    }
+
+    Ok(Tier4Outcome::MissingLocalObjects)
+}
+
+fn resolve_live_baseline_oid(
+    git: &GitRunner,
+    common_dir: &Path,
+    baseline: &ResolvedBaseline,
+) -> Result<String, GroveError> {
+    let spec = format!("{}^{{commit}}", baseline.ref_name);
+    let out = git.run(
+        GitMode::PreTrust,
+        common_dir,
+        &[
+            OsStr::new("--no-replace-objects"),
+            OsStr::new("--git-dir"),
+            common_dir.as_os_str(),
+            OsStr::new("rev-parse"),
+            OsStr::new("--verify"),
+            OsStr::new("--quiet"),
+            OsStr::new(&spec),
+        ],
+    )?;
+    if out.status.success() {
+        let oid = out.stdout_lossy().trim().to_string();
+        if !oid.is_empty() {
+            return Ok(oid);
+        }
+    }
+    Ok(String::new())
 }
 
 fn collect_surviving_ref_oids_for_sync(
@@ -2485,7 +2746,9 @@ fn collect_surviving_ref_oids_for_sync(
     baseline_oid: &str,
 ) -> Result<BTreeSet<String>, GroveError> {
     let mut oids = BTreeSet::new();
-    oids.insert(baseline_oid.to_string());
+    if !baseline_oid.is_empty() {
+        oids.insert(baseline_oid.to_string());
+    }
     let out = git.run_checked(
         GitMode::PreTrust,
         common_dir,
@@ -2765,22 +3028,98 @@ mod tests {
     }
 
     #[test]
-    fn baseline_gitattributes_detects_custom_merge_driver() {
-        let attrs = "*.lock merge=custom\n*.bin -merge\ndocs/*.txt text\n";
-        assert!(baseline_gitattributes_defines_merge_driver(
-            attrs,
-            Path::new(""),
-            &["Cargo.lock".to_string()]
-        ));
-        assert!(baseline_gitattributes_defines_merge_driver(
-            attrs,
-            Path::new(""),
-            &["assets/logo.bin".to_string()]
-        ));
-        assert!(!baseline_gitattributes_defines_merge_driver(
-            attrs,
-            Path::new(""),
-            &["docs/readme.txt".to_string()]
-        ));
+    fn check_tree_gitattributes_isolated_handles_quoted_patterns_and_symlinks() {
+        let tmp = TempDir::new().unwrap();
+        let repo = canonicalize_best_effort(&tmp.path().join("repo"));
+        fs::create_dir_all(&repo).unwrap();
+        let git = GitRunner::new();
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let out = git
+                .run_with_env_and_stdin(
+                    GitMode::Mutating,
+                    cwd,
+                    &[
+                        ("GIT_CONFIG_GLOBAL", OsStr::new("/dev/null")),
+                        ("GIT_CONFIG_NOSYSTEM", OsStr::new("1")),
+                        ("GIT_AUTHOR_NAME", OsStr::new("Grove Test")),
+                        ("GIT_AUTHOR_EMAIL", OsStr::new("grove@example.com")),
+                        ("GIT_COMMITTER_NAME", OsStr::new("Grove Test")),
+                        ("GIT_COMMITTER_EMAIL", OsStr::new("grove@example.com")),
+                    ],
+                    &args.iter().map(OsStr::new).collect::<Vec<_>>(),
+                    &[],
+                )
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                out.stderr_lossy()
+            );
+            out.stdout_lossy().trim().to_string()
+        };
+
+        run_git(&repo, &["init", "-b", "main"]);
+        fs::create_dir_all(repo.join("sub")).unwrap();
+        fs::write(
+            repo.join(".gitattributes"),
+            "\"docs/release notes.txt\" merge=custom\n*.bin -merge\n*.norm merge\n*.unset !merge\n",
+        )
+        .unwrap();
+        fs::write(repo.join("sub/.gitattributes"), "*.txt merge=subdrv\n").unwrap();
+        run_git(&repo, &["add", ".gitattributes", "sub/.gitattributes"]);
+        run_git(&repo, &["commit", "-m", "attrs"]);
+        let commit_oid = run_git(&repo, &["rev-parse", "HEAD"]);
+        let common_dir = canonicalize_best_effort(&repo.join(".git"));
+        let isolated = IsolatedBareRepo::open(&git, &common_dir).unwrap().unwrap();
+
+        assert_eq!(
+            check_tree_gitattributes_isolated(
+                &isolated,
+                &commit_oid,
+                &[b"docs/release notes.txt".to_vec()]
+            )
+            .unwrap(),
+            TreeAttrCheck::CustomMergeDriver
+        );
+        assert_eq!(
+            check_tree_gitattributes_isolated(
+                &isolated,
+                &commit_oid,
+                &[b"assets/logo.bin".to_vec()]
+            )
+            .unwrap(),
+            TreeAttrCheck::CustomMergeDriver
+        );
+        assert_eq!(
+            check_tree_gitattributes_isolated(&isolated, &commit_oid, &[b"sub/notes.txt".to_vec()])
+                .unwrap(),
+            TreeAttrCheck::CustomMergeDriver
+        );
+        assert_eq!(
+            check_tree_gitattributes_isolated(
+                &isolated,
+                &commit_oid,
+                &[
+                    b"plain.norm".to_vec(),
+                    b"other.unset".to_vec(),
+                    b"readme.md".to_vec()
+                ]
+            )
+            .unwrap(),
+            TreeAttrCheck::Clear
+        );
+
+        // Symlinked `.gitattributes` entry must fail closed (Inconclusive).
+        fs::remove_file(repo.join("sub/.gitattributes")).unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", repo.join("sub/.gitattributes")).unwrap();
+        run_git(&repo, &["add", "sub/.gitattributes"]);
+        run_git(&repo, &["commit", "-m", "symlink attr"]);
+        let sym_commit = run_git(&repo, &["rev-parse", "HEAD"]);
+        assert_eq!(
+            check_tree_gitattributes_isolated(&isolated, &sym_commit, &[b"sub/notes.txt".to_vec()])
+                .unwrap(),
+            TreeAttrCheck::Inconclusive
+        );
     }
 }

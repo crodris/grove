@@ -6538,3 +6538,128 @@ fn hydrate_does_not_cache_npm_lockfile_mutated_by_its_own_postinstall() {
         "once npm runs against rev B without changing it, rev B should be cached"
     );
 }
+
+#[test]
+fn hook_dead_quarantine_rollback_respects_hydration_budget_and_recovers_when_unlocked() {
+    use grove::config::QuarantineMode;
+    use grove::quarantine::enter_quarantine;
+
+    let (_home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_local("main");
+    let wt = repo.add_worktree("wt-hook-quar", "feat/hook-quar");
+    let gitdir = worktree_gitdir(&wt);
+    let head = git_ok(&wt, &["rev-parse", "HEAD"]);
+    let git = GitRunner::new();
+
+    enroll_repo(
+        &home,
+        &repo,
+        "hook-quar-0001",
+        Vec::new(),
+        HydrateConfigPatch {
+            post_checkout_timeout_secs: Some(1),
+            session_start_timeout_secs: Some(1),
+            ..HydrateConfigPatch::default()
+        },
+    );
+
+    let mut aq = enter_quarantine(
+        &home,
+        &git,
+        "hook-quar-0001",
+        &wt,
+        &gitdir,
+        QuarantineMode::Sync,
+        true,
+    )
+    .expect("enter quarantine");
+    aq.record.pid = 999_991;
+    aq.record.started_at_os = "1:0".to_string();
+    write_json_atomic(&aq.record_path, &aq.record, 0o600).expect("write dead-pid quarantine");
+
+    // Hold `worktree.lock` on a separate LockManager across the 1s hook budget.
+    let peer_locks = LockManager::new(home.locks_dir());
+    let held_lock = peer_locks
+        .acquire_worktree_path(&gitdir, None)
+        .expect("peer acquire worktree.lock");
+
+    let run_hook = |post_checkout: bool, session_start: bool| {
+        let mut stdin = std::io::Cursor::new(Vec::<u8>::new());
+        let mut stderr = Vec::<u8>::new();
+        run_hydrate_with_overrides(
+            &HydrateOptions {
+                target_path: Some(wt.clone()),
+                global_repo: None,
+                quiet: true,
+                git_post_checkout: post_checkout.then(|| {
+                    (
+                        "0000000000000000000000000000000000000000".to_string(),
+                        head.clone(),
+                        "1".to_string(),
+                    )
+                }),
+                session_start,
+                trust: false,
+                allow_dirty: false,
+            },
+            false,
+            &mut stdin,
+            &mut stderr,
+            HydrateRunOverrides {
+                grove_home: Some(home.root.as_path()),
+                path_env: None,
+                before_npm_workspace_resolve: None,
+                after_install: None,
+            },
+        )
+    };
+
+    // 1. `--git-post-checkout` defers cleanly at the 1s budget instead of blocking indefinitely.
+    let started_pc = Instant::now();
+    let out_pc = run_hook(true, false).expect("post-checkout hook must return Ok on timeout");
+    let elapsed_pc = started_pc.elapsed();
+    assert!(
+        elapsed_pc >= Duration::from_millis(900) && elapsed_pc < Duration::from_secs(3),
+        "post-checkout dead-quarantine lock wait must be bounded by 1s budget, elapsed={elapsed_pc:?}"
+    );
+    assert!(out_pc.timed_out, "expected timed_out=true");
+    assert!(!out_pc.trust_evaluated);
+    assert!(!out_pc.is_pass_through_skip);
+    assert!(aq.record_path.is_file(), "quarantine must remain intact");
+    assert!(
+        !wt.exists(),
+        "worktree must remain quarantined while locked"
+    );
+
+    // 2. `--session-start` also bounds its lock wait by `session_start_timeout_secs`.
+    let started_ss = Instant::now();
+    let out_ss = run_hook(false, true).expect("session-start hook must return Ok on timeout");
+    let elapsed_ss = started_ss.elapsed();
+    assert!(
+        elapsed_ss >= Duration::from_millis(900) && elapsed_ss < Duration::from_secs(3),
+        "session-start dead-quarantine lock wait must be bounded by 1s budget, elapsed={elapsed_ss:?}"
+    );
+    assert!(
+        out_ss.timed_out,
+        "expected timed_out=true for session-start"
+    );
+    assert!(!out_ss.trust_evaluated);
+
+    // 3. Once the lock is released, hook recovery rolls back the dead-PID quarantine and proceeds.
+    drop(held_lock);
+    let out_recovered = run_hook(true, false).expect("hook recovery succeeds once lock free");
+    assert!(!out_recovered.timed_out);
+    assert!(wt.is_dir(), "worktree must be restored once lock is free");
+    assert!(
+        !aq.record_path.exists(),
+        "quarantine record must be cleaned up after recovery"
+    );
+    assert!(
+        out_recovered
+            .warnings
+            .iter()
+            .any(|w| w.contains("rolled back interrupted dead-PID quarantine")),
+        "expected rollback warning, got: {:?}",
+        out_recovered.warnings
+    );
+}

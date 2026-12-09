@@ -807,3 +807,265 @@ EOF
         );
     }
 }
+
+fn snapshot_dir_files(root: &Path) -> Vec<(PathBuf, u64, std::time::SystemTime)> {
+    fn walk(base: &Path, cur: &Path, out: &mut Vec<(PathBuf, u64, std::time::SystemTime)>) {
+        let Ok(entries) = fs::read_dir(cur) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path).expect("stat objects entry");
+            if meta.is_dir() {
+                walk(base, &path, out);
+            } else {
+                let rel = path.strip_prefix(base).expect("strip prefix").to_path_buf();
+                let mtime = meta.modified().expect("entry mtime");
+                out.push((rel, meta.len(), mtime));
+            }
+        }
+    }
+    let mut files = Vec::new();
+    walk(root, root, &mut files);
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    files
+}
+
+#[test]
+fn grove_ls_partial_clone_never_fetches_promisor_or_writes_objects() {
+    let tmp = TempDir::new().expect("tempdir");
+    let root = canonical(tmp.path());
+    let origin = root.join("origin.git");
+    let seed = root.join("seed");
+    let clone = root.join("partial-repo");
+    let home_dir = root.join("home");
+    let grove_home = home_dir.join(".grove");
+
+    fs::create_dir_all(&origin).expect("mkdir origin");
+    fs::create_dir_all(&seed).expect("mkdir seed");
+    fs::create_dir_all(&home_dir).expect("mkdir home");
+
+    git_ok(&origin, &["init", "--bare", "-b", "main"]);
+    git_ok(&origin, &["config", "uploadpack.allowfilter", "true"]);
+    git_ok(
+        &origin,
+        &["config", "uploadpack.allowanysha1inwant", "true"],
+    );
+
+    git_ok(&seed, &["init", "-b", "main"]);
+    git_ok(&seed, &["config", "user.name", "Grove Test"]);
+    git_ok(&seed, &["config", "user.email", "grove-test@example.com"]);
+    git_ok(&seed, &["config", "commit.gpgsign", "false"]);
+    fs::write(seed.join("README.md"), "# partial clone repo\n").expect("write README");
+    git_ok(&seed, &["add", "README.md"]);
+    git_ok(&seed, &["commit", "-m", "initial commit"]);
+    git_ok(
+        &seed,
+        &[
+            "push",
+            origin.to_str().expect("utf-8 origin"),
+            "HEAD:refs/heads/main",
+        ],
+    );
+
+    let origin_url = format!("file://{}", origin.display());
+    git_ok(
+        &root,
+        &[
+            "clone",
+            "--filter=blob:none",
+            &origin_url,
+            clone.to_str().expect("utf-8 clone"),
+        ],
+    );
+    git_ok(&clone, &["config", "user.name", "Grove Test"]);
+    git_ok(&clone, &["config", "user.email", "grove-test@example.com"]);
+    git_ok(&clone, &["config", "commit.gpgsign", "false"]);
+
+    // Enroll repository via `grove init --yes`.
+    grove_cmd(&home_dir, &grove_home, &clone)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+
+    // Push a new commit adding `.grove.toml` on `origin/main`, then fetch into the partial clone.
+    // Because `remote.origin.partialclonefilter = blob:none`, `origin/main`'s `.grove.toml` blob
+    // is NOT downloaded locally during `git fetch origin`.
+    fs::write(
+        seed.join(".grove.toml"),
+        "version = 1\n\n[ports.vars]\nPORT = 4321\nAPI_PORT = 5432\n",
+    )
+    .expect("write .grove.toml");
+    git_ok(&seed, &["add", ".grove.toml"]);
+    git_ok(&seed, &["commit", "-m", "add .grove.toml on main"]);
+    git_ok(
+        &seed,
+        &[
+            "push",
+            origin.to_str().expect("utf-8 origin"),
+            "HEAD:refs/heads/main",
+        ],
+    );
+    git_ok(&clone, &["fetch", "origin"]);
+
+    // Confirm `origin/main`'s `.grove.toml` blob OID is genuinely missing locally before `grove ls`.
+    let ls_tree = git_ok(
+        &clone,
+        &["ls-tree", "refs/remotes/origin/main", "--", ".grove.toml"],
+    );
+    let toml_blob_oid = ls_tree
+        .split_whitespace()
+        .nth(2)
+        .expect("blob oid in ls-tree")
+        .to_string();
+    let missing_before = git_ok(
+        &clone,
+        &[
+            "rev-list",
+            "--objects",
+            "--missing=print",
+            "refs/remotes/origin/main",
+        ],
+    );
+    assert!(
+        missing_before
+            .lines()
+            .any(|line| line.trim() == format!("?{toml_blob_oid}")),
+        "expected .grove.toml blob {toml_blob_oid} to be missing locally before grove ls:\n{missing_before}"
+    );
+
+    // Install an upload-pack trap on `origin` that records any promisor fetch attempt.
+    let upload_pack_sentinel = root.join("upload-pack-invoked");
+    let upload_pack_wrapper = root.join("trap-upload-pack.sh");
+    write_executable(
+        &upload_pack_wrapper,
+        &format!(
+            "#!/bin/sh\ntouch '{}'\nexec git-upload-pack \"$@\"\n",
+            upload_pack_sentinel.display()
+        ),
+    );
+    git_ok(
+        &clone,
+        &[
+            "config",
+            "remote.origin.uploadpack",
+            upload_pack_wrapper.to_str().expect("utf-8 wrapper"),
+        ],
+    );
+
+    let objects_dir = canonical(&clone.join(".git/objects"));
+    let objects_before = snapshot_dir_files(&objects_dir);
+
+    // Default `grove ls` (human table) must succeed without fetching or writing objects.
+    let ls_table = grove_cmd(&home_dir, &grove_home, &clone)
+        .arg("ls")
+        .output()
+        .expect("run grove ls on partial clone");
+    assert!(
+        ls_table.status.success(),
+        "grove ls must succeed on partial clone; stderr: {}",
+        String::from_utf8_lossy(&ls_table.stderr)
+    );
+
+    // Default `grove ls --json` must succeed, report default ports, and perform zero fetches/writes.
+    let ls_json = grove_cmd(&home_dir, &grove_home, &clone)
+        .args(["ls", "--json"])
+        .output()
+        .expect("run grove ls --json on partial clone");
+    assert!(
+        ls_json.status.success(),
+        "grove ls --json must succeed on partial clone; stderr: {}",
+        String::from_utf8_lossy(&ls_json.stderr)
+    );
+
+    assert!(
+        !upload_pack_sentinel.exists(),
+        "default grove ls must NEVER contact the promisor remote"
+    );
+    let objects_after = snapshot_dir_files(&objects_dir);
+    assert_eq!(
+        objects_before, objects_after,
+        "default grove ls must write ZERO objects/packs into .git/objects"
+    );
+
+    let missing_after = git_ok(
+        &clone,
+        &[
+            "rev-list",
+            "--objects",
+            "--missing=print",
+            "refs/remotes/origin/main",
+        ],
+    );
+    assert!(
+        missing_after
+            .lines()
+            .any(|line| line.trim() == format!("?{toml_blob_oid}")),
+        ".grove.toml blob {toml_blob_oid} must remain missing locally after grove ls:\n{missing_after}"
+    );
+
+    let payload: Value =
+        serde_json::from_slice(&ls_json.stdout).expect("parse partial clone ls --json");
+    let main_entry = payload["worktrees"]
+        .as_array()
+        .expect("worktrees array")
+        .iter()
+        .find(|w| w["branch"].as_str() == Some("main"))
+        .expect("main worktree row");
+    assert_eq!(
+        main_entry["ports"]["PORT"], 3000,
+        "missing local .grove.toml blob must fall back to default ports: {main_entry}"
+    );
+    assert!(
+        main_entry["ports"].get("API_PORT").is_none(),
+        "missing local .grove.toml blob must not populate tracked-only ports: {main_entry}"
+    );
+
+    // Now materialize `.grove.toml` locally via explicit checkout (expected to invoke upload-pack once).
+    git_ok(
+        &clone,
+        &["checkout", "refs/remotes/origin/main", "--", ".grove.toml"],
+    );
+    assert!(
+        upload_pack_sentinel.exists(),
+        "sanity check: upload-pack trap must fire when Git actually fetches a missing blob"
+    );
+    fs::remove_file(&upload_pack_sentinel).expect("reset upload-pack sentinel");
+
+    let objects_present_before = snapshot_dir_files(&objects_dir);
+    let ls_present_json = grove_cmd(&home_dir, &grove_home, &clone)
+        .args(["ls", "--json"])
+        .output()
+        .expect("run grove ls --json when .grove.toml is local");
+    assert!(
+        ls_present_json.status.success(),
+        "grove ls --json must succeed when .grove.toml is local; stderr: {}",
+        String::from_utf8_lossy(&ls_present_json.stderr)
+    );
+    assert!(
+        !upload_pack_sentinel.exists(),
+        "grove ls must not contact the promisor remote when .grove.toml is already local"
+    );
+    let objects_present_after = snapshot_dir_files(&objects_dir);
+    assert_eq!(
+        objects_present_before, objects_present_after,
+        "grove ls must not write objects when .grove.toml is already local"
+    );
+
+    let present_payload: Value =
+        serde_json::from_slice(&ls_present_json.stdout).expect("parse present ls --json");
+    let present_main = present_payload["worktrees"]
+        .as_array()
+        .expect("worktrees array")
+        .iter()
+        .find(|w| w["branch"].as_str() == Some("main"))
+        .expect("main worktree row");
+    assert_eq!(
+        present_main["ports"]["PORT"], 4321,
+        "locally present .grove.toml in partial clone must be read by grove ls: {present_main}"
+    );
+    assert_eq!(
+        present_main["ports"]["API_PORT"], 5432,
+        "locally present .grove.toml in partial clone must populate API_PORT: {present_main}"
+    );
+}

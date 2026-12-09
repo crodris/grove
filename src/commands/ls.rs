@@ -1,4 +1,6 @@
-use crate::classifier::{classify_harness_origin, is_protected_worktree, HarnessOrigin};
+use crate::classifier::{
+    classify_harness_origin, is_protected_worktree, HarnessOrigin, PrivateTempDir,
+};
 use crate::config::{
     read_json, CliOverrides, EffectiveConfig, GroveHome, RepoEnrollment, RepoGroveToml,
     SavedManifest, UserConfig, STATE_SCHEMA_VERSION,
@@ -11,12 +13,15 @@ use crate::git::{
 };
 use crate::hydrate::SanitizedToolEnv;
 use crate::ports::{lookup_existing_slot_readonly, SlotRequest};
+use crate::safe_fs::SafeRoot;
 use crate::{canonicalize_best_effort, home_dir, resolve_target_dir, scrub_git_command_env};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
-use std::fs;
+use std::fs::{self, DirBuilder};
 use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -493,9 +498,10 @@ fn discover_common_dir_pretrust(
 
 fn is_worktree_dirty_readonly(git: &GitRunner, wt: &WorktreeInfo) -> Option<bool> {
     let out = git
-        .run(
+        .run_with_env_and_stdin(
             GitMode::PreTrust,
             &wt.path,
+            &[("GIT_NO_LAZY_FETCH", OsStr::new("1"))],
             &[
                 OsStr::new("--git-dir"),
                 wt.gitdir.as_os_str(),
@@ -504,8 +510,10 @@ fn is_worktree_dirty_readonly(git: &GitRunner, wt: &WorktreeInfo) -> Option<bool
                 OsStr::new("status"),
                 OsStr::new("--porcelain=v1"),
                 OsStr::new("-z"),
+                OsStr::new("--no-renames"),
                 OsStr::new("--untracked-files=normal"),
             ],
+            &[],
         )
         .ok()?;
     if !out.status.success() {
@@ -514,26 +522,151 @@ fn is_worktree_dirty_readonly(git: &GitRunner, wt: &WorktreeInfo) -> Option<bool
     Some(!out.stdout.is_empty())
 }
 
-fn load_declarative_grove_toml_readonly(
-    git: &GitRunner,
-    common_dir: &Path,
-    baseline_oid: Option<&str>,
-) -> Option<RepoGroveToml> {
-    let spec = match baseline_oid {
-        Some(oid) => format!("{oid}:.grove.toml"),
-        None => "HEAD:.grove.toml".to_string(),
-    };
+fn resolve_head_oid_no_fetch(git: &GitRunner, common_dir: &Path) -> Option<String> {
+    let out = git
+        .run_with_env_and_stdin(
+            GitMode::ReadOnly,
+            common_dir,
+            &[("GIT_NO_LAZY_FETCH", OsStr::new("1"))],
+            &[
+                OsStr::new("--no-replace-objects"),
+                OsStr::new("--git-dir"),
+                common_dir.as_os_str(),
+                OsStr::new("rev-parse"),
+                OsStr::new("--verify"),
+                OsStr::new("--quiet"),
+                OsStr::new("HEAD"),
+            ],
+            &[],
+        )
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let oid = out.stdout_lossy().trim().to_string();
+    if oid.is_empty() {
+        None
+    } else {
+        Some(oid)
+    }
+}
+
+fn query_object_format_readonly(git: &GitRunner, common_dir: &Path) -> Option<String> {
     let out = git
         .run(
-            GitMode::PreTrust,
+            GitMode::ReadOnly,
             common_dir,
             &[
                 OsStr::new("--no-replace-objects"),
                 OsStr::new("--git-dir"),
                 common_dir.as_os_str(),
-                OsStr::new("show"),
+                OsStr::new("rev-parse"),
+                OsStr::new("--show-object-format"),
+            ],
+        )
+        .ok()?;
+    if !out.status.success() {
+        return Some("sha1".to_string());
+    }
+    let fmt = out.stdout_lossy().trim().to_string();
+    match fmt.as_str() {
+        "" | "sha1" => Some("sha1".to_string()),
+        "sha256" => Some("sha256".to_string()),
+        _ => None,
+    }
+}
+
+/// Reads tracked `.grove.toml` strictly from the local object store without ever
+/// triggering a promisor/lazy fetch or writing objects into `common_dir`.
+///
+/// Uses an ephemeral isolated bare gitdir under `$TMPDIR` whose `objects/info/alternates`
+/// points at `<common_dir>/objects` and whose config has no remotes or
+/// `extensions.partialClone`, so lazy fetching is impossible on all supported Git versions
+/// (including Git 2.38/2.39, which predate `GIT_NO_LAZY_FETCH`).
+fn load_declarative_grove_toml_readonly(
+    git: &GitRunner,
+    common_dir: &Path,
+    baseline_oid: Option<&str>,
+) -> Option<RepoGroveToml> {
+    let owned_head_oid;
+    let commit_oid = match baseline_oid {
+        Some(oid) => oid,
+        None => {
+            owned_head_oid = resolve_head_oid_no_fetch(git, common_dir)?;
+            owned_head_oid.as_str()
+        }
+    };
+    if commit_oid.is_empty() || !commit_oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+
+    let common_objects = canonicalize_best_effort(&common_dir.join("objects"));
+    let obj_bytes = common_objects.as_os_str().as_bytes();
+    if !obj_bytes.starts_with(b"/")
+        || obj_bytes.contains(&b'\n')
+        || obj_bytes.contains(&b'\r')
+        || obj_bytes.contains(&0)
+    {
+        return None;
+    }
+
+    let object_format = query_object_format_readonly(git, common_dir)?;
+    let tmp_bare = PrivateTempDir::new("grove-ls-toml").ok()?;
+    let objects_info = tmp_bare.path().join("objects").join("info");
+    let refs_dir = tmp_bare.path().join("refs");
+    DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&objects_info)
+        .ok()?;
+    DirBuilder::new().mode(0o700).create(&refs_dir).ok()?;
+
+    let bare_root = SafeRoot::open(tmp_bare.path()).ok()?;
+    bare_root
+        .write_atomic_replace(Path::new("HEAD"), b"ref: refs/heads/main\n", 0o600, true)
+        .ok()?;
+    let config_bytes: &[u8] = if object_format == "sha256" {
+        b"[core]\n\trepositoryformatversion = 1\n\tfilemode = true\n\tbare = true\n[extensions]\n\tobjectformat = sha256\n"
+    } else {
+        b"[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = true\n"
+    };
+    bare_root
+        .write_atomic_replace(Path::new("config"), config_bytes, 0o600, true)
+        .ok()?;
+    let mut alternates_payload = obj_bytes.to_vec();
+    alternates_payload.push(b'\n');
+    bare_root
+        .write_atomic_replace(
+            Path::new("objects/info/alternates"),
+            &alternates_payload,
+            0o600,
+            true,
+        )
+        .ok()?;
+
+    let spec = format!("{commit_oid}:.grove.toml");
+    let out = git
+        .run_with_env_and_stdin(
+            GitMode::ReadOnly,
+            tmp_bare.path(),
+            &[
+                ("GIT_NO_LAZY_FETCH", OsStr::new("1")),
+                ("GIT_CONFIG_GLOBAL", OsStr::new("/dev/null")),
+                ("GIT_CONFIG_NOSYSTEM", OsStr::new("1")),
+            ],
+            &[
+                OsStr::new("-c"),
+                OsStr::new("core.hooksPath=/dev/null"),
+                OsStr::new("-c"),
+                OsStr::new("core.pager=cat"),
+                OsStr::new("--no-replace-objects"),
+                OsStr::new("--git-dir"),
+                tmp_bare.path().as_os_str(),
+                OsStr::new("cat-file"),
+                OsStr::new("blob"),
                 OsStr::new(&spec),
             ],
+            &[],
         )
         .ok()?;
     if !out.status.success() || out.stdout.len() as u64 > MAX_GROVE_TOML_BYTES {

@@ -1486,6 +1486,14 @@ pub fn write_json_atomic<T: VersionedState>(
         ))
     })?;
     bytes.push(b'\n');
+    if bytes.len() as u64 > MAX_STATE_JSON_BYTES {
+        return Err(GroveError::Operational(format!(
+            "refusing to write {} larger than {} bytes to {}",
+            T::SCHEMA_NAME,
+            MAX_STATE_JSON_BYTES,
+            path.display()
+        )));
+    }
     write_bytes_atomic(path, &bytes, mode)
 }
 
@@ -1521,7 +1529,8 @@ fn write_bytes_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), GroveE
 mod tests {
     use super::{
         read_json, write_json_atomic, GroveHome, QuarantineMode, QuarantinePhase, QuarantineRecord,
-        RescuedNestedRepo, RescuedSymlink, SavedManifest, SyncThrottleState, STATE_SCHEMA_VERSION,
+        RescuedNestedRepo, RescuedSymlink, SavedManifest, SyncThrottleState, MAX_STATE_JSON_BYTES,
+        STATE_SCHEMA_VERSION,
     };
     use crate::exit::GroveError;
     use std::collections::BTreeMap;
@@ -1768,5 +1777,72 @@ mod tests {
                 "sync_throttle_path must reject `{bad}`"
             );
         }
+    }
+
+    #[test]
+    fn write_json_atomic_rejects_oversized_payload_without_touching_target() {
+        let tmp = TempDir::new().expect("tempdir");
+        let chunk = "a".repeat(128 * 1024);
+        let entry_count = (MAX_STATE_JSON_BYTES as usize / chunk.len()) + 2;
+        let oversized = SavedManifest {
+            version: STATE_SCHEMA_VERSION,
+            snapshot_id: "20261208T120000Z-123-a1b2c3".to_string(),
+            repo_id: "demo-1234".to_string(),
+            baseline_remote_url_normalized: None,
+            branch: Some("feat/huge".to_string()),
+            head_sha: None,
+            unborn_head: false,
+            was_detached: false,
+            created_at: "2026-12-08T12:00:00Z".to_string(),
+            snapshot_encoding: "git-canonical".to_string(),
+            has_git_bundle: false,
+            prerequisite_oids: Vec::new(),
+            bundle_refs: BTreeMap::new(),
+            intent_to_add_paths: Vec::new(),
+            lfs_objects: Vec::new(),
+            raw_filtered_files: Vec::new(),
+            rescued_files: vec![chunk; entry_count],
+            rescued_symlinks: Vec::new(),
+            rescued_nested_repos: Vec::new(),
+        };
+
+        // Case 1: target does not exist -> rejected and target is not created.
+        let new_target = tmp.path().join("oversized-manifest.json");
+        let err = write_json_atomic(&new_target, &oversized, 0o600)
+            .expect_err("oversized manifest must be rejected");
+        assert!(
+            matches!(err, GroveError::Operational(_)),
+            "expected Operational error, got: {err:?}"
+        );
+        assert!(
+            !new_target.exists(),
+            "rejected write_json_atomic must not create target file"
+        );
+
+        // Case 2: existing valid target -> rejected and original file remains untouched.
+        let existing_target = tmp.path().join("existing-manifest.json");
+        let valid = SavedManifest {
+            rescued_files: vec!["small.txt".to_string()],
+            ..oversized
+        };
+        write_json_atomic(&existing_target, &valid, 0o600).expect("write valid manifest");
+        let original_bytes = std::fs::read(&existing_target).expect("read original manifest");
+
+        let err2 = write_json_atomic(
+            &existing_target,
+            &SavedManifest {
+                rescued_files: vec!["b".repeat(128 * 1024); entry_count],
+                ..valid.clone()
+            },
+            0o600,
+        )
+        .expect_err("oversized overwrite must be rejected");
+        assert!(matches!(err2, GroveError::Operational(_)));
+        assert_eq!(
+            std::fs::read(&existing_target).expect("read preserved manifest"),
+            original_bytes,
+            "rejected write_json_atomic must not overwrite existing target"
+        );
+        assert_eq!(read_json::<SavedManifest>(&existing_target).unwrap(), valid);
     }
 }

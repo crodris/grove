@@ -22,8 +22,8 @@ use crate::quarantine::{
     verify_dir_deletable, worktree_quarantine_hash, ActiveQuarantine,
 };
 use crate::rescue::{
-    create_and_verify_snapshot, discover_initialized_submodules, ensure_nested_repo_clean,
-    resolve_nested_gitdir, RescueRequest,
+    create_and_verify_snapshot_with_hook, discover_initialized_submodules,
+    ensure_nested_repo_clean, resolve_nested_gitdir, RescueRequest,
 };
 use crate::safe_fs::{SafeFileType, SafeRoot};
 use crate::trust::{evaluate_trust, TrustContext, TrustState};
@@ -66,6 +66,21 @@ pub fn run_rm(
     repo_path: &Path,
     opts: &RmOptions,
 ) -> Result<RmOutcome, GroveError> {
+    run_rm_with_prelock_hook(home, locks, git, repo_path, opts, || Ok(()))
+}
+
+#[doc(hidden)]
+pub fn run_rm_with_prelock_hook<F>(
+    home: &GroveHome,
+    locks: &LockManager,
+    git: &GitRunner,
+    repo_path: &Path,
+    opts: &RmOptions,
+    before_lock: F,
+) -> Result<RmOutcome, GroveError>
+where
+    F: FnOnce() -> Result<(), GroveError>,
+{
     if opts.target.is_empty() || opts.target.contains('\0') {
         return Err(GroveError::Usage(
             "invalid worktree target: must be non-empty and must not contain NUL bytes".into(),
@@ -137,6 +152,8 @@ pub fn run_rm(
         EffectiveConfig::merge(&user_config, Some(&repo_id), None, &CliOverrides::default());
     let secret_mode = effective_cfg.env.parsed_secret_mode()?;
 
+    before_lock()?;
+
     // Rank 2: acquire per-worktree lock (§5.3) and re-validate state inside lock.
     let wt_lock = locks.acquire_worktree_path(&canon_gitdir, None)?;
 
@@ -151,6 +168,14 @@ pub fn run_rm(
                 canon_wt.display()
             ))
         })?;
+    let locked_canon_wt = canonicalize_best_effort(&locked_wt.path);
+    if locked_canon_wt != canon_wt {
+        return Err(GroveError::SafetyRefusal(format!(
+            "refusing removal: worktree path changed while waiting for lock (was {}, now {}); select the target again",
+            canon_wt.display(),
+            locked_canon_wt.display()
+        )));
+    }
     let locked_env_source =
         resolved_env_source(&locked_worktrees, enrollment.env_source.as_deref());
     let locked_bare_primaries = bare_primary_worktrees(
@@ -276,6 +301,7 @@ pub fn run_rm(
     let admin_backup_dir = PathBuf::from(&aq.record.admin_backup_dir);
 
     // Post-quarantine re-verification & Step 4 private rescue inside `<quarantine-dir>`.
+    // Records `snapshot_id` into quarantine while `saved-<repo-id>.lock` is still held.
     let published = match verify_and_rescue_quarantined(
         home,
         locks,
@@ -294,6 +320,7 @@ pub fn run_rm(
         &registered_paths,
         clean_filter_aware,
         opts,
+        &mut aq,
     ) {
         Ok(res) => res,
         Err(rescue_err) => {
@@ -302,10 +329,10 @@ pub fn run_rm(
     };
 
     let snapshot_id = published.map(|p| p.snapshot_id);
-    if let Err(err) =
-        advance_quarantine_phase(&mut aq, QuarantinePhase::Rescued, snapshot_id.clone())
-    {
-        return Err(rollback_and_wrap_error(git, &aq, err));
+    if snapshot_id.is_none() {
+        if let Err(err) = advance_quarantine_phase(&mut aq, QuarantinePhase::Rescued, None) {
+            return Err(rollback_and_wrap_error(git, &aq, err));
+        }
     }
 
     // Step 5: Advance to `deleting` BEFORE first unlink; never roll back past this point.
@@ -342,8 +369,8 @@ pub fn run_rm(
         ));
     }
 
-    drop(wt_lock);
     free_slot_for_gitdir(home, locks, &canon_gitdir, None)?;
+    drop(wt_lock);
 
     Ok(RmOutcome {
         removed_path: canon_wt,
@@ -385,36 +412,52 @@ fn remove_prunable_worktree(
         }
     }
 
+    if let Some(op) = detect_in_progress_git_op(canon_gitdir) {
+        return Err(GroveError::SafetyRefusal(format!(
+            "refusing to remove prunable worktree {} with in-progress Git operation ({op})",
+            canon_wt.display()
+        )));
+    }
     verify_dir_deletable(canon_gitdir)?;
     check_index_utf8_and_unmerged(git, canon_gitdir, None)?;
 
-    let published = create_and_verify_snapshot(&RescueRequest {
-        home,
-        locks,
-        git,
-        repo_id,
-        common_dir,
-        baseline,
-        baseline_remote_url_normalized,
-        gitdir: canon_gitdir,
-        admin_backup_dir: None,
-        work_tree: None,
-        branch: locked_wt.short_branch(),
-        cleanup,
-        secret_mode,
-        allow_large_rescue: opts.allow_large_rescue,
-        skip_special_files: opts.skip_special_files,
-        registered_worktree_paths: registered_paths,
-        classified: None,
-        flagged: None,
-        clean_filter_aware: false,
-        sync_archive_only: false,
-    })?;
+    let mut gitdir_removed = false;
+    let published = create_and_verify_snapshot_with_hook(
+        &RescueRequest {
+            home,
+            locks,
+            git,
+            repo_id,
+            common_dir,
+            baseline,
+            baseline_remote_url_normalized,
+            gitdir: canon_gitdir,
+            admin_backup_dir: None,
+            work_tree: None,
+            branch: locked_wt.short_branch(),
+            cleanup,
+            secret_mode,
+            allow_large_rescue: opts.allow_large_rescue,
+            skip_special_files: opts.skip_special_files,
+            registered_worktree_paths: registered_paths,
+            classified: None,
+            flagged: None,
+            clean_filter_aware: false,
+            sync_archive_only: false,
+        },
+        |_snap_id| {
+            remove_dir_if_exists(canon_gitdir)?;
+            gitdir_removed = true;
+            Ok(())
+        },
+    )?;
 
     let snapshot_id = published.map(|p| p.snapshot_id);
-    remove_dir_if_exists(canon_gitdir)?;
-    drop(wt_lock);
+    if !gitdir_removed {
+        remove_dir_if_exists(canon_gitdir)?;
+    }
     free_slot_for_gitdir(home, locks, canon_gitdir, None)?;
+    drop(wt_lock);
 
     Ok(RmOutcome {
         removed_path: canon_wt.to_path_buf(),
@@ -544,6 +587,7 @@ fn verify_and_rescue_quarantined(
     registered_paths: &[PathBuf],
     clean_filter_aware: bool,
     opts: &RmOptions,
+    aq: &mut ActiveQuarantine,
 ) -> Result<Option<crate::rescue::PublishedSnapshot>, GroveError> {
     let q_classified = classify_ignored_files(
         git,
@@ -567,28 +611,31 @@ fn verify_and_rescue_quarantined(
     // Re-verify submodule & nested repo cleanliness inside `<quarantine-dir>` before rescue (§6.6).
     verify_nested_repos_clean(git, canon_gitdir, quarantine_path, &q_classified, cleanup)?;
 
-    create_and_verify_snapshot(&RescueRequest {
-        home,
-        locks,
-        git,
-        repo_id,
-        common_dir,
-        baseline,
-        baseline_remote_url_normalized,
-        gitdir: canon_gitdir,
-        admin_backup_dir: Some(admin_backup_dir),
-        work_tree: Some(quarantine_path),
-        branch,
-        cleanup,
-        secret_mode,
-        allow_large_rescue: opts.allow_large_rescue,
-        skip_special_files: opts.skip_special_files,
-        registered_worktree_paths: registered_paths,
-        classified: Some(&q_classified),
-        flagged: Some(&q_flagged),
-        clean_filter_aware,
-        sync_archive_only: false,
-    })
+    create_and_verify_snapshot_with_hook(
+        &RescueRequest {
+            home,
+            locks,
+            git,
+            repo_id,
+            common_dir,
+            baseline,
+            baseline_remote_url_normalized,
+            gitdir: canon_gitdir,
+            admin_backup_dir: Some(admin_backup_dir),
+            work_tree: Some(quarantine_path),
+            branch,
+            cleanup,
+            secret_mode,
+            allow_large_rescue: opts.allow_large_rescue,
+            skip_special_files: opts.skip_special_files,
+            registered_worktree_paths: registered_paths,
+            classified: Some(&q_classified),
+            flagged: Some(&q_flagged),
+            clean_filter_aware,
+            sync_archive_only: false,
+        },
+        |snap_id| advance_quarantine_phase(aq, QuarantinePhase::Rescued, Some(snap_id.to_string())),
+    )
 }
 
 fn verify_nested_repos_clean(

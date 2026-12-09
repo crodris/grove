@@ -213,7 +213,7 @@ tests/
   - `pub fn enter_quarantine(home: &GroveHome, git: &GitRunner, repo_id: &str, wt_path: &Path, gitdir: &Path, mode: QuarantineMode, force_ignore_open_fds: bool) -> Result<ActiveQuarantine, GroveError>` (caller MUST hold `worktree.lock`; creates complete `admin_backup_dir`, writes `pre_rename` record + fsync, locks worktree via `git worktree lock --reason "grove-quarantine <pid>"` if not already locked, stops `git fsmonitor--daemon`, atomically renames `<wt_path>` -> `<parent>/.grove-quarantine-<pid>-<6hex>`, fsync-advances to `quarantined`, re-checks `<gitdir>` existence, re-runs same-UID `proc_scan` against `<quarantine-dir>` unless `force_ignore_open_fds` — rolling back cleanly on open FD or rename error with exit `3`!).
   - `pub fn advance_quarantine_phase(aq: &mut ActiveQuarantine, phase: QuarantinePhase, snapshot_id: Option<String>) -> Result<(), GroveError>`
   - `pub fn reconstruct_gitdir_from_admin_backup(record: &QuarantineRecord) -> Result<(), GroveError>` (restores `<gitdir>` from `admin_backup_dir` if externally pruned).
-  - `pub fn rollback_quarantine(git: &GitRunner, aq: &ActiveQuarantine) -> Result<(), GroveError>` (refuses if `phase == Deleting`; reconstructs `<gitdir>` if needed, atomic no-replace `rename` back via `renameatx_np(RENAME_EXCL)` on macOS / `renameat2(RENAME_NOREPLACE)` on Linux or safe non-clobber check, unlocks if `!was_already_locked`, deletes record + `admin_backup_dir`).
+  - `pub fn rollback_quarantine(git: &GitRunner, aq: &ActiveQuarantine) -> Result<(), GroveError>` (refuses if `phase == Deleting`; reconstructs `<gitdir>` if needed, atomic no-replace `rename` back via `renameatx_np(RENAME_EXCL)` on macOS / `renameat2(RENAME_NOREPLACE)` on Linux — retaining quarantine and failing closed if unsupported — unlocks if `!was_already_locked`, deletes record + `admin_backup_dir`).
   - `pub fn finalize_quarantine_cleanup(aq: &ActiveQuarantine) -> Result<(), GroveError>` (deletes record + `admin_backup_dir` after `<quarantine-dir>` and `<gitdir>` are deleted).
   - `pub fn list_quarantine_records(home: &GroveHome, repo_id: Option<&str>) -> Result<Vec<ActiveQuarantine>, GroveError>`
   - `pub fn quarantine_referenced_snapshots(home: &GroveHome, repo_id: Option<&str>) -> Result<HashSet<String>, GroveError>`
@@ -232,7 +232,7 @@ tests/
   - Expected: FAIL (`quarantine` module not defined).
 
 - [ ] **Step 3: Implement `src/quarantine.rs`**
-  - Implement no-replace directory rename helper (`rename_dir_noreplace` using `libc::renamex_np(..., RENAME_EXCL)` on macOS and `libc::syscall(SYS_renameat2, ..., RENAME_NOREPLACE)` with `lstat` fallback on older kernels on Linux).
+  - Implement no-replace directory rename helper (`rename_dir_noreplace` using atomic no-replace: `libc::renamex_np(..., RENAME_EXCL)` on macOS and `libc::syscall(SYS_renameat2, ..., RENAME_NOREPLACE)` on Linux; remove any `lstat`-then-ordinary-rename fallback and retain quarantine + report that rollback could not proceed if atomic no-replace is unsupported by the filesystem or kernel).
   - Implement complete `admin_backup_dir` snapshot (`HEAD`, `index`, `commondir`, `gitdir`, `sharedindex.*`, `refs/worktree/*`, `git reflog show` dump) + fsync BEFORE `git worktree lock` and `rename()`.
   - Implement `stop_fsmonitor_best_effort` (`git --git-dir=<gitdir> --work-tree=<wt> fsmonitor--daemon stop`).
   - Implement all public functions in the Interfaces block.
