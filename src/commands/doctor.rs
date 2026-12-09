@@ -189,13 +189,27 @@ pub fn run_doctor_to_writer(
             )?;
         }
 
-        let skill_installed = crate::hooks::skill_candidate_paths(&home_dir)
-            .iter()
-            .any(|path| path.is_file());
-        if skill_installed {
-            writeln!(out, "Agent Skill (SKILL.md): INSTALLED")?;
-        } else {
+        let skill_entries = crate::hooks::inspect_skill_files(&home_dir, &home_ro);
+        let present: Vec<String> = skill_entries
+            .into_iter()
+            .filter_map(|(path, status)| {
+                let label = match status {
+                    crate::hooks::SkillFileStatus::ManagedCurrent => "current",
+                    crate::hooks::SkillFileStatus::ManagedOutdated => "outdated",
+                    crate::hooks::SkillFileStatus::UserAuthored => "user-authored",
+                    crate::hooks::SkillFileStatus::Missing => return None,
+                };
+                Some(format!("{} ({label})", path.display()))
+            })
+            .collect();
+        if present.is_empty() {
             writeln!(out, "Agent Skill (SKILL.md): NOT INSTALLED")?;
+        } else {
+            writeln!(
+                out,
+                "Agent Skill (SKILL.md): INSTALLED [{}]",
+                present.join(", ")
+            )?;
         }
     }
 
@@ -320,7 +334,7 @@ pub fn run_doctor_to_writer(
             } else {
                 writeln!(
                     out,
-                    "WARNING: Custom `core.hooksPath = {hooks_path}` configured. Grove did not install `.git/hooks/post-checkout`. Claude Code `SessionStart` + `grove skill` handle hydration (for T3 Code / Fathom, invoke `grove hydrate --quiet`)."
+                    "WARNING: Custom `core.hooksPath = {hooks_path}` configured. Grove did not install `.git/hooks/post-checkout`. Claude Code `SessionStart` + `grove skill` handle hydration (for T3 Code / Fathom, invoke `grove hydrate`)."
                 )?;
             }
         }
@@ -571,7 +585,7 @@ pub fn run_doctor_to_writer(
     if has_vite {
         writeln!(
             out,
-            "  Vite detected: Vite ignores PORT in .env files. Configure `server: {{ port: Number(process.env.VITE_PORT) || 5173, strictPort: true }}` in vite.config or launch with `grove run -- npx vite --port {{{{VITE_PORT}}}} --strictPort`."
+            "  Vite detected: Vite ignores PORT in .env files. Launch with `grove run -- npx vite --port {{{{PORT}}}} --strictPort` (or define `VITE_PORT = 5173` in `.grove.toml` and use `process.env.VITE_PORT` / `{{{{VITE_PORT}}}}`)."
         )?;
     }
     if !has_nextjs && !has_vite {

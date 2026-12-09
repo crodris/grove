@@ -18,13 +18,13 @@ const SCENES = {
     activeNode: 1,
     lines: [
       { cls: "t-cmd", prompt: true, text: "grove ls --size --pr" },
-      { cls: "t-dim", text: "BRANCH      ORIGIN  STATUS SLOT PORTS     SIZE    PR" },
-      { cls: "t-ok", text: "main        manual  clean  0    PORT=3000 412 MiB -" },
-      { cls: "t-path", text: "feat/login  claude  dirty  1    PORT=3001 184 MiB #42 (OPEN)" },
-      { cls: "t-path", text: "fix/oauth   cursor  clean  2    PORT=3002 179 MiB #43 (MERGED)" },
+      { cls: "t-dim", text: "BRANCH     ORIGIN STATUS SLOT PORTS     SIZE      PR            PATH" },
+      { cls: "t-ok", text: "main       manual clean  0    PORT=3000 412.0 MiB -             ~/my-app" },
+      { cls: "t-path", text: "feat/login grove  dirty  1    PORT=3001 184.0 MiB #42 (OPEN)    ~/my-app-worktrees/feat-login" },
+      { cls: "t-path", text: "fix/oauth  cursor clean  2    PORT=3002 179.0 MiB #43 (MERGED)  ~/.cursor/worktrees/fix-oauth" },
       { cls: "t-dim", text: "" },
       { cls: "t-cmd", prompt: true, text: "grove sync --dry-run" },
-      { cls: "t-ok", text: "would remove: ~/code/my-app/.cursor/worktrees/fix-oauth (merged)" },
+      { cls: "t-ok", text: "would remove: ~/.cursor/worktrees/fix-oauth (PR-confirmed merge)" },
     ],
   },
   rm: {
@@ -32,20 +32,21 @@ const SCENES = {
     activeNode: 2,
     lines: [
       { cls: "t-cmd", prompt: true, text: "grove rm feat/login" },
-      { cls: "t-ok", text: "Removed worktree ~/code/my-app-worktrees/feat-login" },
+      { cls: "t-ok", text: "Removed worktree ~/my-app-worktrees/feat-login" },
       { cls: "t-ok", text: "Saved rescue snapshot: 20261209T224601Z-2476-a0783e" },
       { cls: "t-dim", text: "" },
       { cls: "t-cmd", prompt: true, text: "grove restore --apply 20261209T224601Z-2476-a0783e" },
-      { cls: "t-path", text: "Restored snapshot to ~/code/my-app-worktrees/feat-login" },
+      { cls: "t-path", text: "Restored worktree: ~/my-app-worktrees/feat-login-restored-a0783e" },
+      { cls: "t-dim", text: "grove: hint: run `grove hydrate` inside the restored worktree" },
     ],
   },
   pr: {
     caption: "example output · untrusted fork PR (no secrets)",
     activeNode: 1,
     lines: [
-      { cls: "t-cmd", prompt: true, text: "git fetch origin pull/99/head:refs/remotes/origin/pr/99" },
-      { cls: "t-cmd", prompt: true, text: 'wt="$(grove new pr-99 origin/pr/99)" && cd "$wt"' },
-      { cls: "t-warn", text: "# hooks disabled, secrets skipped, auto-install skipped" },
+      { cls: "t-cmd", prompt: true, text: "git fetch origin +pull/99/head:refs/remotes/origin/pr/99 && \\" },
+      { cls: "t-cmd", text: '  wt="$(grove new "pr-99-$(git rev-parse --short=8 origin/pr/99)" origin/pr/99)" && cd "$wt"' },
+      { cls: "t-warn", text: "# source review only: hooks disabled, secrets & auto-install skipped" },
       { cls: "t-cmd", prompt: true, text: "grove ports" },
       { cls: "t-ok", text: "GROVE_SLOT=2" },
       { cls: "t-ok", text: "PORT=3002" },
@@ -133,17 +134,21 @@ function initCopy() {
   if (!btn || !label) return;
 
   let timer;
+  function resetLabel() {
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      btn.dataset.copied = "false";
+      label.textContent = "Copy";
+    }, 1800);
+  }
+
   btn.addEventListener("click", async () => {
     try {
       await navigator.clipboard.writeText(cmd);
       btn.dataset.copied = "true";
       label.textContent = "Copied";
       if (status) status.textContent = "Install command copied to clipboard.";
-      clearTimeout(timer);
-      timer = setTimeout(() => {
-        btn.dataset.copied = "false";
-        label.textContent = "Copy";
-      }, 1800);
+      resetLabel();
     } catch {
       if (codeEl && window.getSelection) {
         const range = document.createRange();
@@ -153,7 +158,8 @@ function initCopy() {
         sel.addRange(range);
       }
       label.textContent = "Selected";
-      if (status) status.textContent = "Install command selected. Press Copy to copy it.";
+      if (status) status.textContent = "Command selected. Use Ctrl+C or Cmd+C to copy.";
+      resetLabel();
     }
   });
 }

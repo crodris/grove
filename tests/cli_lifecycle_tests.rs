@@ -904,12 +904,13 @@ fn skill_command_prints_deterministic_rules() {
 }
 
 #[test]
-fn init_installs_and_global_uninstall_removes_cursor_and_codex_skills() {
+fn init_installs_global_skills_handles_blocked_path_and_uninstalls_legacy_copies() {
     let repo = TestRepo::new_with_origin("main");
     let home_tmp = TempDir::new().expect("home temp");
     let home_dir = canonical(home_tmp.path());
     let grove_home = home_dir.join(".grove");
 
+    // 1. Fresh home installs both ~/.claude and ~/.agents without duplicating into ~/.cursor or ~/.codex.
     fs::create_dir_all(home_dir.join(".cursor")).unwrap();
     fs::create_dir_all(home_dir.join(".codex")).unwrap();
 
@@ -919,15 +920,18 @@ fn init_installs_and_global_uninstall_removes_cursor_and_codex_skills() {
         .expect("run grove init");
     assert!(init_out.status.success(), "init failed: {init_out:?}");
 
+    let claude_skill = home_dir.join(".claude/skills/grove/SKILL.md");
     let agents_skill = home_dir.join(".agents/skills/grove/SKILL.md");
-    let cursor_skill = home_dir.join(".cursor/skills/grove/SKILL.md");
-    let codex_skill = home_dir.join(".codex/skills/grove/SKILL.md");
+    assert!(claude_skill.is_file(), "expected ~/.claude SKILL.md");
     assert!(
         agents_skill.is_file(),
         "expected unconditional ~/.agents/skills/grove/SKILL.md"
     );
-    assert!(cursor_skill.is_file(), "expected Cursor SKILL.md");
-    assert!(codex_skill.is_file(), "expected Codex SKILL.md");
+
+    // Seed an unmodified legacy Cursor skill copy to verify uninstall --global cleans it up too.
+    let legacy_cursor_skill = home_dir.join(".cursor/skills/grove/SKILL.md");
+    fs::create_dir_all(legacy_cursor_skill.parent().unwrap()).unwrap();
+    fs::copy(&claude_skill, &legacy_cursor_skill).unwrap();
 
     let uninstall_out = grove_cmd(&home_dir, &grove_home, &repo.path)
         .args(["uninstall", "--global"])
@@ -938,11 +942,36 @@ fn init_installs_and_global_uninstall_removes_cursor_and_codex_skills() {
         "uninstall --global failed: {uninstall_out:?}"
     );
     assert!(
+        !claude_skill.exists(),
+        "expected ~/.claude SKILL.md removed"
+    );
+    assert!(
         !agents_skill.exists(),
         "expected ~/.agents SKILL.md removed"
     );
-    assert!(!cursor_skill.exists(), "expected Cursor SKILL.md removed");
-    assert!(!codex_skill.exists(), "expected Codex SKILL.md removed");
+    assert!(
+        !legacy_cursor_skill.exists(),
+        "expected legacy Cursor SKILL.md removed"
+    );
+
+    // 2. A regular file blocking ~/.agents must warn and still install ~/.claude without failing init.
+    let blocked_home_tmp = TempDir::new().expect("blocked home temp");
+    let blocked_home = canonical(blocked_home_tmp.path());
+    let blocked_grove_home = blocked_home.join(".grove");
+    fs::write(blocked_home.join(".agents"), "blocking regular file\n").unwrap();
+
+    let blocked_init = grove_cmd(&blocked_home, &blocked_grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .output()
+        .expect("run grove init with blocked ~/.agents");
+    assert!(
+        blocked_init.status.success(),
+        "init must succeed even when ~/.agents is a regular file: {blocked_init:?}"
+    );
+    assert!(
+        blocked_home.join(".claude/skills/grove/SKILL.md").is_file(),
+        "~/.claude SKILL.md must still be installed when ~/.agents is blocked"
+    );
 }
 
 #[test]
@@ -952,12 +981,30 @@ fn skill_fork_pr_fetch_recipe_enters_untrusted_secret_free_mode() {
     let home_dir = canonical(home_tmp.path());
     let grove_home = home_dir.join(".grove");
 
-    // Seed a local secret in the main checkout and enroll the repo.
+    // Ignore .env.local in git so it is genuinely eligible for Grove env sync on trusted checkouts.
+    fs::write(repo.path.join(".gitignore"), ".env.local\n").unwrap();
+    git_ok(&repo.path, &["add", ".gitignore"]);
+    git_ok(&repo.path, &["commit", "-m", "ignore env.local"]);
+    git_ok(&repo.path, &["push", "origin", "main"]);
+
     fs::write(repo.path.join(".env.local"), "SECRET_TOKEN=super-secret\n").unwrap();
     grove_cmd(&home_dir, &grove_home, &repo.path)
         .args(["init", "--yes"])
         .assert()
         .success();
+
+    // Control: a trusted worktree MUST receive .env.local.
+    let trusted_out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["new", "feat/trusted-control"])
+        .output()
+        .expect("run trusted grove new");
+    assert!(trusted_out.status.success());
+    let trusted_wt = PathBuf::from(String::from_utf8_lossy(&trusted_out.stdout).trim());
+    let trusted_env = fs::read_to_string(trusted_wt.join(".env.local")).unwrap_or_default();
+    assert!(
+        trusted_env.contains("SECRET_TOKEN=super-secret"),
+        "trusted control must receive ignored .env.local; got: {trusted_env}"
+    );
 
     // Publish a simulated GitHub pull/99/head ref on origin with an untrusted commit.
     let origin_dir = repo.origin.as_ref().expect("origin bare repo");
@@ -972,28 +1019,69 @@ fn skill_fork_pr_fetch_recipe_enters_untrusted_secret_free_mode() {
     );
     git_ok(&pr_clone, &["config", "user.email", "fork@example.com"]);
     git_ok(&pr_clone, &["config", "user.name", "Fork Author"]);
-    fs::write(pr_clone.join("fork-change.txt"), "from fork\n").unwrap();
+    fs::write(pr_clone.join("fork-change.txt"), "from fork v1\n").unwrap();
     git_ok(&pr_clone, &["add", "fork-change.txt"]);
-    git_ok(&pr_clone, &["commit", "-m", "fork pr 99"]);
+    git_ok(&pr_clone, &["commit", "-m", "fork pr 99 v1"]);
     git_ok(&pr_clone, &["push", "origin", "HEAD:refs/pull/99/head"]);
 
-    // Run the exact two-step recipe documented in assets/SKILL.md.
+    // Run the exact force-push-safe + short-SHA recipe documented in assets/SKILL.md.
     git_ok(
         &repo.path,
-        &["fetch", "origin", "pull/99/head:refs/remotes/origin/pr/99"],
+        &["fetch", "origin", "+pull/99/head:refs/remotes/origin/pr/99"],
     );
+    let sha1 = git_ok(&repo.path, &["rev-parse", "--short=8", "origin/pr/99"]);
+    let branch1 = format!("pr-99-{}", sha1.trim());
     let new_out = grove_cmd(&home_dir, &grove_home, &repo.path)
-        .args(["new", "pr-99", "origin/pr/99"])
+        .args(["new", &branch1, "origin/pr/99"])
         .output()
-        .expect("run grove new pr-99");
-    assert!(new_out.status.success(), "grove new failed: {new_out:?}");
+        .expect("run grove new pr-99 v1");
+    assert!(new_out.status.success(), "grove new v1 failed: {new_out:?}");
 
-    let wt_path = PathBuf::from(String::from_utf8_lossy(&new_out.stdout).trim());
-    assert!(wt_path.join("fork-change.txt").is_file());
-    let env_local = fs::read_to_string(wt_path.join(".env.local")).unwrap_or_default();
+    let wt1 = PathBuf::from(String::from_utf8_lossy(&new_out.stdout).trim());
+    assert_eq!(
+        fs::read_to_string(wt1.join("fork-change.txt")).unwrap(),
+        "from fork v1\n"
+    );
+    let env1 = fs::read_to_string(wt1.join(".env.local")).unwrap_or_default();
     assert!(
-        !env_local.contains("SECRET_TOKEN"),
-        "untrusted fork PR must not copy main checkout secrets; got: {env_local}"
+        !env1.contains("SECRET_TOKEN"),
+        "untrusted fork PR v1 must not copy main checkout secrets; got: {env1}"
+    );
+
+    // Force-push an amended commit to refs/pull/99/head and re-run the exact same recipe.
+    fs::write(pr_clone.join("fork-change.txt"), "from fork v2\n").unwrap();
+    git_ok(&pr_clone, &["add", "fork-change.txt"]);
+    git_ok(&pr_clone, &["commit", "--amend", "-m", "fork pr 99 v2"]);
+    git_ok(
+        &pr_clone,
+        &["push", "--force", "origin", "HEAD:refs/pull/99/head"],
+    );
+
+    git_ok(
+        &repo.path,
+        &["fetch", "origin", "+pull/99/head:refs/remotes/origin/pr/99"],
+    );
+    let sha2 = git_ok(&repo.path, &["rev-parse", "--short=8", "origin/pr/99"]);
+    let branch2 = format!("pr-99-{}", sha2.trim());
+    assert_ne!(branch1, branch2);
+    let new_out2 = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["new", &branch2, "origin/pr/99"])
+        .output()
+        .expect("run grove new pr-99 v2");
+    assert!(
+        new_out2.status.success(),
+        "grove new v2 failed: {new_out2:?}"
+    );
+
+    let wt2 = PathBuf::from(String::from_utf8_lossy(&new_out2.stdout).trim());
+    assert_eq!(
+        fs::read_to_string(wt2.join("fork-change.txt")).unwrap(),
+        "from fork v2\n"
+    );
+    let env2 = fs::read_to_string(wt2.join(".env.local")).unwrap_or_default();
+    assert!(
+        !env2.contains("SECRET_TOKEN"),
+        "untrusted fork PR v2 must not copy main checkout secrets; got: {env2}"
     );
 }
 

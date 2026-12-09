@@ -233,7 +233,7 @@
             <tbody>
               <tr>
                 <td>grove init --yes</td>
-                <td>Enroll the repository once, wire hooks, and install Grove's agent skill into every detected harness.</td>
+                <td>Enroll the repository once, wire hooks, and install Grove's agent skill into supported skill directories.</td>
               </tr>
               <tr>
                 <td>wt="$(grove new &lt;branch&gt;)" &amp;&amp; cd "$wt"</td>
@@ -251,7 +251,7 @@
           </table>
 
           <details class="cmd-disclosure">
-            <summary><span>All 12 commands</span></summary>
+            <summary><span>8 more commands (12 total)</span></summary>
             <p class="disclosure-note">
               Every command works as <code>grove &lt;cmd&gt;</code> or <code>git grove &lt;cmd&gt;</code>.
               Hooks and the installed <code>SKILL.md</code> run these automatically when needed.
@@ -311,7 +311,7 @@
               <h3>Dependencies install themselves</h3>
               <p>
                 Runs the package manager your lockfile names, skips cleanly when your tree has
-                uncommitted edits, and rolls back failed installs.
+                uncommitted edits, and rolls back failed <code>npm ci</code> runs.
               </p>
               <div class="spec-tags">
                 <span class="spec-tag">pnpm</span>
@@ -326,8 +326,9 @@
             <li class="spec-item">
               <h3>Safe local .env sync</h3>
               <p>
-                Copies allowed gitignored <code>.env*</code> files and local certs with private file
-                permissions while permanently blocking production and credential files.
+                Copies allowed gitignored <code>.env*</code> files and local certs with
+                <code>0600</code> permissions while blocking denylisted filenames like
+                <code>.env.production</code>, <code>.envrc*</code>, and backup env files.
               </p>
             </li>
 
@@ -342,8 +343,8 @@
             <li class="spec-item">
               <h3>Untrusted fork PRs stay isolated</h3>
               <p>
-                Fetched fork PR checkouts disable repo hooks, skip secrets, and skip package
-                installs. Granting trust requires an interactive human terminal.
+                During checkout and hydration, fetched fork PRs disable repo hooks, skip secrets,
+                and skip package installs. Granting trust requires an interactive terminal.
               </p>
             </li>
 
@@ -399,7 +400,7 @@
                   </tr>
                   <tr>
                     <td>Fathom</td>
-                    <td><code>.fathom/worktrees/*</code></td>
+                    <td><code>*/.fathom/*</code></td>
                     <td><code>fathom</code></td>
                   </tr>
                   <tr>
@@ -422,10 +423,8 @@
   .git/hooks/post-checkout   (skipped if Husky)
 
 <span class="c-sec">Agent skills (SKILL.md)</span>
-  ~/.claude/skills/grove/    (always)
-  ~/.agents/skills/grove/    (always)
-  ~/.cursor/skills/grove/    (if ~/.cursor)
-  ~/.codex/skills/grove/     (if ~/.codex)
+  ~/.claude/skills/grove/    (Claude Code)
+  ~/.agents/skills/grove/    (shared skills)
 
 <span class="c-sec">Claude Code hook</span>
   ~/.claude/settings.json    (SessionStart)</code></pre>

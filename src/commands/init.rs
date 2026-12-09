@@ -163,7 +163,7 @@ pub fn exec(global_repo: Option<&Path>, yes: bool) -> Result<(), GroveError> {
         HookInstallOutcome::SkippedCustomHooksPath { hooks_path } => {
             if hooks_path.to_ascii_lowercase().contains("husky") {
                 eprintln!(
-                    "grove: notice: Husky detected (core.hooksPath = {hooks_path}); did not modify tracked .husky/ files. Claude Code SessionStart + `grove skill` handle hydration (for T3 Code / Fathom, run `grove hydrate --quiet` or invoke it from .husky/post-checkout)."
+                    "grove: notice: Husky detected (core.hooksPath = {hooks_path}); did not modify tracked .husky/ files. Claude Code SessionStart + `grove skill` handle hydration (for T3 Code / Fathom, run `grove hydrate`, or invoke `grove hydrate --quiet` from .husky/post-checkout)."
                 );
             } else {
                 eprintln!(
