@@ -225,6 +225,11 @@ where
                 )));
             }
         }
+    } else if lstat_optional(&canon_wt)?.is_some() {
+        return Err(GroveError::SafetyRefusal(format!(
+            "worktree checkout directory appeared while waiting for lock; select the target again ({})",
+            canon_wt.display()
+        )));
     }
     if target_match_kind == TargetMatchKind::Branch {
         let branch_short = opts

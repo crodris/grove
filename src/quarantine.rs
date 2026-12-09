@@ -241,9 +241,12 @@ pub fn enter_quarantine(
             match lstat_optional(&canon_gitdir) {
                 Ok(None) => {
                     if let Err(rec_err) = reconstruct_gitdir_from_admin_backup(&record) {
-                        let _ = unlink_if_exists(&record_path);
-                        let _ = remove_dir_if_exists(&admin_backup_dir);
-                        return Err(rec_err);
+                        return Err(GroveError::Operational(format!(
+                            "failed to reconstruct externally pruned gitdir {} from backup {} (quarantine record retained at {}): {rec_err}",
+                            canon_gitdir.display(),
+                            admin_backup_dir.display(),
+                            record_path.display()
+                        )));
                     }
                     if let Err(retry_err) =
                         git_worktree_lock(git, &canon_gitdir, &canon_wt_path, pid)
@@ -1368,16 +1371,18 @@ fn validate_gitdir_intact_for_worktree(
             )))?,
         Some((_, SafeFileType::Regular))
     );
-    let common_objects_ok = matches!(
-        common_root
-            .lstat_kind(Path::new("objects"))
-            .map_err(|err| GroveError::SafetyRefusal(format!(
+    let common_objects_path = canon_commondir.join("objects");
+    let common_objects_ok = match fs::metadata(&common_objects_path) {
+        Ok(meta) => meta.is_dir(),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+        Err(err) => {
+            return Err(GroveError::SafetyRefusal(format!(
                 "invalid worktree gitdir {}: failed to inspect commondir {} objects ({err})",
                 gitdir.display(),
                 canon_commondir.display()
-            )))?,
-        Some((_, SafeFileType::Dir))
-    );
+            )));
+        }
+    };
     if !common_head_ok || !common_objects_ok {
         return Err(GroveError::SafetyRefusal(format!(
             "invalid worktree gitdir {}: commondir target {} is not a valid Git common directory",

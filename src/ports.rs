@@ -10419,8 +10419,12 @@ mod tests {
                 .acquire_quarantine_prune(None)
                 .expect("acquire quarantine-prune lock in background");
             ready_tx.send(()).expect("signal ready");
-            release_rx.recv().expect("wait for release signal");
+            let timed_out = matches!(
+                release_rx.recv_timeout(Duration::from_secs(5)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            );
             drop(guard);
+            timed_out
         });
         ready_rx.recv().expect("wait for background lock holder");
 
@@ -10492,8 +10496,12 @@ mod tests {
             "slots-pending.json on disk must retain gd1 when prune lock timed out"
         );
 
-        release_tx.send(()).expect("release background prune lock");
-        holder.join().expect("join background lock holder");
+        let _ = release_tx.send(());
+        let holder_timed_out = holder.join().expect("join background lock holder");
+        assert!(
+            !holder_timed_out,
+            "background prune-lock holder should not time out before deadline-bounded calls return"
+        );
 
         // Once the prune lock is released, stale pruning works normally.
         let mut slots_after: SlotsState = read_json(&home.slots_path()).expect("read slots");
