@@ -2529,3 +2529,68 @@ fn uninstall_skips_pruning_worktree_locks_when_remaining_repo_worktrees_cannot_b
         "lock pruning must be skipped altogether when a remaining repo fails list_worktrees"
     );
 }
+
+#[test]
+fn uninstall_global_with_repo_flags_in_cwd_runs_repo_and_global_cleanup() {
+    let repo = TestRepo::new_with_origin("main");
+    let home_tmp = TempDir::new().unwrap();
+    let home_dir = canonical(home_tmp.path());
+    let grove_home = home_dir.join(".grove");
+
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+
+    let cfg = UserConfig::load(&grove_home.join("config.toml")).expect("load config");
+    let repo_id = cfg.repos.keys().next().expect("enrolled repo id").clone();
+
+    let wt_out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["new", "feat/global-combo"])
+        .output()
+        .expect("grove new");
+    assert!(wt_out.status.success());
+    let wt_path = canonical(Path::new(String::from_utf8_lossy(&wt_out.stdout).trim()));
+    assert!(wt_path.is_dir());
+
+    let old_snap = grove_home
+        .join("saved")
+        .join(&repo_id)
+        .join("feat-old")
+        .join("20260101T000000Z-1-111111");
+    DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&old_snap)
+        .unwrap();
+    fs::write(old_snap.join("old.txt"), "old\n").unwrap();
+
+    // Running `--with-worktrees --purge-saved --global` inside the repo without explicit `[REPO]`
+    // must run BOTH the repo uninstall (removing worktrees, snapshots, enrollment, hook) AND global cleanup.
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["uninstall", "--with-worktrees", "--purge-saved", "--global"])
+        .assert()
+        .success();
+
+    assert!(
+        !wt_path.exists(),
+        "Grove worktree must be removed by --with-worktrees --global"
+    );
+    assert!(
+        !old_snap.exists(),
+        "saved snapshot must be purged by --purge-saved --global"
+    );
+    assert!(
+        !repo.common_dir().join("grove/id").exists(),
+        "repo enrollment id must be removed"
+    );
+    let cfg_after = UserConfig::load(&grove_home.join("config.toml")).expect("reload config");
+    assert!(
+        !cfg_after.repos.contains_key(&repo_id),
+        "repo must be removed from config.toml"
+    );
+    assert!(
+        !grove_home.join("bin/grove").exists(),
+        "global launcher must also be removed"
+    );
+}

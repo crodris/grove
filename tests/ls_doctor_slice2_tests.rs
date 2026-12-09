@@ -1069,3 +1069,88 @@ fn grove_ls_partial_clone_never_fetches_promisor_or_writes_objects() {
         "locally present .grove.toml in partial clone must populate API_PORT: {present_main}"
     );
 }
+
+#[test]
+fn grove_doctor_scan_detects_cursor_origin_and_warns_on_unignored_nested_worktrees() {
+    let temp = TempDir::new().expect("tempdir");
+    let root = canonical(temp.path());
+    let home_dir = root.join("home");
+    let grove_home = root.join("grove-home");
+    fs::create_dir_all(&home_dir).expect("home_dir");
+
+    let repo = root.join("repo");
+    fs::create_dir_all(&repo).expect("repo");
+    git_ok(&repo, &["init", "-q", "-b", "main"]);
+    git_ok(&repo, &["config", "user.name", "Test"]);
+    git_ok(&repo, &["config", "user.email", "test@example.com"]);
+    fs::write(repo.join("README.md"), "# repo\n").expect("readme");
+    git_ok(&repo, &["add", "."]);
+    git_ok(&repo, &["commit", "-q", "-m", "init"]);
+
+    grove_cmd(&home_dir, &grove_home, &repo)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+
+    // Add a nested Claude worktree without gitignoring `.claude/worktrees/` AND a Cursor worktree.
+    let claude_wt = repo.join(".claude/worktrees/agent-a");
+    let cursor_wt = home_dir.join(".cursor/worktrees/repo/agent-b");
+    fs::create_dir_all(claude_wt.parent().unwrap()).expect("claude parent");
+    fs::create_dir_all(cursor_wt.parent().unwrap()).expect("cursor parent");
+    git_ok(
+        &repo,
+        &[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat/claude-nested",
+            claude_wt.to_str().unwrap(),
+            "main",
+        ],
+    );
+    git_ok(
+        &repo,
+        &[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat/cursor-home",
+            cursor_wt.to_str().unwrap(),
+            "main",
+        ],
+    );
+
+    let scan_before = grove_cmd(&home_dir, &grove_home, &repo)
+        .args(["doctor", "--scan"])
+        .output()
+        .expect("run grove doctor --scan before gitignore");
+    assert!(scan_before.status.success());
+    let out_before = String::from_utf8_lossy(&scan_before.stdout);
+    assert!(
+        out_before.contains("cursor=1") && out_before.contains("claude=1"),
+        "doctor --scan must count both cursor and claude origins:\n{out_before}"
+    );
+    assert!(
+        out_before.contains("nested worktree directory `.claude/worktrees/` inside the main checkout is not gitignored"),
+        "doctor --scan must warn when nested .claude/worktrees/ is not gitignored:\n{out_before}"
+    );
+
+    // Add `.claude/worktrees/` to `.gitignore` and verify the warning disappears.
+    fs::write(repo.join(".gitignore"), ".claude/worktrees/\n").expect("write .gitignore");
+    let scan_after = grove_cmd(&home_dir, &grove_home, &repo)
+        .args(["doctor", "--scan"])
+        .output()
+        .expect("run grove doctor --scan after gitignore");
+    assert!(scan_after.status.success());
+    let out_after = String::from_utf8_lossy(&scan_after.stdout);
+    assert!(
+        !out_after.contains("is not gitignored"),
+        "doctor --scan must clear nested worktree warning once gitignored:\n{out_after}"
+    );
+}

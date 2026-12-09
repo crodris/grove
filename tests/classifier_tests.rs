@@ -120,7 +120,27 @@ fn harness_origin_classifies_all_six_origins_and_protected_worktrees() {
         HarnessOrigin::Claude
     );
 
-    // 4. ~/.codex/worktrees/
+    // 4. /.cursor/worktrees/ (both nested in-repo and under ~/.cursor/worktrees/)
+    let wt_cursor_nested = mk_wt(
+        root.join("project/.cursor/worktrees/agent-cursor"),
+        root.join("no-origin-3b"),
+        Some("feat/cursor-nested"),
+    );
+    assert_eq!(
+        classify_harness_origin(&wt_cursor_nested, Some(&home), Some(&custom_t3)),
+        HarnessOrigin::Cursor
+    );
+    let wt_cursor_home = mk_wt(
+        home.join(".cursor/worktrees/project/agent-cursor"),
+        root.join("no-origin-3c"),
+        Some("feat/cursor-home"),
+    );
+    assert_eq!(
+        classify_harness_origin(&wt_cursor_home, Some(&home), Some(&custom_t3)),
+        HarnessOrigin::Cursor
+    );
+
+    // 5. ~/.codex/worktrees/
     let wt_codex = mk_wt(
         home.join(".codex/worktrees/session-1"),
         root.join("no-origin-4"),

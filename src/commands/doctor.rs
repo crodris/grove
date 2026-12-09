@@ -607,19 +607,38 @@ pub fn run_doctor_to_writer(
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
 
-    let mut sprawl = [0usize; 6];
+    let mut sprawl = [0usize; 7];
     let mut prunable_count = 0usize;
-    for wt in &worktrees {
+    let mut unignored_nested_dirs: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
+    let main_canon = worktrees
+        .first()
+        .filter(|wt| !wt.is_bare)
+        .map(|wt| canonicalize_best_effort(&wt.path));
+    for (idx, wt) in worktrees.iter().enumerate() {
         if wt.is_prunable || (!wt.is_bare && fs::symlink_metadata(&wt.path).is_err()) {
             prunable_count += 1;
         }
         let origin = classify_harness_origin(wt, user_home.as_deref(), t3_worktrees_dir.as_deref());
         sprawl[harness_index(origin)] += 1;
+
+        if idx > 0 && !wt.is_bare {
+            if let Some(ref main_dir) = main_canon {
+                let wt_canon = canonicalize_best_effort(&wt.path);
+                if let Ok(rel) = wt_canon.strip_prefix(main_dir) {
+                    if !rel.as_os_str().is_empty() && !is_gitignored_pretrust(&git, main_dir, rel) {
+                        let suggested = nested_worktree_ignore_dir(rel);
+                        unignored_nested_dirs.insert(suggested);
+                    }
+                }
+            }
+        }
     }
 
     let ordered_origins = [
         HarnessOrigin::T3,
         HarnessOrigin::Claude,
+        HarnessOrigin::Cursor,
         HarnessOrigin::Codex,
         HarnessOrigin::Fathom,
         HarnessOrigin::Grove,
@@ -657,8 +676,22 @@ pub fn run_doctor_to_writer(
     if let Some(ref notice) = saved_summary.retention_notice {
         writeln!(out, "  Notice: {notice}")?;
     }
+    for nested_dir in &unignored_nested_dirs {
+        writeln!(
+            out,
+            "  WARNING: nested worktree directory `{nested_dir}/` inside the main checkout is not gitignored (this marks main dirty in `git status` and `grove ls`); add `{nested_dir}/` to `.gitignore` or `.git/info/exclude`."
+        )?;
+    }
 
     Ok(())
+}
+
+fn nested_worktree_ignore_dir(rel: &Path) -> String {
+    if let Some(parent) = rel.parent().filter(|p| !p.as_os_str().is_empty()) {
+        parent.to_string_lossy().into_owned()
+    } else {
+        rel.to_string_lossy().into_owned()
+    }
 }
 
 fn load_head_grove_toml_readonly(
@@ -821,9 +854,10 @@ fn harness_index(origin: HarnessOrigin) -> usize {
     match origin {
         HarnessOrigin::T3 => 0,
         HarnessOrigin::Claude => 1,
-        HarnessOrigin::Codex => 2,
-        HarnessOrigin::Fathom => 3,
-        HarnessOrigin::Grove => 4,
-        HarnessOrigin::Manual => 5,
+        HarnessOrigin::Cursor => 2,
+        HarnessOrigin::Codex => 3,
+        HarnessOrigin::Fathom => 4,
+        HarnessOrigin::Grove => 5,
+        HarnessOrigin::Manual => 6,
     }
 }

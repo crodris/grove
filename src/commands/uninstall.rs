@@ -36,11 +36,10 @@ pub fn exec(
     purge_saved: bool,
     global: bool,
 ) -> Result<(), GroveError> {
-    if global {
-        uninstall_global()?;
-        if target_repo.is_none() && global_repo.is_none() {
-            return Ok(());
-        }
+    let run_repo_uninstall =
+        !global || target_repo.is_some() || global_repo.is_some() || with_worktrees || purge_saved;
+    if !run_repo_uninstall {
+        return uninstall_global();
     }
 
     let target_dir = resolve_target_dir(target_repo.or(global_repo))?;
@@ -121,6 +120,10 @@ pub fn exec(
             "grove: cleaned up local Grove metadata at {}",
             common_dir.display()
         );
+    }
+
+    if global {
+        uninstall_global()?;
     }
 
     Ok(())

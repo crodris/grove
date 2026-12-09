@@ -113,6 +113,7 @@ pub enum HarnessOrigin {
     Grove,
     T3,
     Claude,
+    Cursor,
     Codex,
     Fathom,
     Manual,
@@ -124,6 +125,7 @@ impl HarnessOrigin {
             Self::Grove => "grove",
             Self::T3 => "t3",
             Self::Claude => "claude",
+            Self::Cursor => "cursor",
             Self::Codex => "codex",
             Self::Fathom => "fathom",
             Self::Manual => "manual",
@@ -191,9 +193,10 @@ impl FlaggedEditsReport {
 /// 1. `grove`: `<gitdir>/grove-origin` contains `"grove"`
 /// 2. `t3`: canonical path under `~/.t3/worktrees/` or `$T3_WORKTREES_DIR`
 /// 3. `claude`: canonical path contains `/.claude/worktrees/`
-/// 4. `codex`: canonical path under `~/.codex/worktrees/`
-/// 5. `fathom`: canonical path contains `/.fathom/`
-/// 6. `manual`: everything else
+/// 4. `cursor`: canonical path contains `/.cursor/worktrees/`
+/// 5. `codex`: canonical path under `~/.codex/worktrees/`
+/// 6. `fathom`: canonical path contains `/.fathom/`
+/// 7. `manual`: everything else
 pub fn classify_harness_origin(
     wt: &WorktreeInfo,
     home_dir: Option<&Path>,
@@ -221,6 +224,12 @@ pub fn classify_harness_origin(
         || path_contains_components(&wt.path, &[".claude", "worktrees"])
     {
         return HarnessOrigin::Claude;
+    }
+
+    if path_contains_components(&wt_canon, &[".cursor", "worktrees"])
+        || path_contains_components(&wt.path, &[".cursor", "worktrees"])
+    {
+        return HarnessOrigin::Cursor;
     }
 
     if let Some(home) = home_dir.filter(|h| !h.as_os_str().is_empty()) {
