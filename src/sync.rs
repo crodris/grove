@@ -30,7 +30,7 @@ use crate::quarantine::{
 use crate::rescue::{
     commit_exists, create_and_verify_snapshot, discover_initialized_submodules,
     query_is_partial_clone, query_is_shallow, query_symbolic_head_branch, sweep_dead_tmp_dirs,
-    RescueRequest,
+    PublishedSnapshot, RescueRequest,
 };
 use crate::rm::{
     check_index_utf8_and_unmerged, check_prunable_mount_root, ensure_utf8_path,
@@ -591,6 +591,16 @@ where
         return Ok(());
     };
     let current_branch = query_symbolic_head_branch(git, &canon_gitdir)?;
+    if is_protected_branch(
+        current_branch.as_deref(),
+        &effective_cfg.sync.protected_branches,
+    ) {
+        report
+            .outcome
+            .kept
+            .push((canon_wt.to_path_buf(), "kept: protected branch".to_string()));
+        return Ok(());
+    }
     let is_detached = current_branch.is_none();
 
     if is_detached && opts.no_orphans {
@@ -789,60 +799,7 @@ where
     // Invoke test seam right before post-quarantine re-verification.
     before_quarantine_reverify(&quarantine_path);
 
-    // Re-check open FDs inside `<quarantine-dir>` after hook / quarantine.
-    if !matches!(
-        scan_open_processes_under(&quarantine_path),
-        ProcScanResult::Clear
-    ) {
-        rollback_quarantine(git, &aq)?;
-        report.outcome.kept.push((
-            canon_wt.to_path_buf(),
-            "kept: modified concurrently".to_string(),
-        ));
-        return Ok(());
-    }
-
-    // Verify `<original_path>` was not recreated concurrently and `<gitdir>` / `HEAD` match.
-    if lstat_optional(canon_wt)?.is_some()
-        || !canon_gitdir.is_dir()
-        || resolve_head_oid_pretrust(git, &canon_gitdir)?.as_deref() != Some(head_oid.as_str())
-    {
-        rollback_quarantine(git, &aq)?;
-        report.outcome.kept.push((
-            canon_wt.to_path_buf(),
-            "kept: modified concurrently".to_string(),
-        ));
-        return Ok(());
-    }
-
-    let current_wt_list = list_worktrees(git, common_dir)?;
-    let (q_classified, q_flagged) = match check_keep_guards(
-        git,
-        &canon_gitdir,
-        &quarantine_path,
-        canon_wt,
-        &current_wt_list,
-        env_source,
-        &effective_cfg.cleanup,
-        registered_paths,
-        surviving_refs,
-        &head_oid,
-        is_detached,
-        true,
-    )? {
-        KeepGuardsResult::Clear(clear) => (clear.classified, clear.flagged),
-        KeepGuardsResult::Keep(_) => {
-            rollback_quarantine(git, &aq)?;
-            report.outcome.kept.push((
-                canon_wt.to_path_buf(),
-                "kept: modified concurrently".to_string(),
-            ));
-            return Ok(());
-        }
-    };
-
-    // Archive Bucket-3 files & worktree-only unreachable reflog/`refs/worktree/*` commits into `$GROVE_HOME/saved/`.
-    let published = match create_and_verify_snapshot(&RescueRequest {
+    let published = match reverify_and_rescue_quarantined(
         home,
         locks,
         git,
@@ -850,25 +807,33 @@ where
         common_dir,
         baseline,
         baseline_remote_url_normalized,
-        gitdir: &canon_gitdir,
-        admin_backup_dir: Some(&admin_backup_dir),
-        work_tree: Some(&quarantine_path),
-        branch: current_branch.as_deref(),
-        cleanup: &effective_cfg.cleanup,
+        canon_wt,
+        &canon_gitdir,
+        &quarantine_path,
+        &admin_backup_dir,
+        &head_oid,
+        current_branch.as_deref(),
+        is_detached,
+        env_source,
+        &effective_cfg.cleanup,
         secret_mode,
-        allow_large_rescue: false,
-        skip_special_files: false,
-        registered_worktree_paths: registered_paths,
-        classified: Some(&q_classified),
-        flagged: Some(&q_flagged),
-        sync_archive_only: true,
-    }) {
-        Ok(pub_opt) => pub_opt,
-        Err(rescue_err) => {
+        registered_paths,
+        surviving_refs,
+    ) {
+        Ok(PostQuarantineStatus::KeepConcurrentlyModified) => {
+            rollback_quarantine(git, &aq)?;
+            report.outcome.kept.push((
+                canon_wt.to_path_buf(),
+                "kept: modified concurrently".to_string(),
+            ));
+            return Ok(());
+        }
+        Ok(PostQuarantineStatus::Rescued(pub_opt)) => pub_opt.map(|p| *p),
+        Err(err) => {
             return Err(match rollback_quarantine(git, &aq) {
-                Ok(()) => rescue_err,
+                Ok(()) => err,
                 Err(rb_err) => GroveError::SafetyRefusal(format!(
-                    "{rescue_err}; additionally, quarantine rollback failed ({rb_err}); record retained at {}",
+                    "{err}; additionally, quarantine rollback failed ({rb_err}); record retained at {}",
                     aq.record_path.display()
                 )),
             });
@@ -918,6 +883,92 @@ where
         snapshot_id,
     });
     Ok(())
+}
+
+enum PostQuarantineStatus {
+    KeepConcurrentlyModified,
+    Rescued(Option<Box<PublishedSnapshot>>),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reverify_and_rescue_quarantined(
+    home: &GroveHome,
+    locks: &LockManager,
+    git: &GitRunner,
+    repo_id: &str,
+    common_dir: &Path,
+    baseline: &ResolvedBaseline,
+    baseline_remote_url_normalized: Option<&str>,
+    canon_wt: &Path,
+    canon_gitdir: &Path,
+    quarantine_path: &Path,
+    admin_backup_dir: &Path,
+    head_oid: &str,
+    current_branch: Option<&str>,
+    is_detached: bool,
+    env_source: Option<&Path>,
+    cleanup: &CleanupConfig,
+    secret_mode: u32,
+    registered_paths: &[PathBuf],
+    surviving_refs: &BTreeSet<String>,
+) -> Result<PostQuarantineStatus, GroveError> {
+    if !matches!(
+        scan_open_processes_under(quarantine_path),
+        ProcScanResult::Clear
+    ) {
+        return Ok(PostQuarantineStatus::KeepConcurrentlyModified);
+    }
+
+    if lstat_optional(canon_wt)?.is_some()
+        || !canon_gitdir.is_dir()
+        || resolve_head_oid_pretrust(git, canon_gitdir)?.as_deref() != Some(head_oid)
+        || query_symbolic_head_branch(git, canon_gitdir)?.as_deref() != current_branch
+    {
+        return Ok(PostQuarantineStatus::KeepConcurrentlyModified);
+    }
+
+    let current_wt_list = list_worktrees(git, common_dir)?;
+    let (q_classified, q_flagged) = match check_keep_guards(
+        git,
+        canon_gitdir,
+        quarantine_path,
+        canon_wt,
+        &current_wt_list,
+        env_source,
+        cleanup,
+        registered_paths,
+        surviving_refs,
+        head_oid,
+        is_detached,
+        true,
+    )? {
+        KeepGuardsResult::Clear(clear) => (clear.classified, clear.flagged),
+        KeepGuardsResult::Keep(_) => return Ok(PostQuarantineStatus::KeepConcurrentlyModified),
+    };
+
+    let published = create_and_verify_snapshot(&RescueRequest {
+        home,
+        locks,
+        git,
+        repo_id,
+        common_dir,
+        baseline,
+        baseline_remote_url_normalized,
+        gitdir: canon_gitdir,
+        admin_backup_dir: Some(admin_backup_dir),
+        work_tree: Some(quarantine_path),
+        branch: current_branch,
+        cleanup,
+        secret_mode,
+        allow_large_rescue: false,
+        skip_special_files: false,
+        registered_worktree_paths: registered_paths,
+        classified: Some(&q_classified),
+        flagged: Some(&q_flagged),
+        sync_archive_only: true,
+    })?;
+
+    Ok(PostQuarantineStatus::Rescued(published.map(Box::new)))
 }
 
 // ---------------------------------------------------------------------------

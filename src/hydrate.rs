@@ -8772,6 +8772,35 @@ fn update_start_marker(
     Ok(())
 }
 
+fn canonicalize_quarantine_lookup_path(path: &Path) -> PathBuf {
+    let best = crate::git::canonicalize_best_effort(path);
+    if !best
+        .components()
+        .any(|c| matches!(c, Component::CurDir | Component::ParentDir))
+    {
+        return best;
+    }
+    let mut stack: Vec<Component<'_>> = Vec::new();
+    for comp in best.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(stack.last(), Some(Component::Normal(_))) {
+                    stack.pop();
+                } else if !matches!(
+                    stack.last(),
+                    Some(Component::RootDir | Component::Prefix(_))
+                ) {
+                    stack.push(comp);
+                }
+            }
+            other => stack.push(other),
+        }
+    }
+    let cleaned: PathBuf = stack.iter().collect();
+    crate::git::canonicalize_best_effort(&cleaned)
+}
+
 fn try_rollback_dead_quarantine_for_target(
     home_ro: &GroveHome,
     home_override: Option<&Path>,
@@ -8791,7 +8820,7 @@ fn try_rollback_dead_quarantine_for_target(
     let Ok(records) = list_quarantine_records(home_ro, None) else {
         return Ok(None);
     };
-    let canon_target = canonicalize_best_effort(target_dir);
+    let canon_target = canonicalize_quarantine_lookup_path(target_dir);
     let matched = records.into_iter().find(|aq| {
         if !matches!(
             aq.record.phase,
@@ -8799,14 +8828,14 @@ fn try_rollback_dead_quarantine_for_target(
         ) {
             return false;
         }
-        let orig = canonicalize_best_effort(Path::new(&aq.record.original_path));
+        let orig = canonicalize_quarantine_lookup_path(Path::new(&aq.record.original_path));
         if target_unenrolled {
             orig == canon_target
                 && (target_missing
                     || (aq.record.phase == QuarantinePhase::PreRename
                         && !Path::new(&aq.record.gitdir).exists()))
         } else {
-            let quar = canonicalize_best_effort(Path::new(&aq.record.quarantine_path));
+            let quar = canonicalize_quarantine_lookup_path(Path::new(&aq.record.quarantine_path));
             aq.record.phase == QuarantinePhase::Quarantined && quar == canon_target
         }
     });

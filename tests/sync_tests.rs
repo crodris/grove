@@ -1391,3 +1391,258 @@ fn background_sync_trigger_respects_throttle_and_opt_outs() {
         "--session-start on enrolled repo must trigger background sync"
     );
 }
+
+#[test]
+fn hydrate_rolls_back_dead_quarantine_via_symlinked_parent_and_dotdot_path() {
+    let (_tmp, home_dir, grove_home, home, locks) = init_env();
+    let repo = TestRepo::new_local("main");
+    let git = GitRunner::new();
+
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+    let repo_id = enrolled_repo_id(&grove_home, &repo.common_dir());
+
+    let wt_out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["new", "feat/sym-quarantine"])
+        .output()
+        .unwrap();
+    assert!(wt_out.status.success());
+    let wt_q = canonical(Path::new(String::from_utf8_lossy(&wt_out.stdout).trim()));
+    let wt_q_gd = find_worktree_gitdir(&git, &repo.common_dir(), &wt_q);
+    let wt_parent = wt_q.parent().expect("worktree parent");
+    let wt_name = wt_q.file_name().expect("worktree dir name");
+
+    // Helper closure: enter Sync quarantine cleanly, then mark PID dead.
+    let enter_dead_quarantine = || {
+        let mut aq = {
+            let _lk = locks.acquire_worktree_path(&wt_q_gd, None).unwrap();
+            enter_quarantine(
+                &home,
+                &git,
+                &repo_id,
+                &wt_q,
+                &wt_q_gd,
+                QuarantineMode::Sync,
+                true,
+            )
+            .expect("enter_quarantine")
+        };
+        let q_dir = PathBuf::from(&aq.record.quarantine_path);
+        assert!(!wt_q.exists());
+        assert!(q_dir.is_dir());
+        aq.record.pid = 999_998;
+        aq.record.started_at_os = "1:1".to_string();
+        write_json_atomic(&aq.record_path, &aq.record, 0o600).unwrap();
+        q_dir
+    };
+
+    // 1. Invoke `grove hydrate` through a symlinked parent directory while `<wt_q>` is missing.
+    let sym_parent = repo.root.join("sym-worktrees-parent");
+    std::os::unix::fs::symlink(wt_parent, &sym_parent).expect("create symlinked parent");
+    let sym_target = sym_parent.join(wt_name);
+    let q_dir_1 = enter_dead_quarantine();
+
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["hydrate", sym_target.to_str().unwrap()])
+        .assert()
+        .success();
+    assert!(
+        wt_q.is_dir(),
+        "dead-PID quarantine must roll back when hydrate is invoked via symlinked parent"
+    );
+    assert!(!q_dir_1.exists(), "quarantine dir must be moved back");
+    assert!(!wt_q_gd.join("locked").exists(), "gitdir lock must clear");
+    assert!(
+        grove::quarantine::list_quarantine_records(&home, Some(&repo_id))
+            .unwrap()
+            .is_empty(),
+        "quarantine record must be removed after symlinked-parent rollback"
+    );
+
+    // 2. Invoke `grove hydrate ../<wt_name>` from a sibling directory (relative `..` path).
+    let sibling_dir = sym_parent.join("sibling-cwd");
+    fs::create_dir_all(&sibling_dir).unwrap();
+    let q_dir_2 = enter_dead_quarantine();
+    let rel_arg = format!("../{}", wt_name.to_string_lossy());
+
+    grove_cmd(&home_dir, &grove_home, &sibling_dir)
+        .args(["hydrate", &rel_arg])
+        .assert()
+        .success();
+    assert!(
+        wt_q.is_dir(),
+        "dead-PID quarantine must roll back when hydrate is invoked with relative `../wt` path"
+    );
+    assert!(!q_dir_2.exists(), "quarantine dir must be moved back");
+    assert!(!wt_q_gd.join("locked").exists(), "gitdir lock must clear");
+    assert!(
+        grove::quarantine::list_quarantine_records(&home, Some(&repo_id))
+            .unwrap()
+            .is_empty(),
+        "quarantine record must be removed after relative `..` rollback"
+    );
+}
+
+#[test]
+fn sync_post_quarantine_rolls_back_on_protected_branch_switch_and_error() {
+    let (_tmp, home_dir, grove_home, home, locks) = init_env();
+    let repo = TestRepo::new_local("main");
+    let git = GitRunner::new();
+
+    repo.commit_file(
+        ".grove.toml",
+        "[sync]\nprotected_branches = [\"main\", \"master\", \"release/*\"]\n",
+        "configure protected release branches",
+    );
+
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+    let repo_id = enrolled_repo_id(&grove_home, &repo.common_dir());
+
+    // Case A: Post-quarantine hook switches gitdir HEAD symbolically onto protected `release/v1` at the SAME OID.
+    let wt_switch_out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["new", "feat/switch-protected"])
+        .output()
+        .unwrap();
+    assert!(wt_switch_out.status.success());
+    let wt_switch = canonical(Path::new(
+        String::from_utf8_lossy(&wt_switch_out.stdout).trim(),
+    ));
+    let wt_switch_gd = find_worktree_gitdir(&git, &repo.common_dir(), &wt_switch);
+    fs::write(wt_switch.join("switch_marker.txt"), "switch\n").unwrap();
+    git_ok(&wt_switch, &["add", "switch_marker.txt"]);
+    git_ok(&wt_switch, &["commit", "-m", "feat switch"]);
+    let switch_oid = git_ok(&wt_switch, &["rev-parse", "HEAD"]);
+    repo.git(&[
+        "merge",
+        "--no-ff",
+        "-m",
+        "merge feat/switch-protected",
+        "feat/switch-protected",
+    ]);
+
+    let mut switch_hook_fired = false;
+    let switch_outcome = run_sync_with_hook(
+        &home,
+        &locks,
+        &git,
+        &repo.path,
+        &SyncOptions {
+            fetch: Some(false),
+            now: true,
+            ..SyncOptions::default()
+        },
+        |quarantine_dir| {
+            if quarantine_dir.join("switch_marker.txt").is_file() && !switch_hook_fired {
+                switch_hook_fired = true;
+                // Point HEAD in `<wt_switch_gd>` to protected `release/v1` at the SAME OID!
+                repo.git(&["branch", "-f", "release/v1", &switch_oid]);
+                git_ok(
+                    &wt_switch_gd,
+                    &[
+                        "--git-dir",
+                        wt_switch_gd.to_str().unwrap(),
+                        "symbolic-ref",
+                        "HEAD",
+                        "refs/heads/release/v1",
+                    ],
+                );
+            }
+        },
+    )
+    .expect("run_sync_with_hook for protected-branch switch");
+
+    assert!(switch_hook_fired, "hook must fire for wt_switch");
+    assert!(
+        wt_switch.is_dir(),
+        "concurrent protected-branch switch after quarantine must atomically roll back worktree"
+    );
+    assert_eq!(
+        git_ok(&wt_switch, &["rev-parse", "--abbrev-ref", "HEAD"]),
+        "release/v1"
+    );
+    assert!(
+        !wt_switch_gd.join("locked").exists(),
+        "rolled-back worktree must be unlocked"
+    );
+    assert!(
+        grove::quarantine::list_quarantine_records(&home, Some(&repo_id))
+            .unwrap()
+            .is_empty(),
+        "quarantine record must be deleted on protected-branch switch rollback"
+    );
+    assert!(
+        switch_outcome
+            .kept
+            .iter()
+            .any(|(p, r)| p == &wt_switch && r.contains("kept: modified concurrently")),
+        "expected `kept: modified concurrently`, got: {:?}",
+        switch_outcome.kept
+    );
+
+    // Case B: Unexpected `Err` during post-quarantine re-verification (e.g., corrupt index in `check_keep_guards`)
+    // MUST atomically roll back quarantine instead of stranding `<quarantine_dir>` / `Quarantined` record!
+    let wt_err_out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["new", "feat/post-q-err"])
+        .output()
+        .unwrap();
+    assert!(wt_err_out.status.success());
+    let wt_err = canonical(Path::new(
+        String::from_utf8_lossy(&wt_err_out.stdout).trim(),
+    ));
+    let wt_err_gd = find_worktree_gitdir(&git, &repo.common_dir(), &wt_err);
+    fs::write(wt_err.join("err_marker.txt"), "err\n").unwrap();
+    git_ok(&wt_err, &["add", "err_marker.txt"]);
+    git_ok(&wt_err, &["commit", "-m", "feat post-q-err"]);
+    repo.git(&[
+        "merge",
+        "--no-ff",
+        "-m",
+        "merge feat/post-q-err",
+        "feat/post-q-err",
+    ]);
+
+    let mut err_hook_fired = false;
+    let err_res = run_sync_with_hook(
+        &home,
+        &locks,
+        &git,
+        &repo.path,
+        &SyncOptions {
+            fetch: Some(false),
+            now: true,
+            ..SyncOptions::default()
+        },
+        |quarantine_dir| {
+            if quarantine_dir.join("err_marker.txt").is_file() && !err_hook_fired {
+                err_hook_fired = true;
+                // Corrupt `<gitdir>/index` so `git ls-files -u` fails inside `reverify_and_rescue_quarantined`.
+                fs::write(wt_err_gd.join("index"), b"CORRUPT_INDEX").expect("corrupt git index");
+            }
+        },
+    );
+
+    assert!(err_hook_fired, "hook must fire for wt_err");
+    assert!(
+        err_res.is_err(),
+        "unexpected post-quarantine error must surface Err, got: {err_res:?}"
+    );
+    assert!(
+        wt_err.is_dir(),
+        "unexpected post-quarantine Err must still roll back quarantine directory to original_path"
+    );
+    assert!(
+        !wt_err_gd.join("locked").exists(),
+        "rolled-back worktree must not retain stale locked file after Err rollback"
+    );
+    assert!(
+        grove::quarantine::list_quarantine_records(&home, Some(&repo_id))
+            .unwrap()
+            .is_empty(),
+        "quarantine record must be cleaned up after post-quarantine Err rollback"
+    );
+}
