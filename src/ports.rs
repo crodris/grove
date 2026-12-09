@@ -1191,12 +1191,20 @@ where
 
     let mut slots = read_json_optional::<SlotsState>(&home.slots_path())?.unwrap_or_default();
     let mut pending = load_pending_slots(home)?;
-    let mut dirty =
-        prune_stale_slots_with_hook(home, &mut slots, Some(&gitdir_key), &mut before_live_check);
+    let mut dirty = prune_stale_slots_with_hook(
+        home,
+        locks,
+        &mut slots,
+        Some(&gitdir_key),
+        req.lock_deadline,
+        &mut before_live_check,
+    );
     let pending_dirty = prune_stale_pending_slots_with_hook(
         home,
+        locks,
         &mut pending,
         Some(&gitdir_key),
+        req.lock_deadline,
         &mut before_live_check,
     );
     if refresh_previous_ports_with_probe(&mut slots, &mut probe) {
@@ -1586,8 +1594,20 @@ where
         let _slots_lock = locks.acquire_slots(req.lock_deadline)?;
         let mut slots = read_json_optional::<SlotsState>(&home.slots_path())?.unwrap_or_default();
         let mut pending = load_pending_slots(home)?;
-        let _ = prune_stale_slots(home, &mut slots, Some(&gitdir_key));
-        let _ = prune_stale_pending_slots(home, &mut pending, Some(&gitdir_key));
+        let _ = prune_stale_slots(
+            home,
+            locks,
+            &mut slots,
+            Some(&gitdir_key),
+            req.lock_deadline,
+        );
+        let _ = prune_stale_pending_slots(
+            home,
+            locks,
+            &mut pending,
+            Some(&gitdir_key),
+            req.lock_deadline,
+        );
         let _ = refresh_previous_ports(&mut slots);
 
         let existing = slots.entries.get(&gitdir_key).cloned();
@@ -2315,16 +2335,27 @@ pub(crate) fn check_recomputed_slot_against_saved_reservations(
 
 fn prune_stale_pending_slots(
     home: &GroveHome,
+    locks: &LockManager,
     pending: &mut PendingSlotsState,
     preserve_gitdir_key: Option<&str>,
+    lock_deadline: Option<Instant>,
 ) -> bool {
-    prune_stale_pending_slots_with_hook(home, pending, preserve_gitdir_key, &mut |_| {})
+    prune_stale_pending_slots_with_hook(
+        home,
+        locks,
+        pending,
+        preserve_gitdir_key,
+        lock_deadline,
+        &mut |_| {},
+    )
 }
 
 fn prune_stale_pending_slots_with_hook<FBeforeLiveCheck>(
     home: &GroveHome,
+    locks: &LockManager,
     pending: &mut PendingSlotsState,
     preserve_gitdir_key: Option<&str>,
+    lock_deadline: Option<Instant>,
     before_live_check: &mut FBeforeLiveCheck,
 ) -> bool
 where
@@ -2332,8 +2363,10 @@ where
 {
     prune_stale_entries_with_hook(
         home,
+        locks,
         &mut pending.entries,
         preserve_gitdir_key,
+        lock_deadline,
         before_live_check,
     )
 }
@@ -2448,16 +2481,27 @@ fn build_assignment_for_slot(
 
 fn prune_stale_slots(
     home: &GroveHome,
+    locks: &LockManager,
     slots: &mut SlotsState,
     preserve_gitdir_key: Option<&str>,
+    lock_deadline: Option<Instant>,
 ) -> bool {
-    prune_stale_slots_with_hook(home, slots, preserve_gitdir_key, &mut |_| {})
+    prune_stale_slots_with_hook(
+        home,
+        locks,
+        slots,
+        preserve_gitdir_key,
+        lock_deadline,
+        &mut |_| {},
+    )
 }
 
 fn prune_stale_slots_with_hook<FBeforeLiveCheck>(
     home: &GroveHome,
+    locks: &LockManager,
     slots: &mut SlotsState,
     preserve_gitdir_key: Option<&str>,
+    lock_deadline: Option<Instant>,
     before_live_check: &mut FBeforeLiveCheck,
 ) -> bool
 where
@@ -2465,22 +2509,26 @@ where
 {
     prune_stale_entries_with_hook(
         home,
+        locks,
         &mut slots.entries,
         preserve_gitdir_key,
+        lock_deadline,
         before_live_check,
     )
 }
 
 fn prune_stale_entries_with_hook<V, FBeforeLiveCheck>(
     home: &GroveHome,
+    locks: &LockManager,
     entries: &mut BTreeMap<String, V>,
     preserve_gitdir_key: Option<&str>,
+    lock_deadline: Option<Instant>,
     before_live_check: &mut FBeforeLiveCheck,
 ) -> bool
 where
     FBeforeLiveCheck: FnMut(&str),
 {
-    let Ok(_prune_lock) = LockManager::from_home(home).acquire_quarantine_prune(None) else {
+    let Ok(_prune_lock) = locks.acquire_quarantine_prune(lock_deadline) else {
         // Fail closed if we cannot serialize with quarantine `PreRename` publication.
         return false;
     };
@@ -10124,13 +10172,17 @@ mod tests {
         let mut pending_stale: PendingSlotsState = read_json(&pending_slots_path(&home)).unwrap();
         assert!(prune_stale_slots_with_hook(
             &home,
+            &locks,
             &mut slots_stale,
+            None,
             None,
             &mut |_| {}
         ));
         assert!(prune_stale_pending_slots_with_hook(
             &home,
+            &locks,
             &mut pending_stale,
+            None,
             None,
             &mut |_| {}
         ));
@@ -10310,5 +10362,158 @@ mod tests {
         );
 
         rollback_quarantine(&git, &aq2).expect("cleanup quarantine 2");
+    }
+
+    #[test]
+    fn prune_stale_slots_and_allocation_honor_lock_deadline_when_prune_lock_contended() {
+        use super::{prune_stale_pending_slots, prune_stale_slots};
+
+        let (_tmp, home, wt1, gd1, wt2, gd2) = setup_repo_with_two_worktrees();
+        let locks = LockManager::from_home(&home);
+        let cfg = PortsConfig {
+            base_stride: 1,
+            vars: BTreeMap::from([("PORT".to_string(), 38800)]),
+            files: BTreeMap::new(),
+        };
+
+        let a1 = allocate_or_get_slot_with_probe(
+            &home,
+            &locks,
+            &SlotRequest {
+                repo_id: "repo-deadline".to_string(),
+                gitdir: gd1.clone(),
+                worktree_path: wt1.clone(),
+                ports_config: cfg.clone(),
+                is_primary: false,
+                lock_deadline: None,
+            },
+            |_| PortProbeStatus::Available,
+        )
+        .expect("alloc wt1");
+        assert_eq!(a1.slot, 1);
+
+        let gd1_key = gd1.to_str().unwrap().to_string();
+        let mut pending = PendingSlotsState::default();
+        pending.entries.insert(
+            gd1_key.clone(),
+            PendingSlotReservation {
+                repo_id: "repo-deadline".to_string(),
+                worktree_path: wt1.to_str().unwrap().to_string(),
+                slot: 1,
+                extra_slots: Vec::new(),
+                ports: vec![38801],
+            },
+        );
+        save_pending_slots(&home, &pending).expect("save pending");
+
+        // Make wt1 appear stale on disk so pruning would drop gd1 if the prune lock succeeded.
+        fs::remove_dir_all(&wt1).expect("remove wt1");
+        fs::remove_dir_all(&gd1).expect("remove gd1");
+
+        // Hold `quarantine-prune.lock` in another thread until after the deadline-bounded calls return.
+        let home_bg = home.clone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let guard = LockManager::from_home(&home_bg)
+                .acquire_quarantine_prune(None)
+                .expect("acquire quarantine-prune lock in background");
+            ready_tx.send(()).expect("signal ready");
+            release_rx.recv().expect("wait for release signal");
+            drop(guard);
+        });
+        ready_rx.recv().expect("wait for background lock holder");
+
+        let mut slots_copy: SlotsState = read_json(&home.slots_path()).expect("read slots");
+        let mut pending_copy: PendingSlotsState =
+            read_json(&pending_slots_path(&home)).expect("read pending");
+
+        let start = Instant::now();
+        assert!(!prune_stale_slots(
+            &home,
+            &locks,
+            &mut slots_copy,
+            None,
+            Some(Instant::now() + Duration::from_millis(50)),
+        ));
+        assert!(!prune_stale_pending_slots(
+            &home,
+            &locks,
+            &mut pending_copy,
+            None,
+            Some(Instant::now() + Duration::from_millis(50)),
+        ));
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "stale-slot pruning must honor lock_deadline rather than stalling"
+        );
+        assert!(
+            slots_copy.entries.contains_key(&gd1_key),
+            "slots.json entries must be retained when prune lock times out"
+        );
+        assert!(
+            pending_copy.entries.contains_key(&gd1_key),
+            "slots-pending.json entries must be retained when prune lock times out"
+        );
+
+        let alloc_start = Instant::now();
+        let a2 = allocate_or_get_slot_with_probe(
+            &home,
+            &locks,
+            &SlotRequest {
+                repo_id: "repo-deadline".to_string(),
+                gitdir: gd2,
+                worktree_path: wt2,
+                ports_config: cfg,
+                is_primary: false,
+                lock_deadline: Some(Instant::now() + Duration::from_millis(50)),
+            },
+            |_| PortProbeStatus::Available,
+        )
+        .expect("slot allocation must complete within deadline even when prune lock is contended");
+        assert!(
+            alloc_start.elapsed() < Duration::from_secs(2),
+            "slot allocation must return promptly past prune lock deadline"
+        );
+        assert_eq!(
+            a2.slot, 2,
+            "slot allocation must retain unpruned gd1 slot 1 and allocate slot 2"
+        );
+
+        let slots_on_disk: SlotsState = read_json(&home.slots_path()).expect("read slots after");
+        assert!(
+            slots_on_disk.entries.contains_key(&gd1_key),
+            "slots.json on disk must retain gd1 when prune lock timed out"
+        );
+        let pending_on_disk: PendingSlotsState =
+            read_json(&pending_slots_path(&home)).expect("read pending after");
+        assert!(
+            pending_on_disk.entries.contains_key(&gd1_key),
+            "slots-pending.json on disk must retain gd1 when prune lock timed out"
+        );
+
+        release_tx.send(()).expect("release background prune lock");
+        holder.join().expect("join background lock holder");
+
+        // Once the prune lock is released, stale pruning works normally.
+        let mut slots_after: SlotsState = read_json(&home.slots_path()).expect("read slots");
+        let mut pending_after: PendingSlotsState =
+            read_json(&pending_slots_path(&home)).expect("read pending");
+        assert!(prune_stale_slots(
+            &home,
+            &locks,
+            &mut slots_after,
+            None,
+            Some(Instant::now() + Duration::from_secs(1)),
+        ));
+        assert!(prune_stale_pending_slots(
+            &home,
+            &locks,
+            &mut pending_after,
+            None,
+            Some(Instant::now() + Duration::from_secs(1)),
+        ));
+        assert!(!slots_after.entries.contains_key(&gd1_key));
+        assert!(!pending_after.entries.contains_key(&gd1_key));
     }
 }

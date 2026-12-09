@@ -745,6 +745,7 @@ fn validate_flagged_utf8(flagged: &FlaggedEditsReport) -> Result<(), GroveError>
         .iter()
         .chain(&flagged.skip_worktree_modified)
         .chain(&flagged.lossy_clean_filter_paths)
+        .chain(&flagged.indeterminate_filtered)
     {
         path_to_utf8_str(path, "flagged path")?;
     }
@@ -1301,10 +1302,15 @@ fn build_index_and_worktree_commits(
 
     let wt_root = SafeRoot::open(wt)?;
 
-    // Preserve raw working-tree bytes for any modified tracked file with a lossy clean filter.
+    // Preserve raw working-tree bytes for any modified tracked file with a lossy or indeterminate clean filter.
     if let Some(flagged_report) = flagged {
         let mut raw_filtered_bytes = 0u64;
-        for rel in &flagged_report.lossy_clean_filter_paths {
+        let raw_filtered_set: BTreeSet<&PathBuf> = flagged_report
+            .lossy_clean_filter_paths
+            .iter()
+            .chain(&flagged_report.indeterminate_filtered)
+            .collect();
+        for rel in raw_filtered_set {
             let rel_str = path_to_utf8_str(rel, "lossy clean-filter path")?;
             match wt_root.lstat_kind(rel)? {
                 Some((_, SafeFileType::Regular)) => {
@@ -1438,6 +1444,7 @@ fn build_index_and_worktree_commits(
         let mut clear_assume = Vec::new();
         clear_assume.extend(flagged_report.assume_unchanged_modified.iter().cloned());
         clear_assume.extend(flagged_report.lossy_clean_filter_paths.iter().cloned());
+        clear_assume.extend(flagged_report.indeterminate_filtered.iter().cloned());
         clear_assume.sort();
         clear_assume.dedup();
         if !clear_assume.is_empty() {
@@ -1456,6 +1463,7 @@ fn build_index_and_worktree_commits(
         let mut clear_skip = Vec::new();
         clear_skip.extend(flagged_report.skip_worktree_modified.iter().cloned());
         clear_skip.extend(flagged_report.lossy_clean_filter_paths.iter().cloned());
+        clear_skip.extend(flagged_report.indeterminate_filtered.iter().cloned());
         clear_skip.sort();
         clear_skip.dedup();
         if !clear_skip.is_empty() {
@@ -1479,6 +1487,7 @@ fn build_index_and_worktree_commits(
         w_path_set.extend(flagged_report.assume_unchanged_modified.iter().cloned());
         w_path_set.extend(flagged_report.skip_worktree_modified.iter().cloned());
         w_path_set.extend(flagged_report.lossy_clean_filter_paths.iter().cloned());
+        w_path_set.extend(flagged_report.indeterminate_filtered.iter().cloned());
     }
 
     let mut w_paths = Vec::with_capacity(w_path_set.len());

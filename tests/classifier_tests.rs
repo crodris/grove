@@ -1487,44 +1487,44 @@ fn detect_flagged_edits_supports_repo_relative_and_path_filters_with_tampered_wo
     fs::write(wt.join("edited.path"), "echo edited\n").unwrap();
 
     let git = GitRunner::new();
+    let attr_before = fs::read_to_string(wt.join(".gitattributes")).unwrap();
 
-    // 1. Dry-run MUST match the real report AND must NOT run filters in the real worktree.
+    // 1. Dry-run MUST NEVER execute external clean/smudge filters (neither relative nor absolute
+    //    writes!) and MUST report all filtered paths in `indeterminate_filtered` before any repair.
     let dry_rep = detect_flagged_edits_with_trust_for_dry_run(&git, &gitdir, &wt, true)
         .expect("dry-run repo-relative + PATH filter scan");
+    assert!(!dry_rep.is_empty());
     assert!(
         !wt.join("repo-rel-side-effect.txt").exists(),
         "dry-run must NOT execute clean filters with cwd in real worktree"
     );
     assert!(
-        mutator_sentinel.exists(),
-        "mutator ran inside isolated dry-run scratch worktree"
+        !mutator_sentinel.exists(),
+        "dry-run must NOT execute mutator filter"
     );
     assert!(
         !evil_sentinel.exists(),
         "dry-run must NEVER trigger evil filter"
     );
-    // Notice mutator wrote to `wt.join(".gitattributes")` because its command string had absolute path,
-    // so restore `wt/.gitattributes` cleanly before running the real-run check!
-    fs::remove_file(&mutator_sentinel).unwrap();
-    fs::write(
-        wt.join(".gitattributes"),
-        concat!(
-            "a.mut filter=mutator\n",
-            "*.rel filter=reponorm\n",
-            "*.path filter=pathfilt\n",
-        ),
-    )
-    .unwrap();
-
-    let expected_assume = vec![
-        PathBuf::from("a.mut"),
-        PathBuf::from("dirty.rel"),
-        PathBuf::from("edited.path"),
-    ];
-    let expected_lossy = vec![PathBuf::from("sub/lossy [1].rel")];
-    assert_eq!(dry_rep.assume_unchanged_modified, expected_assume);
+    assert_eq!(
+        fs::read_to_string(wt.join(".gitattributes")).unwrap(),
+        attr_before,
+        "dry-run MUST leave wt/.gitattributes 100% untouched before any repair"
+    );
+    assert!(dry_rep.assume_unchanged_modified.is_empty());
     assert!(dry_rep.skip_worktree_modified.is_empty());
-    assert_eq!(dry_rep.lossy_clean_filter_paths, expected_lossy);
+    assert!(dry_rep.lossy_clean_filter_paths.is_empty());
+    assert_eq!(
+        dry_rep.indeterminate_filtered,
+        vec![
+            PathBuf::from("a.mut"),
+            PathBuf::from("clean.path"),
+            PathBuf::from("clean.rel"),
+            PathBuf::from("dirty.rel"),
+            PathBuf::from("edited.path"),
+            PathBuf::from("sub/lossy [1].rel"),
+        ]
+    );
 
     // 2. Real run MUST execute repo-relative `./scripts/normalize` & `./scripts/denormalize` and
     //    PATH-based `tr`, while still honoring pinned HEAD attributes even after wt/.gitattributes is tampered.
@@ -1539,7 +1539,20 @@ fn detect_flagged_edits_supports_repo_relative_and_path_filters_with_tampered_wo
         wt.join("repo-rel-side-effect.txt").exists(),
         "real run executes clean filter in real worktree context"
     );
-    assert_eq!(real_rep, dry_rep);
+    assert_eq!(
+        real_rep.assume_unchanged_modified,
+        vec![
+            PathBuf::from("a.mut"),
+            PathBuf::from("dirty.rel"),
+            PathBuf::from("edited.path"),
+        ]
+    );
+    assert!(real_rep.skip_worktree_modified.is_empty());
+    assert_eq!(
+        real_rep.lossy_clean_filter_paths,
+        vec![PathBuf::from("sub/lossy [1].rel")]
+    );
+    assert!(real_rep.indeterminate_filtered.is_empty());
 }
 
 #[test]
@@ -1624,5 +1637,259 @@ fn detect_flagged_edits_declines_oversized_gitattributes_via_batch_check() {
             .windows(2)
             .any(|w| w == ["cat-file", "--batch"])),
         "oversized snapshot MUST NOT invoke `cat-file --batch`; log:\n{log}"
+    );
+}
+
+#[test]
+fn detect_flagged_edits_preserves_relative_include_alongside_direct_config_drivers() {
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(
+        ".gitattributes",
+        "*.inc filter=incflt\n*.dir filter=directflt\n",
+        "add gitattributes for relative include test",
+    );
+    repo.commit_file("a.inc", "keep=1\n", "add a.inc");
+    repo.commit_file("b.dir", "keep=2\n", "add b.dir");
+
+    let wt = repo.add_worktree("wt-include", "feat/include");
+    let gitdir = wt_gitdir(&wt);
+    git_ok(
+        &wt,
+        &["update-index", "--assume-unchanged", "a.inc", "b.dir"],
+    );
+
+    // Define `filter.incflt` in `.git/filters.inc` loaded via relative `[include] path = filters.inc`,
+    // alongside `filter.directflt` defined directly in `.git/config`.
+    let common_dir = repo.common_dir();
+    fs::write(
+        common_dir.join("filters.inc"),
+        "[filter \"incflt\"]\n\tclean = grep -v '^LOCAL:' || true\n\tsmudge = cat\n",
+    )
+    .unwrap();
+    let cfg_path = common_dir.join("config");
+    let mut cfg_text = fs::read_to_string(&cfg_path).unwrap();
+    cfg_text.push_str(
+        "\n[include]\n\tpath = filters.inc\n[filter \"directflt\"]\n\tclean = grep -v '^LOCAL:' || true\n\tsmudge = cat\n",
+    );
+    fs::write(&cfg_path, cfg_text).unwrap();
+
+    fs::write(wt.join("a.inc"), "keep=1\nLOCAL:from-inc=1\n").unwrap();
+    fs::write(wt.join("b.dir"), "keep=2\nLOCAL:from-direct=1\n").unwrap();
+
+    let git = GitRunner::new();
+    let rep = detect_flagged_edits_with_trust(&git, &gitdir, &wt, true)
+        .expect("detect with relative [include] filter config");
+    assert_eq!(
+        rep.lossy_clean_filter_paths,
+        vec![PathBuf::from("a.inc"), PathBuf::from("b.dir")]
+    );
+    assert!(rep.indeterminate_filtered.is_empty());
+}
+
+#[test]
+fn detect_flagged_edits_marks_status_word_filter_names_indeterminate_without_disabling_other_paths()
+{
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(
+        ".gitattributes",
+        "*.settxt filter=set\n*.flt filter=striplocal\n",
+        "add status-word filter attributes",
+    );
+    repo.commit_file("a.settxt", "keep=1\n", "add a.settxt");
+    repo.commit_file("app.flt", "keep=2\n", "add app.flt");
+    repo.commit_file("plain.txt", "plain\n", "add plain.txt");
+
+    let wt = repo.add_worktree("wt-status-word", "feat/status-word");
+    let gitdir = wt_gitdir(&wt);
+    git_ok(
+        &wt,
+        &[
+            "update-index",
+            "--assume-unchanged",
+            "a.settxt",
+            "app.flt",
+            "plain.txt",
+        ],
+    );
+
+    repo.git(&["config", "filter.set.clean", "grep -v '^LOCAL:' || true"]);
+    repo.git(&["config", "filter.set.smudge", "cat"]);
+    repo.git(&[
+        "config",
+        "filter.striplocal.clean",
+        "grep -v '^LOCAL:' || true",
+    ]);
+    repo.git(&["config", "filter.striplocal.smudge", "cat"]);
+
+    fs::write(wt.join("a.settxt"), "keep=1\nLOCAL:secret=1\n").unwrap();
+    fs::write(wt.join("app.flt"), "keep=2\nLOCAL:secret=2\n").unwrap();
+
+    let git = GitRunner::new();
+    let rep = detect_flagged_edits_with_trust(&git, &gitdir, &wt, true)
+        .expect("status-word filter name must report indeterminate rather than clear");
+    assert!(!rep.is_empty());
+    assert_eq!(rep.indeterminate_filtered, vec![PathBuf::from("a.settxt")]);
+    assert_eq!(rep.lossy_clean_filter_paths, vec![PathBuf::from("app.flt")]);
+    assert_eq!(
+        rep.assume_unchanged_modified,
+        vec![PathBuf::from("app.flt")]
+    );
+}
+
+#[test]
+fn detect_flagged_edits_isolates_unrepresentable_newline_pathname_from_other_filter_checks() {
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(
+        ".gitattributes",
+        "*.flt filter=striplocal\n",
+        "add filter attributes",
+    );
+    fs::write(repo.path.join("bad\nname.txt"), "hello\n").unwrap();
+    fs::write(repo.path.join("app.flt"), "keep=1\n").unwrap();
+    repo.git(&["add", "bad\nname.txt", "app.flt"]);
+    repo.git(&["commit", "-m", "add newline filename and app.flt"]);
+
+    let wt = repo.add_worktree("wt-nl-path", "feat/nl-path");
+    let gitdir = wt_gitdir(&wt);
+    git_ok(
+        &wt,
+        &[
+            "update-index",
+            "--assume-unchanged",
+            "bad\nname.txt",
+            "app.flt",
+        ],
+    );
+
+    repo.git(&[
+        "config",
+        "filter.striplocal.clean",
+        "grep -v '^LOCAL:' || true",
+    ]);
+    repo.git(&["config", "filter.striplocal.smudge", "cat"]);
+
+    fs::write(wt.join("app.flt"), "keep=1\nLOCAL:secret=1\n").unwrap();
+
+    let git = GitRunner::new();
+    let rep = detect_flagged_edits_with_trust(&git, &gitdir, &wt, true)
+        .expect("unrepresentable filename must not disable other filter checks");
+    assert!(!rep.is_empty());
+    assert_eq!(
+        rep.indeterminate_filtered,
+        vec![PathBuf::from("bad\nname.txt")]
+    );
+    assert_eq!(rep.lossy_clean_filter_paths, vec![PathBuf::from("app.flt")]);
+}
+
+#[test]
+fn detect_flagged_edits_attr_preflight_never_fetches_missing_promisor_gitattributes() {
+    let tmp = TempDir::new().expect("tempdir");
+    let root = canonical(tmp.path());
+    let origin = root.join("origin.git");
+    let seed = root.join("seed");
+    let clone = root.join("partial-clone");
+    fs::create_dir_all(&origin).unwrap();
+    fs::create_dir_all(&seed).unwrap();
+
+    git_ok(&origin, &["init", "--bare", "-b", "main"]);
+    git_ok(&origin, &["config", "uploadpack.allowFilter", "true"]);
+    git_ok(
+        &origin,
+        &["config", "uploadpack.allowanysha1inwant", "true"],
+    );
+
+    git_ok(&seed, &["init", "-b", "main"]);
+    git_ok(&seed, &["config", "user.name", "Grove Test"]);
+    git_ok(&seed, &["config", "user.email", "grove-test@example.com"]);
+    git_ok(&seed, &["config", "commit.gpgsign", "false"]);
+    fs::create_dir_all(seed.join("dir1")).unwrap();
+    fs::create_dir_all(seed.join("dir2")).unwrap();
+    fs::write(seed.join("dir1/app.flt"), "HELLO\n").unwrap();
+    fs::write(seed.join("dir2/.gitattributes"), "*.flt filter=norm\n").unwrap();
+    git_ok(&seed, &["add", "."]);
+    git_ok(&seed, &["commit", "-m", "init partial attr fixture"]);
+    let missing_attr_oid = git_ok(&seed, &["rev-parse", "HEAD:dir2/.gitattributes"]);
+    git_ok(
+        &seed,
+        &["push", origin.to_str().unwrap(), "HEAD:refs/heads/main"],
+    );
+
+    let origin_url = format!("file://{}", origin.display());
+    git_ok(
+        &root,
+        &[
+            "clone",
+            "--filter=blob:none",
+            "--sparse",
+            &origin_url,
+            clone.to_str().unwrap(),
+        ],
+    );
+    git_ok(&clone, &["sparse-checkout", "set", "dir1"]);
+    git_ok(&clone, &["config", "filter.norm.clean", "tr 'a-z' 'A-Z'"]);
+    git_ok(&clone, &["config", "filter.norm.smudge", "tr 'A-Z' 'a-z'"]);
+
+    let missing_before = git_ok(
+        &clone,
+        &["rev-list", "--objects", "--missing=print", "HEAD"],
+    );
+    assert!(
+        missing_before
+            .lines()
+            .any(|l| l.trim() == format!("?{missing_attr_oid}")),
+        "dir2/.gitattributes blob {missing_attr_oid} must start unfetched:\n{missing_before}"
+    );
+
+    let upload_pack_sentinel = root.join("attr-preflight-upload-pack-ran");
+    let upload_pack_wrapper = root.join("trap-upload-pack.sh");
+    fs::write(
+        &upload_pack_wrapper,
+        format!(
+            "#!/bin/sh\ntouch '{}'\nexec git-upload-pack \"$@\"\n",
+            upload_pack_sentinel.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&upload_pack_wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    git_ok(
+        &clone,
+        &[
+            "config",
+            "remote.origin.uploadpack",
+            upload_pack_wrapper.to_str().unwrap(),
+        ],
+    );
+
+    let git = GitRunner::new();
+    let gitdir = wt_gitdir(&clone);
+
+    let err_real = detect_flagged_edits_with_trust(&git, &gitdir, &clone, true)
+        .expect_err("missing promisor .gitattributes with active filter must fail closed");
+    assert!(
+        matches!(err_real, grove::exit::GroveError::SafetyRefusal(_)),
+        "expected SafetyRefusal, got: {err_real:?}"
+    );
+    let err_dry = detect_flagged_edits_with_trust_for_dry_run(&git, &gitdir, &clone, true)
+        .expect_err(
+            "dry-run with missing promisor .gitattributes and active filter must fail closed",
+        );
+    assert!(
+        matches!(err_dry, grove::exit::GroveError::SafetyRefusal(_)),
+        "expected SafetyRefusal, got: {err_dry:?}"
+    );
+    assert!(
+        !upload_pack_sentinel.exists(),
+        "attribute preflight MUST NEVER invoke promisor upload-pack"
+    );
+
+    let missing_after = git_ok(
+        &clone,
+        &["rev-list", "--objects", "--missing=print", "HEAD"],
+    );
+    assert!(
+        missing_after
+            .lines()
+            .any(|l| l.trim() == format!("?{missing_attr_oid}")),
+        "dir2/.gitattributes blob {missing_attr_oid} must remain unfetched:\n{missing_after}"
     );
 }

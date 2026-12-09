@@ -1426,34 +1426,51 @@ fn check_keep_guards(
     }
 
     // Guard 4: Clean-filter-aware `flagged_edits()` (only on verified FullTrust checkouts).
-    let flagged = if dry_run {
-        match detect_flagged_edits_with_trust_for_dry_run(git, gitdir, check_wt, clean_filter_aware)
-        {
-            Ok(rep) => rep,
-            Err(GroveError::SafetyRefusal(reason))
-                if reason.starts_with("dry-run scratch worktree ") =>
-            {
-                return Ok(KeepGuardsResult::Keep(format!("kept: {reason}")));
-            }
-            Err(err) => return Err(err),
-        }
+    let flagged_res = if dry_run {
+        detect_flagged_edits_with_trust_for_dry_run(git, gitdir, check_wt, clean_filter_aware)
     } else {
-        detect_flagged_edits_with_trust(git, gitdir, check_wt, clean_filter_aware)?
+        detect_flagged_edits_with_trust(git, gitdir, check_wt, clean_filter_aware)
+    };
+    let flagged = match flagged_res {
+        Ok(rep) => rep,
+        Err(GroveError::SafetyRefusal(reason)) if reason.contains("missing local") => {
+            return Ok(KeepGuardsResult::Keep(format!("kept: {reason}")));
+        }
+        Err(err) => return Err(err),
     };
     if !flagged.is_empty() {
-        let mut paths = Vec::new();
-        for p in flagged
-            .assume_unchanged_modified
-            .iter()
-            .chain(&flagged.skip_worktree_modified)
-            .chain(&flagged.lossy_clean_filter_paths)
-            .take(5)
+        let format_paths = |iter: std::iter::Take<std::slice::Iter<'_, PathBuf>>| -> String {
+            iter.map(|p| {
+                let s = p.to_string_lossy();
+                if s.chars().any(char::is_control) {
+                    s.escape_default().to_string()
+                } else {
+                    s.into_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+        };
+        if !flagged.assume_unchanged_modified.is_empty()
+            || !flagged.skip_worktree_modified.is_empty()
+            || !flagged.lossy_clean_filter_paths.is_empty()
         {
-            paths.push(p.display().to_string());
+            let combined: Vec<PathBuf> = flagged
+                .assume_unchanged_modified
+                .iter()
+                .chain(&flagged.skip_worktree_modified)
+                .chain(&flagged.lossy_clean_filter_paths)
+                .take(5)
+                .cloned()
+                .collect();
+            return Ok(KeepGuardsResult::Keep(format!(
+                "kept: flagged working-tree edits: {}",
+                format_paths(combined.iter().take(5))
+            )));
         }
         return Ok(KeepGuardsResult::Keep(format!(
-            "kept: flagged working-tree edits: {}",
-            paths.join(", ")
+            "kept: cannot evaluate configured clean filter for flagged file(s) without an isolated write boundary (or indeterminate attribute/pathname): {}",
+            format_paths(flagged.indeterminate_filtered.iter().take(5))
         )));
     }
 

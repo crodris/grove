@@ -67,7 +67,8 @@ pub fn worktree_quarantine_hash(gitdir: &Path) -> String {
 /// 4. Stops `git fsmonitor--daemon` (best effort).
 /// 5. Atomically renames `<wt_path>` to `<parent>/.grove-quarantine-<pid>-<6hex>` via
 ///    no-replace rename (`renameatx_np(RENAME_EXCL)` on macOS, `renameat2(RENAME_NOREPLACE)`
-///    on Linux with `lstat` fallback), rolling back cleanly with exit `3` on error.
+///    on Linux, refusing with [`GroveError::SafetyRefusal`] if atomic no-replace is unavailable),
+///    rolling back cleanly with exit `3` on error.
 /// 6. Advances & `fsync`s the record to `quarantined`.
 /// 7. Re-checks `<gitdir>` existence (reconstructing & re-locking if externally pruned).
 /// 8. Re-runs same-UID `proc_scan` against `<quarantine-dir>` unless `force_ignore_open_fds`,
@@ -228,6 +229,7 @@ pub fn enter_quarantine(
             }
         };
         if let Err(err) = write_json_atomic(&record_path, &record, 0o600) {
+            let _ = unlink_if_exists(&record_path);
             let _ = remove_dir_if_exists(&admin_backup_dir);
             return Err(err);
         }
@@ -236,21 +238,31 @@ pub fn enter_quarantine(
     // Step 3: Lock worktree unless already locked (handling external prune race right before lock).
     if !was_already_locked {
         if let Err(lock_err) = git_worktree_lock(git, &canon_gitdir, &canon_wt_path, pid) {
-            if lstat_optional(&canon_gitdir)?.is_none() {
-                if let Err(rec_err) = reconstruct_gitdir_from_admin_backup(&record) {
+            match lstat_optional(&canon_gitdir) {
+                Ok(None) => {
+                    if let Err(rec_err) = reconstruct_gitdir_from_admin_backup(&record) {
+                        let _ = unlink_if_exists(&record_path);
+                        let _ = remove_dir_if_exists(&admin_backup_dir);
+                        return Err(rec_err);
+                    }
+                    if let Err(retry_err) =
+                        git_worktree_lock(git, &canon_gitdir, &canon_wt_path, pid)
+                    {
+                        let _ = unlink_if_exists(&record_path);
+                        let _ = remove_dir_if_exists(&admin_backup_dir);
+                        return Err(retry_err);
+                    }
+                }
+                Ok(Some(_)) => {
                     let _ = unlink_if_exists(&record_path);
                     let _ = remove_dir_if_exists(&admin_backup_dir);
-                    return Err(rec_err);
+                    return Err(lock_err);
                 }
-                if let Err(retry_err) = git_worktree_lock(git, &canon_gitdir, &canon_wt_path, pid) {
+                Err(lstat_err) => {
                     let _ = unlink_if_exists(&record_path);
                     let _ = remove_dir_if_exists(&admin_backup_dir);
-                    return Err(retry_err);
+                    return Err(lstat_err);
                 }
-            } else {
-                let _ = unlink_if_exists(&record_path);
-                let _ = remove_dir_if_exists(&admin_backup_dir);
-                return Err(lock_err);
             }
         }
     }
@@ -1299,11 +1311,106 @@ fn validate_gitdir_intact_for_worktree(
         )));
     }
     let commondir_bytes = gd_root.read_capped(Path::new("commondir"), MAX_LOCK_FILE_BYTES)?;
-    if crate::trim_line_endings(&commondir_bytes).is_empty() {
+    let commondir_trimmed = crate::trim_line_endings(&commondir_bytes);
+    let commondir_str = std::str::from_utf8(commondir_trimmed).map_err(|_| {
+        GroveError::SafetyRefusal(format!(
+            "invalid worktree gitdir {}: non-UTF-8 commondir file",
+            gitdir.display()
+        ))
+    })?;
+    if commondir_str.is_empty() {
         return Err(GroveError::SafetyRefusal(format!(
             "invalid worktree gitdir {}: empty commondir file",
             gitdir.display()
         )));
+    }
+    if commondir_str.contains('\0') || commondir_str.contains('\n') || commondir_str.contains('\r')
+    {
+        return Err(GroveError::SafetyRefusal(format!(
+            "invalid worktree gitdir {}: malformed commondir file",
+            gitdir.display()
+        )));
+    }
+    let commondir_target = Path::new(commondir_str);
+    let resolved_commondir = if commondir_target.is_absolute() {
+        commondir_target.to_path_buf()
+    } else {
+        gitdir.join(commondir_target)
+    };
+    let canon_commondir = fs::canonicalize(&resolved_commondir).map_err(|err| {
+        GroveError::SafetyRefusal(format!(
+            "invalid worktree gitdir {}: invalid commondir target {} ({err})",
+            gitdir.display(),
+            resolved_commondir.display()
+        ))
+    })?;
+    if !canon_commondir.is_dir() {
+        return Err(GroveError::SafetyRefusal(format!(
+            "invalid worktree gitdir {}: commondir target {} is not a directory",
+            gitdir.display(),
+            canon_commondir.display()
+        )));
+    }
+    let common_root = SafeRoot::open(&canon_commondir).map_err(|err| {
+        GroveError::SafetyRefusal(format!(
+            "invalid worktree gitdir {}: commondir target {} is unreadable ({err})",
+            gitdir.display(),
+            canon_commondir.display()
+        ))
+    })?;
+    let common_head_ok = matches!(
+        common_root
+            .lstat_kind(Path::new("HEAD"))
+            .map_err(|err| GroveError::SafetyRefusal(format!(
+                "invalid worktree gitdir {}: failed to inspect commondir {} HEAD ({err})",
+                gitdir.display(),
+                canon_commondir.display()
+            )))?,
+        Some((_, SafeFileType::Regular))
+    );
+    let common_objects_ok = matches!(
+        common_root
+            .lstat_kind(Path::new("objects"))
+            .map_err(|err| GroveError::SafetyRefusal(format!(
+                "invalid worktree gitdir {}: failed to inspect commondir {} objects ({err})",
+                gitdir.display(),
+                canon_commondir.display()
+            )))?,
+        Some((_, SafeFileType::Dir))
+    );
+    if !common_head_ok || !common_objects_ok {
+        return Err(GroveError::SafetyRefusal(format!(
+            "invalid worktree gitdir {}: commondir target {} is not a valid Git common directory",
+            gitdir.display(),
+            canon_commondir.display()
+        )));
+    }
+    let canon_gitdir = fs::canonicalize(gitdir).map_err(|err| {
+        GroveError::SafetyRefusal(format!(
+            "invalid worktree gitdir {}: cannot canonicalize for commondir verification ({err})",
+            gitdir.display()
+        ))
+    })?;
+    if let Some(worktrees_dir) = canon_gitdir.parent() {
+        if worktrees_dir.file_name() == Some(OsStr::new("worktrees")) {
+            if let Some(expected_common) = worktrees_dir.parent() {
+                let canon_expected_common = fs::canonicalize(expected_common).map_err(|err| {
+                    GroveError::SafetyRefusal(format!(
+                        "invalid worktree gitdir {}: cannot canonicalize expected commondir {} ({err})",
+                        gitdir.display(),
+                        expected_common.display()
+                    ))
+                })?;
+                if canon_commondir != canon_expected_common {
+                    return Err(GroveError::SafetyRefusal(format!(
+                        "invalid worktree gitdir {}: commondir mismatch (expected {}, got {})",
+                        gitdir.display(),
+                        canon_expected_common.display(),
+                        canon_commondir.display()
+                    )));
+                }
+            }
+        }
     }
     let raw_backlink = gd_root.read_capped(Path::new("gitdir"), MAX_LOCK_FILE_BYTES)?;
     let trimmed = crate::trim_line_endings(&raw_backlink);
@@ -1455,6 +1562,8 @@ pub(crate) fn rename_dir_noreplace(
         &src_leaf_cstr,
         dst_parent_fd.as_raw_fd(),
         &dst_leaf_cstr,
+        src_dir,
+        dst_dir,
     )?;
 
     if outcome == RenameOutcome::Renamed {
@@ -1466,11 +1575,38 @@ pub(crate) fn rename_dir_noreplace(
     Ok(outcome)
 }
 
+fn is_unsupported_noreplace_errno(errno: i32) -> bool {
+    errno == libc::ENOSYS
+        || errno == libc::EINVAL
+        || errno == libc::ENOTSUP
+        || errno == libc::EOPNOTSUPP
+}
+
+fn classify_noreplace_rename_errno(
+    err: io::Error,
+    src_dir: &Path,
+    dst_dir: &Path,
+) -> Result<RenameOutcome, GroveError> {
+    match err.raw_os_error() {
+        Some(libc::EEXIST) | Some(libc::ENOTEMPTY) => Ok(RenameOutcome::AlreadyExists),
+        Some(errno) if is_unsupported_noreplace_errno(errno) => {
+            Err(GroveError::SafetyRefusal(format!(
+                "filesystem or kernel does not support atomic no-replace directory rename ({} -> {}): {err}",
+                src_dir.display(),
+                dst_dir.display()
+            )))
+        }
+        _ => Err(err.into()),
+    }
+}
+
 fn rename_dir_noreplace_at(
     src_parent_fd: RawFd,
     src_leaf: &CStr,
     dst_parent_fd: RawFd,
     dst_leaf: &CStr,
+    src_dir: &Path,
+    dst_dir: &Path,
 ) -> Result<RenameOutcome, GroveError> {
     #[cfg(target_os = "macos")]
     {
@@ -1486,14 +1622,7 @@ fn rename_dir_noreplace_at(
         if rc == 0 {
             return Ok(RenameOutcome::Renamed);
         }
-        let err = io::Error::last_os_error();
-        match err.raw_os_error() {
-            Some(libc::EEXIST) | Some(libc::ENOTEMPTY) => Ok(RenameOutcome::AlreadyExists),
-            Some(libc::ENOTSUP) | Some(libc::EINVAL) | Some(libc::ENOSYS) => {
-                fallback_lstat_renameat(src_parent_fd, src_leaf, dst_parent_fd, dst_leaf)
-            }
-            _ => Err(err.into()),
-        }
+        classify_noreplace_rename_errno(io::Error::last_os_error(), src_dir, dst_dir)
     }
 
     #[cfg(target_os = "linux")]
@@ -1511,57 +1640,17 @@ fn rename_dir_noreplace_at(
         if rc == 0 {
             return Ok(RenameOutcome::Renamed);
         }
-        let err = io::Error::last_os_error();
-        match err.raw_os_error() {
-            Some(libc::EEXIST) | Some(libc::ENOTEMPTY) => Ok(RenameOutcome::AlreadyExists),
-            Some(libc::ENOSYS)
-            | Some(libc::EINVAL)
-            | Some(libc::EOPNOTSUPP)
-            | Some(libc::EPERM) => {
-                fallback_lstat_renameat(src_parent_fd, src_leaf, dst_parent_fd, dst_leaf)
-            }
-            _ => Err(err.into()),
-        }
+        classify_noreplace_rename_errno(io::Error::last_os_error(), src_dir, dst_dir)
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        fallback_lstat_renameat(src_parent_fd, src_leaf, dst_parent_fd, dst_leaf)
-    }
-}
-
-fn fallback_lstat_renameat(
-    src_parent_fd: RawFd,
-    src_leaf: &CStr,
-    dst_parent_fd: RawFd,
-    dst_leaf: &CStr,
-) -> Result<RenameOutcome, GroveError> {
-    match lstat_at(dst_parent_fd, dst_leaf) {
-        Ok(_) => return Ok(RenameOutcome::AlreadyExists),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err.into()),
-    }
-
-    let rc = retry_eintr(|| unsafe {
-        libc::renameat(
-            src_parent_fd,
-            src_leaf.as_ptr(),
-            dst_parent_fd,
-            dst_leaf.as_ptr(),
-        )
-    });
-    if rc == 0 {
-        Ok(RenameOutcome::Renamed)
-    } else {
-        let err = io::Error::last_os_error();
-        if matches!(
-            err.raw_os_error(),
-            Some(libc::EEXIST) | Some(libc::ENOTEMPTY)
-        ) {
-            Ok(RenameOutcome::AlreadyExists)
-        } else {
-            Err(err.into())
-        }
+        let _ = (src_parent_fd, src_leaf, dst_parent_fd, dst_leaf);
+        Err(GroveError::SafetyRefusal(format!(
+            "filesystem or kernel does not support atomic no-replace directory rename ({} -> {}): unsupported platform",
+            src_dir.display(),
+            dst_dir.display()
+        )))
     }
 }
 
@@ -1919,13 +2008,13 @@ fn fsync_dir_path_best_effort(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::{
-        fallback_lstat_renameat, open_dir_fd, os_str_to_cstr, parse_grove_quarantine_lock_content,
-        rename_dir_noreplace, RenameOutcome,
+        classify_noreplace_rename_errno, parse_grove_quarantine_lock_content, rename_dir_noreplace,
+        RenameOutcome,
     };
     use crate::exit::GroveError;
-    use std::ffi::OsStr;
     use std::fs;
-    use std::os::fd::AsRawFd;
+    use std::io;
+    use std::path::Path;
     use tempfile::TempDir;
 
     #[test]
@@ -1958,7 +2047,50 @@ mod tests {
     }
 
     #[test]
-    fn rename_dir_noreplace_and_fallback_refuse_clobbering_existing_destination() {
+    fn classify_noreplace_rename_errno_maps_unsupported_and_existing_errnos() {
+        let from = Path::new("/tmp/quarantine-src");
+        let to = Path::new("/tmp/quarantine-dst");
+
+        for existing_errno in [libc::EEXIST, libc::ENOTEMPTY] {
+            let outcome = classify_noreplace_rename_errno(
+                io::Error::from_raw_os_error(existing_errno),
+                from,
+                to,
+            )
+            .expect("existing destination errno must return Ok(AlreadyExists)");
+            assert_eq!(outcome, RenameOutcome::AlreadyExists);
+        }
+
+        for unsupported_errno in [libc::ENOSYS, libc::EOPNOTSUPP, libc::ENOTSUP, libc::EINVAL] {
+            let err = classify_noreplace_rename_errno(
+                io::Error::from_raw_os_error(unsupported_errno),
+                from,
+                to,
+            )
+            .expect_err("unsupported atomic no-replace errno must refuse with SafetyRefusal");
+            assert!(
+                matches!(err, GroveError::SafetyRefusal(_)),
+                "errno {unsupported_errno} must yield SafetyRefusal, got {err:?}"
+            );
+            let msg = err.to_string();
+            assert!(
+                msg.contains("does not support atomic no-replace directory rename")
+                    && msg.contains("/tmp/quarantine-src -> /tmp/quarantine-dst"),
+                "unexpected refusal message for errno {unsupported_errno}: {msg}"
+            );
+        }
+
+        let other_err =
+            classify_noreplace_rename_errno(io::Error::from_raw_os_error(libc::EACCES), from, to)
+                .expect_err("unexpected errno must propagate as Io error");
+        assert!(
+            matches!(other_err, GroveError::Io(_)),
+            "expected GroveError::Io for EACCES, got {other_err:?}"
+        );
+    }
+
+    #[test]
+    fn rename_dir_noreplace_succeeds_on_absent_and_refuses_existing_or_symlink() {
         let tmp = TempDir::new().expect("tempdir");
         let src = tmp.path().join("src-dir");
         let dst = tmp.path().join("dst-dir");
@@ -1975,20 +2107,8 @@ mod tests {
         assert!(src.join("file.txt").is_file());
         assert!(dst.join("keep.txt").is_file());
 
-        // Exercise fallback_lstat_renameat directly as well.
-        let parent_fd = open_dir_fd(tmp.path()).expect("open parent");
-        let src_c = os_str_to_cstr(OsStr::new("src-dir")).unwrap();
-        let dst_c = os_str_to_cstr(OsStr::new("dst-dir")).unwrap();
-        let new_c = os_str_to_cstr(OsStr::new("dst-new")).unwrap();
-
         assert_eq!(
-            fallback_lstat_renameat(parent_fd.as_raw_fd(), &src_c, parent_fd.as_raw_fd(), &dst_c)
-                .expect("fallback existing"),
-            RenameOutcome::AlreadyExists
-        );
-        assert_eq!(
-            fallback_lstat_renameat(parent_fd.as_raw_fd(), &src_c, parent_fd.as_raw_fd(), &new_c)
-                .expect("fallback new"),
+            rename_dir_noreplace(&src, &dst_new).expect("noreplace absent"),
             RenameOutcome::Renamed
         );
         assert!(!src.exists());

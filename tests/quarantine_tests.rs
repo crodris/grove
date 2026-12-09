@@ -988,8 +988,7 @@ fn quarantine_backs_up_and_restores_port_recovery_metadata_across_gitdir_prune()
 
     let targets_payload =
         "{\n  \"version\": 1,\n  \"files\": [\".env.local\", \"retired/.env\"]\n}\n";
-    let recovery_payload =
-        "{\n  \"version\": 1,\n  \"target_slot\": 2,\n  \"entries\": [],\n  \"managed_targets\": [\"retired/.env\"]\n}\n";
+    let recovery_payload = "{\n  \"version\": 1,\n  \"target_slot\": 2,\n  \"entries\": [],\n  \"managed_targets\": [\"retired/.env\"]\n}\n";
     fs::write(gd.join("grove-port-targets.json"), targets_payload)
         .expect("write grove-port-targets.json");
     fs::write(gd.join("grove-port-patch-recovery.json"), recovery_payload)
@@ -1269,4 +1268,107 @@ fn rollback_quarantine_retains_backup_and_record_if_reconstruction_leaves_corrup
     assert!(!gd2.join("locked").exists());
     assert!(!aq2.record_path.exists());
     assert!(!Path::new(&aq2.record.admin_backup_dir).exists());
+}
+
+#[test]
+fn rollback_quarantine_retains_backup_and_record_if_commondir_invalid_but_restores_missing_commondir(
+) {
+    let (_home_tmp, home) = init_test_home();
+    let repo = TestRepo::new_local("main");
+    let other_repo = TestRepo::new_local("main");
+    let git = GitRunner::new();
+
+    // Case 1: Worktree already at `original_path`, `<gitdir>/commondir` points to a missing
+    // directory while `admin_backup_dir/commondir` has the real `../..`. Rollback MUST fail
+    // naming `commondir` and MUST retain both `admin_backup_dir` and `record_path`.
+    let wt1 = repo.add_worktree("wt-missing-common-target", "feat/missing-common-target");
+    let gd1 = find_worktree_gitdir(&git, &repo.path, &wt1);
+    let aq1 = enter_quarantine(&home, &git, "repo1", &wt1, &gd1, QuarantineMode::Rm, false)
+        .expect("enter quarantine 1");
+
+    fs::rename(&aq1.record.quarantine_path, &wt1).expect("move wt1 back to original_path");
+    fs::write(gd1.join("commondir"), "../../missing-common-dir\n")
+        .expect("point commondir at missing directory");
+    let backup_commondir1 = Path::new(&aq1.record.admin_backup_dir).join("commondir");
+    assert_eq!(
+        fs::read_to_string(&backup_commondir1).unwrap().trim(),
+        "../.."
+    );
+
+    let err1 = rollback_quarantine(&git, &aq1)
+        .expect_err("rollback must fail when commondir points to missing directory");
+    assert!(
+        err1.to_string().contains("commondir"),
+        "error must name commondir, got: {err1}"
+    );
+    assert!(
+        aq1.record_path.is_file(),
+        "quarantine record must be retained when commondir is broken"
+    );
+    assert!(
+        Path::new(&aq1.record.admin_backup_dir).is_dir() && backup_commondir1.is_file(),
+        "admin_backup_dir and its good commondir must be retained when commondir is broken"
+    );
+
+    // Removing the broken commondir allows retry reconstruction + cleanup to succeed.
+    fs::remove_file(gd1.join("commondir")).expect("remove broken commondir");
+    rollback_quarantine(&git, &aq1).expect("retry after removing broken commondir succeeds");
+    assert!(!aq1.record_path.exists());
+    assert!(!Path::new(&aq1.record.admin_backup_dir).exists());
+
+    // Case 2: `<gitdir>/commondir` points to a different real Git repo's common directory ->
+    // rollback MUST fail naming `commondir` and retain `admin_backup_dir` and `record_path`.
+    let wt2 = repo.add_worktree("wt-wrong-common-repo", "feat/wrong-common-repo");
+    let gd2 = find_worktree_gitdir(&git, &repo.path, &wt2);
+    let aq2 = enter_quarantine(&home, &git, "repo1", &wt2, &gd2, QuarantineMode::Rm, false)
+        .expect("enter quarantine 2");
+
+    fs::rename(&aq2.record.quarantine_path, &wt2).expect("move wt2 back to original_path");
+    let other_common = other_repo.common_dir();
+    fs::write(
+        gd2.join("commondir"),
+        format!("{}\n", other_common.display()),
+    )
+    .expect("point commondir at wrong repo");
+    let backup_commondir2 = Path::new(&aq2.record.admin_backup_dir).join("commondir");
+
+    let err2 = rollback_quarantine(&git, &aq2)
+        .expect_err("rollback must fail when commondir points to wrong repository");
+    assert!(
+        err2.to_string().contains("commondir"),
+        "error must name commondir, got: {err2}"
+    );
+    assert!(
+        aq2.record_path.is_file(),
+        "quarantine record must be retained when commondir points to wrong repository"
+    );
+    assert!(
+        Path::new(&aq2.record.admin_backup_dir).is_dir() && backup_commondir2.is_file(),
+        "admin_backup_dir must be retained when commondir points to wrong repository"
+    );
+
+    fs::remove_file(gd2.join("commondir")).expect("remove wrong commondir");
+    rollback_quarantine(&git, &aq2).expect("retry after removing wrong commondir succeeds");
+    assert!(!aq2.record_path.exists());
+    assert!(!Path::new(&aq2.record.admin_backup_dir).exists());
+
+    // Case 3: Missing `<gitdir>/commondir` is restored from backup and cleans up cleanly.
+    let wt3 = repo.add_worktree("wt-missing-commondir-file", "feat/missing-commondir-file");
+    let gd3 = find_worktree_gitdir(&git, &repo.path, &wt3);
+    let aq3 = enter_quarantine(&home, &git, "repo1", &wt3, &gd3, QuarantineMode::Rm, false)
+        .expect("enter quarantine 3");
+
+    fs::rename(&aq3.record.quarantine_path, &wt3).expect("move wt3 back to original_path");
+    fs::remove_file(gd3.join("commondir")).expect("delete commondir");
+
+    rollback_quarantine(&git, &aq3)
+        .expect("missing commondir must be reconstructed from backup and cleaned up");
+    assert!(wt3.is_dir());
+    assert_eq!(
+        fs::read_to_string(gd3.join("commondir")).unwrap().trim(),
+        "../.."
+    );
+    assert!(!gd3.join("locked").exists());
+    assert!(!aq3.record_path.exists());
+    assert!(!Path::new(&aq3.record.admin_backup_dir).exists());
 }

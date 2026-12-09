@@ -3359,3 +3359,324 @@ fn rescue_post_publication_tmp_cleanup_failure_still_returns_snapshot_and_allows
         "must survive tmp cleanup err\n"
     );
 }
+
+#[test]
+fn rm_refuses_replacement_registration_reusing_same_worktree_gitdir_and_branch() {
+    use std::os::unix::fs::MetadataExt;
+
+    let (_tmp, home_dir, grove_home, home, locks) = init_env();
+    let repo = TestRepo::new_with_origin("main");
+    let git = GitRunner::new();
+
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+
+    // 1. Branch selector: while `rm` waits for `worktree.lock`, delete and recreate the
+    //    worktree at the EXACT SAME worktree path, gitdir path, and branch.
+    let wt = repo.root.join("wt-same-path-race");
+    git_ok(
+        &repo.path,
+        &[
+            "worktree",
+            "add",
+            wt.to_str().unwrap(),
+            "-b",
+            "feat/same-path-race",
+        ],
+    );
+    let orig_gitdir = find_worktree_gitdir(&git, &repo.path, &wt);
+    let orig_gd_ino = fs::metadata(&orig_gitdir).unwrap().ino();
+    fs::write(wt.join("old.txt"), "old registration\n").unwrap();
+
+    let repo_hook = repo.path.clone();
+    let common_hook = repo.common_dir();
+    let wt_hook = wt.clone();
+    let orig_gd_hook = orig_gitdir.clone();
+    let err_branch = run_rm_with_prelock_hook(
+        &home,
+        &locks,
+        &git,
+        &repo.path,
+        &RmOptions {
+            target: "feat/same-path-race".to_string(),
+            force: true,
+            allow_large_rescue: false,
+            skip_special_files: false,
+        },
+        move || {
+            git_ok(
+                &repo_hook,
+                &["worktree", "remove", "--force", wt_hook.to_str().unwrap()],
+            );
+            // Bump inodes before recreating at the exact same paths to prevent OS inode reuse.
+            fs::create_dir_all(common_hook.join("inode-bump-1")).unwrap();
+            fs::create_dir_all(wt_hook.parent().unwrap().join(".inode-bump-1")).unwrap();
+            git_ok(
+                &repo_hook,
+                &[
+                    "worktree",
+                    "add",
+                    wt_hook.to_str().unwrap(),
+                    "feat/same-path-race",
+                ],
+            );
+            assert!(
+                orig_gd_hook.is_dir(),
+                "replacement must reuse exact gitdir path"
+            );
+            fs::write(wt_hook.join("replacement.txt"), "must survive\n").unwrap();
+            Ok(())
+        },
+    )
+    .expect_err("rm by branch must refuse replacement registration reusing both paths");
+
+    assert!(
+        matches!(err_branch, GroveError::SafetyRefusal(_)),
+        "expected SafetyRefusal, got {err_branch:?}"
+    );
+    assert_ne!(
+        fs::metadata(&orig_gitdir).unwrap().ino(),
+        orig_gd_ino,
+        "replacement gitdir should have a fresh inode"
+    );
+    assert!(wt.is_dir() && orig_gitdir.is_dir());
+    assert_eq!(
+        fs::read_to_string(wt.join("replacement.txt")).unwrap(),
+        "must survive\n"
+    );
+
+    // 2. Path selector: same replacement race must also be refused.
+    let wt_path_target = wt.to_string_lossy().into_owned();
+    let repo_hook2 = repo.path.clone();
+    let common_hook2 = repo.common_dir();
+    let wt_hook2 = wt.clone();
+    let orig_gd_hook2 = orig_gitdir.clone();
+    let err_path = run_rm_with_prelock_hook(
+        &home,
+        &locks,
+        &git,
+        &repo.path,
+        &RmOptions {
+            target: wt_path_target,
+            force: true,
+            allow_large_rescue: false,
+            skip_special_files: false,
+        },
+        move || {
+            git_ok(
+                &repo_hook2,
+                &["worktree", "remove", "--force", wt_hook2.to_str().unwrap()],
+            );
+            fs::create_dir_all(common_hook2.join("inode-bump-2")).unwrap();
+            fs::create_dir_all(wt_hook2.parent().unwrap().join(".inode-bump-2")).unwrap();
+            git_ok(
+                &repo_hook2,
+                &[
+                    "worktree",
+                    "add",
+                    wt_hook2.to_str().unwrap(),
+                    "feat/same-path-race",
+                ],
+            );
+            assert!(
+                orig_gd_hook2.is_dir(),
+                "replacement must reuse exact gitdir path"
+            );
+            fs::write(wt_hook2.join("replacement2.txt"), "must also survive\n").unwrap();
+            Ok(())
+        },
+    )
+    .expect_err("rm by path must refuse replacement registration reusing both paths");
+
+    assert!(
+        matches!(err_path, GroveError::SafetyRefusal(_)),
+        "expected SafetyRefusal, got {err_path:?}"
+    );
+    assert!(wt.is_dir() && orig_gitdir.is_dir());
+    assert_eq!(
+        fs::read_to_string(wt.join("replacement2.txt")).unwrap(),
+        "must also survive\n"
+    );
+}
+
+#[test]
+fn rm_reports_published_snapshot_and_completion_when_slot_cleanup_fails_on_malformed_slots_json() {
+    let (_tmp, home_dir, grove_home, home, locks) = init_env();
+    let repo = TestRepo::new_with_origin("main");
+    let git = GitRunner::new();
+    repo.commit_file("README.md", "base\n", "base");
+    repo.git(&["push", "origin", "main"]);
+
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+
+    // 1. Prunable removal WITH a rescued snapshot and malformed slots.json.
+    let new1 = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["new", "feat/slot-fail-prunable-snap"])
+        .output()
+        .expect("grove new 1");
+    assert!(new1.status.success());
+    let wt1 = canonical(Path::new(String::from_utf8_lossy(&new1.stdout).trim()));
+    let gd1 = find_worktree_gitdir(&git, &repo.path, &wt1);
+    fs::write(wt1.join("staged.txt"), "rescue me across slot error\n").unwrap();
+    git_ok(&wt1, &["add", "staged.txt"]);
+    fs::remove_dir_all(&wt1).unwrap();
+
+    fs::write(home.slots_path(), "{not valid json\n").unwrap();
+    let err1 = run_rm(
+        &home,
+        &locks,
+        &git,
+        &repo.path,
+        &RmOptions {
+            target: wt1.to_string_lossy().into_owned(),
+            force: false,
+            allow_large_rescue: false,
+            skip_special_files: false,
+        },
+    )
+    .expect_err("malformed slots.json must fail slot cleanup");
+
+    assert!(!gd1.exists(), "prunable gitdir must already be removed");
+    let snaps1 = list_snapshots(&home, &git, Some(&repo.path), None, false, None).unwrap();
+    assert_eq!(snaps1.len(), 1, "snapshot must have been published");
+    let snap1_id = snaps1[0].manifest.snapshot_id.clone();
+
+    let msg1 = err1.to_string();
+    assert!(
+        msg1.contains("removal already completed"),
+        "error must report removal completed: {msg1}"
+    );
+    assert!(
+        msg1.contains(&snap1_id) && msg1.contains(&format!("grove restore --apply {snap1_id}")),
+        "error must include snapshot id and exact restore command: {msg1}"
+    );
+    assert!(
+        msg1.contains("slots.json"),
+        "error must name slot cleanup failure: {msg1}"
+    );
+
+    // Fix malformed slots.json and confirm the rescued snapshot restores cleanly.
+    fs::remove_file(home.slots_path()).unwrap();
+    let restored = apply_snapshot(
+        &home,
+        &locks,
+        &git,
+        &repo.path,
+        &RestoreApplyOptions {
+            snapshot_id: snap1_id,
+            repo_id: None,
+            path: None,
+            branch: None,
+            in_place: false,
+            force: false,
+            overwrite: false,
+            with_nested: false,
+        },
+    )
+    .expect("restore snapshot published before slot cleanup failure");
+    assert_eq!(
+        fs::read_to_string(restored.worktree_path.join("staged.txt")).unwrap(),
+        "rescue me across slot error\n"
+    );
+
+    // 2. Prunable removal WITHOUT a snapshot and malformed slots.json.
+    let new2 = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["new", "feat/slot-fail-prunable-clean"])
+        .output()
+        .expect("grove new 2");
+    assert!(new2.status.success());
+    let wt2 = canonical(Path::new(String::from_utf8_lossy(&new2.stdout).trim()));
+    let gd2 = find_worktree_gitdir(&git, &repo.path, &wt2);
+    fs::remove_dir_all(&wt2).unwrap();
+
+    fs::write(home.slots_path(), "{not valid json\n").unwrap();
+    let err2 = run_rm(
+        &home,
+        &locks,
+        &git,
+        &repo.path,
+        &RmOptions {
+            target: wt2.to_string_lossy().into_owned(),
+            force: false,
+            allow_large_rescue: false,
+            skip_special_files: false,
+        },
+    )
+    .expect_err("malformed slots.json must fail slot cleanup without snapshot");
+
+    assert!(
+        !gd2.exists(),
+        "clean prunable gitdir must already be removed"
+    );
+    let msg2 = err2.to_string();
+    assert!(
+        msg2.contains("removal already completed"),
+        "error must report removal completed: {msg2}"
+    );
+    assert!(
+        msg2.contains("slots.json"),
+        "error must name slot cleanup failure: {msg2}"
+    );
+    assert!(
+        !msg2.contains("grove restore --apply"),
+        "error without snapshot must not claim a restore command: {msg2}"
+    );
+
+    // 3. Live removal WITH a rescued snapshot and malformed slots.json.
+    fs::remove_file(home.slots_path()).unwrap();
+    let new3 = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["new", "feat/slot-fail-live-snap"])
+        .output()
+        .expect("grove new 3");
+    assert!(new3.status.success());
+    let wt3 = canonical(Path::new(String::from_utf8_lossy(&new3.stdout).trim()));
+    let gd3 = find_worktree_gitdir(&git, &repo.path, &wt3);
+    fs::write(wt3.join("live_dirty.txt"), "live dirty edit\n").unwrap();
+
+    fs::write(home.slots_path(), "{not valid json\n").unwrap();
+    let err3 = run_rm(
+        &home,
+        &locks,
+        &git,
+        &repo.path,
+        &RmOptions {
+            target: wt3.to_string_lossy().into_owned(),
+            force: false,
+            allow_large_rescue: false,
+            skip_special_files: false,
+        },
+    )
+    .expect_err("malformed slots.json must fail slot cleanup on live rm");
+
+    assert!(
+        !wt3.exists() && !gd3.exists(),
+        "live removal must already be completed"
+    );
+    let snaps3 = list_snapshots(&home, &git, Some(&repo.path), None, false, None).unwrap();
+    let snap3_id = snaps3
+        .iter()
+        .find(|s| s.manifest.branch.as_deref() == Some("feat/slot-fail-live-snap"))
+        .expect("live snapshot must be published")
+        .manifest
+        .snapshot_id
+        .clone();
+
+    let msg3 = err3.to_string();
+    assert!(
+        msg3.contains("removal already completed"),
+        "live rm error must report removal completed: {msg3}"
+    );
+    assert!(
+        msg3.contains(&snap3_id) && msg3.contains(&format!("grove restore --apply {snap3_id}")),
+        "live rm error must include snapshot id and exact restore command: {msg3}"
+    );
+    assert!(
+        msg3.contains("slots.json"),
+        "live rm error must name slot cleanup failure: {msg3}"
+    );
+}

@@ -2413,7 +2413,7 @@ fn sync_dry_run_matches_real_run_guard4_with_repo_relative_and_side_effect_filte
     fs::write(repo.path.join(".gitignore"), "log/\n").unwrap();
     fs::write(
         repo.path.join(".gitattributes"),
-        "*.flt filter=norm\n*.cleanflt filter=normlog\n",
+        "*.flt filter=norm\n*.cleanflt filter=normlog\n*.absflt filter=abswrite\n",
     )
     .unwrap();
     repo.git(&[
@@ -2430,7 +2430,8 @@ fn sync_dry_run_matches_real_run_guard4_with_repo_relative_and_side_effect_filte
         .assert()
         .success();
 
-    // 1. Create BOTH worktrees from `main` BEFORE merging branch-specific `.flt` fixtures.
+    // Create all 4 worktrees from `main` BEFORE merging branch-specific fixtures so each
+    // worktree contains only its own test file.
     let wt_keep_out = grove_cmd(&home_dir, &grove_home, &repo.path)
         .args(["new", "feat/guard4-keep"])
         .output()
@@ -2447,6 +2448,24 @@ fn sync_dry_run_matches_real_run_guard4_with_repo_relative_and_side_effect_filte
     assert!(wt_remove_out.status.success());
     let wt_remove = canonical(Path::new(
         String::from_utf8_lossy(&wt_remove_out.stdout).trim(),
+    ));
+
+    let wt_abs_out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["new", "feat/guard4-abswrite"])
+        .output()
+        .unwrap();
+    assert!(wt_abs_out.status.success());
+    let wt_abs = canonical(Path::new(
+        String::from_utf8_lossy(&wt_abs_out.stdout).trim(),
+    ));
+
+    let wt_unfiltered_out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["new", "feat/guard4-unfiltered"])
+        .output()
+        .unwrap();
+    assert!(wt_unfiltered_out.status.success());
+    let wt_unfiltered = canonical(Path::new(
+        String::from_utf8_lossy(&wt_unfiltered_out.stdout).trim(),
     ));
 
     // Worktree 1: MUST BE KEPT by Guard 4 (`assume-unchanged` modified + lossy clean filter + cwd write).
@@ -2469,7 +2488,8 @@ fn sync_dry_run_matches_real_run_guard4_with_repo_relative_and_side_effect_filte
     // while disk content differs from smudged output (`world\n`), exercising lossy clean + smudge.
     fs::write(wt_keep.join("flagged.flt"), "world\nLOCAL:secret=1\n").unwrap();
 
-    // Worktree 2: MUST BE REMOVED (clean `assume-unchanged` file under repo-relative filter + cwd log write).
+    // Worktree 2: MUST BE KEPT in dry-run (active clean filter cannot run without write boundary)
+    // and REMOVED in real run (clean `assume-unchanged` file under repo-relative filter + cwd log write).
     fs::write(wt_remove.join("clean.cleanflt"), "HELLO\n").unwrap();
     git_ok(&wt_remove, &["add", "clean.cleanflt"]);
     git_ok(&wt_remove, &["commit", "-m", "add clean.cleanflt"]);
@@ -2488,7 +2508,41 @@ fn sync_dry_run_matches_real_run_guard4_with_repo_relative_and_side_effect_filte
     // Ensure smudged content (`hello\n`) matches what clean->smudge produces cleanly.
     fs::write(wt_remove.join("clean.cleanflt"), "hello\n").unwrap();
 
-    // Configure repo-relative clean/smudge filters AFTER setup so `add`/`worktree add` do not run them prematurely.
+    // Worktree 3: Clean filter with an ABSOLUTE-PATH write into `wt_abs`.
+    // Dry-run MUST keep with indeterminate notice and write ZERO files (neither relative nor absolute!).
+    fs::write(wt_abs.join("abs.absflt"), "ABS\n").unwrap();
+    git_ok(&wt_abs, &["add", "abs.absflt"]);
+    git_ok(&wt_abs, &["commit", "-m", "add abs.absflt"]);
+    repo.git(&[
+        "merge",
+        "--no-ff",
+        "-m",
+        "merge feat/guard4-abswrite",
+        "feat/guard4-abswrite",
+    ]);
+    git_ok(
+        &wt_abs,
+        &["update-index", "--assume-unchanged", "abs.absflt"],
+    );
+    fs::write(wt_abs.join("abs.absflt"), "abs\nLOCAL:secret=9\n").unwrap();
+
+    // Worktree 4: Unfiltered clean `assume-unchanged` worktree -> removed in BOTH dry-run and real run!
+    fs::write(wt_unfiltered.join("plain.txt"), "plain\n").unwrap();
+    git_ok(&wt_unfiltered, &["add", "plain.txt"]);
+    git_ok(&wt_unfiltered, &["commit", "-m", "add plain.txt"]);
+    repo.git(&[
+        "merge",
+        "--no-ff",
+        "-m",
+        "merge feat/guard4-unfiltered",
+        "feat/guard4-unfiltered",
+    ]);
+    git_ok(
+        &wt_unfiltered,
+        &["update-index", "--assume-unchanged", "plain.txt"],
+    );
+
+    // Configure repo-relative and absolute-write clean/smudge filters AFTER setup so `add`/`worktree add` do not run them prematurely.
     repo.git(&["config", "filter.norm.clean", "./scripts/normalize"]);
     repo.git(&["config", "filter.norm.smudge", "tr 'A-Z' 'a-z'"]);
     repo.git(&["config", "filter.norm.required", "true"]);
@@ -2499,9 +2553,21 @@ fn sync_dry_run_matches_real_run_guard4_with_repo_relative_and_side_effect_filte
     ]);
     repo.git(&["config", "filter.normlog.smudge", "tr 'A-Z' 'a-z'"]);
     repo.git(&["config", "filter.normlog.required", "true"]);
+    let abs_side_effect = wt_abs.join("abs-side-effect.txt");
+    repo.git(&[
+        "config",
+        "filter.abswrite.clean",
+        &format!(
+            "sh -c 'touch \"{}\" && grep -v \"^LOCAL:\" | tr \"a-z\" \"A-Z\"'",
+            abs_side_effect.display()
+        ),
+    ]);
+    repo.git(&["config", "filter.abswrite.smudge", "tr 'A-Z' 'a-z'"]);
+    repo.git(&["config", "filter.abswrite.required", "true"]);
 
     let wt_keep_files_before = collect_relative_files(&wt_keep);
     let wt_remove_files_before = collect_relative_files(&wt_remove);
+    let wt_abs_files_before = collect_relative_files(&wt_abs);
     let objects_before = collect_relative_files(&repo.common_dir().join("objects"));
 
     let dry_outcome = run_sync(
@@ -2515,27 +2581,34 @@ fn sync_dry_run_matches_real_run_guard4_with_repo_relative_and_side_effect_filte
             ..SyncOptions::default()
         },
     )
-    .expect("dry-run sync with repo-relative side-effect clean filter");
+    .expect("dry-run sync with repo-relative and absolute-write clean filters");
 
     assert_eq!(
         dry_outcome.removed,
-        vec![wt_remove.clone()],
-        "dry-run must predict removal for clean assume-unchanged worktree; outcome={dry_outcome:?}"
+        vec![wt_unfiltered.clone()],
+        "dry-run must predict removal for clean unfiltered assume-unchanged worktree only; outcome={dry_outcome:?}"
     );
-    let dry_keep_reason = dry_outcome
-        .kept
-        .iter()
-        .find(|(p, _)| p == &wt_keep)
-        .map(|(_, r)| r.clone())
-        .expect("wt_keep must be kept in dry-run");
-    assert!(
-        dry_keep_reason.contains("flagged working-tree edits")
-            && dry_keep_reason.contains("flagged.flt"),
-        "expected Guard 4 flagged edit keep reason in dry-run, got: {dry_keep_reason}"
-    );
+    for (wt, expected_file) in [
+        (&wt_keep, "flagged.flt"),
+        (&wt_remove, "clean.cleanflt"),
+        (&wt_abs, "abs.absflt"),
+    ] {
+        let dry_reason = dry_outcome
+            .kept
+            .iter()
+            .find(|(p, _)| p == wt)
+            .map(|(_, r)| r.clone())
+            .unwrap_or_else(|| panic!("{} must be kept in dry-run", wt.display()));
+        assert!(
+            dry_reason.contains("cannot evaluate configured clean filter")
+                && dry_reason.contains(expected_file),
+            "expected Guard 4 indeterminate filter notice for {} in dry-run, got: {dry_reason}",
+            wt.display()
+        );
+    }
 
-    // Zero writes to either real worktree or `.git/objects` during `--dry-run`.
-    assert!(wt_keep.is_dir() && wt_remove.is_dir());
+    // Zero writes to ANY real worktree (neither relative nor absolute!) or `.git/objects` during `--dry-run`.
+    assert!(wt_keep.is_dir() && wt_remove.is_dir() && wt_abs.is_dir() && wt_unfiltered.is_dir());
     assert!(
         !wt_keep.join("filter-side-effect.txt").exists(),
         "dry-run MUST NOT write side-effect file into kept real worktree"
@@ -2544,14 +2617,20 @@ fn sync_dry_run_matches_real_run_guard4_with_repo_relative_and_side_effect_filte
         !wt_remove.join("log/filter-side-effect.log").exists(),
         "dry-run MUST NOT write side-effect file into removable real worktree"
     );
+    assert!(
+        !abs_side_effect.exists(),
+        "dry-run MUST NOT execute absolute-path writes into real worktree"
+    );
     assert_eq!(collect_relative_files(&wt_keep), wt_keep_files_before);
     assert_eq!(collect_relative_files(&wt_remove), wt_remove_files_before);
+    assert_eq!(collect_relative_files(&wt_abs), wt_abs_files_before);
     assert_eq!(
         collect_relative_files(&repo.common_dir().join("objects")),
         objects_before
     );
 
-    // Real run MUST produce the exact same Guard 4 keep/remove decisions.
+    // Real run evaluates filters in real worktrees: `wt_remove` & `wt_unfiltered` removed;
+    // `wt_keep` & `wt_abs` kept with flagged working-tree edits.
     let real_outcome = run_sync(
         &home,
         &locks,
@@ -2565,21 +2644,40 @@ fn sync_dry_run_matches_real_run_guard4_with_repo_relative_and_side_effect_filte
     )
     .expect("real sync with repo-relative side-effect clean filter");
 
-    assert_eq!(real_outcome.removed, vec![wt_remove.clone()]);
-    assert!(!wt_remove.exists());
+    assert_eq!(
+        real_outcome.removed,
+        vec![wt_remove.clone(), wt_unfiltered.clone()]
+    );
+    assert!(!wt_remove.exists() && !wt_unfiltered.exists());
     let real_keep_reason = real_outcome
         .kept
         .iter()
         .find(|(p, _)| p == &wt_keep)
         .map(|(_, r)| r.clone())
         .expect("wt_keep must be kept in real run");
-    assert_eq!(
-        real_keep_reason, dry_keep_reason,
-        "dry-run and real run Guard 4 keep reasons must match identically"
+    assert!(
+        real_keep_reason.contains("flagged working-tree edits")
+            && real_keep_reason.contains("flagged.flt"),
+        "expected Guard 4 flagged edit keep reason in real run, got: {real_keep_reason}"
+    );
+    let real_abs_reason = real_outcome
+        .kept
+        .iter()
+        .find(|(p, _)| p == &wt_abs)
+        .map(|(_, r)| r.clone())
+        .expect("wt_abs must be kept in real run");
+    assert!(
+        real_abs_reason.contains("flagged working-tree edits")
+            && real_abs_reason.contains("abs.absflt"),
+        "expected Guard 4 flagged edit keep reason for wt_abs in real run, got: {real_abs_reason}"
     );
     assert!(
         wt_keep.join("filter-side-effect.txt").exists(),
         "sanity check: real run ran clean filter in wt_keep cwd"
+    );
+    assert!(
+        abs_side_effect.exists(),
+        "sanity check: real run ran absolute-write clean filter in wt_abs"
     );
 }
 
@@ -2718,12 +2816,13 @@ fn sync_dry_run_partial_clone_with_clean_filter_keeps_candidate_without_promisor
         ],
     );
 
-    // Direct dry-run classifier call fails closed with SafetyRefusal without fetching.
-    let err = detect_flagged_edits_with_trust_for_dry_run(&git, &wt_pc_gd, &wt_pc, true)
-        .expect_err("dry-run with missing HEAD promisor blob must fail closed");
-    assert!(
-        matches!(err, GroveError::SafetyRefusal(_)),
-        "expected SafetyRefusal on missing promisor blob, got: {err:?}"
+    // Direct dry-run classifier call marks `dir1/app.flt` indeterminate without executing filters or fetching.
+    let dry_rep = detect_flagged_edits_with_trust_for_dry_run(&git, &wt_pc_gd, &wt_pc, true)
+        .expect("dry-run on partial clone must return indeterminate_filtered without fetching");
+    assert!(!dry_rep.is_empty());
+    assert_eq!(
+        dry_rep.indeterminate_filtered,
+        vec![PathBuf::from("dir1/app.flt")]
     );
     assert!(!upload_pack_sentinel.exists());
 
@@ -2744,9 +2843,11 @@ fn sync_dry_run_partial_clone_with_clean_filter_keeps_candidate_without_promisor
     assert!(dry_outcome.removed.is_empty());
     assert!(
         dry_outcome.kept.iter().any(|(p, r)| {
-            p == &wt_pc && r.contains("dry-run scratch worktree missing local blob(s)")
+            p == &wt_pc
+                && r.contains("cannot evaluate configured clean filter")
+                && r.contains("dir1/app.flt")
         }),
-        "expected kept reason for partial clone dry-run scratch refusal, got: {:?}",
+        "expected kept reason for partial clone dry-run indeterminate filter, got: {:?}",
         dry_outcome.kept
     );
     assert!(!upload_pack_sentinel.exists());

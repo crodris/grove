@@ -144,12 +144,26 @@ where
             canon_gitdir.display()
         )));
     }
-    if !canon_gitdir.is_dir() {
-        return Err(GroveError::Operational(format!(
-            "worktree gitdir does not exist on disk: {}",
-            canon_gitdir.display()
-        )));
-    }
+    let orig_gitdir_meta = match fs::symlink_metadata(&canon_gitdir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(GroveError::SafetyRefusal(format!(
+                    "refusing symlinked or non-directory worktree gitdir: {}",
+                    canon_gitdir.display()
+                )));
+            }
+            meta
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(GroveError::Operational(format!(
+                "worktree gitdir does not exist on disk: {}",
+                canon_gitdir.display()
+            )));
+        }
+        Err(err) => return Err(err.into()),
+    };
+    let orig_gitdir_id = (orig_gitdir_meta.dev(), orig_gitdir_meta.ino());
+    let orig_wt_id = lstat_optional(&canon_wt)?.map(|meta| (meta.dev(), meta.ino()));
 
     let effective_cfg =
         EffectiveConfig::merge(&user_config, Some(&repo_id), None, &CliOverrides::default());
@@ -178,6 +192,39 @@ where
             canon_wt.display(),
             locked_canon_wt.display()
         )));
+    }
+    match fs::symlink_metadata(&canon_gitdir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(GroveError::SafetyRefusal(format!(
+                    "refusing removal: worktree gitdir {} became a symlink or non-directory while waiting for lock; select the target again",
+                    canon_gitdir.display()
+                )));
+            }
+            if (meta.dev(), meta.ino()) != orig_gitdir_id {
+                return Err(GroveError::SafetyRefusal(format!(
+                    "worktree registration was replaced while waiting for lock; select the target again ({})",
+                    canon_wt.display()
+                )));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(GroveError::SafetyRefusal(format!(
+                "worktree registration was replaced or vanished while waiting for lock; select the target again ({})",
+                canon_wt.display()
+            )));
+        }
+        Err(err) => return Err(err.into()),
+    }
+    if let Some(expected_wt_id) = orig_wt_id {
+        if let Some(wt_meta) = lstat_optional(&canon_wt)? {
+            if (wt_meta.dev(), wt_meta.ino()) != expected_wt_id {
+                return Err(GroveError::SafetyRefusal(format!(
+                    "worktree checkout directory was replaced while waiting for lock; select the target again ({})",
+                    canon_wt.display()
+                )));
+            }
+        }
     }
     if target_match_kind == TargetMatchKind::Branch {
         let branch_short = opts
@@ -398,7 +445,14 @@ where
         ));
     }
 
-    free_slot_for_gitdir(home, locks, &canon_gitdir, None)?;
+    if let Err(slot_err) = free_slot_for_gitdir(home, locks, &canon_gitdir, None) {
+        drop(wt_lock);
+        return Err(format_post_removal_slot_cleanup_error(
+            &format!("worktree {}", canon_wt.display()),
+            snapshot_id.as_deref(),
+            &slot_err,
+        ));
+    }
     drop(wt_lock);
 
     Ok(RmOutcome {
@@ -551,7 +605,14 @@ fn handle_prunable_rescue_outcome(
     if !gitdir_removed {
         remove_dir_if_exists(canon_gitdir)?;
     }
-    free_slot_for_gitdir(home, locks, canon_gitdir, None)?;
+    if let Err(slot_err) = free_slot_for_gitdir(home, locks, canon_gitdir, None) {
+        drop(wt_lock);
+        return Err(format_post_removal_slot_cleanup_error(
+            &format!("prunable worktree {}", canon_wt.display()),
+            snapshot_id.as_deref(),
+            &slot_err,
+        ));
+    }
     drop(wt_lock);
 
     Ok(RmOutcome {
@@ -1047,6 +1108,7 @@ fn validate_flagged_utf8(flagged: &FlaggedEditsReport) -> Result<(), GroveError>
         .iter()
         .chain(&flagged.skip_worktree_modified)
         .chain(&flagged.lossy_clean_filter_paths)
+        .chain(&flagged.indeterminate_filtered)
     {
         ensure_utf8_path(path, "flagged working-tree path")?;
     }
@@ -1306,6 +1368,25 @@ fn deleting_phase_failure(wt_hash: &str, snapshot_id: Option<&str>, msg: &str) -
     GroveError::SafetyRefusal(format!(
         "{msg}; quarantine remains in `deleting` phase — finish cleanup with `grove restore --recover-quarantine {wt_hash} --finish`{apply_hint}"
     ))
+}
+
+fn format_post_removal_slot_cleanup_error(
+    removed_desc: &str,
+    snapshot_id: Option<&str>,
+    slot_err: &GroveError,
+) -> GroveError {
+    let msg = match snapshot_id {
+        Some(sid) => format!(
+            "{removed_desc} removal already completed, and snapshot {sid} was published — restore via `grove restore --apply {sid}`; however, releasing the port slot failed: {slot_err}"
+        ),
+        None => format!(
+            "{removed_desc} removal already completed (no snapshot created); however, releasing the port slot failed: {slot_err}"
+        ),
+    };
+    match slot_err {
+        GroveError::SafetyRefusal(_) => GroveError::SafetyRefusal(msg),
+        _ => GroveError::Operational(msg),
+    }
 }
 
 #[cfg(test)]
