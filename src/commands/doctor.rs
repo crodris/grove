@@ -190,13 +190,27 @@ pub fn run_doctor_to_writer(
         }
 
         let skill_entries = crate::hooks::inspect_skill_files(&home_dir, &home_ro);
+        let mut has_managed = false;
+        let mut has_outdated = false;
+        let mut has_user = false;
         let present: Vec<String> = skill_entries
             .into_iter()
             .filter_map(|(path, status)| {
                 let label = match status {
-                    crate::hooks::SkillFileStatus::ManagedCurrent => "current",
-                    crate::hooks::SkillFileStatus::ManagedOutdated => "outdated",
-                    crate::hooks::SkillFileStatus::UserAuthored => "user-authored",
+                    crate::hooks::SkillFileStatus::ManagedCurrent => {
+                        has_managed = true;
+                        "current"
+                    }
+                    crate::hooks::SkillFileStatus::ManagedOutdated => {
+                        has_managed = true;
+                        has_outdated = true;
+                        "outdated"
+                    }
+                    crate::hooks::SkillFileStatus::UserAuthored => {
+                        has_user = true;
+                        "user-authored"
+                    }
+                    crate::hooks::SkillFileStatus::Blocked => "blocked",
                     crate::hooks::SkillFileStatus::Missing => return None,
                 };
                 Some(format!("{} ({label})", path.display()))
@@ -204,10 +218,27 @@ pub fn run_doctor_to_writer(
             .collect();
         if present.is_empty() {
             writeln!(out, "Agent Skill (SKILL.md): NOT INSTALLED")?;
+        } else if has_managed {
+            let suffix = if has_outdated {
+                " (re-run `grove init --yes` to refresh outdated files)"
+            } else {
+                ""
+            };
+            writeln!(
+                out,
+                "Agent Skill (SKILL.md): INSTALLED [{}]{suffix}",
+                present.join(", ")
+            )?;
+        } else if has_user {
+            writeln!(
+                out,
+                "Agent Skill (SKILL.md): NOT MANAGED [{}]",
+                present.join(", ")
+            )?;
         } else {
             writeln!(
                 out,
-                "Agent Skill (SKILL.md): INSTALLED [{}]",
+                "Agent Skill (SKILL.md): BLOCKED [{}]",
                 present.join(", ")
             )?;
         }
@@ -329,7 +360,7 @@ pub fn run_doctor_to_writer(
             if lower.contains("husky") {
                 writeln!(
                     out,
-                    "WARNING: Husky detected (`core.hooksPath = {hooks_path}`). Git skips `.git/hooks/post-checkout`, and `.husky/_` is gitignored/absent in fresh linked worktrees. Claude Code `SessionStart` + `grove skill` handle hydration automatically; for external harnesses (T3 Code / Fathom), rely on `grove skill` or add `grove hydrate --quiet` to `.husky/post-checkout`."
+                    "WARNING: Husky detected (`core.hooksPath = {hooks_path}`). Git skips `.git/hooks/post-checkout`, and `.husky/_` is gitignored/absent in fresh linked worktrees. Claude Code `SessionStart` + `grove skill` handle hydration automatically; for external harnesses (T3 Code / Fathom), run `grove hydrate` inside the checkout (or add `grove hydrate --quiet` to `.husky/post-checkout`)."
                 )?;
             } else {
                 writeln!(
@@ -585,7 +616,7 @@ pub fn run_doctor_to_writer(
     if has_vite {
         writeln!(
             out,
-            "  Vite detected: Vite ignores PORT in .env files. Launch with `grove run -- npx vite --port {{{{PORT}}}} --strictPort` (or define `VITE_PORT = 5173` in `.grove.toml` and use `process.env.VITE_PORT` / `{{{{VITE_PORT}}}}`)."
+            "  Vite detected: Vite ignores PORT in .env files. Launch with `grove run -- npx vite --port {{{{PORT}}}} --strictPort` (or define `VITE_PORT = 5173` under `[ports.vars]` in `.grove.toml` and use `process.env.VITE_PORT` / `{{{{VITE_PORT}}}}`)."
         )?;
     }
     if !has_nextjs && !has_vite {

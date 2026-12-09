@@ -972,6 +972,25 @@ fn init_installs_global_skills_handles_blocked_path_and_uninstalls_legacy_copies
         blocked_home.join(".claude/skills/grove/SKILL.md").is_file(),
         "~/.claude SKILL.md must still be installed when ~/.agents is blocked"
     );
+
+    // Global uninstall must also succeed cleanly when ~/.agents is a regular file,
+    // removing ~/.claude SKILL.md, the launcher, and updating the receipt.
+    let blocked_uninstall = grove_cmd(&blocked_home, &blocked_grove_home, &repo.path)
+        .args(["uninstall", "--global"])
+        .output()
+        .expect("run grove uninstall --global with blocked ~/.agents");
+    assert!(
+        blocked_uninstall.status.success(),
+        "uninstall --global must succeed when ~/.agents is a regular file: {blocked_uninstall:?}"
+    );
+    assert!(
+        !blocked_home.join(".claude/skills/grove/SKILL.md").exists(),
+        "~/.claude SKILL.md must be removed on blocked-home uninstall"
+    );
+    assert!(
+        !blocked_grove_home.join("bin/grove").exists(),
+        "launcher must be removed on blocked-home uninstall"
+    );
 }
 
 #[test]

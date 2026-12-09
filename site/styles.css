@@ -110,6 +110,19 @@
     --forest-rule: rgba(237, 243, 239, 0.14);
     --stage-shadow: 0 24px 48px -20px rgba(0, 0, 0, 0.65);
   }
+
+  :root:not([data-theme="light"]) .brand img,
+  :root:not([data-theme="light"]) .footer-left img {
+    box-shadow: 0 0 0 1px rgba(237, 243, 239, 0.16);
+  }
+
+  :root:not([data-theme="light"]) .theme-toggle .icon-sun {
+    display: block;
+  }
+
+  :root:not([data-theme="light"]) .theme-toggle .icon-moon {
+    display: none;
+  }
 }
 
 *,
@@ -173,6 +186,10 @@ kbd {
 }
 
 p code {
+  white-space: nowrap;
+}
+
+.nowrap {
   white-space: nowrap;
 }
 
@@ -734,13 +751,19 @@ p code {
 
 .config-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
+  gap: 4px 12px;
   padding: 11px 16px;
   border-bottom: 1px solid var(--forest-rule);
   font-family: var(--font-mono);
   font-size: 0.8rem;
   color: var(--forest-muted);
+}
+
+.config-head span:first-child {
+  white-space: nowrap;
 }
 
 .config-body {
@@ -907,11 +930,13 @@ p code {
 
 .footer-links {
   display: flex;
-  gap: 22px;
+  flex-wrap: wrap;
+  gap: 12px 22px;
 }
 
 .footer-links a {
   text-decoration: none;
+  white-space: nowrap;
 }
 
 .footer-links a:hover {

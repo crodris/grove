@@ -922,7 +922,12 @@ pub enum SkillFileStatus {
     ManagedCurrent,
     ManagedOutdated,
     UserAuthored,
+    Blocked,
     Missing,
+}
+
+fn is_missing_or_not_dir(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::NotFound || err.raw_os_error() == Some(libc::ENOTDIR)
 }
 
 /// Inspects each global `SKILL.md` candidate path against `$GROVE_HOME/installed-skills.json`
@@ -937,9 +942,11 @@ pub fn inspect_skill_files(
     for path in skill_candidate_paths(home_dir) {
         let key = skill_receipt_key(&path);
         let status = match fs::symlink_metadata(&path) {
-            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
-                SkillFileStatus::UserAuthored
-            }
+            Ok(meta) if meta.file_type().is_symlink() => match fs::metadata(&path) {
+                Ok(target_meta) if target_meta.is_file() => SkillFileStatus::UserAuthored,
+                _ => SkillFileStatus::Blocked,
+            },
+            Ok(meta) if !meta.is_file() => SkillFileStatus::Blocked,
             Ok(_) => match fs::read(&path) {
                 Ok(bytes) => {
                     let hash = sha256_bytes(&bytes);
@@ -955,9 +962,11 @@ pub fn inspect_skill_files(
                         SkillFileStatus::UserAuthored
                     }
                 }
-                Err(_) => SkillFileStatus::UserAuthored,
+                Err(_) => SkillFileStatus::Blocked,
             },
-            Err(_) => SkillFileStatus::Missing,
+            Err(err) if err.raw_os_error() == Some(libc::ENOTDIR) => SkillFileStatus::Blocked,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => SkillFileStatus::Missing,
+            Err(_) => SkillFileStatus::Blocked,
         };
         results.push((path, status));
     }
@@ -1072,6 +1081,36 @@ pub fn install_skill_files_for_home(
             }
         }
     }
+    // Remove any unmodified Grove-managed legacy Cursor/Codex skill copies so re-running
+    // `grove init --yes` never leaves outdated rules behind next to `~/.agents/skills/grove`.
+    let [_claude, _agents, legacy_cursor, legacy_codex] = skill_candidate_paths(home_dir);
+    for legacy in [legacy_cursor, legacy_codex] {
+        let key = skill_receipt_key(&legacy);
+        if let Ok(meta) = fs::symlink_metadata(&legacy) {
+            if meta.is_file() && !meta.file_type().is_symlink() {
+                if let Ok(bytes) = fs::read(&legacy) {
+                    let hash = sha256_bytes(&bytes);
+                    let owned_by_grove = receipt
+                        .files
+                        .get(&key)
+                        .is_some_and(|recorded| recorded == &hash)
+                        || hash == bundled_hash;
+                    if owned_by_grove && fs::remove_file(&legacy).is_ok() {
+                        if receipt.files.remove(&key).is_some() {
+                            receipt_dirty = true;
+                        }
+                        if let Some(parent) = legacy.parent() {
+                            let _ = fs::remove_dir(parent);
+                            if let Some(skills_dir) = parent.parent() {
+                                let _ = fs::remove_dir(skills_dir);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     if receipt_dirty {
         save_installed_skills_receipt(grove_home, &receipt)?;
     }
@@ -1097,7 +1136,16 @@ pub fn remove_skill_files_for_home(
                 if meta.file_type().is_symlink() || !meta.is_file() {
                     continue;
                 }
-                let existing_bytes = fs::read(&path)?;
+                let existing_bytes = match fs::read(&path) {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        eprintln!(
+                            "grove: warning: skipped removing SKILL.md at {}: {err}",
+                            path.display()
+                        );
+                        continue;
+                    }
+                };
                 let existing_hash = sha256_bytes(&existing_bytes);
                 let owned_and_unedited = receipt
                     .files
@@ -1110,7 +1158,13 @@ pub fn remove_skill_files_for_home(
                     }
                     continue;
                 }
-                fs::remove_file(&path)?;
+                if let Err(err) = fs::remove_file(&path) {
+                    eprintln!(
+                        "grove: warning: could not remove SKILL.md at {}: {err}",
+                        path.display()
+                    );
+                    continue;
+                }
                 if receipt.files.remove(&key).is_some() {
                     receipt_dirty = true;
                 }
@@ -1122,12 +1176,17 @@ pub fn remove_skill_files_for_home(
                     }
                 }
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            Err(err) if is_missing_or_not_dir(&err) => {
                 if receipt.files.remove(&key).is_some() {
                     receipt_dirty = true;
                 }
             }
-            Err(err) => return Err(err.into()),
+            Err(err) => {
+                eprintln!(
+                    "grove: warning: skipped SKILL.md at {}: {err}",
+                    path.display()
+                );
+            }
         }
     }
     if receipt_dirty {
