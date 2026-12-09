@@ -897,6 +897,43 @@ fn skill_command_prints_deterministic_rules() {
     assert!(text.contains("Husky"));
     assert!(text.contains("grove hydrate"));
     assert!(text.contains("--trust"));
+    assert!(text.contains("grove ls"));
+    assert!(text.contains("grove sync"));
+    assert!(text.contains("grove rm"));
+    assert!(text.contains("grove restore"));
+}
+
+#[test]
+fn init_installs_and_global_uninstall_removes_cursor_and_codex_skills() {
+    let repo = TestRepo::new_with_origin("main");
+    let home_tmp = TempDir::new().expect("home temp");
+    let home_dir = canonical(home_tmp.path());
+    let grove_home = home_dir.join(".grove");
+
+    fs::create_dir_all(home_dir.join(".cursor")).unwrap();
+    fs::create_dir_all(home_dir.join(".codex")).unwrap();
+
+    let init_out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .output()
+        .expect("run grove init");
+    assert!(init_out.status.success(), "init failed: {init_out:?}");
+
+    let cursor_skill = home_dir.join(".cursor/skills/grove/SKILL.md");
+    let codex_skill = home_dir.join(".codex/skills/grove/SKILL.md");
+    assert!(cursor_skill.is_file(), "expected Cursor SKILL.md");
+    assert!(codex_skill.is_file(), "expected Codex SKILL.md");
+
+    let uninstall_out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["uninstall", "--global"])
+        .output()
+        .expect("run grove uninstall --global");
+    assert!(
+        uninstall_out.status.success(),
+        "uninstall --global failed: {uninstall_out:?}"
+    );
+    assert!(!cursor_skill.exists(), "expected Cursor SKILL.md removed");
+    assert!(!codex_skill.exists(), "expected Codex SKILL.md removed");
 }
 
 #[test]

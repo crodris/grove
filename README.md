@@ -1,12 +1,12 @@
 <div align="center">
   <img src="assets/grove-icon.svg" width="84" height="84" alt="grove icon" />
   <h1>grove</h1>
-  <p><strong>Hydrate, isolate, and safely clean up Git worktrees for parallel coding agents.</strong></p>
-  <p>Cross-platform Rust CLI (<code>grove</code> and <code>git grove</code>) for macOS and Linux.</p>
+  <p><strong>Run one command. Your coding agents handle the rest.</strong></p>
+  <p>Cross-platform Rust CLI (<code>grove</code> and <code>git grove</code>) that hydrates, port-isolates, and safely cleans up Git worktrees on macOS and Linux.</p>
   <p>
     <a href="#install">Install</a> ·
-    <a href="#quick-start">Quick start</a> ·
-    <a href="#commands">Commands</a> ·
+    <a href="#one-command-setup">Setup</a> ·
+    <a href="#everyday-commands">Commands</a> ·
     <a href="#configuration">Configuration</a> ·
     <a href="#safety">Safety</a>
   </p>
@@ -14,90 +14,54 @@
 
 ---
 
-Running several coding agents in parallel worktrees on one repo always hits the same rough edges: missing dependencies, missing `.env` files, colliding localhost ports, scattered worktree directories across Claude Code / Cursor / Codex / T3 Code, and risky cleanup when an agent leaves behind untracked work.
+When several coding agents work in parallel worktrees on one repo, every checkout hits the same friction: missing dependencies, missing `.env` files, colliding localhost ports, worktrees scattered across Claude Code / Cursor / Codex / T3 Code, and risky cleanup when dirty files get left behind.
 
-`grove` handles the full worktree lifecycle from one small binary, whether Grove created the worktree or an external harness did.
+`grove` automates all of that behind the scenes so neither you nor your agents have to juggle flags.
 
-## What Grove does
+## One-command setup
 
-- **Dependency hydration:** Runs the repo's exact non-interactive package manager (`pnpm`, `bun`, `yarn` Classic/Berry, `npm`, `uv`, `bundle`) with Clean-Tree Guard, runtime-pin ABI checks, process-group timeout teardown, and crash-safe `npm ci` rollback.
-- **Safe `.env` and local file sync:** Propagates allowed gitignored `.env*`, local HTTPS certs, `.claude/settings.local.json`, and `.worktreeinclude` files with `0600` secret permissions and drift refresh, while enforcing an immutable denylist that blocks `.env.prod*`, `.env.production`, `.envrc*`, `.env.me`, `.env.sentry-build-plugin`, and backup files.
-- **Deterministic port isolation:** Assigns each worktree an isolated port slot, patches managed blocks into `.env*`, exports to `CLAUDE_ENV_FILE`, and injects `PORT` / `{{VITE_PORT}}` via `grove run -- <cmd>` and `grove ports`.
-- **Cross-harness visibility and cleanup:** Discovers linked worktrees created by Grove, Claude Code (`.claude/worktrees/`), Cursor (`.cursor/worktrees/`), Codex, T3 Code (`~/.t3/worktrees/`), or manual `git worktree add` via `grove ls` and prunes merged or stale checkouts safely via `grove sync`.
-- **Verified private rescue and recovery:** Before `grove rm` or `grove sync` deletes a checkout, Grove captures dirty tracked changes, untracked files, and safe ignored files into a private `$GROVE_HOME` rescue snapshot you can inspect and restore anytime with `grove restore`.
-- **Untrusted PR isolation:** `grove new pr-99 origin/pr/99` disables repo hooks, `core.fsmonitor`, `submodule.recurse`, and smudge/clean filters pre-trust, skips secret copying and package installs, and allocates a secret-free port slot.
-
-## Requirements
-
-- macOS or Linux
-- Rust toolchain (`cargo` and `rustc`) to build from source
-- `git` 2.38 or later
-
-## Install
-
-Install both `grove` and `git-grove` (which also enables `git grove <subcommand>`) from source:
+Install `grove` (also installs `git-grove`, enabling `git grove <cmd>`):
 
 ```sh
 cargo install --git https://github.com/crodris/grove --locked
 ```
 
-Or from a local clone:
-
-```sh
-git clone https://github.com/crodris/grove.git
-cd grove
-cargo install --path . --locked
-```
-
-Verify installation:
-
-```sh
-grove --version
-git grove --version
-```
-
-## Quick start
-
-**1. Enroll a repo and inspect its risk profile read-only**
+Enroll a repo once:
 
 ```sh
 cd ~/code/my-app
 grove init --yes
-grove doctor --scan
 ```
 
-**2. Create a hydrated, port-isolated worktree and launch your dev server**
+That single command:
+1. Wires Git `post-checkout` (respecting `core.hooksPath` and Husky) so new worktrees hydrate automatically.
+2. Wires Claude Code's `SessionStart` hook.
+3. Installs Grove's bundled agent skill (`SKILL.md`) into every detected harness (`~/.claude/skills/`, `~/.agents/skills/`, `~/.cursor/skills/`, `~/.codex/skills/`), giving your agents a short Situation -> Action playbook for hydration, isolated ports, untrusted PR reviews, cleanup, and recovery.
 
-```sh
-cd "$(grove new feat/login)"
-grove ports
-grove run -- pnpm dev
-grove run -- npx vite --port '{{VITE_PORT}}' --strictPort
-```
+For any other agent harness, run `grove skill` to print the exact operating rules.
 
-**3. Review an untrusted fork pull request without leaking secrets or running hooks**
+## Everyday commands
 
-```sh
-cd "$(grove new pr-99 origin/pr/99)"
-```
+Hooks and your agents handle almost everything automatically. If you drive Grove by hand, these four commands cover daily work:
 
-**4. See every worktree across harnesses, prune safely, or recover deleted work**
+| Command | What it does |
+| --- | --- |
+| `grove init --yes` | Enroll the repo, wire hooks, and teach your coding agents once. |
+| `grove new <branch>` | Create a hydrated, port-isolated worktree and print its path (`cd "$(grove new feat/login)"`). |
+| `grove run -- <cmd>` | Start a dev server or test runner on the worktree's isolated port (`grove run -- pnpm dev`). |
+| `grove ls` / `grove sync` | See every worktree across harnesses (`grove ls`) or safely prune merged/stale ones (`grove sync --dry-run`). |
 
-```sh
-grove ls --size --pr
-grove sync --dry-run
-grove rm feat/login
-grove restore
-```
+Everything else (`hydrate`, `ports`, `rm`, `restore`, `doctor`, `skill`, `uninstall`) runs automatically via hooks/agents or stays out of your way until you need it.
 
-## Commands
+<details>
+<summary><strong>Full command reference (all 12 commands)</strong></summary>
 
-Every command works as `grove <cmd>`, `git grove <cmd>`, or `git-grove <cmd>`.
+Every command works as `grove <cmd>`, `git grove <cmd>`, or `git-grove <cmd>`. Run `grove <cmd> --help` for full flag details.
 
 | Command | Purpose |
 | --- | --- |
 | `grove init [--yes]` | Enroll the repo, wire `post-checkout` (respecting `core.hooksPath` / Husky), and install Claude Code `SessionStart` + agent `SKILL.md`. |
-| `grove new <branch> [base] [--trust]` | Create a linked worktree safely pre-trust, hydrate trusted checkouts, isolate untrusted PRs, and print only the checkout path on stdout. |
+| `grove new <branch> [base] [--trust]` | Create a linked worktree safely pre-trust, hydrate trusted checkouts, isolate untrusted fork PRs (`grove new pr-99 origin/pr/99`), and print only the checkout path on stdout. |
 | `grove hydrate [path] [--quiet] [--trust] [--allow-dirty]` | Run `.env*` sync, port allocation, and dependency hydration on a worktree (including worktrees created by external harnesses). |
 | `grove ports [path] [--json \| --shell \| --reallocate]` | Inspect the worktree's deterministic port slot read-only, or claim a fresh slot on external listener conflict. |
 | `grove run [--path WT] [--reallocate] -- <cmd...>` | Execute a command with the worktree's port env injected, stale `GROVE_EXPORTED_KEYS` cleared, and `{{VAR}}` argv placeholders substituted. |
@@ -108,6 +72,15 @@ Every command works as `grove <cmd>`, `git grove <cmd>`, or `git-grove <cmd>`.
 | `grove doctor [--scan]` | Strictly read-only diagnostics for Git, hooks, Husky v9, Next.js/Vite port guidance, CoW filesystem support, nested unignored worktrees, and `.env*` denylist preview. |
 | `grove skill` | Print the bundled deterministic agent operating rules (`SKILL.md`). |
 | `grove uninstall [repo] [--with-worktrees] [--purge-saved] [--global]` | Unenroll a repo (restoring any Grove-wrapped hook), optionally remove worktrees or saved snapshots, and/or remove global hooks and unmodified skills. |
+
+</details>
+
+## What happens automatically
+
+- **Dependency hydration:** Runs the repo's exact non-interactive package manager (`pnpm`, `bun`, `yarn` Classic/Berry, `npm`, `uv`, `bundle`) with Clean-Tree Guard, runtime-pin ABI checks, process-group timeout teardown, and crash-safe `npm ci` rollback.
+- **Safe `.env` and local file sync:** Copies allowed gitignored `.env*`, local HTTPS certs, `.claude/settings.local.json`, and `.worktreeinclude` files with `0600` permissions and drift refresh.
+- **Deterministic port isolation:** Assigns each worktree an isolated port slot, patches managed blocks into `.env*`, exports to `CLAUDE_ENV_FILE`, and injects `PORT` / `{{VITE_PORT}}` via `grove run -- <cmd>`.
+- **Cross-harness visibility and private rescue:** Tracks linked checkouts across Claude Code (`.claude/worktrees/`), Cursor (`.cursor/worktrees/`), T3 Code (`~/.t3/worktrees/`), Codex, Grove, and manual `git worktree add`, capturing verified private rescue snapshots under `~/.grove` before any cleanup removes files.
 
 ## Configuration
 
@@ -130,24 +103,25 @@ User-local overrides, port ledgers, rescue snapshots, and repo enrollment live u
 ## Safety
 
 - **Immutable secret denylist:** Production env files (`.env.prod*`, `.env.production`), `.envrc*`, `.env.me`, `.env.sentry-build-plugin`, and backup files are never copied into worktrees.
-- **No silent data loss:** `grove rm` and `grove sync` check open file descriptors/processes, stage deletion through an atomic quarantine with rollback support, and verify a private rescue snapshot before deleting files.
-- **Strict trust boundary:** Non-TTY `--trust` is always refused so autonomous agents cannot bypass untrusted PR isolation.
+- **No silent data loss:** `grove rm` and `grove sync` scan open file descriptors/processes, stage deletion through an atomic quarantine with rollback support, and verify a private rescue snapshot before deleting files.
+- **Strict untrusted PR boundary:** `grove new pr-99 origin/pr/99` disables repo hooks, `core.fsmonitor`, `submodule.recurse`, and smudge/clean filters pre-trust, skips secrets and auto-install, and refuses non-TTY `--trust`.
+
+## Install from a local clone
+
+Requires macOS or Linux, Rust (`cargo` / `rustc`), and `git` 2.38+:
+
+```sh
+git clone https://github.com/crodris/grove.git
+cd grove
+cargo install --path . --locked
+```
 
 ## Verification
-
-Run formatting, lints, and the full test suite:
 
 ```sh
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
-```
-
-Run the scripted disposable-sandbox verification drive:
-
-```sh
-.claude/skills/verify-grove/scripts/sandbox.sh doctor
-.claude/skills/verify-grove/scripts/sandbox.sh drive
 ```
 
 ---

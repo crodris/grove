@@ -729,6 +729,49 @@ kbd {
   padding-right: 0;
 }
 
+.cmd-disclosure {
+  margin-top: 20px;
+}
+
+.cmd-disclosure summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--rule-strong);
+  background-color: var(--surface);
+  color: var(--ink);
+  font-size: 0.92rem;
+  font-weight: 600;
+  cursor: pointer;
+  list-style: none;
+  transition: background-color 140ms ease;
+}
+
+.cmd-disclosure summary::-webkit-details-marker {
+  display: none;
+}
+
+.cmd-disclosure summary::before {
+  content: "+";
+  font-family: var(--font-mono);
+  color: var(--accent);
+  font-weight: 700;
+}
+
+.cmd-disclosure[open] summary::before {
+  content: "−";
+}
+
+.cmd-disclosure summary:hover {
+  background-color: var(--bg-subtle);
+}
+
+.cmd-table-full {
+  margin-top: 16px;
+}
+
 .safety-grid {
   margin-top: 56px;
   padding-top: 44px;

@@ -932,15 +932,22 @@ pub fn install_skill_files_for_home(
     install_skill_files_inner(home_dir, Some(grove_home))
 }
 
+fn skill_install_targets(home_dir: &Path) -> Vec<PathBuf> {
+    let mut targets = vec![home_dir.join(".claude/skills/grove/SKILL.md")];
+    for dir in [".agents", ".cursor", ".codex"] {
+        let root = home_dir.join(dir);
+        if root.is_dir() {
+            targets.push(root.join("skills/grove/SKILL.md"));
+        }
+    }
+    targets
+}
+
 fn install_skill_files_inner(
     home_dir: &Path,
     grove_home: Option<&GroveHome>,
 ) -> Result<Vec<PathBuf>, GroveError> {
-    let mut targets = vec![home_dir.join(".claude/skills/grove/SKILL.md")];
-    let agents_dir = home_dir.join(".agents");
-    if agents_dir.is_dir() {
-        targets.push(agents_dir.join("skills/grove/SKILL.md"));
-    }
+    let targets = skill_install_targets(home_dir);
 
     let mut receipt = grove_home
         .map(load_installed_skills_receipt)
@@ -1022,6 +1029,8 @@ fn remove_skill_files_inner(
     let candidates = [
         home_dir.join(".claude/skills/grove/SKILL.md"),
         home_dir.join(".agents/skills/grove/SKILL.md"),
+        home_dir.join(".cursor/skills/grove/SKILL.md"),
+        home_dir.join(".codex/skills/grove/SKILL.md"),
     ];
     let mut receipt = grove_home
         .map(load_installed_skills_receipt)

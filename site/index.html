@@ -91,9 +91,10 @@
           <div class="hero-copy">
             <h1>Git worktrees that stay ready for parallel agents.</h1>
             <p class="hero-lead">
-              One Rust binary for macOS and Linux. <code>grove</code> hydrates dependencies,
-              syncs allowed <code>.env</code> files, isolates dev-server ports, and rescues dirty
-              work before cleanup across Claude Code, Cursor, Codex, and T3 Code.
+              Run <code>grove init --yes</code> once. Grove hooks Git and installs a concise agent
+              skill across Claude Code, Cursor, Codex, and T3 Code so your agents hydrate
+              dependencies, isolate ports, stay safe on fork PRs, and clean up worktrees
+              automatically.
             </p>
 
             <div class="install-box">
@@ -301,10 +302,11 @@ PORT = <span class="c-val">"{{PORT}}"</span>
 APP_URL = <span class="c-val">"http://localhost:{{PORT}}"</span></code></pre>
             </div>
             <p class="config-note">
-              Run <code>grove init --yes</code> once per repo to enroll hooks and install the
-              bundled agent operating rules. Run <code>grove doctor --scan</code> anytime for a
-              strictly read-only check of Husky hooks, unignored nested worktrees, and secret
-              denylist coverage.
+              Run <code>grove init --yes</code> once per repo to wire Git hooks and install Grove's
+              bundled <code>SKILL.md</code> into every detected agent directory
+              (<code>~/.claude</code>, <code>~/.agents</code>, <code>~/.cursor</code>,
+              <code>~/.codex</code>). Agents follow one short Situation → Action table and fall
+              back to <code>grove &lt;cmd&gt; --help</code> for rare flags.
             </p>
           </div>
         </div>
@@ -313,58 +315,66 @@ APP_URL = <span class="c-val">"http://localhost:{{PORT}}"</span></code></pre>
       <section id="commands" class="section">
         <div class="wrap">
           <div class="commands-header">
-            <h2>Command reference</h2>
-            <p>Every command works as <code>grove &lt;cmd&gt;</code> or <code>git grove &lt;cmd&gt;</code>.</p>
+            <h2>Four commands for humans. Autopilot for agents.</h2>
+            <p>Hooks and the installed <code>SKILL.md</code> handle the rest automatically.</p>
           </div>
 
           <table class="cmd-table">
             <tbody>
               <tr>
                 <td>grove init --yes</td>
-                <td>Enroll the repository, wire <code>post-checkout</code> (respecting Husky / <code>core.hooksPath</code>), and install Claude Code <code>SessionStart</code> + <code>SKILL.md</code>.</td>
+                <td>Enroll the repository once, wire Git hooks, and install Grove's agent skill into Claude Code, Cursor, Codex, and <code>~/.agents</code>.</td>
               </tr>
               <tr>
-                <td>grove new &lt;branch&gt; [base]</td>
-                <td>Create a worktree safely pre-trust, hydrate trusted checkouts, isolate untrusted fork PRs, and print only the checkout path on stdout.</td>
-              </tr>
-              <tr>
-                <td>grove hydrate [path]</td>
-                <td>Sync allowed <code>.env*</code> files, allocate ports, and hydrate dependencies on a worktree created by Grove or an external harness.</td>
-              </tr>
-              <tr>
-                <td>grove ports [--json | --shell]</td>
-                <td>Inspect deterministic port assignments read-only, or reallocate on external listener conflict with <code>--reallocate</code>.</td>
+                <td>grove new &lt;branch&gt;</td>
+                <td>Create a hydrated, port-isolated worktree and print only its checkout path. Fork PRs stay secret-free automatically.</td>
               </tr>
               <tr>
                 <td>grove run -- &lt;cmd...&gt;</td>
-                <td>Launch dev servers or test runners with the worktree's port env injected and <code>{{VAR}}</code> argv placeholders substituted.</td>
+                <td>Launch dev servers or tests with isolated port variables injected and <code>{{VITE_PORT}}</code> substitution applied.</td>
               </tr>
               <tr>
-                <td>grove ls [--size] [--pr] [--all]</td>
-                <td>Unified table of worktrees across harnesses with origin, dirty status, ports, PR state, and disk usage.</td>
-              </tr>
-              <tr>
-                <td>grove sync [--dry-run]</td>
-                <td>Prune merged or idle worktrees across harnesses after merge checks, active-process scans, and private rescue capture.</td>
-              </tr>
-              <tr>
-                <td>grove rm &lt;branch-or-path&gt;</td>
-                <td>Remove one worktree through atomic quarantine after saving a verified private rescue snapshot.</td>
-              </tr>
-              <tr>
-                <td>grove restore [branch]</td>
-                <td>List saved rescue snapshots, materialize one into a fresh worktree or in place, or recover an interrupted quarantine.</td>
-              </tr>
-              <tr>
-                <td>grove doctor --scan</td>
-                <td>Strictly read-only diagnostics for Git version, hooks, CoW filesystem support, nested unignored worktrees, and <code>.env*</code> risk.</td>
-              </tr>
-              <tr>
-                <td>grove uninstall [--global]</td>
-                <td>Unenroll a repo and restore wrapped hooks, optionally remove worktrees or saves, or remove global hooks and skills.</td>
+                <td>grove ls / grove sync</td>
+                <td>See every linked worktree across harnesses with origin, ports, and PR status, or prune merged checkouts after private rescue.</td>
               </tr>
             </tbody>
           </table>
+
+          <details class="cmd-disclosure">
+            <summary>More commands (all 12 work as <code>grove</code> or <code>git grove</code>)</summary>
+            <table class="cmd-table cmd-table-full">
+              <tbody>
+                <tr>
+                  <td>grove hydrate [path]</td>
+                  <td>Sync allowed <code>.env*</code> files, allocate ports, and hydrate dependencies on a worktree created by an external harness.</td>
+                </tr>
+                <tr>
+                  <td>grove ports [--json | --shell]</td>
+                  <td>Inspect deterministic port assignments read-only, or reallocate on external listener conflict with <code>--reallocate</code>.</td>
+                </tr>
+                <tr>
+                  <td>grove rm &lt;branch-or-path&gt;</td>
+                  <td>Remove one worktree through atomic quarantine after saving a verified private rescue snapshot.</td>
+                </tr>
+                <tr>
+                  <td>grove restore [branch]</td>
+                  <td>List saved rescue snapshots, materialize one into a fresh worktree or in place, or recover an interrupted quarantine.</td>
+                </tr>
+                <tr>
+                  <td>grove doctor --scan</td>
+                  <td>Strictly read-only diagnostics for Git version, Husky hooks, CoW filesystem support, unignored nested worktrees, and <code>.env*</code> risk.</td>
+                </tr>
+                <tr>
+                  <td>grove skill</td>
+                  <td>Print the bundled deterministic agent operating rules (<code>SKILL.md</code>) for any harness.</td>
+                </tr>
+                <tr>
+                  <td>grove uninstall [--global]</td>
+                  <td>Unenroll a repo and restore wrapped hooks, optionally remove worktrees or saves, or remove global hooks and unmodified skills.</td>
+                </tr>
+              </tbody>
+            </table>
+          </details>
 
           <div class="safety-grid">
             <div class="safety-item">
