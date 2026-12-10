@@ -15,18 +15,11 @@
 # only at that first registration.
 #
 # In grove, ci.yml sends its PR gates here while the repo variable
-# PR_RUNNER names a runner's label. pick-runner.sh sets it to `pc` while
-# Chris-PC's runner is online and to `box` otherwise; the box runs it every
-# minute. Install that timer on the box as the owner (linger keeps it running
-# with nobody logged in, and ~/.local/bin must exist before the login shell
-# starts for ~/.profile to put it on PATH):
-#   mkdir -p ~/.local/bin ~/.config/systemd/user && sudo loginctl enable-linger "$USER"
-#   install -m 755 .github/runner/pick-runner.sh ~/.local/bin/grove-pick-runner
-#   printf '[Service]\nType=oneshot\nExecStart=/bin/bash -lc grove-pick-runner\n' \
-#     >~/.config/systemd/user/grove-pick-runner.service
-#   printf '[Timer]\nOnBootSec=1min\nOnUnitActiveSec=1min\n\n[Install]\nWantedBy=timers.target\n' \
-#     >~/.config/systemd/user/grove-pick-runner.timer
-#   systemctl --user daemon-reload && systemctl --user enable --now grove-pick-runner.timer
+# PR_RUNNER names a runner's label (`pc` while Chris-PC's runner is online,
+# `box` otherwise). The central `gha-pick-runner.timer` and
+# `runner/pick-runner.sh` in `crodris/claude-config` (installed on the box)
+# discover every `/etc/systemd/system/gha-runner*.service` unit and update
+# `PR_RUNNER` (and `RUNNER`) automatically every minute.
 #   gh variable delete PR_RUNNER -R crodris/grove          # back to GitHub-hosted runners; the timer leaves it so
 #   gh variable set PR_RUNNER -R crodris/grove --body box  # self-hosted again; the timer then picks pc or box
 # A flip applies from the next push or "Re-run all jobs": re-running only
