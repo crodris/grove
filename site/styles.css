@@ -283,6 +283,11 @@ p code {
   transition: background-color 140ms ease, border-color 140ms ease, transform 100ms ease;
 }
 
+/* Without JavaScript nothing sets data-theme and the toggle has no handler, so hide it. */
+:root:not([data-theme]) .theme-toggle {
+  display: none;
+}
+
 .theme-toggle:hover {
   background-color: var(--bg-subtle);
 }

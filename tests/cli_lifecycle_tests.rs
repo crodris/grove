@@ -993,6 +993,70 @@ fn init_installs_global_skills_handles_blocked_path_and_uninstalls_legacy_copies
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn init_keeps_shared_skill_when_legacy_skills_dir_symlinks_to_agents() {
+    let repo = TestRepo::new_with_origin("main");
+    let home_tmp = TempDir::new().expect("home temp");
+    let home_dir = canonical(home_tmp.path());
+    let grove_home = home_dir.join(".grove");
+
+    // Some setups link ~/.codex/skills to the shared ~/.agents/skills directory.
+    fs::create_dir_all(home_dir.join(".agents/skills")).unwrap();
+    fs::create_dir_all(home_dir.join(".codex")).unwrap();
+    std::os::unix::fs::symlink("../.agents/skills", home_dir.join(".codex/skills")).unwrap();
+
+    let init_out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .output()
+        .expect("run grove init");
+    assert!(init_out.status.success(), "init failed: {init_out:?}");
+    assert!(
+        home_dir.join(".agents/skills/grove/SKILL.md").is_file(),
+        "legacy cleanup must not delete the shared ~/.agents SKILL.md through a symlinked ~/.codex/skills"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn global_uninstall_fails_when_a_managed_skill_cannot_be_removed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = TestRepo::new_with_origin("main");
+    let home_tmp = TempDir::new().expect("home temp");
+    let home_dir = canonical(home_tmp.path());
+    let grove_home = home_dir.join(".grove");
+
+    let init_out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .output()
+        .expect("run grove init");
+    assert!(init_out.status.success(), "init failed: {init_out:?}");
+
+    // A read-only parent makes unlinking ~/.claude/skills/grove/SKILL.md fail with EACCES.
+    let claude_dir = home_dir.join(".claude/skills/grove");
+    fs::set_permissions(&claude_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let uninstall_out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["uninstall", "--global"])
+        .output()
+        .expect("run grove uninstall --global");
+    fs::set_permissions(&claude_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert!(
+        !uninstall_out.status.success(),
+        "uninstall --global must exit non-zero when a managed SKILL.md is left behind: {uninstall_out:?}"
+    );
+    assert!(
+        !home_dir.join(".agents/skills/grove/SKILL.md").exists(),
+        "other managed skill copies must still be removed"
+    );
+    assert!(
+        !grove_home.join("bin/grove").exists(),
+        "launcher must still be removed"
+    );
+}
+
 #[test]
 fn skill_fork_pr_fetch_recipe_enters_untrusted_secret_free_mode() {
     let repo = TestRepo::new_with_origin("main");

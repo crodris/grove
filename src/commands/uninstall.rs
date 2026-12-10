@@ -131,6 +131,7 @@ pub fn exec(
 
 fn uninstall_global() -> Result<(), GroveError> {
     let home_ro = GroveHome::resolve_readonly()?;
+    let mut failed_skills = Vec::new();
     if let Some(home_dir) = home_dir() {
         let settings_path = home_dir.join(".claude/settings.json");
         if remove_claude_session_start(&settings_path)? {
@@ -139,10 +140,11 @@ fn uninstall_global() -> Result<(), GroveError> {
                 settings_path.display()
             );
         }
-        let removed_skills = remove_skill_files_for_home(&home_dir, &home_ro)?;
-        for skill in removed_skills {
+        let skills = remove_skill_files_for_home(&home_dir, &home_ro)?;
+        for skill in skills.removed {
             eprintln!("grove: removed {}", skill.display());
         }
+        failed_skills = skills.failed;
     }
 
     let launcher = home_ro.bin_dir().join("grove");
@@ -160,6 +162,17 @@ fn uninstall_global() -> Result<(), GroveError> {
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => return Err(err.into()),
+    }
+
+    if !failed_skills.is_empty() {
+        let paths: Vec<String> = failed_skills
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect();
+        return Err(GroveError::Operational(format!(
+            "could not remove Grove-managed SKILL.md at: {}",
+            paths.join(", ")
+        )));
     }
 
     Ok(())

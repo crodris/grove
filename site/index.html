@@ -20,14 +20,15 @@
     <link rel="icon" type="image/png" sizes="32x32" href="favicon-32.png" />
     <script>
       (() => {
+        let saved = null;
         try {
-          const saved = localStorage.getItem("grove-theme");
-          const prefersDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
-          const theme = saved === "dark" || saved === "light" ? saved : prefersDark ? "dark" : "light";
-          document.documentElement.dataset.theme = theme;
-          const meta = document.querySelector('meta[name="theme-color"]');
-          if (meta) meta.content = theme === "dark" ? "#0b1611" : "#f5f7f5";
+          saved = localStorage.getItem("grove-theme");
         } catch {}
+        const prefersDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
+        const theme = saved === "dark" || saved === "light" ? saved : prefersDark ? "dark" : "light";
+        document.documentElement.dataset.theme = theme;
+        const meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) meta.content = theme === "dark" ? "#0b1611" : "#f5f7f5";
       })();
     </script>
     <link rel="stylesheet" href="styles.css" />

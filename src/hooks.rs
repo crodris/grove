@@ -1083,8 +1083,22 @@ pub fn install_skill_files_for_home(
     }
     // Remove any unmodified Grove-managed legacy Cursor/Codex skill copies so re-running
     // `grove init --yes` never leaves outdated rules behind next to `~/.agents/skills/grove`.
-    let [_claude, _agents, legacy_cursor, legacy_codex] = skill_candidate_paths(home_dir);
+    // A legacy path can resolve to a current target (for example `~/.codex/skills` symlinked to
+    // `~/.agents/skills`), so compare resolved paths, and retire legacy copies only once the shared
+    // `~/.agents` copy is in place.
+    let [_claude, agents, legacy_cursor, legacy_codex] = skill_candidate_paths(home_dir);
+    let installed_resolved: Vec<PathBuf> = installed
+        .iter()
+        .filter_map(|path| fs::canonicalize(path).ok())
+        .collect();
+    let shared_installed = installed.contains(&agents);
     for legacy in [legacy_cursor, legacy_codex] {
+        if !shared_installed {
+            break;
+        }
+        if fs::canonicalize(&legacy).is_ok_and(|resolved| installed_resolved.contains(&resolved)) {
+            continue;
+        }
         let key = skill_receipt_key(&legacy);
         if let Ok(meta) = fs::symlink_metadata(&legacy) {
             if meta.is_file() && !meta.file_type().is_symlink() {
@@ -1119,15 +1133,20 @@ pub fn install_skill_files_for_home(
 
 /// Removes Grove's unmodified installed global `SKILL.md` files verified against
 /// `$GROVE_HOME/installed-skills.json` digests, preserving any user-authored or edited file.
+///
+/// A missing path (`ENOENT` or `ENOTDIR`) is skipped. Any other per-path error is warned about,
+/// the remaining paths are still processed, and the path is reported in `failed` so the caller
+/// can exit non-zero after finishing its other cleanup.
 pub fn remove_skill_files_for_home(
     home_dir: &Path,
     grove_home: &GroveHome,
-) -> Result<Vec<PathBuf>, GroveError> {
+) -> Result<SkillRemoval, GroveError> {
     let candidates = skill_candidate_paths(home_dir);
     let mut receipt = load_installed_skills_receipt(grove_home);
     let bundled_hash = sha256_bytes(BUNDLED_SKILL_MD.as_bytes());
     let mut receipt_dirty = false;
     let mut removed = Vec::new();
+    let mut failed = Vec::new();
 
     for path in candidates {
         let key = skill_receipt_key(&path);
@@ -1143,6 +1162,7 @@ pub fn remove_skill_files_for_home(
                             "grove: warning: skipped removing SKILL.md at {}: {err}",
                             path.display()
                         );
+                        failed.push(path.clone());
                         continue;
                     }
                 };
@@ -1163,6 +1183,7 @@ pub fn remove_skill_files_for_home(
                         "grove: warning: could not remove SKILL.md at {}: {err}",
                         path.display()
                     );
+                    failed.push(path.clone());
                     continue;
                 }
                 if receipt.files.remove(&key).is_some() {
@@ -1186,13 +1207,20 @@ pub fn remove_skill_files_for_home(
                     "grove: warning: skipped SKILL.md at {}: {err}",
                     path.display()
                 );
+                failed.push(path.clone());
             }
         }
     }
     if receipt_dirty {
         save_installed_skills_receipt(grove_home, &receipt)?;
     }
-    Ok(removed)
+    Ok(SkillRemoval { removed, failed })
+}
+
+/// Result of [`remove_skill_files_for_home`].
+pub struct SkillRemoval {
+    pub removed: Vec<PathBuf>,
+    pub failed: Vec<PathBuf>,
 }
 
 /// Pure-Rust best-effort `<git-common-dir>` discovery for unenrolled `--git-post-checkout`
