@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <rect width="128" height="128" rx="28" fill="#11241c"/>
+  <rect x="11" y="96" width="106" height="8" rx="4" fill="#f4f2ea"/>
+  <rect x="27" y="70" width="8" height="30" fill="#f4f2ea"/>
+  <rect x="60" y="62" width="8" height="38" fill="#f4f2ea"/>
+  <rect x="93" y="76" width="8" height="24" fill="#f4f2ea"/>
+  <circle cx="31" cy="100" r="9" fill="#f4f2ea"/>
+  <circle cx="64" cy="100" r="9" fill="#f4f2ea"/>
+  <circle cx="97" cy="100" r="9" fill="#f4f2ea"/>
+  <path d="M 28.79 34.52 Q 31.00 27.00 33.21 34.52 L 43.37 69.16 Q 44.50 73.00 40.49 73.00 L 21.51 73.00 Q 17.50 73.00 18.63 69.16 Z" fill="#32b67a"/>
+  <path d="M 61.60 23.28 Q 64.00 15.00 66.40 23.28 L 77.31 60.91 Q 78.50 65.00 74.24 65.00 L 53.76 65.00 Q 49.50 65.00 50.69 60.91 Z" fill="#32b67a"/>
+  <path d="M 94.81 45.73 Q 97.00 39.00 99.19 45.73 L 108.72 75.07 Q 110.00 79.00 105.87 79.00 L 88.13 79.00 Q 84.00 79.00 85.28 75.07 Z" fill="#32b67a"/>
+</svg>

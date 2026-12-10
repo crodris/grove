@@ -1,28 +1,34 @@
 ---
 name: grove
-description: Deterministic worktree lifecycle, hydration, port isolation, and PR review safety rules for Grove v2.
+description: Manage Git worktrees, dependency hydration, .env sync, dev-server ports, untrusted PR checkouts, and safe worktree cleanup or recovery in Grove-enrolled repositories. Use when setting up Grove on a repo, creating or entering a Git worktree, starting a dev or test server in a worktree, reviewing a fork PR, listing or cleaning up worktrees across harnesses, or recovering deleted worktree changes.
 ---
 <!-- grove-managed-skill-v2 -->
 
-# Grove v2 — Agent Operating Rules
+# Grove Agent Operating Rules
 
-Follow these deterministic Situation → Action rules whenever working in a Grove-enrolled repository.
+Use Grove in repositories enrolled with Grove. In a repo not enrolled with Grove, use plain Git and mention `grove init --yes` once; only run `grove init --yes` when the user asked to set up Grove. Run `grove <cmd> --help` only when an edge case needs an optional flag, and never guess flags.
 
-## Situation → Action Table
+## Situation -> Action
 
-| Situation | Exact Action |
-|---|---|
-| **Need a new isolated workspace** and no harness already created one | Run `grove new <branch>` (or `grove new <branch> <base>`). It prints **only** the canonical checkout path on `stdout`. |
-| **Just landed in a linked worktree** (e.g., subagent worktree, or a Husky v9 / custom `core.hooksPath` repo in T3 Code / Fathom where Git `post-checkout` hooks did not run) or **after `git pull` / `git merge`** | Run `grove hydrate --quiet`. |
-| **Need to start a dev server, preview server, or e2e test** | **Always use `grove run -- <cmd>`** (e.g., `grove run -- pnpm dev`, `grove run -- npx vite` with `vite.config` reading `process.env.VITE_PORT`, or `grove run -- npx vite --port {{VITE_PORT}} --strictPort` using Grove's `{{VAR}}` argv substitution). **Never** rely on parent-shell `"$VITE_PORT"` or `"$PORT"` expansion across worktrees. Inspect assigned ports read-only with `grove ports` (`--json` / `--shell`); resolve external listener conflicts with `grove run --reallocate -- <cmd>` or `grove ports --reallocate`. |
-| **`grove hydrate` skips due to a dirty working tree** | Commit or stash your edits, or run `grove hydrate --allow-dirty` (only if you authored the edits). |
-| **`grove hydrate` exits `10` (untrusted / unverified / `BLOCKED_TRUST_DOWNGRADE`)** | Push your own branch or ask the human to run `grove hydrate --trust` on an interactive terminal. **Never** pass `--trust` autonomously (non-TTY `--trust` is always refused). |
-| **Reviewing an untrusted or fork PR** | **Always** create a fresh, secret-free worktree with `grove new <branch> <pr-ref>` (`grove new` uses `-c core.hooksPath=/dev/null --no-checkout`, disables smudge/process filters pre-trust, skips secrets and auto-install, and exits `0`). **Never** reuse a hydrated worktree, **never** commit untrusted PR content into a hydrated worktree (e.g., `git merge --squash pr-N && git commit`), and **never** pass `--trust`. |
-| **Need compatibility diagnostics or `.env` / hook risk preview** | Run `grove doctor --scan` (strictly read-only). |
-| **Removing Grove from a repo or machine** | Run `grove uninstall` (repo) or `grove uninstall --global` (global hooks/skill). |
+| Situation | Command / Action |
+| --- | --- |
+| **User asks to set up Grove** (or refresh skills after an upgrade) | `grove init --yes` (for harnesses without global skill discovery, print these rules with `grove skill`) |
+| **Create a new isolated worktree** | Capture stdout and check exit status before changing directories: `wt="$(grove new <branch>)" && cd "$wt"`. If creation fails mid-hydration, inspect `grove ls --json`. |
+| **Enter any worktree not created by `grove new`** (harness worktree, Husky or custom `core.hooksPath` repo, or after `git pull` / `git merge`) | Run `grove hydrate` (without `--quiet`) and read the output before starting dev servers or tests. Safe to repeat. |
+| **Start a dev server, preview server, or test runner** | Enter the worktree first (`cd "$wt" && grove run -- <cmd>`); note `--path <wt>` only selects port config and still runs in the caller's cwd. Default port var is `PORT` (e.g., `grove run -- npx vite --port {{PORT}} --strictPort`; use `{{VITE_PORT}}` only when `.grove.toml` defines `VITE_PORT`). Check slots with `grove ports --json`; on conflict warning, retry with `grove run --reallocate -- <cmd>`. |
+| **Review an untrusted or fork PR** | Fetch with `+` and include the short SHA in the branch name so updates re-review cleanly: `git fetch origin +pull/<n>/head:refs/remotes/origin/pr/<n> && wt="$(grove new "pr-<n>-$(git rev-parse --short=8 origin/pr/<n>)" origin/pr/<n>)" && cd "$wt"`. If `pr-<n>-<sha>` already exists, reuse it only when `git rev-parse pr-<n>-<sha>` equals `git rev-parse origin/pr/<n>`. If `grove ls --json` lists a worktree for it, `cd` there. If no worktree is linked, re-run `grove new pr-<n>-<sha>` without `[base]`. If the commits differ, pick a new branch name. A worktree whose `grove new` or `grove hydrate` returned `BLOCKED_TRUST_DOWNGRADE` keeps its `.env*` secrets on disk: never reuse or re-enter it, even when its commit matches; remove it from outside with `grove rm <path>` and re-run this recipe, or pick a new branch name. **Source review only:** do not install dependencies, run repo scripts, or pass `--trust` (never run `gh pr checkout` in a hydrated worktree). |
+| **Inspect all worktrees across harnesses** | `grove ls --json` (or `grove ls --size --pr` when reporting disk usage and GitHub PR state to the user) |
+| **Remove one finished worktree** | From outside that worktree, run `grove rm <branch-or-path>` (checks open processes and saves a verified private rescue snapshot first). |
+| **Bulk prune merged or stale worktrees** (only when user requests bulk cleanup) | Preview with `grove sync --dry-run` (advisory: live sync may also fetch and check PR status). Remove exact reviewed paths with `grove rm <path>`, or run `grove sync` for bulk cleanup. |
+| **Recover a deleted worktree's saved snapshot** | List saves with `grove restore`, then materialize with `grove restore --apply <id>`. |
+| **Recover an interrupted quarantine cleanup** | Inspect quarantine IDs and phase with `grove doctor --scan`, then run `grove restore --recover-quarantine <id> --rollback` (or `--finish` only after confirming the rescue snapshot is durable). |
+| **`grove hydrate` skips due to dirty working tree** | Commit or stash edits, or run `grove hydrate --allow-dirty` only for edits you authored. |
+| **Exit `10` (trust refusal)** | Check the reason: **Untrusted PR** -> expected, continue source review without installing or passing `--trust`. **`BLOCKED_TRUST_DOWNGRADE`** -> leave the hydrated worktree, never re-enter it, and use the fresh PR recipe above (remove it with `grove rm <path>` first, or pick a new branch name). **Unverified own branch** -> push your branch or ask the human to run `grove hydrate --trust` in an interactive terminal (non-TTY `--trust` is always refused). **Baseline remote changed** -> stop and ask the human. **HEAD changed concurrently** -> inspect `grove ls --json` before retrying creation or hydration. |
+| **Exit `3` (safety refusal)** | Stop and report the blocker (`cd` out of the target worktree, stop open processes, or inspect locks/quarantine), then retry cleanly. |
+| **Diagnose hooks, `.env` denylist, or unignored nested worktrees** | `grove doctor --scan` (strictly read-only). |
 
-## Hard Invariants
+## Hard Rules
 
-1. **Port isolation:** Next.js and Vite ignore `PORT` in `.env` files. Always launch servers through `grove run -- <cmd>` and use `process.env.VITE_PORT` or `{{VITE_PORT}}` substitution rather than hardcoding `:3000` or `:5173`.
-2. **Husky / custom `core.hooksPath` fallback:** In repositories with `core.hooksPath` (such as Husky v9 `.husky/_`), Git skips `.git/hooks/post-checkout`. Claude Code `SessionStart` handles hydration automatically in Claude sessions; in T3 Code, Fathom, Codex, or manual terminals, run `grove hydrate --quiet` after worktree creation.
-3. **Strict PR-review boundary:** Untrusted PRs receive a secret-free port slot only. Do not copy `.env*` secrets, do not run package-manager installs blindly on untrusted PR code, and never attempt to pass `--trust` without a human typing confirmation on an interactive TTY.
+- **Exit codes:** `0` ok, `1` operational error, `2` usage error, `3` safety refusal, `10` trust refusal.
+- **No autonomous overrides:** Never run `grove uninstall` or pass `--force`, `--now`, `--include-manual`, `--overwrite`, `--in-place`, `--allow-large-rescue`, `--prune-older-than`, `--purge-saved`, `--skip-special-files`, or `--with-worktrees` unless the user explicitly asks.
+- **Server ports:** Next.js and Vite ignore `PORT` inside `.env` files, and parent-shell `$PORT` leaks across worktrees. Always launch servers inside the worktree via `cd "$wt" && grove run -- <cmd>`.
