@@ -1058,6 +1058,93 @@ fn global_uninstall_fails_when_a_managed_skill_cannot_be_removed() {
 }
 
 #[test]
+fn init_keeps_legacy_cursor_skill_that_grove_never_installed() {
+    let repo = TestRepo::new_with_origin("main");
+    let home_tmp = TempDir::new().expect("home temp");
+    let home_dir = canonical(home_tmp.path());
+    let grove_home = home_dir.join(".grove");
+
+    // A user copied the bundled skill into ~/.cursor by hand; Grove has no receipt for it.
+    let cursor_skill = home_dir.join(".cursor/skills/grove/SKILL.md");
+    fs::create_dir_all(cursor_skill.parent().unwrap()).unwrap();
+    let bundled = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .arg("skill")
+        .output()
+        .expect("run grove skill");
+    fs::write(&cursor_skill, &bundled.stdout).unwrap();
+
+    let init_out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .output()
+        .expect("run grove init");
+    assert!(init_out.status.success(), "init failed: {init_out:?}");
+    assert!(
+        cursor_skill.is_file(),
+        "init must not delete a legacy skill copy that has no Grove receipt"
+    );
+}
+
+#[test]
+fn doctor_reports_skill_install_states() {
+    let repo = TestRepo::new_with_origin("main");
+    let home_tmp = TempDir::new().expect("home temp");
+    let home_dir = canonical(home_tmp.path());
+    let grove_home = home_dir.join(".grove");
+    let claude_skill = home_dir.join(".claude/skills/grove/SKILL.md");
+
+    let doctor_skill_line = || {
+        let out = grove_cmd(&home_dir, &grove_home, &repo.path)
+            .arg("doctor")
+            .output()
+            .expect("run grove doctor");
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        text.lines()
+            .find(|line| line.starts_with("Agent Skill (SKILL.md):"))
+            .unwrap_or_else(|| panic!("no skill line in doctor output:\n{text}"))
+            .to_string()
+    };
+
+    // User-authored ~/.claude copy and a regular file blocking ~/.agents.
+    fs::create_dir_all(claude_skill.parent().unwrap()).unwrap();
+    fs::write(&claude_skill, "my own rules\n").unwrap();
+    fs::write(home_dir.join(".agents"), "blocking regular file\n").unwrap();
+    let line = doctor_skill_line();
+    assert!(line.contains("NOT MANAGED"), "{line}");
+    assert!(line.contains("(user-authored)"), "{line}");
+    assert!(line.contains("(blocked)"), "{line}");
+
+    // After init installs ~/.claude, it is current and ~/.agents stays blocked.
+    fs::remove_file(&claude_skill).unwrap();
+    let init_out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .output()
+        .expect("run grove init");
+    assert!(init_out.status.success(), "init failed: {init_out:?}");
+    let line = doctor_skill_line();
+    assert!(line.contains("INSTALLED"), "{line}");
+    assert!(line.contains("(current)"), "{line}");
+    assert!(line.contains("(blocked)"), "{line}");
+
+    // A managed file from an older Grove (receipt matches, bundle differs) is outdated.
+    use sha2::{Digest, Sha256};
+    let old = b"rules from an older grove\n";
+    fs::write(&claude_skill, old).unwrap();
+    let receipt_path = grove_home.join("installed-skills.json");
+    let mut receipt: serde_json::Value =
+        serde_json::from_slice(&fs::read(&receipt_path).unwrap()).unwrap();
+    receipt["files"][claude_skill.display().to_string()] =
+        serde_json::Value::String(format!("{:x}", Sha256::digest(old)));
+    fs::write(&receipt_path, serde_json::to_vec(&receipt).unwrap()).unwrap();
+    let line = doctor_skill_line();
+    assert!(line.contains("(outdated)"), "{line}");
+    assert!(line.contains("grove init --yes"), "{line}");
+}
+
+#[test]
 fn skill_fork_pr_fetch_recipe_enters_untrusted_secret_free_mode() {
     let repo = TestRepo::new_with_origin("main");
     let home_tmp = TempDir::new().expect("home temp");

@@ -1081,8 +1081,9 @@ pub fn install_skill_files_for_home(
             }
         }
     }
-    // Remove any unmodified Grove-managed legacy Cursor/Codex skill copies so re-running
-    // `grove init --yes` never leaves outdated rules behind next to `~/.agents/skills/grove`.
+    // Remove unmodified legacy Cursor/Codex skill copies that Grove's receipt says it installed, so
+    // re-running `grove init --yes` never leaves outdated rules behind next to
+    // `~/.agents/skills/grove`. A copy with no receipt entry is the user's, even if it matches.
     // A legacy path can resolve to a current target (for example `~/.codex/skills` symlinked to
     // `~/.agents/skills`), so compare resolved paths, and retire legacy copies only once the shared
     // `~/.agents` copy is in place.
@@ -1107,9 +1108,13 @@ pub fn install_skill_files_for_home(
                     let owned_by_grove = receipt
                         .files
                         .get(&key)
-                        .is_some_and(|recorded| recorded == &hash)
-                        || hash == bundled_hash;
+                        .is_some_and(|recorded| recorded == &hash);
                     if owned_by_grove && fs::remove_file(&legacy).is_ok() {
+                        eprintln!(
+                            "grove: removed legacy {} (now served from {})",
+                            legacy.display(),
+                            agents.display()
+                        );
                         if receipt.files.remove(&key).is_some() {
                             receipt_dirty = true;
                         }
