@@ -932,6 +932,8 @@ fn is_missing_or_not_dir(err: &io::Error) -> bool {
 
 /// Inspects each global `SKILL.md` candidate path against `$GROVE_HOME/installed-skills.json`
 /// and the bundled skill digest so `grove doctor` reports ownership and freshness accurately.
+/// A legacy Cursor/Codex copy counts as managed only with a matching receipt entry, matching
+/// what `init` and `uninstall --global` treat as Grove's.
 pub fn inspect_skill_files(
     home_dir: &Path,
     grove_home: &GroveHome,
@@ -939,7 +941,8 @@ pub fn inspect_skill_files(
     let receipt = load_installed_skills_receipt(grove_home);
     let bundled_hash = sha256_bytes(BUNDLED_SKILL_MD.as_bytes());
     let mut results = Vec::new();
-    for path in skill_candidate_paths(home_dir) {
+    for (index, path) in skill_candidate_paths(home_dir).into_iter().enumerate() {
+        let is_install_target = index < SKILL_INSTALL_TARGET_COUNT;
         let key = skill_receipt_key(&path);
         let status = match fs::symlink_metadata(&path) {
             Ok(meta) if meta.file_type().is_symlink() => match fs::metadata(&path) {
@@ -950,16 +953,17 @@ pub fn inspect_skill_files(
             Ok(_) => match fs::read(&path) {
                 Ok(bytes) => {
                     let hash = sha256_bytes(&bytes);
-                    if hash == bundled_hash {
-                        SkillFileStatus::ManagedCurrent
-                    } else if receipt
+                    let owned = receipt
                         .files
                         .get(&key)
                         .is_some_and(|recorded| recorded == &hash)
-                    {
-                        SkillFileStatus::ManagedOutdated
-                    } else {
+                        || (is_install_target && hash == bundled_hash);
+                    if !owned {
                         SkillFileStatus::UserAuthored
+                    } else if hash == bundled_hash {
+                        SkillFileStatus::ManagedCurrent
+                    } else {
+                        SkillFileStatus::ManagedOutdated
                     }
                 }
                 Err(_) => SkillFileStatus::Blocked,
@@ -973,6 +977,10 @@ pub fn inspect_skill_files(
     results
 }
 
+/// Number of leading [`skill_candidate_paths`] entries that `init` installs (`~/.claude`,
+/// `~/.agents`). The rest are legacy Cursor/Codex locations.
+const SKILL_INSTALL_TARGET_COUNT: usize = 2;
+
 /// All global `SKILL.md` locations Grove may manage or clean up across supported agent harnesses.
 pub fn skill_candidate_paths(home_dir: &Path) -> [PathBuf; 4] {
     [
@@ -984,8 +992,10 @@ pub fn skill_candidate_paths(home_dir: &Path) -> [PathBuf; 4] {
 }
 
 fn skill_install_targets(home_dir: &Path) -> Vec<PathBuf> {
-    let [claude, agents, _cursor, _codex] = skill_candidate_paths(home_dir);
-    vec![claude, agents]
+    skill_candidate_paths(home_dir)
+        .into_iter()
+        .take(SKILL_INSTALL_TARGET_COUNT)
+        .collect()
 }
 
 /// Installs Grove's bundled `SKILL.md` into `~/.claude/skills/grove/SKILL.md` and
@@ -1139,6 +1149,11 @@ pub fn install_skill_files_for_home(
 /// Removes Grove's unmodified installed global `SKILL.md` files verified against
 /// `$GROVE_HOME/installed-skills.json` digests, preserving any user-authored or edited file.
 ///
+/// A file byte-identical to the bundled skill also counts as Grove's at the `~/.claude` and
+/// `~/.agents` install targets, which Grove versions before the receipt installed. A legacy
+/// Cursor/Codex copy is removed only with a matching receipt entry, since `init` treats a
+/// receipt-less copy there as the user's.
+///
 /// A missing path (`ENOENT` or `ENOTDIR`) is skipped. Any other per-path error is warned about,
 /// the remaining paths are still processed, and the path is reported in `failed` so the caller
 /// can exit non-zero after finishing its other cleanup.
@@ -1153,7 +1168,8 @@ pub fn remove_skill_files_for_home(
     let mut removed = Vec::new();
     let mut failed = Vec::new();
 
-    for path in candidates {
+    for (index, path) in candidates.into_iter().enumerate() {
+        let is_install_target = index < SKILL_INSTALL_TARGET_COUNT;
         let key = skill_receipt_key(&path);
         match fs::symlink_metadata(&path) {
             Ok(meta) => {
@@ -1176,7 +1192,7 @@ pub fn remove_skill_files_for_home(
                     .files
                     .get(&key)
                     .is_some_and(|recorded| recorded == &existing_hash)
-                    || existing_hash == bundled_hash;
+                    || (is_install_target && existing_hash == bundled_hash);
                 if !owned_and_unedited {
                     if receipt.files.remove(&key).is_some() {
                         receipt_dirty = true;

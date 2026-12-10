@@ -928,10 +928,19 @@ fn init_installs_global_skills_handles_blocked_path_and_uninstalls_legacy_copies
         "expected unconditional ~/.agents/skills/grove/SKILL.md"
     );
 
-    // Seed an unmodified legacy Cursor skill copy to verify uninstall --global cleans it up too.
+    // Seed an unmodified legacy Cursor skill copy with a Grove receipt entry, as an older Grove
+    // that installed into ~/.cursor left it, to verify uninstall --global cleans it up too.
+    use sha2::{Digest, Sha256};
     let legacy_cursor_skill = home_dir.join(".cursor/skills/grove/SKILL.md");
     fs::create_dir_all(legacy_cursor_skill.parent().unwrap()).unwrap();
     fs::copy(&claude_skill, &legacy_cursor_skill).unwrap();
+    let receipt_path = grove_home.join("installed-skills.json");
+    let mut receipt: serde_json::Value =
+        serde_json::from_slice(&fs::read(&receipt_path).unwrap()).unwrap();
+    receipt["files"][legacy_cursor_skill.display().to_string()] = serde_json::Value::String(
+        format!("{:x}", Sha256::digest(fs::read(&claude_skill).unwrap())),
+    );
+    fs::write(&receipt_path, serde_json::to_vec(&receipt).unwrap()).unwrap();
 
     let uninstall_out = grove_cmd(&home_dir, &grove_home, &repo.path)
         .args(["uninstall", "--global"])
@@ -1037,6 +1046,15 @@ fn global_uninstall_fails_when_a_managed_skill_cannot_be_removed() {
     let claude_dir = home_dir.join(".claude/skills/grove");
     fs::set_permissions(&claude_dir, fs::Permissions::from_mode(0o555)).unwrap();
 
+    // A privileged process (root or CAP_DAC_OVERRIDE) ignores the mode, so skip when it does.
+    let probe = claude_dir.join(".grove-permission-probe");
+    if fs::write(&probe, b"probe").is_ok() {
+        fs::set_permissions(&claude_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = fs::remove_file(&probe);
+        eprintln!("skipping: a read-only directory does not deny writes for this privileged user");
+        return;
+    }
+
     let uninstall_out = grove_cmd(&home_dir, &grove_home, &repo.path)
         .args(["uninstall", "--global"])
         .output()
@@ -1081,6 +1099,34 @@ fn init_keeps_legacy_cursor_skill_that_grove_never_installed() {
     assert!(
         cursor_skill.is_file(),
         "init must not delete a legacy skill copy that has no Grove receipt"
+    );
+
+    // Doctor must not call the receipt-less copy managed, and uninstall --global must keep it.
+    let doctor_out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .arg("doctor")
+        .output()
+        .expect("run grove doctor");
+    let doctor_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&doctor_out.stdout),
+        String::from_utf8_lossy(&doctor_out.stderr)
+    );
+    let expected = format!("{} (user-authored)", cursor_skill.display());
+    assert!(
+        doctor_text.contains(&expected),
+        "doctor must report the receipt-less legacy copy as user-authored:\n{doctor_text}"
+    );
+    let uninstall_out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["uninstall", "--global"])
+        .output()
+        .expect("run grove uninstall --global");
+    assert!(
+        uninstall_out.status.success(),
+        "uninstall --global failed: {uninstall_out:?}"
+    );
+    assert!(
+        cursor_skill.is_file(),
+        "uninstall --global must not delete a legacy skill copy that has no Grove receipt"
     );
 }
 
