@@ -11,15 +11,37 @@ permissions:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # Picks the runner for PR gates. Later jobs follow `needs.changes.outputs.runner`.
+  # Uses a self-hosted runner (setup and sandbox: .github/runner/setup.sh) only when all hold:
+  # the repo variable PR_RUNNER (maintained by the central gha-pick-runner timer) names its
+  # label (`pc` for Chris-PC, `box` for the box), the PR comes from a branch of this repo, and
+  # its author has write access (OWNER, MEMBER, or COLLABORATOR). Pushes to main,
+  # workflow_dispatch, and PRs from outsiders (such as Dependabot or forks) skip or fall back
+  # to `ubuntu-latest`.
+  changes:
+    name: Pick CI Runner
+    if: github.event_name == 'pull_request'
+    runs-on: ${{ github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association) && vars.PR_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 2
+    outputs:
+      runner: ${{ runner.environment == 'self-hosted' && vars.PR_RUNNER || 'ubuntu-latest' }}
+    steps:
+      - name: Record selected runner
+        shell: bash
+        run: |
+          echo "Runner: ${RUNNER_NAME:-unknown} (${{ runner.environment }})"
+
   ci:
     name: Rust (Linux)
-    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || (github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association))) && vars.RUNNER || 'ubuntu-latest' }}
+    needs: [changes]
+    if: always() && !cancelled() && (needs.changes.result == 'success' || needs.changes.result == 'skipped')
+    runs-on: ${{ needs.changes.outputs.runner || 'ubuntu-latest' }}
     timeout-minutes: 25
 
     steps:
@@ -137,7 +159,9 @@ jobs:
 
   framework-smoke:
     name: JS compatibility fixture smoke (Linux)
-    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || (github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association))) && vars.RUNNER || 'ubuntu-latest' }}
+    needs: [changes]
+    if: always() && !cancelled() && (needs.changes.result == 'success' || needs.changes.result == 'skipped')
+    runs-on: ${{ needs.changes.outputs.runner || 'ubuntu-latest' }}
     timeout-minutes: 15
 
     steps:
