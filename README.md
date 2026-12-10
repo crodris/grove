@@ -37,7 +37,7 @@ grove init --yes
 That single command:
 1. Wires Git `post-checkout` so new worktrees hydrate automatically (or leaves custom `core.hooksPath` / Husky untouched so `SessionStart` and the installed agent skill handle hydration).
 2. Wires Claude Code's `SessionStart` hook.
-3. Installs Grove's bundled `SKILL.md` into `~/.claude/skills/grove/SKILL.md` and `~/.agents/skills/grove/SKILL.md` (the shared user-skills path read by Codex, Antigravity, Cursor, and T3 Code providers).
+3. Installs Grove's bundled `SKILL.md` into `~/.claude/skills/grove/SKILL.md` and `~/.agents/skills/grove/SKILL.md` (the shared user-skills path read by Codex, Cursor, and T3 Code providers).
 
 Re-run `grove init --yes` after upgrades to refresh unmodified skill files. For harnesses without file-based skill discovery, run `grove skill` to print the operating rules.
 
