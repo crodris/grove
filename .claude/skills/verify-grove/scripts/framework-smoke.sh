@@ -16,6 +16,14 @@ cleanup() {
     fi
   done
   if [[ -n "$TMP_DIR" && -d "$TMP_DIR" ]]; then
+    # Killing the grove wrapper leaves dev-server grandchildren (next, vite) alive
+    # for a moment, and they can still write into the tree while rm runs
+    # ("Directory not empty"). Retry until they exit.
+    local _
+    for _ in 1 2 3 4 5; do
+      rm -rf "${TMP_DIR:?}" 2>/dev/null && break
+      sleep 1
+    done
     rm -rf "${TMP_DIR:?}"
   fi
 }
