@@ -196,21 +196,22 @@ function initTheme() {
     if (v === "dark" || v === "light") saved = v;
   } catch {}
 
-  applyTheme(saved || (media.matches ? "dark" : "light"), false);
+  // Holds the visitor's explicit choice even when localStorage is blocked,
+  // so an OS theme change does not override a toggle made this visit.
+  let chosen = saved;
+  applyTheme(chosen || (media.matches ? "dark" : "light"), false);
 
   const btn = document.getElementById("theme-toggle");
   if (btn) {
     btn.addEventListener("click", () => {
       const current = document.documentElement.dataset.theme === "dark" ? "dark" : "light";
-      applyTheme(current === "dark" ? "light" : "dark", true);
+      chosen = current === "dark" ? "light" : "dark";
+      applyTheme(chosen, true);
     });
   }
 
   media.addEventListener("change", (event) => {
-    try {
-      const stored = localStorage.getItem(THEME_KEY);
-      if (stored === "dark" || stored === "light") return;
-    } catch {}
+    if (chosen) return;
     applyTheme(event.matches ? "dark" : "light", false);
   });
 }
