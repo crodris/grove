@@ -655,11 +655,11 @@ fn copied_parent_directories_carry_the_source_directory_mode() {
         worktree_path: wt.clone(),
         gitdir,
         env_config: EnvConfig::default(),
-    })
-    .expect("sync");
-
-    // Restore write access so the temp dir can be cleaned up.
+    });
+    // Restore write access first so the temp dir cleans up even when the sync failed.
     fs::set_permissions(&readonly, fs::Permissions::from_mode(0o700)).expect("restore readonly");
+    let report = report.expect("sync");
+
     // A source directory without owner write still yields a usable target directory.
     assert!(report
         .copied
