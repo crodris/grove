@@ -7676,3 +7676,66 @@ fn trust_confirmation_that_fails_before_the_receipt_keeps_the_untrusted_pr_flag(
         "the observed PR flag must survive a --trust that fails before the receipt"
     );
 }
+
+/// With no saved hook, a skip path that cannot record PR provenance must say so through an
+/// `Unverified` outcome instead of reporting Full Trust.
+#[test]
+fn skip_path_without_a_saved_hook_reports_a_failed_provenance_write() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_with_origin("main");
+    repo.commit_file(".gitignore", ".env\n", "gitignore");
+    repo.git(&["push", "origin", "main"]);
+    let wt = repo.add_worktree("wt-no-hook-fail", "pr-no-hook-fail");
+    fs::write(wt.join("pr.txt"), "external pr change\n").expect("write pr file");
+    git_ok(&wt, &["add", "pr.txt"]);
+    git_ok(&wt, &["commit", "-m", "external pr commit"]);
+    git_ok(
+        &wt,
+        &[
+            "config",
+            "branch.pr-no-hook-fail.github-pr-owner-number",
+            "evil:7",
+        ],
+    );
+    let gitdir = worktree_gitdir(&wt);
+    // A directory where the marker belongs makes the marker read fail.
+    fs::create_dir(gitdir.join("grove-start.json")).expect("block the marker path");
+    let fake_bin = home_tmp.path().join("bin-no-hook-fail");
+    fs::create_dir_all(&fake_bin).expect("create fake bin");
+    enroll_repo(
+        &home,
+        &repo,
+        "no-hook-fail-repo-0001",
+        vec![fake_bin.clone()],
+        HydrateConfigPatch::default(),
+    );
+    let new_path = base_path_with(&fake_bin);
+    let _env = EnvGuard::set(&[
+        ("GROVE_HOME", Some(home.root.as_os_str())),
+        ("PATH", Some(&new_path)),
+    ]);
+    let head = git_ok(&wt, &["rev-parse", "HEAD"]);
+    let mut input = std::io::Cursor::new(Vec::new());
+    let mut output = Vec::new();
+    let out = run_hydrate_with_io(
+        &HydrateOptions {
+            target_path: Some(wt.clone()),
+            global_repo: None,
+            quiet: true,
+            git_post_checkout: Some((head.clone(), head, "0".to_string())),
+            session_start: false,
+            trust: false,
+            allow_dirty: false,
+        },
+        false,
+        &mut input,
+        &mut output,
+    )
+    .expect("hook mode never errors");
+    assert!(
+        matches!(out.trust_state, TrustState::Unverified { .. }),
+        "a failed provenance write must not read as Full Trust, got {:?}",
+        out.trust_state
+    );
+}

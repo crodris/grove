@@ -818,8 +818,9 @@ fn pass_through_skip_outcome(
     } else {
         // Nothing can chain, so the outcome stays Full Trust. The evaluation still records PR
         // provenance, or a PR commit later pushed to a trusted remote branch would lose it. A
-        // failed evaluation changes nothing here, since no hook can chain.
-        let _ = evaluate_pass_through_trust(
+        // failed evaluation or write is reported as `Unverified`, like the saved-hook branch,
+        // instead of passing silently.
+        match evaluate_pass_through_trust(
             grove_home,
             user_config,
             repo_id,
@@ -828,9 +829,13 @@ fn pass_through_skip_outcome(
             &common_dir,
             &gitdir,
             &effective,
-        );
-        TrustState::FullTrust {
-            source: FullTrustSource::BaselineAncestor,
+        ) {
+            Ok(_) => TrustState::FullTrust {
+                source: FullTrustSource::BaselineAncestor,
+            },
+            Err(err) => TrustState::Unverified {
+                reason: format!("could not evaluate trust: {err}"),
+            },
         }
     };
     let mut out = HydrateOutcome::pass_through(trust_state, Some(common_dir));
@@ -8041,7 +8046,11 @@ fn run_hydrate_with_io_inner(
                 grove_toml_hash: hashes.grove_toml_hash.clone(),
                 worktreeinclude_hash: hashes.worktreeinclude_hash.clone(),
             };
-            write_json_atomic(&gitdir.join("grove-trusted.json"), &receipt, 0o600)?;
+            if let Err(err) = write_json_atomic(&gitdir.join("grove-trusted.json"), &receipt, 0o600)
+            {
+                persist_observed_pr()?;
+                return Err(err);
+            }
 
             if matches!(trust_state, TrustState::Unverified { .. }) {
                 reanchored_start_on_trust = true;
