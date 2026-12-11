@@ -3842,6 +3842,10 @@ fn rm_refuses_replacement_registration_reusing_same_worktree_gitdir_and_branch()
     );
 
     // 2. Path selector: same replacement race must also be refused.
+    // Phase 1's replacement is removed and recreated below, so hold its gitdir and checkout
+    // directory open to keep their inode numbers from being reused.
+    let _hold_replacement_gitdir = fs::File::open(&orig_gitdir).unwrap();
+    let _hold_replacement_wt = fs::File::open(&wt).unwrap();
     let wt_path_target = wt.to_string_lossy().into_owned();
     let repo_hook2 = repo.path.clone();
     let common_hook2 = repo.common_dir();
