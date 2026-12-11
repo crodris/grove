@@ -1184,6 +1184,14 @@ fn path_entry_inside_repo(dir: &Path) -> bool {
     })
 }
 
+/// Returns `true` when `cand` is a symlink whose resolved target sits inside a repository.
+fn symlink_target_inside_repo(cand: &Path) -> bool {
+    match fs::canonicalize(cand) {
+        Ok(target) => target.parent().is_some_and(path_entry_inside_repo),
+        Err(_) => true,
+    }
+}
+
 fn resolve_safe_git_binary() -> PathBuf {
     resolve_safe_git_binary_from(std::env::var_os("PATH").as_deref())
 }
@@ -1214,6 +1222,12 @@ fn resolve_git_binary_with(path_var: Option<&OsStr>, system_dirs: &[&str]) -> Pa
             let cand = dir.join("git");
             if let Ok(meta) = fs::metadata(&cand) {
                 if meta.is_file() && (meta.permissions().mode() & 0o111) != 0 {
+                    // A symlink in a safe directory can still point into a repository. Listed
+                    // system directories stay exempt, since Homebrew links into its own prefix.
+                    let listed = system_dirs.iter().any(|s| dir == Path::new(s));
+                    if !listed && symlink_target_inside_repo(&cand) {
+                        continue;
+                    }
                     return cand;
                 }
             }
@@ -1321,6 +1335,36 @@ mod tests {
         assert_eq!(
             resolved, planted,
             "a listed system dir inside a repo is trusted"
+        );
+    }
+
+    #[test]
+    fn git_binary_resolution_follows_symlinks_into_repositories() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let repo = TempDir::new().expect("tempdir");
+        fs::create_dir_all(repo.path().join(".git")).unwrap();
+        let planted = repo.path().join("git-real");
+        fs::write(&planted, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&planted, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // A safe directory outside any repository holds one link into the repo and one link out.
+        let safe = TempDir::new().expect("tempdir");
+        let bad_dir = safe.path().join("bad");
+        let good_dir = safe.path().join("good");
+        fs::create_dir_all(&bad_dir).unwrap();
+        fs::create_dir_all(&good_dir).unwrap();
+        symlink(&planted, bad_dir.join("git")).unwrap();
+        let outside = good_dir.join("git-real");
+        fs::write(&outside, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o755)).unwrap();
+        symlink(&outside, good_dir.join("git")).unwrap();
+
+        let path = std::env::join_paths([bad_dir.as_path(), good_dir.as_path()]).unwrap();
+        let resolved = resolve_git_binary_with(Some(path.as_os_str()), &[]);
+        assert_eq!(
+            resolved,
+            good_dir.join("git"),
+            "a link into a repository is skipped and a link to a safe executable is kept"
         );
     }
 
