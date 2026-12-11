@@ -235,6 +235,10 @@ function failureReason(log: string, exit: Point["devExit"], timedOut: boolean): 
   return tags.length ? `${head}: ${tags.join(", ")}` : head;
 }
 
+// Servers still running, so Ctrl-C or a thrown error can stop their process groups before the process exits.
+const liveServers = new Set<DevServer>();
+const stopLiveServers = () => Promise.all([...liveServers].map((d) => d.stop()));
+
 async function runWorktree(ctx: RoundCtx, index: number, devs: DevServer[]): Promise<Point> {
   const { fx, scenario, round, main, env } = ctx;
   const id = `${fx.name}-${scenario}-r${round}-wt${index}`;
@@ -312,6 +316,7 @@ async function runWorktree(ctx: RoundCtx, index: number, devs: DevServer[]): Pro
   point.devCommand = dev.map((a) => (a === groveBin ? "grove" : a)).join(" ");
   const server = startDev(dev, wt, env, join(ctx.logsDir, `${id}.log`));
   devs.push(server);
+  liveServers.add(server);
 
   // 6. poll until this worktree's own marker answers, the dev command exits, or the budget is spent
   while (true) {
@@ -320,8 +325,11 @@ async function runWorktree(ctx: RoundCtx, index: number, devs: DevServer[]): Pro
     for (const port of ports) {
       const r = await probe(port, `/${MARKER_FILE}`);
       if (r && r.status === 200 && r.body === id) {
+        const at = elapsed();
+        // A probe that started in budget can return after it, and the documented timeout counts from creation start.
+        if (at > timeoutMs) return fail(failureReason(server.log(), null, true));
         point.ready = true;
-        point.readySeconds = elapsed() / 1000;
+        point.readySeconds = at / 1000;
         point.readyPort = port;
         return point;
       }
@@ -356,7 +364,13 @@ async function runRound(ctx: RoundCtx, origin: string, oneTime: unknown[]): Prom
   if (busy.length) throw new Error(`ports busy before ${fx.name}/${scenario}/r${ctx.round}: ${busy.join(",")}. Not killing foreign processes; stop them and rerun.`);
 
   const devs: DevServer[] = [];
-  const points = await Promise.all(Array.from({ length: WORKTREES }, (_, i) => runWorktree(ctx, i, devs)));
+  let points: Point[];
+  try {
+    points = await Promise.all(Array.from({ length: WORKTREES }, (_, i) => runWorktree(ctx, i, devs)));
+  } catch (e) {
+    await stopLiveServers();
+    throw e;
+  }
 
   // Servers stay up until every worktree finished, so the sweep sees all of them at once.
   for (const p of points) {
@@ -373,6 +387,7 @@ async function runRound(ctx: RoundCtx, origin: string, oneTime: unknown[]): Prom
     }
   }
   const gone = await Promise.all(devs.map((d) => d.stop()));
+  devs.forEach((d) => liveServers.delete(d));
   if (gone.some((g) => !g)) throw new Error(`a dev server process group survived SIGKILL in ${fx.name}/${scenario}/r${ctx.round}`);
   const stillBusy = WATCHED_PORTS.filter((p) => listeners(p).length > 0);
   if (stillBusy.length) throw new Error(`ports still busy after stopping servers: ${stillBusy.join(",")}`);
@@ -405,7 +420,8 @@ async function cleanupCheck(fx: Fixture, origin: string) {
     // A failed `grove new` prints no path, and join("", ...) would write into the process cwd.
     if (!wt || !existsSync(wt)) throw new Error(`cleanup ${kind}: no worktree at "${wt}"`);
     writeFileSync(join(wt, "untracked-note.txt"), NOTE);
-    writeFileSync(join(wt, "README.md"), readFileSync(join(wt, "README.md"), "utf8") + EDIT);
+    const editedReadme = readFileSync(join(wt, "README.md"), "utf8") + EDIT;
+    writeFileSync(join(wt, "README.md"), editedReadme);
     const diffBefore = sh(["git", "diff", "--stat"], { cwd: wt, env }).trim();
     // hash-object without -w only computes the id, so cat-file -e below finds the note only if git stored it somewhere.
     const noteBlob = sh(["git", "hash-object", join(wt, "untracked-note.txt")], { cwd: main, env }).trim();
@@ -419,7 +435,8 @@ async function cleanupCheck(fx: Fixture, origin: string) {
       result.worktreeDirGone = !existsSync(wt);
       result.untrackedBlobStillInGit = spawnOk(["git", "cat-file", "-e", noteBlob], main, env);
       result.stashEntries = sh(["git", "stash", "list"], { cwd: main, env }).trim().split("\n").filter(Boolean).length;
-      result.filesLost = r.code === 0 && result.worktreeDirGone === true && result.untrackedBlobStillInGit === false;
+      // A failed removal shows nothing about what git preserves, so report unknown.
+      result.filesLost = r.code === 0 ? result.worktreeDirGone === true && result.untrackedBlobStillInGit === false : null;
     } else {
       const rm = await run([groveBin, "rm", branch], { cwd: main, env, timeoutMs: 120_000 });
       result.command = "grove rm";
@@ -437,7 +454,7 @@ async function cleanupCheck(fx: Fixture, origin: string) {
         result.restoredPath = restored;
         if (restored) {
           const noteBack = existsSync(join(restored, "untracked-note.txt")) && readFileSync(join(restored, "untracked-note.txt"), "utf8") === NOTE;
-          const editBack = readFileSync(join(restored, "README.md"), "utf8").endsWith(EDIT);
+          const editBack = readFileSync(join(restored, "README.md"), "utf8") === editedReadme;
           result.untrackedFileRestoredIdentical = noteBack;
           result.uncommittedEditRestored = editBack;
           result.gitignoredEnvLocalRestored = existsSync(join(restored, ".env.local"));
@@ -447,7 +464,8 @@ async function cleanupCheck(fx: Fixture, origin: string) {
           result.filesLost = null;
         }
       } else {
-        result.filesLost = true;
+        // No snapshot. Files are lost only when the removal itself succeeded.
+        result.filesLost = rm.code === 0 && result.worktreeDirGone === true ? true : null;
       }
     }
     out[kind] = result;
@@ -582,8 +600,9 @@ async function main() {
   console.error(`wrote ${outPath}`);
 }
 
-process.on("SIGINT", () => process.exit(130));
-main().catch((e: unknown) => {
+process.on("SIGINT", () => void stopLiveServers().finally(() => process.exit(130)));
+main().catch(async (e: unknown) => {
   console.error(e);
+  await stopLiveServers();
   process.exit(1);
 });
