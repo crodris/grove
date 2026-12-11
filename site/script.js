@@ -175,8 +175,8 @@ function initCopy() {
 const BENCH = {
   mac: {
     label: "macOS",
-    next: { own: [3, 9], env: [0, 9], kept: [0, 2], secs: [4.4, 6.1] },
-    vite: { own: [3, 9], env: [0, 9], kept: [0, 2], secs: [2.3, 2.9] },
+    next: { own: [3, 9], env: [0, 9], kept: [0, 2], secs: [4.5, 5.2] },
+    vite: { own: [3, 9], env: [0, 9], kept: [0, 2], secs: [2.3, 2.8] },
   },
   linux: {
     label: "Linux",

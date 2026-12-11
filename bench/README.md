@@ -129,7 +129,10 @@ On WSL2, run from the WSL ext4 filesystem, not `/mnt/c`.
 
 ## Reference run
 
-`results/2026-12-10-macos.json` (raw) and `results/2026-12-10-macos.md` (generated summary): MacBook Air Mac16,13 (Apple M4, 10 cores, 32 GiB), macOS 27.2.1, APFS, Bun 1.2.20, Node v26.3.0, pnpm 12.11.2, git 2.50.0, grove source commit `3a02d75` (unchanged through `2fe41a2`).
+`results/2026-12-10-macos.json` (raw, rerun 2026-12-11 under the original file name) and `results/2026-12-10-macos.md` (generated summary): MacBook Air Mac16,13 (Apple M4, 10 cores, 32 GiB), macOS 27.2.1, APFS, Bun 1.2.20, Node v26.3.0, pnpm 12.11.2, git 2.50.0, grove source commit `347cc19` (the squash merge of PR 14), the same commit as the Linux run.
+This run replaces the first macOS run, which used grove `3a02d75`, so both platforms measure one grove build.
+The fixtures, pins, and harness are unchanged, and the pass and fail counts matched the first run.
+Only the timings moved: grove medians to ready went from 6.1 s to 5.2 s (Next.js) and from 2.9 s to 2.8 s (Vite, port flag).
 
 `results/2026-12-10-linux.json` and `.md`: Chris-PC WSL, AMD Ryzen 7 7800X3D (16 logical cores, 15.6 GiB), Ubuntu 24.04.1, WSL2 kernel 5.15.167.4, ext4 on `/dev/sdc`, Bun 1.2.20, Node v26.14.0, pnpm 12.11.2, git 2.43.0, grove source commit `347cc19` (the squash merge of PR 14).
 The file keeps the name of the first Linux run, which used grove `3a02d75`.
