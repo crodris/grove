@@ -65,9 +65,10 @@ function renderScene(key) {
   caption.textContent = scene.caption;
   terminal.replaceChildren();
 
-  for (const line of scene.lines) {
+  scene.lines.forEach((line, i) => {
     const span = document.createElement("span");
     span.className = `term-line ${line.cls}`;
+    span.style.setProperty("--i", String(i));
     if (line.prompt) {
       const p = document.createElement("span");
       p.className = "t-prompt";
@@ -78,7 +79,7 @@ function renderScene(key) {
       span.textContent = line.text || " ";
     }
     terminal.appendChild(span);
-  }
+  });
 
   document.querySelectorAll(".bus-tree").forEach((el, idx) => {
     const active = idx === scene.activeNode || key === "ls";
@@ -102,6 +103,8 @@ function initTabs() {
       t.tabIndex = isSelected ? 0 : -1;
     });
     panel.setAttribute("aria-labelledby", tab.id);
+    // The longer first-load delay applies only to the scene printed with the hero entrance.
+    delete panel.dataset.intro;
     renderScene(tab.dataset.scene);
   }
 
