@@ -811,7 +811,11 @@ fn worktree_lock_remains_valid_across_gitdir_prune_and_reconstruction() {
     // Simulate external `git worktree prune` removing `<gitdir>`, plus a sibling dir so
     // the reconstructed `<gitdir>` gets a fresh inode.
     fs::remove_dir_all(&gd1).expect("simulate external git worktree prune");
-    fs::create_dir_all(gd1.parent().unwrap().join("inode-bump")).expect("create inode bump");
+    // Filesystems such as ext4 reuse a freed inode number at once, so create several siblings.
+    for n in 0..64 {
+        fs::create_dir_all(gd1.parent().unwrap().join(format!("inode-bump-{n}")))
+            .expect("create inode bump");
+    }
     reconstruct_gitdir_from_admin_backup(&aq.record).expect("reconstruct gitdir");
     let new_ino = fs::metadata(&gd1).expect("stat reconstructed gd1").ino();
     assert_ne!(
