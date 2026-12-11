@@ -106,7 +106,7 @@ for (const c of doc.cleanup) {
   for (const kind of ["plain", "grove"] as const) {
     const r = c[kind] as Record<string, unknown>;
     out(
-      `| ${String(c.fixture)} | \`${r.command}\` | ${r.exit} | ${r.worktreeDirGone} | ${kind === "grove" ? Boolean(r.snapshotId) : "n/a"} | ${kind === "grove" ? r.untrackedFileRestoredIdentical : "no (blob not in git: " + String(!r.untrackedBlobStillInGit) + ")"} | ${kind === "grove" ? r.uncommittedEditRestored : "no (never in git)"} | ${r.filesLost} |`,
+      `| ${String(c.fixture)} | \`${r.command}\` | ${r.exit} | ${r.worktreeDirGone} | ${kind === "grove" ? Boolean(r.snapshotId) : "n/a"} | ${kind === "grove" ? (r.untrackedFileRestoredIdentical ?? "unknown") : "no (blob not in git: " + String(!r.untrackedBlobStillInGit) + ")"} | ${kind === "grove" ? (r.uncommittedEditRestored ?? "unknown") : "no (never in git)"} | ${r.filesLost ?? "unknown"} |`,
     );
   }
 }

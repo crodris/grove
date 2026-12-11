@@ -1201,6 +1201,10 @@ p code {
   color: var(--ink-muted);
 }
 
+.metric h3 small code {
+  white-space: nowrap;
+}
+
 .drow {
   display: grid;
   grid-template-columns: 7.5em auto minmax(0, 1fr);

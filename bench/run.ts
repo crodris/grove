@@ -407,6 +407,7 @@ async function cleanupCheck(fx: Fixture, origin: string) {
     writeFileSync(join(wt, "untracked-note.txt"), NOTE);
     writeFileSync(join(wt, "README.md"), readFileSync(join(wt, "README.md"), "utf8") + EDIT);
     const diffBefore = sh(["git", "diff", "--stat"], { cwd: wt, env }).trim();
+    // hash-object without -w only computes the id, so cat-file -e below finds the note only if git stored it somewhere.
     const noteBlob = sh(["git", "hash-object", join(wt, "untracked-note.txt")], { cwd: main, env }).trim();
 
     const result: Record<string, unknown> = { diffBefore };
@@ -418,7 +419,7 @@ async function cleanupCheck(fx: Fixture, origin: string) {
       result.worktreeDirGone = !existsSync(wt);
       result.untrackedBlobStillInGit = spawnOk(["git", "cat-file", "-e", noteBlob], main, env);
       result.stashEntries = sh(["git", "stash", "list"], { cwd: main, env }).trim().split("\n").filter(Boolean).length;
-      result.filesLost = result.worktreeDirGone === true && result.untrackedBlobStillInGit === false;
+      result.filesLost = r.code === 0 && result.worktreeDirGone === true && result.untrackedBlobStillInGit === false;
     } else {
       const rm = await run([groveBin, "rm", branch], { cwd: main, env, timeoutMs: 120_000 });
       result.command = "grove rm";
@@ -442,7 +443,8 @@ async function cleanupCheck(fx: Fixture, origin: string) {
           result.gitignoredEnvLocalRestored = existsSync(join(restored, ".env.local"));
           result.filesLost = !(noteBack && editBack);
         } else {
-          result.filesLost = true;
+          // No restored path was printed, so the output does not show whether files were lost. Report unknown.
+          result.filesLost = null;
         }
       } else {
         result.filesLost = true;

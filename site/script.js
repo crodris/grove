@@ -222,7 +222,7 @@ function metric(title, sub, ...content) {
   const heading = document.createElement("h3");
   heading.textContent = title;
   const small = document.createElement("small");
-  small.textContent = sub;
+  small.append(...[sub].flat());
   heading.appendChild(small);
   const body = document.createElement("div");
   body.append(...content);
@@ -276,7 +276,11 @@ function renderBench(os, app) {
       ),
       metric(
         "Kept uncommitted work on cleanup",
-        "one untracked file and one edited file",
+        [
+          "one untracked file and one edited file. Plain git needs ",
+          Object.assign(document.createElement("code"), { textContent: "--force" }),
+          " to remove a dirty worktree.",
+        ],
         dotRow("git worktree", d.kept[0], FILES),
         dotRow("grove", d.kept[1], FILES)
       ),
