@@ -77,21 +77,20 @@ fn setup_grove_home() -> (TempDir, GroveHome) {
 /// port, and a probe that overlaps another process probing or holding the same port (a second test
 /// run on the same machine) reports it in use, so the allocator skips to the next slot and the
 /// assertion sees `base + 2`. A port the kernel just handed out makes that overlap unlikely, and
-/// [`assert_slot_port_near`] accepts a later slot when another process takes the port anyway.
+/// [`assert_port_derives_from_slot`] accepts a later slot when another process takes the port anyway.
 fn free_port_base() -> u16 {
     let probe = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind an ephemeral port");
     probe.local_addr().expect("local addr").port() - 1
 }
 
-/// Asserts that an allocated port came from the slots just above `base`. The port probe in
-/// [`free_port_base`] is released before the allocator runs, so another process may take the
-/// first slot, and the allocator then correctly picks a later one.
-fn assert_slot_port_near(actual: Option<u64>, base: u16, context: &str) {
-    let first = u64::from(base) + 1;
+/// Asserts that an allocated port is the configured `base` plus the slot grove reports, whatever
+/// slot that is. The port probe in [`free_port_base`] is released before the allocator runs, so
+/// another process may take the first slot, and the allocator then correctly picks a later one.
+/// These tests set no `base_stride`, so the stride is 1.
+fn assert_port_derives_from_slot(port: Option<u64>, slot: Option<u64>, base: u16, context: &str) {
     assert!(
-        actual.is_some_and(|port| (first..first + 8).contains(&port)),
-        "{context}: expected a port in {first}..{}, got {actual:?}",
-        first + 8
+        slot.is_some_and(|slot| slot >= 1) && port == slot.map(|slot| u64::from(base) + slot),
+        "{context}: expected port = base {base} + slot, got port {port:?}, slot {slot:?}",
     );
 }
 
@@ -1515,8 +1514,9 @@ fn tty_trust_receipt_honored_by_hydrate_and_ports_and_blocked_trust_downgrade_pr
     );
     let ports_json: serde_json::Value =
         serde_json::from_slice(&ports_out.stdout).expect("parse ports json");
-    assert_slot_port_near(
+    assert_port_derives_from_slot(
         ports_json["vars"]["API_PORT"].as_u64(),
+        ports_json["slot"].as_u64(),
         api_base,
         &format!(
             "grove ports must honor grove-trusted.json receipt and read HEAD:.grove.toml: {ports_json}"
@@ -1802,8 +1802,9 @@ fn tty_trust_receipt_survives_worktreeinclude_npmrc_copy_without_downgrade() {
     assert!(ports_out.status.success());
     let ports_json: serde_json::Value =
         serde_json::from_slice(&ports_out.stdout).expect("parse ports json");
-    assert_slot_port_near(
+    assert_port_derives_from_slot(
         ports_json["vars"]["API_PORT"].as_u64(),
+        ports_json["slot"].as_u64(),
         api_base,
         "grove ports after the npmrc copy",
     );
@@ -1864,8 +1865,9 @@ fn untrusted_pr_with_invalid_head_grove_toml_classifies_cleanly_and_uses_baselin
         outcome.trust_state
     );
     let slot = outcome.slot.expect("expected secret-free baseline slot");
-    assert_slot_port_near(
+    assert_port_derives_from_slot(
         slot.vars.get("BASE_PORT").map(|&port| u64::from(port)),
+        Some(u64::from(slot.slot)),
         base_port,
         "baseline slot",
     );
