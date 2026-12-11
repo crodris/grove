@@ -2042,7 +2042,10 @@ fn rm_rescues_files_under_uninitialized_gitlink_directory() {
         String::from_utf8_lossy(&new_out.stderr)
     );
     let wt = canonical(Path::new(String::from_utf8_lossy(&new_out.stdout).trim()));
-    assert!(wt.join("notes").is_dir(), "checkout creates an empty gitlink dir");
+    assert!(
+        wt.join("notes").is_dir(),
+        "checkout creates an empty gitlink dir"
+    );
     fs::write(wt.join("notes/todo.txt"), "do not lose me\n").unwrap();
 
     let rm_out = grove_cmd(&home_dir, &grove_home, &repo.path)
@@ -2052,9 +2055,12 @@ fn rm_rescues_files_under_uninitialized_gitlink_directory() {
     let rm_ok = rm_out.status.success();
     let git = GitRunner::new();
     let snaps = list_snapshots(&home, &git, Some(&repo.path), None, false, None).unwrap();
-    let rescued = snaps
-        .iter()
-        .any(|s| s.manifest.rescued_files.iter().any(|f| f == "notes/todo.txt"));
+    let rescued = snaps.iter().any(|s| {
+        s.manifest
+            .rescued_files
+            .iter()
+            .any(|f| f == "notes/todo.txt")
+    });
     assert!(
         rescued || (!rm_ok && wt.join("notes/todo.txt").exists()),
         "grove rm must rescue or refuse, not delete: ok={rm_ok}, stderr={}",

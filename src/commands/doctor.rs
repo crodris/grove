@@ -392,7 +392,7 @@ pub fn run_doctor_to_writer(
     let tracked_toml = load_head_grove_toml_readonly(&git, &common_dir)?;
     if let Some(ref toml_cfg) = tracked_toml {
         for warn in &toml_cfg.warnings {
-            writeln!(out, "WARNING (.grove.toml): {warn}")?;
+            writeln!(out, "WARNING (.grove.toml): {}", esc(warn))?;
         }
     }
 
@@ -553,7 +553,7 @@ pub fn run_doctor_to_writer(
                                 };
                                 lifecycle_findings.push(format!(
                                     "{}: scripts.{hook_name}{suffix}",
-                                    rel.display()
+                                    esc_path(rel)
                                 ));
                             }
                         }
@@ -575,26 +575,26 @@ pub fn run_doctor_to_writer(
                     writeln!(
                         out,
                         "  BLOCKED (denylist, immutable): {} — {reason}",
-                        rel.display()
+                        esc_path(rel)
                     )?;
                 }
                 DenylistVerdict::BlockedOverridable(reason) => {
                     writeln!(
                         out,
                         "  BLOCKED (denylist, overridable): {} — {reason}",
-                        rel.display()
+                        esc_path(rel)
                     )?;
                 }
                 DenylistVerdict::Allowed => {
                     if is_tracked {
-                        writeln!(out, "  TRACKED (skipped): {}", rel.display())?;
+                        writeln!(out, "  TRACKED (skipped): {}", esc_path(rel))?;
                     } else if is_gitignored_pretrust(&git, &worktree_root, rel) {
-                        writeln!(out, "  COPY: {}", rel.display())?;
+                        writeln!(out, "  COPY: {}", esc_path(rel))?;
                     } else {
                         writeln!(
                             out,
                             "  NOT IGNORED (skipped — add to .gitignore to copy): {}",
-                            rel.display()
+                            esc_path(rel)
                         )?;
                     }
                 }
@@ -629,7 +629,7 @@ pub fn run_doctor_to_writer(
         writeln!(
             out,
             "  Shared local services detected ({}): keep shared DB/Docker ports static and isolate database names/schemas with `{{{{GROVE_SLOT}}}}`.",
-            shared_services.join(", ")
+            esc(&shared_services.join(", "))
         )?;
     }
 
@@ -642,7 +642,7 @@ pub fn run_doctor_to_writer(
         )?;
     } else {
         for finding in &lifecycle_findings {
-            writeln!(out, "  Lifecycle script: {finding}")?;
+            writeln!(out, "  Lifecycle script: {}", esc(finding))?;
         }
     }
 
@@ -723,6 +723,7 @@ pub fn run_doctor_to_writer(
         writeln!(out, "  Notice: {notice}")?;
     }
     for nested_dir in &unignored_nested_dirs {
+        let nested_dir = esc(nested_dir);
         writeln!(
             out,
             "  WARNING: nested worktree directory `{nested_dir}/` inside the main checkout is not gitignored (this marks main dirty in `git status` and `grove ls`); add `{nested_dir}/` to `.gitignore` or `.git/info/exclude`."
@@ -730,6 +731,16 @@ pub fn run_doctor_to_writer(
     }
 
     Ok(())
+}
+
+/// Escapes repository-controlled text (file names, script names, config warnings) so it cannot
+/// forge report lines or inject terminal escape sequences.
+fn esc(raw: &str) -> String {
+    crate::trust::escape_untrusted_text(raw, usize::MAX)
+}
+
+fn esc_path(path: &Path) -> String {
+    esc(&path.to_string_lossy())
 }
 
 fn nested_worktree_ignore_dir(rel: &Path) -> String {
@@ -846,13 +857,13 @@ fn report_recovery_health(
                     writeln!(
                         out,
                         "WARNING: quarantine record {id} (repo={}, phase={phase_str}, mode={mode_str}, pid={}, {liveness}, path={}{snapshot_part}): run `grove restore --recover-quarantine {id} --finish` (--rollback is unavailable in deleting phase)",
-                        rec.repo_id, rec.pid, rec.original_path
+                        esc(&rec.repo_id), rec.pid, esc(&rec.original_path)
                     )?;
                 } else {
                     writeln!(
                         out,
                         "WARNING: quarantine record {id} (repo={}, phase={phase_str}, mode={mode_str}, pid={}, {liveness}, path={}{snapshot_part}): run `grove restore --recover-quarantine {id} --rollback|--finish`",
-                        rec.repo_id, rec.pid, rec.original_path
+                        esc(&rec.repo_id), rec.pid, esc(&rec.original_path)
                     )?;
                 }
             }

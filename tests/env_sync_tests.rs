@@ -652,8 +652,16 @@ fn copied_parent_directories_carry_the_source_directory_mode() {
     .expect("sync");
 
     assert!(report.copied.contains(&PathBuf::from("private/notes.conf")));
-    let dir_mode = fs::metadata(wt.join("private")).unwrap().permissions().mode() & 0o777;
-    assert_eq!(dir_mode & 0o077, 0, "created parent dir mode was {dir_mode:o}");
+    let dir_mode = fs::metadata(wt.join("private"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        dir_mode & 0o077,
+        0,
+        "created parent dir mode was {dir_mode:o}"
+    );
 }
 
 #[test]

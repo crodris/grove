@@ -805,6 +805,39 @@ fn doctor_scan_is_strictly_readonly_and_detects_husky_nextjs_vite_and_blocked_en
     );
 }
 
+/// Repo-controlled file names reach doctor's output; a name holding a newline or ANSI escape
+/// must be printed escaped so it cannot forge extra report lines or drive the terminal.
+#[test]
+fn doctor_scan_escapes_control_characters_in_repo_controlled_paths() {
+    let repo = TestRepo::new_with_origin("main");
+    let home_tmp = TempDir::new().expect("home temp");
+    let home_dir = canonical(home_tmp.path());
+    let grove_home = home_dir.join(".grove");
+    repo.commit_file(".gitignore", ".env*\n", "ignore env");
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+
+    let name = ".env.x\n  COPY: forged\x1b[2J";
+    fs::write(repo.path.join(name), "A=1\n").unwrap();
+
+    let out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["doctor", "--scan"])
+        .output()
+        .expect("run doctor --scan");
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !stdout.contains('\x1b') && !stdout.contains("\n  COPY: forged"),
+        "doctor output must escape control characters in file names; got:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("\\u{a}") && stdout.contains("\\u{1b}"),
+        "expected escaped newline and ESC in doctor output; got:\n{stdout}"
+    );
+}
+
 #[test]
 fn uninstall_restores_orig_hook_only_with_sentinel_and_removes_enrollment() {
     let repo = TestRepo::new_with_origin("main");

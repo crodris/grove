@@ -1031,7 +1031,13 @@ impl SafeRoot {
                     cur_fd = next_fd;
                 }
                 Err(GroveError::Io(err)) if err.kind() == io::ErrorKind::NotFound => {
-                    let rc = unsafe { libc::mkdirat(cur_fd.as_raw_fd(), c_comp.as_ptr(), dir_mode as libc::mode_t) };
+                    let rc = unsafe {
+                        libc::mkdirat(
+                            cur_fd.as_raw_fd(),
+                            c_comp.as_ptr(),
+                            dir_mode as libc::mode_t,
+                        )
+                    };
                     if rc < 0 {
                         let mk_err = io::Error::last_os_error();
                         if mk_err.kind() != io::ErrorKind::AlreadyExists {

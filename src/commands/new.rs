@@ -565,7 +565,10 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let dir = tmp.path().join("repo-worktrees");
         ensure_private_worktrees_dir(&dir).unwrap();
-        assert_eq!(fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(
+            fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
         // Re-running on the existing, user-owned directory succeeds and leaves it alone.
         ensure_private_worktrees_dir(&dir).unwrap();
         // SAFETY: `geteuid` has no preconditions and cannot fail.
@@ -582,6 +585,9 @@ mod tests {
         let link = tmp.path().join("link-worktrees");
         std::os::unix::fs::symlink(&dir, &link).unwrap();
         let err = ensure_private_worktrees_dir(&link).unwrap_err();
-        assert!(err.to_string().contains("symlinks are not followed"), "{err}");
+        assert!(
+            err.to_string().contains("symlinks are not followed"),
+            "{err}"
+        );
     }
 }

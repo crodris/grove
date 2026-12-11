@@ -576,15 +576,13 @@ pub fn sync_local_files(params: &EnvSyncParams) -> Result<EnvSyncReport, GroveEr
 
         match target_root.lstat(rel)? {
             None => {
-                match target_root
-                    .write_atomic_noreplace_reporting_sync(
-                        rel,
-                        &src_bytes,
-                        write_mode,
-                        is_secret,
-                        parent_dir_mode,
-                    )?
-                {
+                match target_root.write_atomic_noreplace_reporting_sync(
+                    rel,
+                    &src_bytes,
+                    write_mode,
+                    is_secret,
+                    parent_dir_mode,
+                )? {
                     (WriteOutcome::Created, sync_err) => {
                         sums.files.insert(
                             rel_key.clone(),
