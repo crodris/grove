@@ -2068,6 +2068,50 @@ fn rm_rescues_files_under_uninitialized_gitlink_directory() {
     );
 }
 
+/// A gitlink whose path fails validation (a backslash here) cannot be walked. The classifier's
+/// nested-repository probe refuses it, so `grove rm` must not delete its files with no snapshot.
+#[test]
+fn rm_refuses_when_a_gitlink_path_fails_validation() {
+    let (_tmp, home_dir, grove_home, _home, _locks) = init_env();
+    let repo = TestRepo::new_with_origin("main");
+    let head = repo.head_oid();
+    repo.git(&[
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        &format!("160000,{head},mod\\name"),
+    ]);
+    repo.git(&["commit", "-m", "add gitlink with backslash name"]);
+    repo.git(&["push", "origin", "main"]);
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+
+    let new_out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["new", "feat/badlink"])
+        .output()
+        .expect("grove new");
+    assert!(
+        new_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&new_out.stderr)
+    );
+    let wt = canonical(Path::new(String::from_utf8_lossy(&new_out.stdout).trim()));
+    fs::write(wt.join("mod\\name/todo.txt"), "do not lose me\n").unwrap();
+
+    let rm_out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["rm", "feat/badlink"])
+        .output()
+        .expect("grove rm");
+    assert!(
+        !rm_out.status.success(),
+        "grove rm must refuse a gitlink path it cannot validate: {}",
+        String::from_utf8_lossy(&rm_out.stdout)
+    );
+    assert!(wt.join("mod\\name/todo.txt").exists());
+}
+
 #[test]
 fn nested_repo_never_runs_clean_or_smudge_filters_during_rm_or_restore_with_nested() {
     let (_tmp, home_dir, grove_home, home, _locks) = init_env();
