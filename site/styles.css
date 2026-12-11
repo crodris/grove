@@ -209,8 +209,25 @@ kbd {
   font-variant-ligatures: none;
 }
 
+p code,
+.hero-meta code,
+.cmd-table td code {
+  font-size: 0.88em;
+  padding: 0.12em 0.4em;
+  border-radius: 5px;
+  background-color: color-mix(in srgb, var(--accent) 11%, transparent);
+  color: var(--accent);
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+
 p code {
   white-space: nowrap;
+}
+
+.band-forest p code {
+  background-color: rgba(126, 224, 173, 0.12);
+  color: var(--accent-soft);
 }
 
 .nowrap {

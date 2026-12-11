@@ -4,7 +4,7 @@ const SCENES = {
     activeNode: 0,
     lines: [
       { cls: "t-cmd", prompt: true, text: 'wt="$(grove new feat/login)" && cd "$wt"' },
-      { cls: "t-dim", text: "# quiet on success: prints only the worktree path" },
+      { cls: "t-dim", text: "# prints only the worktree path on success" },
       { cls: "t-cmd", prompt: true, text: "grove ports" },
       { cls: "t-ok", text: "GROVE_SLOT=1" },
       { cls: "t-ok", text: "PORT=3001" },
@@ -46,7 +46,7 @@ const SCENES = {
     lines: [
       { cls: "t-cmd", prompt: true, text: "git fetch origin +pull/99/head:refs/remotes/origin/pr/99 && \\" },
       { cls: "t-cmd", text: '  wt="$(grove new "pr-99-$(git rev-parse --short=8 origin/pr/99)" origin/pr/99)" && cd "$wt"' },
-      { cls: "t-warn", text: "# source review only: hooks disabled, secrets & auto-install skipped" },
+      { cls: "t-warn", text: "# for code review only: no hooks, no secrets, no install" },
       { cls: "t-cmd", prompt: true, text: "grove ports" },
       { cls: "t-ok", text: "GROVE_SLOT=2" },
       { cls: "t-ok", text: "PORT=3002" },
