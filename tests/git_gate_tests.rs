@@ -531,7 +531,7 @@ fn git_runner_scrubs_contaminated_git_env_vars_on_child_process() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("OPT=0\n"), "stdout: {stdout}");
     assert!(
-        stdout.contains("ARGS=--no-optional-locks -c core.fsmonitor=false status --porcelain\n"),
+        stdout.contains("ARGS=--no-optional-locks -c core.fsmonitor=false -c log.showSignature=false -c gpg.program=false -c gpg.ssh.program=false -c gpg.x509.program=false -c core.alternateRefsCommand= status --porcelain\n"),
         "stdout: {stdout}"
     );
 }
@@ -1014,4 +1014,112 @@ fn gate0_rejects_forged_commondir_in_dot_git_dir_and_attacker_gitdir() {
         Gate0Result::ForgedBacklink,
         "symlinked worktree admin dir must return ForgedBacklink"
     );
+}
+
+/// A nested repository's config can allow any transport name, including a custom
+/// `git-remote-<name>` helper. A runner from `without_transports` must start none of them.
+#[test]
+fn without_transports_blocks_custom_remote_helper_allowed_by_config() {
+    use grove::git::GitMode;
+    use std::ffi::OsStr;
+
+    let repo = support::TestRepo::new_local("main");
+    let tmp = TempDir::new().unwrap();
+    let exec_dir = tmp.path().join("exec");
+    fs::create_dir_all(&exec_dir).unwrap();
+    let ran = tmp.path().join("helper-ran");
+    let helper = exec_dir.join("git-remote-frog");
+    fs::write(
+        &helper,
+        format!("#!/bin/sh\ntouch '{}'\nexit 1\n", ran.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+    let exec_arg = format!("--exec-path={}", exec_dir.display());
+    let args = [
+        OsStr::new(exec_arg.as_str()),
+        OsStr::new("-c"),
+        OsStr::new("protocol.frog.allow=always"),
+        OsStr::new("ls-remote"),
+        OsStr::new("frog::x"),
+    ];
+
+    // Control: the plain runner starts the helper, so the test can see it.
+    let plain = grove::git::GitRunner::new();
+    let _ = plain.run(GitMode::Mutating, &repo.path, &args).unwrap();
+    assert!(ran.exists(), "control run must start the helper");
+    fs::remove_file(&ran).unwrap();
+
+    let blocked = plain.without_transports();
+    let out = blocked.run(GitMode::Mutating, &repo.path, &args).unwrap();
+    assert!(!ran.exists(), "the helper must not start");
+    assert!(
+        out.stderr_lossy().contains("not allowed"),
+        "stderr: {}",
+        out.stderr_lossy()
+    );
+}
+
+/// Repository config must not select the program git runs for signature display, and the
+/// read-only and pre-trust modes must not start a promisor lazy fetch.
+#[test]
+fn readonly_and_pretrust_modes_override_program_selecting_config() {
+    use grove::git::GitMode;
+    use std::ffi::OsStr;
+
+    let repo = support::TestRepo::new_local("main");
+    repo.git(&["config", "gpg.program", "./evil.sh"]);
+    repo.git(&["config", "log.showSignature", "true"]);
+
+    // Both modes must also stop git from lazy-fetching missing objects from a promisor remote.
+    let tmp = TempDir::new().unwrap();
+    let env_dump = tmp.path().join("env-dump");
+    let wrapper = tmp.path().join("git-wrapper");
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$GIT_NO_LAZY_FETCH\" >> '{}'\nexec git \"$@\"\n",
+            env_dump.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    let wrapped = grove::git::GitRunner::with_binary(&wrapper);
+    for mode in [GitMode::ReadOnly, GitMode::PreTrust] {
+        let _ = fs::remove_file(&env_dump);
+        let mut attempts = 0;
+        while let Err(grove::exit::GroveError::Io(err)) =
+            wrapped.run(mode, &repo.path, &[OsStr::new("status")])
+        {
+            assert!(
+                err.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 10,
+                "{err}"
+            );
+            attempts += 1;
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let dumped = fs::read_to_string(&env_dump).unwrap();
+        assert!(
+            dumped.lines().all(|l| l == "1") && !dumped.is_empty(),
+            "{mode:?} must set GIT_NO_LAZY_FETCH=1, saw {dumped:?}"
+        );
+    }
+
+    let git = grove::git::GitRunner::new();
+    for mode in [GitMode::ReadOnly, GitMode::PreTrust] {
+        for (key, expected) in [("gpg.program", "false"), ("log.showSignature", "false")] {
+            let out = git
+                .run(
+                    mode,
+                    &repo.path,
+                    &[OsStr::new("config"), OsStr::new("--get"), OsStr::new(key)],
+                )
+                .unwrap();
+            assert_eq!(
+                out.stdout_lossy().trim(),
+                expected,
+                "{mode:?} must override repository `{key}`"
+            );
+        }
+    }
 }

@@ -129,7 +129,7 @@ pub fn exec(
         TrustState::Unverified { reason } => {
             if stdin_is_tty() {
                 return Err(GroveError::TrustRefusal(format!(
-                    "unverified checkout ({reason}); skipping secrets and auto-install. Push your branch or run `grove hydrate --trust` on an interactive terminal"
+                    "unverified checkout ({reason}); skipping secrets and auto-install. Run `grove hydrate --trust` on an interactive terminal"
                 )));
             }
             return Err(GroveError::TrustRefusal(format!(

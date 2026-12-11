@@ -23,7 +23,7 @@ Read this index before driving Grove, then follow the matching feature file or r
 
 - Capture the command, stdout, stderr, and exit code for every step.
 - Verify every side effect with an independent read-only check (`git -C "$R" worktree list --porcelain`, `git -C "$R" for-each-ref`, `"$GG" ports --json`, `stat` permissions/mtimes, `$S/pnpm-invocations.log`, or live HTTP responses).
-- Store proof artifacts outside `$S` under `${TMPDIR:-/tmp}/verify-grove-evidence/<run-id>/` so cleanup never deletes them.
+- Store proof artifacts outside `$S` under `${TMPDIR:-/tmp}/verify-grove-evidence.<random>/` (the `sandbox.sh drive` default) so cleanup never deletes them.
 - Report any skipped recipe with the exact command attempted and the unmet precondition.
 
 ## Feature entry contract

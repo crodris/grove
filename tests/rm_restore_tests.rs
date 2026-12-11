@@ -730,6 +730,151 @@ fn rm_then_restore_apply_roundtrips_dirty_worktree_without_polluting_shared_refs
     );
 }
 
+/// `grove restore` must reapply the sticky untrusted-PR flag: the restored detached worktree
+/// otherwise evaluates as a plain unverified checkout with the weaker `y` prompt.
+#[test]
+fn restore_apply_reapplies_sticky_untrusted_pr_flag() {
+    let (_tmp, home_dir, grove_home, home, _locks) = init_env();
+    let repo = TestRepo::new_with_origin("main");
+    let git = GitRunner::new();
+    repo.commit_file(".gitignore", ".env\n", "gitignore");
+    repo.git(&["push", "origin", "main"]);
+
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+
+    let wt = repo.add_worktree("wt-pr-restore", "pr-restore");
+    fs::write(wt.join("pr.txt"), "fork change\n").unwrap();
+    git_ok(&wt, &["add", "pr.txt"]);
+    git_ok(&wt, &["commit", "-m", "fork commit"]);
+    git_ok(
+        &wt,
+        &[
+            "config",
+            "branch.pr-restore.github-pr-owner-number",
+            "fork#9",
+        ],
+    );
+    // First evaluation records the sticky flag (exit 10: untrusted PR).
+    let hydrate = grove_cmd(&home_dir, &grove_home, &wt)
+        .args(["hydrate"])
+        .output()
+        .expect("grove hydrate");
+    assert_eq!(hydrate.status.code(), Some(10));
+    fs::write(wt.join("scratch.txt"), "unsaved work\n").unwrap();
+
+    let rm_out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["rm", wt.to_str().unwrap()])
+        .output()
+        .expect("grove rm");
+    assert!(
+        rm_out.status.success(),
+        "grove rm failed: {}",
+        String::from_utf8_lossy(&rm_out.stderr)
+    );
+    let snapshots =
+        list_snapshots(&home, &git, Some(&repo.path), None, false, None).expect("list_snapshots");
+    assert_eq!(snapshots.len(), 1);
+    assert!(snapshots[0].manifest.untrusted_pr);
+    let snap_id = snapshots[0].manifest.snapshot_id.clone();
+
+    let restore_out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["restore", "--apply", &snap_id])
+        .output()
+        .expect("grove restore --apply");
+    assert!(
+        restore_out.status.success(),
+        "grove restore failed: {}",
+        String::from_utf8_lossy(&restore_out.stderr)
+    );
+    let restored = list_worktrees(&git, &repo.path)
+        .expect("list_worktrees")
+        .into_iter()
+        .find(|w| !w.is_bare && w.path != repo.path && w.is_detached)
+        .expect("detached recovery worktree");
+
+    let rehydrate = grove_cmd(&home_dir, &grove_home, &restored.path)
+        .args(["hydrate"])
+        .output()
+        .expect("grove hydrate on restored worktree");
+    let stderr = String::from_utf8_lossy(&rehydrate.stderr);
+    assert_eq!(rehydrate.status.code(), Some(10), "stderr={stderr}");
+    assert!(
+        stderr.contains("untrusted PR"),
+        "restored PR worktree must stay an untrusted PR, stderr={stderr}"
+    );
+}
+
+/// An unborn-HEAD recovery worktree must keep the sticky untrusted-PR flag from the snapshot.
+#[test]
+fn restore_apply_reapplies_sticky_untrusted_pr_flag_on_unborn_head() {
+    let (_tmp, home_dir, grove_home, home, locks) = init_env();
+    let repo = TestRepo::new_with_origin("main");
+    let git = GitRunner::new();
+    repo.commit_file(".gitignore", "orphan-notes.db\n", "gitignore");
+    repo.git(&["push", "origin", "main"]);
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+
+    let wt = repo.add_worktree("wt-unborn-pr", "feat/unborn-pr-tmp");
+    git_ok(&wt, &["checkout", "--orphan", "feat/unborn-pr"]);
+    git_ok(&wt, &["rm", "-rf", "."]);
+    fs::write(repo.common_dir().join("info/exclude"), "orphan-notes.db\n").unwrap();
+    fs::write(wt.join("orphan-notes.db"), b"unborn-db-payload").unwrap();
+    let gitdir = find_worktree_gitdir(&git, &repo.path, &wt);
+    fs::write(
+        gitdir.join("grove-start.json"),
+        r#"{"version":1,"branch":null,"start_sha":"","start_trusted":false,"untrusted_pr":true}"#,
+    )
+    .unwrap();
+
+    let rm_out = run_rm(
+        &home,
+        &locks,
+        &git,
+        &repo.path,
+        &RmOptions {
+            target: wt.to_string_lossy().into_owned(),
+            force: false,
+            allow_large_rescue: false,
+            skip_special_files: false,
+        },
+    )
+    .expect("rm unborn PR worktree");
+    let snap_id = rm_out.snapshot_id.expect("snapshot id");
+
+    let dest = repo.root.join("restored-unborn-pr");
+    apply_snapshot(
+        &home,
+        &locks,
+        &git,
+        &repo.path,
+        &RestoreApplyOptions {
+            snapshot_id: snap_id,
+            repo_id: None,
+            path: Some(dest.clone()),
+            branch: None,
+            in_place: false,
+            force: false,
+            overwrite: false,
+            with_nested: false,
+        },
+    )
+    .expect("apply unborn PR snapshot");
+
+    let restored_gitdir = find_worktree_gitdir(&git, &repo.path, &dest);
+    let marker = fs::read_to_string(restored_gitdir.join("grove-start.json"))
+        .expect("restored unborn worktree must carry grove-start.json");
+    assert!(
+        marker.contains("\"untrusted_pr\": true") || marker.contains("\"untrusted_pr\":true"),
+        "sticky flag lost on unborn-HEAD restore: {marker}"
+    );
+}
+
 #[test]
 fn restore_apply_handles_unborn_head_in_place_lock_order_conflict_sidecars_and_recloned_repo() {
     let (_tmp, home_dir, grove_home, home, locks) = init_env();
@@ -1212,6 +1357,7 @@ fn restore_recover_quarantine_handles_rollback_and_finish_across_all_phases() {
         rescued_files: Vec::new(),
         rescued_symlinks: Vec::new(),
         rescued_nested_repos: Vec::new(),
+        untrusted_pr: false,
     };
     write_json_atomic(&snap_dir.join("manifest.json"), &manifest, 0o600).unwrap();
 
@@ -1305,6 +1451,7 @@ fn restore_prune_older_than_protects_quarantine_referenced_snapshots_and_deletes
             rescued_files: Vec::new(),
             rescued_symlinks: Vec::new(),
             rescued_nested_repos: Vec::new(),
+            untrusted_pr: false,
         };
         write_json_atomic(&dir.join("manifest.json"), &manifest, 0o600).unwrap();
     }
@@ -1781,6 +1928,256 @@ fn restore_apply_in_place_with_nested_updates_existing_nested_repo_head_and_over
         local_db_bytes
     );
     assert!(!hook_sentinel.exists());
+}
+
+/// A nested repository's own config must not start a program (`core.sshCommand` through a
+/// promisor lazy fetch) when `grove rm` checks it, nor redirect `restore --with-nested` writes
+/// outside the destination through `core.worktree`.
+#[test]
+fn nested_repo_config_cannot_run_programs_or_redirect_restore_writes() {
+    let (_tmp, home_dir, grove_home, home, _locks) = init_env();
+    let repo = TestRepo::new_with_origin("main");
+    repo.commit_file(".gitignore", "nested-repo/\n", "ignore nested repo");
+    repo.git(&["push", "origin", "main"]);
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+    let git = GitRunner::new();
+
+    // 1. Plain-text nested `.git` whose config runs `core.sshCommand` on a lazy fetch.
+    let new_out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["new", "feat/planted"])
+        .output()
+        .expect("grove new planted");
+    assert!(new_out.status.success());
+    let wt_planted = canonical(Path::new(String::from_utf8_lossy(&new_out.stdout).trim()));
+    let marker = repo.root.join("ssh-command-ran");
+    let planted_git = wt_planted.join("vendor/x/.git");
+    fs::create_dir_all(planted_git.join("refs/heads")).unwrap();
+    fs::create_dir_all(planted_git.join("objects/info")).unwrap();
+    fs::write(planted_git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(
+        planted_git.join("refs/heads/main"),
+        "1111111111111111111111111111111111111111\n",
+    )
+    .unwrap();
+    fs::write(planted_git.join("objects/info/alternates"), "").unwrap();
+    fs::write(
+        planted_git.join("config"),
+        format!(
+            "[core]\n\trepositoryformatversion = 1\n\tbare = false\n\tsshCommand = touch '{}'; false\n[extensions]\n\tpartialClone = origin\n[remote \"origin\"]\n\turl = ssh://dummy.invalid/x\n\tpromisor = true\n\tpartialclonefilter = blob:none\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    fs::write(wt_planted.join("vendor/x/README"), "planted\n").unwrap();
+    let _ = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["rm", "feat/planted"])
+        .output()
+        .expect("grove rm planted");
+    assert!(
+        !marker.exists(),
+        "nested repo core.sshCommand must never run during grove rm"
+    );
+
+    // 2. Nested repo whose `core.worktree` points outside the restore destination.
+    let nested_seed = repo.root.join("nested-seed.git");
+    git_ok(
+        &repo.root,
+        &[
+            "init",
+            "--bare",
+            "-b",
+            "main",
+            nested_seed.to_str().unwrap(),
+        ],
+    );
+    let nested_tmp = repo.root.join("nested-work");
+    git_ok(
+        &repo.root,
+        &[
+            "clone",
+            nested_seed.to_str().unwrap(),
+            nested_tmp.to_str().unwrap(),
+        ],
+    );
+    git_ok(&nested_tmp, &["config", "user.name", "Test"]);
+    git_ok(&nested_tmp, &["config", "user.email", "test@example.com"]);
+    fs::write(nested_tmp.join("tracked.txt"), "v1\n").unwrap();
+    git_ok(&nested_tmp, &["add", "tracked.txt"]);
+    git_ok(&nested_tmp, &["commit", "-m", "nested c1"]);
+    git_ok(&nested_tmp, &["push", "origin", "main"]);
+
+    let src_out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["new", "feat/nested-src2"])
+        .output()
+        .expect("grove new src");
+    assert!(src_out.status.success());
+    let wt_src = canonical(Path::new(String::from_utf8_lossy(&src_out.stdout).trim()));
+    let src_nested = wt_src.join("nested-repo");
+    git_ok(
+        &wt_src,
+        &[
+            "clone",
+            nested_seed.to_str().unwrap(),
+            src_nested.to_str().unwrap(),
+        ],
+    );
+    git_ok(&src_nested, &["config", "user.name", "Test"]);
+    git_ok(&src_nested, &["config", "user.email", "test@example.com"]);
+    fs::write(src_nested.join("tracked.txt"), "v2\n").unwrap();
+    git_ok(&src_nested, &["add", "tracked.txt"]);
+    git_ok(&src_nested, &["commit", "-m", "nested unpushed c2"]);
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["rm", "feat/nested-src2"])
+        .assert()
+        .success();
+    let snaps = list_snapshots(&home, &git, Some(&repo.path), None, false, None).unwrap();
+    let snap_id = snaps
+        .iter()
+        .find(|s| !s.manifest.rescued_nested_repos.is_empty())
+        .expect("snapshot with nested repo")
+        .manifest
+        .snapshot_id
+        .clone();
+
+    let dst_out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["new", "feat/nested-dst2"])
+        .output()
+        .expect("grove new dst");
+    assert!(dst_out.status.success());
+    let wt_dst = canonical(Path::new(String::from_utf8_lossy(&dst_out.stdout).trim()));
+    let dst_nested = wt_dst.join("nested-repo");
+    git_ok(
+        &wt_dst,
+        &[
+            "clone",
+            nested_seed.to_str().unwrap(),
+            dst_nested.to_str().unwrap(),
+        ],
+    );
+    let outside = repo.root.join("outside-dir");
+    fs::create_dir_all(&outside).unwrap();
+    git_ok(
+        &dst_nested,
+        &["config", "core.worktree", outside.to_str().unwrap()],
+    );
+    let _ = grove_cmd(&home_dir, &grove_home, &wt_dst)
+        .args([
+            "restore",
+            "--apply",
+            &snap_id,
+            "--in-place",
+            "--with-nested",
+        ])
+        .output()
+        .expect("grove restore");
+    assert_eq!(
+        fs::read_dir(&outside).unwrap().count(),
+        0,
+        "restore --with-nested must not write through the nested core.worktree"
+    );
+}
+
+/// Files written under a gitlink directory that holds no repository are invisible to git, so
+/// `grove rm` must still rescue them instead of deleting them with no snapshot.
+#[test]
+fn rm_rescues_files_under_uninitialized_gitlink_directory() {
+    let (_tmp, home_dir, grove_home, home, _locks) = init_env();
+    let repo = TestRepo::new_with_origin("main");
+    let head = repo.head_oid();
+    repo.git(&[
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        &format!("160000,{head},notes"),
+    ]);
+    repo.git(&["commit", "-m", "add gitlink without .gitmodules"]);
+    repo.git(&["push", "origin", "main"]);
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+
+    let new_out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["new", "feat/gitlink"])
+        .output()
+        .expect("grove new");
+    assert!(
+        new_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&new_out.stderr)
+    );
+    let wt = canonical(Path::new(String::from_utf8_lossy(&new_out.stdout).trim()));
+    assert!(
+        wt.join("notes").is_dir(),
+        "checkout creates an empty gitlink dir"
+    );
+    fs::write(wt.join("notes/todo.txt"), "do not lose me\n").unwrap();
+
+    let rm_out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["rm", "feat/gitlink"])
+        .output()
+        .expect("grove rm");
+    let rm_ok = rm_out.status.success();
+    let git = GitRunner::new();
+    let snaps = list_snapshots(&home, &git, Some(&repo.path), None, false, None).unwrap();
+    let rescued = snaps.iter().any(|s| {
+        s.manifest
+            .rescued_files
+            .iter()
+            .any(|f| f == "notes/todo.txt")
+    });
+    assert!(
+        rescued || (!rm_ok && wt.join("notes/todo.txt").exists()),
+        "grove rm must rescue or refuse, not delete: ok={rm_ok}, stderr={}",
+        String::from_utf8_lossy(&rm_out.stderr)
+    );
+}
+
+/// A gitlink whose path fails validation (a backslash here) cannot be walked. The classifier's
+/// nested-repository probe refuses it, so `grove rm` must not delete its files with no snapshot.
+#[test]
+fn rm_refuses_when_a_gitlink_path_fails_validation() {
+    let (_tmp, home_dir, grove_home, _home, _locks) = init_env();
+    let repo = TestRepo::new_with_origin("main");
+    let head = repo.head_oid();
+    repo.git(&[
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        &format!("160000,{head},mod\\name"),
+    ]);
+    repo.git(&["commit", "-m", "add gitlink with backslash name"]);
+    repo.git(&["push", "origin", "main"]);
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+
+    let new_out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["new", "feat/badlink"])
+        .output()
+        .expect("grove new");
+    assert!(
+        new_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&new_out.stderr)
+    );
+    let wt = canonical(Path::new(String::from_utf8_lossy(&new_out.stdout).trim()));
+    fs::write(wt.join("mod\\name/todo.txt"), "do not lose me\n").unwrap();
+
+    let rm_out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["rm", "feat/badlink"])
+        .output()
+        .expect("grove rm");
+    assert!(
+        !rm_out.status.success(),
+        "grove rm must refuse a gitlink path it cannot validate: {}",
+        String::from_utf8_lossy(&rm_out.stdout)
+    );
+    assert!(wt.join("mod\\name/todo.txt").exists());
 }
 
 #[test]

@@ -83,7 +83,7 @@ For targeted verification of one area, read [`features/README.md`](features/READ
 
 ## Evidence
 
-- Durable evidence lives outside the sandbox under `${TMPDIR:-/tmp}/verify-grove-evidence/<timestamp>-<pid>/` (or the path passed to `sandbox.sh drive`).
+- Durable evidence lives outside the sandbox under `${TMPDIR:-/tmp}/verify-grove-evidence.<random>/` (a private `mktemp -d` directory) (or the path passed to `sandbox.sh drive`).
 - Every run records `report.md`, `transcript.log` (commands, exit codes, stdout, stderr), `00-doctor-sandbox.txt`, `02-doctor-scan.stdout`, `03-ls-json.stdout`, `06-worktree-list.txt`, `08-ports-wt-a.stdout`, `09-ports-wt-b.stdout`, `12-http-next-wt-a.json`, `13-http-vite-wt-b.json`, `15-ports-pr-99.stdout`, `18-ports-pr-100-plain.stdout`, `21-sync-dry-run.stdout`, `22-sync-now.stdout`, `24-rm-wt-b.stdout`, `25-restore-list.stdout`, `26-restore-apply.stdout`, `27-restore-prune.stdout`, and `28-uninstall-with-worktrees.stderr`.
 - Proof standards: exercise the compiled `grove` and `git-grove` binaries on real user paths, verify side effects with independent read-only checks (`git worktree list`, `git for-each-ref`, `stat` permissions/mtimes, HTTP responses, `ls`), never mock internal Grove modules, and confirm evidence files remain present after sandbox cleanup.
 

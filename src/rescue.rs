@@ -3,8 +3,8 @@ use crate::classifier::{
     ClassifiedIgnored, FlaggedEditsReport, PrivateTempDir,
 };
 use crate::config::{
-    write_json_atomic, CleanupConfig, GroveHome, RescuedNestedRepo, RescuedSymlink, SavedManifest,
-    STATE_SCHEMA_VERSION,
+    read_json_optional, write_json_atomic, CleanupConfig, GroveHome, RescuedNestedRepo,
+    RescuedSymlink, SavedManifest, StartMarker, STATE_SCHEMA_VERSION,
 };
 use crate::env_sync::is_secret_path;
 use crate::exit::GroveError;
@@ -531,6 +531,8 @@ where
         rescued_files,
         rescued_symlinks,
         rescued_nested_repos,
+        untrusted_pr: read_json_optional::<StartMarker>(&active_gitdir.join("grove-start.json"))?
+            .is_some_and(|marker| marker.untrusted_pr),
     };
 
     let manifest_path = staging_dir.join("manifest.json");
@@ -2966,22 +2968,22 @@ pub(crate) fn ensure_nested_repo_clean(
     sub_wt: &Path,
     rel_display: &str,
 ) -> Result<(), GroveError> {
-    let status_out = git.run_checked(
-        GitMode::PreTrust,
-        sub_wt,
-        &[
-            OsStr::new("--git-dir"),
-            sub_gitdir.as_os_str(),
-            OsStr::new("--work-tree"),
-            sub_wt.as_os_str(),
-            OsStr::new("-c"),
-            OsStr::new("status.showUntrackedFiles=all"),
-            OsStr::new("status"),
-            OsStr::new("--porcelain=v1"),
-            OsStr::new("-z"),
-            OsStr::new("--untracked-files=all"),
-        ],
-    )?;
+    let mut status_args = GitRunner::nested_repo_args(sub_gitdir, sub_wt);
+    status_args.extend(
+        [
+            "-c",
+            "status.showUntrackedFiles=all",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+        ]
+        .map(OsString::from),
+    );
+    let status_refs: Vec<&OsStr> = status_args.iter().map(OsString::as_os_str).collect();
+    let status_out =
+        git.without_transports()
+            .run_checked(GitMode::PreTrust, sub_wt, &status_refs)?;
     if !status_out.stdout.is_empty() {
         return Err(GroveError::SafetyRefusal(format!(
             "refusing rescue: nested repository `{rel_display}` has uncommitted or untracked changes"

@@ -419,6 +419,33 @@ pub fn classify_ignored_files(
         }
     }
 
+    // Git reports nothing inside a gitlink (mode 160000) directory that holds no repository, so
+    // any file a user wrote there would be deleted without a snapshot. Treat that content as
+    // unknown (Bucket 4) so `grove rm` rescues it and `grove sync` keeps the worktree.
+    for rel in list_gitlink_paths(git, &gitdir_canon, &wt_canon)? {
+        if !matches!(ctx.wt_root.lstat_kind(&rel)?, Some((_, SafeFileType::Dir))) {
+            continue;
+        }
+        if ctx.wt_root.lstat_kind(&rel.join(".git"))?.is_some() {
+            continue; // initialized submodule: handled as a nested repository
+        }
+        handled_dirs.insert(rel.clone());
+        for (entry, kind) in ctx.wt_root.walk_subtree_with_kind(&rel, |_, _| Ok(false))? {
+            match kind {
+                SafeFileType::Dir => {}
+                SafeFileType::Regular => ctx.record_unknown_file(&entry.rel_path),
+                SafeFileType::Symlink => ctx.record_symlink(&entry.rel_path)?,
+                SafeFileType::Fifo => ctx.record_special(&entry.rel_path, SpecialFileKind::Fifo),
+                SafeFileType::Socket => {
+                    ctx.record_special(&entry.rel_path, SpecialFileKind::Socket)
+                }
+                SafeFileType::Device | SafeFileType::Other => {
+                    ctx.record_special(&entry.rel_path, SpecialFileKind::Device)
+                }
+            }
+        }
+    }
+
     // `git status` silently omits POSIX special files (FIFOs, Unix sockets, devices) outside
     // collapsed ignored directories. Scan remaining non-disposable, non-`.git` directories
     // via `SafeRoot` (without ever opening special files) so none can escape detection.
@@ -456,6 +483,46 @@ pub fn classify_ignored_files(
 
     ctx.out.finalize();
     Ok(ctx.out)
+}
+
+/// Returns index entries recorded as gitlinks (mode `160000`).
+fn list_gitlink_paths(
+    git: &GitRunner,
+    gitdir: &Path,
+    worktree_path: &Path,
+) -> Result<Vec<PathBuf>, GroveError> {
+    if !gitdir.join("index").is_file() {
+        return Ok(Vec::new());
+    }
+    let out = git.run_checked(
+        GitMode::PreTrust,
+        worktree_path,
+        &[
+            OsStr::new("--git-dir"),
+            gitdir.as_os_str(),
+            OsStr::new("--work-tree"),
+            worktree_path.as_os_str(),
+            OsStr::new("ls-files"),
+            OsStr::new("--stage"),
+            OsStr::new("-z"),
+        ],
+    )?;
+    let mut paths = Vec::new();
+    for rec in out.stdout.split(|&b| b == 0) {
+        let Some(tab) = rec.iter().position(|&b| b == b'\t') else {
+            continue;
+        };
+        if !rec[..tab].starts_with(b"160000 ") {
+            continue;
+        }
+        match validate_rel_path(Path::new(OsStr::from_bytes(&rec[tab + 1..]))) {
+            Ok(comps) if !comps.is_empty() => paths.push(comps.iter().collect::<PathBuf>()),
+            _ => {}
+        }
+    }
+    paths.sort();
+    paths.dedup();
+    Ok(paths)
 }
 
 /// Detects modified `assume-unchanged` (`h`), modified sparse-safe `skip-worktree` (`S`),
@@ -2698,7 +2765,7 @@ fn parse_check_attr_filter_z(stdout: &[u8], non_lfs_drivers: &HashSet<String>) -
 }
 
 fn build_git_command(git: &GitRunner, mode: GitMode, cwd: &Path) -> Result<Command, GroveError> {
-    let mut cmd = Command::new(git.git_bin());
+    let mut cmd = Command::new(git.git_bin()?);
     crate::scrub_git_command_env(&mut cmd);
     cmd.current_dir(cwd);
     cmd.env("GIT_OPTIONAL_LOCKS", "0");

@@ -65,6 +65,7 @@ pub fn exec(
         repo_id,
         enrollment,
         common_dir,
+        gitdir: caller_gitdir,
         ..
     } = require_enrolled_gate0(&target_dir, &user_config)?;
 
@@ -77,7 +78,7 @@ pub fn exec(
         .worktrees_dir
         .clone()
         .unwrap_or_else(|| default_worktrees_dir(&common_dir));
-    fs::create_dir_all(&worktrees_dir)?;
+    ensure_private_worktrees_dir(&worktrees_dir)?;
 
     let wt_path = allocate_unique_worktree_path(&worktrees_dir, branch, &existing_worktrees);
 
@@ -120,7 +121,7 @@ pub fn exec(
     } else {
         let resolved_base_oid = match base {
             Some(base_ref) => {
-                resolve_base_commit_oid(&git, &target_dir, base_ref)?.ok_or_else(|| {
+                resolve_base_commit_oid(&git, &caller_gitdir, base_ref)?.ok_or_else(|| {
                     GroveError::Operational(format!(
                         "base ref '{base_ref}' does not resolve to a commit"
                     ))
@@ -189,6 +190,7 @@ pub fn exec(
             start_sha: head_oid.clone(),
             start_trusted: is_full_trust,
             last_unmerged_sha: (!head_on_baseline).then(|| head_oid.clone()),
+            untrusted_pr: matches!(trust_state, TrustState::UntrustedPr { .. }),
         };
         write_json_atomic(&wt_gitdir.join("grove-start.json"), &start_marker, 0o600)?;
 
@@ -344,6 +346,47 @@ pub fn exec(
     Ok(())
 }
 
+/// Creates the worktrees directory as `0700` (parents keep the default mode) and refuses an
+/// existing path that is a symlink, is world-writable, or is owned by another user, who could
+/// otherwise pre-plant entries in it.
+pub(crate) fn ensure_private_worktrees_dir(dir: &Path) -> Result<(), GroveError> {
+    // SAFETY: `geteuid` has no preconditions and cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    ensure_private_worktrees_dir_for(dir, euid)
+}
+
+fn ensure_private_worktrees_dir_for(dir: &Path, euid: u32) -> Result<(), GroveError> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    if let Some(parent) = dir.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    match fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e.into()),
+    }
+    let meta = fs::symlink_metadata(dir)?;
+    if !meta.is_dir() {
+        return Err(GroveError::SafetyRefusal(format!(
+            "refusing worktrees directory {}: not a directory (symlinks are not followed)",
+            dir.display()
+        )));
+    }
+    if meta.mode() & 0o002 != 0 {
+        return Err(GroveError::SafetyRefusal(format!(
+            "refusing worktrees directory {}: world-writable",
+            dir.display()
+        )));
+    }
+    if meta.uid() != euid {
+        return Err(GroveError::SafetyRefusal(format!(
+            "refusing worktrees directory {}: not owned by the current user",
+            dir.display()
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn default_worktrees_dir(common_dir: &Path) -> PathBuf {
     if common_dir.file_name() == Some(OsStr::new(".git")) {
         if let Some(repo_dir) = common_dir.parent() {
@@ -433,17 +476,22 @@ fn path_collides(candidate: &Path, existing_worktrees: &[WorktreeInfo]) -> bool 
         .any(|wt| wt.path == candidate || wt.path == canon_cand)
 }
 
+/// Resolves `rev` against the Gate-0-verified gitdir of the calling worktree (so `FETCH_HEAD`
+/// still resolves), never the caller's cwd, which may sit inside untrusted tree content that git
+/// would discover as a repository.
 fn resolve_base_commit_oid(
     git: &GitRunner,
-    cwd: &Path,
+    caller_gitdir: &Path,
     rev: &str,
 ) -> Result<Option<String>, GroveError> {
     let spec = format!("{rev}^{{commit}}");
     let out = git.run(
         GitMode::PreTrust,
-        cwd,
+        caller_gitdir,
         &[
             OsStr::new("--no-replace-objects"),
+            OsStr::new("--git-dir"),
+            caller_gitdir.as_os_str(),
             OsStr::new("rev-parse"),
             OsStr::new("--verify"),
             OsStr::new("--quiet"),
@@ -504,5 +552,42 @@ pub(crate) fn uses_git_lfs(wt_path: &Path) -> bool {
     match root.read_capped(Path::new(".gitattributes"), 2 * 1024 * 1024) {
         Ok(bytes) => String::from_utf8_lossy(&bytes).contains("filter=lfs"),
         Err(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn worktrees_dir_is_created_private_and_foreign_owner_is_refused() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join("repo-worktrees");
+        ensure_private_worktrees_dir(&dir).unwrap();
+        assert_eq!(
+            fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        // Re-running on the existing, user-owned directory succeeds and leaves it alone.
+        ensure_private_worktrees_dir(&dir).unwrap();
+        // SAFETY: `geteuid` has no preconditions and cannot fail.
+        let euid = unsafe { libc::geteuid() };
+        let err = ensure_private_worktrees_dir_for(&dir, euid + 1).unwrap_err();
+        assert!(
+            err.to_string().contains("not owned by the current user"),
+            "{err}"
+        );
+        // A world-writable or symlinked directory is refused even when the user owns it.
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).unwrap();
+        let err = ensure_private_worktrees_dir(&dir).unwrap_err();
+        assert!(err.to_string().contains("world-writable"), "{err}");
+        let link = tmp.path().join("link-worktrees");
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        let err = ensure_private_worktrees_dir(&link).unwrap_err();
+        assert!(
+            err.to_string().contains("symlinks are not followed"),
+            "{err}"
+        );
     }
 }

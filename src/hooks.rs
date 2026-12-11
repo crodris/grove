@@ -650,8 +650,10 @@ pub fn restore_or_remove_post_checkout_hook(
 /// Grove-owned chaining decision for `<common-dir>/hooks/post-checkout.grove-orig` (§6.1).
 ///
 /// Chains ONLY when:
-/// - `is_pass_through == true` (e.g., `flag=0` file checkout, unenrolled repo, in-progress Git op, trusted main checkout), OR
-/// - `trust` is [`TrustState::FullTrust`], OR
+/// - `trust` is [`TrustState::FullTrust`] (including pass-through skips such as a `flag=0` file
+///   checkout or an in-progress Git op, which evaluate trust first), OR
+/// - `is_pass_through == true` and `trust` is [`TrustState::Unenrolled`] (a repository Grove does
+///   not manage; forged-backlink and remote-pin refusals are not pass-through and never chain), OR
 /// - `chain_untrusted == true` (`[repos.<id>.hooks] chain_untrusted_orig = true`).
 ///
 /// Blocks chaining on `UntrustedPr`, `Unverified`, and `BlockedTrustDowngrade` unless `chain_untrusted == true`.
@@ -686,8 +688,9 @@ pub fn maybe_chain_orig_post_checkout_in_dir(
     chain_untrusted: bool,
     args: &[String; 3],
 ) -> Result<i32, GroveError> {
-    let allow_chain =
-        is_pass_through || matches!(trust, TrustState::FullTrust { .. }) || chain_untrusted;
+    let allow_chain = matches!(trust, TrustState::FullTrust { .. })
+        || (is_pass_through && matches!(trust, TrustState::Unenrolled))
+        || chain_untrusted;
     if !allow_chain {
         return Ok(0);
     }

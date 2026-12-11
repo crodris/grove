@@ -622,6 +622,78 @@ fn secret_mode_0640_untracked_worktreeinclude_and_none_env_source() {
     assert_eq!(env_mode, 0o640);
 }
 
+/// A private (`0700`) source directory must not be recreated `0755` in the worktree when a
+/// non-secret file under it is copied.
+#[test]
+fn copied_parent_directories_carry_the_source_directory_mode() {
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(
+        ".gitignore",
+        ".worktreeinclude\nprivate/\nreadonly/\nouter/\n",
+        "ignore private dirs",
+    );
+    fs::write(
+        repo.path.join(".worktreeinclude"),
+        "private/notes.conf\nreadonly/notes.conf\nouter/inner/notes.conf\n",
+    )
+    .expect("write .worktreeinclude");
+    // An ancestor that is private while its child is open: the private mode must not be lost.
+    let inner = repo.path.join("outer/inner");
+    fs::create_dir_all(&inner).expect("mkdir outer/inner");
+    fs::write(inner.join("notes.conf"), "mode=dev\n").expect("write outer notes.conf");
+    fs::set_permissions(&inner, fs::Permissions::from_mode(0o755)).expect("chmod inner");
+    fs::set_permissions(repo.path.join("outer"), fs::Permissions::from_mode(0o700))
+        .expect("chmod outer");
+    let readonly = repo.path.join("readonly");
+    fs::create_dir_all(&readonly).expect("mkdir readonly");
+    fs::write(readonly.join("notes.conf"), "mode=dev\n").expect("write readonly notes.conf");
+    fs::set_permissions(&readonly, fs::Permissions::from_mode(0o500)).expect("chmod readonly");
+    let private = repo.path.join("private");
+    fs::create_dir_all(&private).expect("mkdir private");
+    fs::write(private.join("notes.conf"), "mode=dev\n").expect("write notes.conf");
+    fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).expect("chmod private");
+
+    let wt = repo.add_worktree("wt-dirmode", "feat/dirmode");
+    let gitdir = worktree_gitdir(&repo, &wt);
+    let report = sync_local_files(&EnvSyncParams {
+        git: GitRunner::new(),
+        trust_state: full_trust(),
+        env_source: Some(repo.path.clone()),
+        worktree_path: wt.clone(),
+        gitdir,
+        env_config: EnvConfig::default(),
+    });
+    // Restore write access first so the temp dir cleans up even when the sync failed.
+    fs::set_permissions(&readonly, fs::Permissions::from_mode(0o700)).expect("restore readonly");
+    let report = report.expect("sync");
+
+    // A source directory without owner write still yields a usable target directory.
+    assert!(report
+        .copied
+        .contains(&PathBuf::from("readonly/notes.conf")));
+    assert!(report.copied.contains(&PathBuf::from("private/notes.conf")));
+    let dir_mode = fs::metadata(wt.join("private"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        dir_mode & 0o077,
+        0,
+        "created parent dir mode was {dir_mode:o}"
+    );
+    // Every ancestor keeps its own source mode, not only the immediate parent.
+    assert!(report
+        .copied
+        .contains(&PathBuf::from("outer/inner/notes.conf")));
+    let outer_mode = fs::metadata(wt.join("outer")).unwrap().permissions().mode() & 0o777;
+    assert_eq!(
+        outer_mode & 0o077,
+        0,
+        "outer ancestor mode was {outer_mode:o}"
+    );
+}
+
 #[test]
 fn synthesized_port_only_env_upgrades_when_unedited_and_keeps_user_edits() {
     const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
