@@ -678,6 +678,66 @@ fn hydrate_refuses_remaining_installers_when_head_moves_during_install() {
     );
 }
 
+/// `bundle check` runs the Gemfile of the approved commit. If HEAD moves during it, the
+/// following `bundle install` must not run on the new commit.
+#[test]
+fn hydrate_refuses_bundle_install_when_head_moves_during_bundle_check() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(".gitignore", "vendor/bundle/\n", "add gitignore");
+    repo.commit_file("Gemfile", "source 'https://rubygems.org'\n", "add Gemfile");
+    repo.commit_file("Gemfile.lock", "GEM\n  specs:\n", "add Gemfile.lock");
+
+    let wt = repo.add_worktree("wt-bundle-race", "feat/bundle-race");
+    git_ok(&wt, &["commit", "--allow-empty", "-m", "other"]);
+    git_ok(&wt, &["branch", "other-head"]);
+    git_ok(&wt, &["reset", "--hard", "HEAD~1"]);
+
+    let fake_bin = home_tmp.path().join("bin-bundle-race");
+    let installed = home_tmp.path().join("bundle-installed");
+    // `bundle check` switches the worktree to another commit and reports an unsatisfied bundle.
+    write_executable(
+        &fake_bin,
+        "bundle",
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = check ]; then git checkout -q other-head; exit 1; fi\ntouch \"{}\"\nexit 0\n",
+            installed.display()
+        ),
+    );
+    enroll_repo(
+        &home,
+        &repo,
+        "bundle-race-repo-0001",
+        vec![fake_bin.clone()],
+        HydrateConfigPatch::default(),
+    );
+    let new_path = base_path_with(&fake_bin);
+    let _env = EnvGuard::set(&[
+        ("GROVE_HOME", Some(home.root.as_os_str())),
+        ("PATH", Some(&new_path)),
+        ("CI", None),
+    ]);
+
+    let res = run_hydrate(&HydrateOptions {
+        target_path: Some(wt.clone()),
+        global_repo: None,
+        quiet: true,
+        git_post_checkout: None,
+        session_start: false,
+        trust: false,
+        allow_dirty: false,
+    });
+    assert!(
+        matches!(res, Err(GroveError::TrustRefusal(_))),
+        "expected a trust refusal after HEAD moved, got {res:?}"
+    );
+    assert!(
+        !installed.exists(),
+        "bundle install must not run after HEAD moved"
+    );
+}
+
 #[test]
 fn incremental_markers_preserve_completed_js_when_python_fails() {
     let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());

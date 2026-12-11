@@ -5971,6 +5971,10 @@ fn combine_post_install_errors(
     }
 }
 
+/// Re-checks that HEAD still matches the commit trust approved. Runs between the steps of an
+/// installer that executes worktree content more than once (`bundle check`, then `bundle install`).
+type HeadGuard<'a> = &'a dyn Fn() -> Result<(), GroveError>;
+
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn run_ecosystem_install(
@@ -5996,6 +6000,7 @@ fn run_ecosystem_install(
         recorded_installed_paths,
         &[],
         &[],
+        &|| Ok(()),
     )
 }
 
@@ -6012,6 +6017,7 @@ fn run_ecosystem_install_with_context(
     recorded_installed_paths: Option<&[String]>,
     pre_install_tracked_extras: &[PathBuf],
     same_root_npm_peers: &[SameRootNpmPeer],
+    head_guard: HeadGuard<'_>,
 ) -> Result<EcosystemInstallResult, GroveError> {
     let mut default_writer =
         |path: &Path, record: &ActiveInstallRecord| write_json_atomic(path, record, 0o600);
@@ -6031,6 +6037,7 @@ fn run_ecosystem_install_with_context(
         recorded_installed_paths,
         pre_install_tracked_extras,
         same_root_npm_peers,
+        head_guard,
         &mut default_writer,
         &mut default_persist,
     )
@@ -6066,6 +6073,7 @@ fn run_ecosystem_install_with_active_writer(
         recorded_installed_paths,
         &[],
         &[],
+        &|| Ok(()),
         write_active_record,
         &mut default_persist,
     )
@@ -6098,6 +6106,7 @@ fn run_ecosystem_install_with_hooks(
         recorded_installed_paths,
         &[],
         &[],
+        &|| Ok(()),
         write_active_record,
         on_helpers_detected,
     )
@@ -6116,6 +6125,7 @@ fn run_ecosystem_install_inner(
     recorded_installed_paths: Option<&[String]>,
     pre_install_tracked_extras: &[PathBuf],
     same_root_npm_peers: &[SameRootNpmPeer],
+    head_guard: HeadGuard<'_>,
     write_active_record: &mut ActiveRecordWriter<'_>,
     on_helpers_detected: &mut HelpersDetectedCallback<'_>,
 ) -> Result<EcosystemInstallResult, GroveError> {
@@ -6189,7 +6199,11 @@ fn run_ecosystem_install_inner(
                 });
             }
             InstallOutcome::HelpersSurvived => unreachable!(),
-            InstallOutcome::Failed(_) => {}
+            InstallOutcome::Failed(_) => {
+                // `bundle check` ran the Gemfile of the approved commit. Do not run
+                // `bundle install` on whatever commit HEAD moved to meanwhile.
+                head_guard()?;
+            }
         }
     }
 
@@ -8338,6 +8352,7 @@ fn run_hydrate_with_io_inner(
             recorded_paths.as_deref(),
             &pre_install_tracked_extras,
             &same_root_npm_peers,
+            &|| ensure_head_unchanged(&git, &gitdir, &head_oid),
         )?;
 
         // If a successful npm install committed a backup (or cleared workspace `node_modules`),
