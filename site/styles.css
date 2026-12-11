@@ -1243,12 +1243,6 @@ p code {
   font-variant-numeric: tabular-nums;
 }
 
-.drow .note {
-  grid-column: 2 / -1;
-  margin: 0;
-  color: var(--ink-muted);
-}
-
 .metric-text p {
   margin: 4px 0;
   color: var(--ink-muted);
@@ -1566,10 +1560,6 @@ p code {
 
   .drow .count {
     grid-area: count;
-  }
-
-  .drow .note {
-    grid-area: dots;
   }
 }
 

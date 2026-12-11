@@ -172,7 +172,6 @@ function initCopy() {
 // Each pair is [git worktree, grove]. Runs are out of 9, cleanup is out of 2 files.
 // "plain" is scenario 1 (`git worktree add`, `pnpm dev`, no setup). For Vite, "grove" is
 // scenario 3b (`grove run -- pnpm dev --port {{PORT}} --strictPort`).
-// kept[1] is null on Linux: `grove rm` exited 3 and removed nothing, so cleanup was not measured.
 const BENCH = {
   mac: {
     label: "macOS",
@@ -181,8 +180,8 @@ const BENCH = {
   },
   linux: {
     label: "Linux",
-    next: { own: [3, 9], env: [0, 9], kept: [0, null], secs: [4.1, 4.1] },
-    vite: { own: [3, 9], env: [0, 9], kept: [0, null], secs: [2.5, 2.5] },
+    next: { own: [3, 9], env: [0, 9], kept: [0, 2], secs: [4.0, 4.0] },
+    vite: { own: [3, 9], env: [0, 9], kept: [0, 2], secs: [2.0, 2.2] },
   },
 };
 const APP_LABELS = { next: "Next.js", vite: "Vite" };
@@ -214,21 +213,6 @@ function dotRow(who, count, total) {
   text.className = "count";
   text.textContent = `${count} of ${total}`;
   row.appendChild(text);
-  return row;
-}
-
-function noteRow(who) {
-  const row = document.createElement("div");
-  row.className = "drow";
-  const name = document.createElement("span");
-  name.className = "who";
-  name.textContent = who;
-  const note = document.createElement("p");
-  note.className = "note";
-  const cmd = document.createElement("code");
-  cmd.textContent = "grove rm";
-  note.append("Not measured on Linux. ", cmd, " was refused on WSL by a bug.");
-  row.append(name, note);
   return row;
 }
 
@@ -274,12 +258,6 @@ function secondsMetric(secs) {
 
 function renderBench(os, app) {
   const d = BENCH[os][app];
-  const keptRows = [dotRow("git worktree", d.kept[0], FILES)];
-  keptRows.push(
-    d.kept[1] === null
-      ? noteRow("grove")
-      : dotRow("grove", d.kept[1], FILES)
-  );
 
   document
     .getElementById("bench-body")
@@ -296,7 +274,12 @@ function renderBench(os, app) {
         dotRow("git worktree", d.env[0], RUNS),
         dotRow("grove", d.env[1], RUNS)
       ),
-      metric("Kept uncommitted work on cleanup", "one untracked file and one edited file", ...keptRows),
+      metric(
+        "Kept uncommitted work on cleanup",
+        "one untracked file and one edited file",
+        dotRow("git worktree", d.kept[0], FILES),
+        dotRow("grove", d.kept[1], FILES)
+      ),
       secondsMetric(d.secs)
     );
 

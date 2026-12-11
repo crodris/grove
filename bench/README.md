@@ -131,12 +131,12 @@ On WSL2, run from the WSL ext4 filesystem, not `/mnt/c`.
 
 `results/2026-12-10-macos.json` (raw) and `results/2026-12-10-macos.md` (generated summary): MacBook Air Mac16,13 (Apple M4, 10 cores, 32 GiB), macOS 27.2.1, APFS, Bun 1.2.20, Node v26.3.0, pnpm 12.11.2, git 2.50.0, grove source commit `3a02d75` (unchanged through `2fe41a2`).
 
-`results/2026-12-10-linux.json` and `.md`: Chris-PC WSL, AMD Ryzen 7 7800X3D (16 logical cores, 15.6 GiB), Ubuntu 24.04.1, WSL2 kernel 5.15.167.4, ext4 on `/dev/sdc`, Bun 1.2.20, Node v26.14.0, pnpm 12.11.2, git 2.43.0, grove source commit `3a02d75`.
-In its cleanup table `grove rm` exited 3 for both fixtures, so the worktree stayed in place and no snapshot was made.
-The cause, found with a separate sandboxed `grove rm` after the run (not a retry of the point): grove scans `/proc` for open processes and refuses when it cannot read `/proc/<pid>/task/<tid>/exe` of a same-UID process.
-Here that is the user `systemd` (pid 778).
-The error text says to pass `--force`.
-The harness does not keep stderr for this step, and the "Files lost" column reads true because the restore never ran, not because files were deleted.
+`results/2026-12-10-linux.json` and `.md`: Chris-PC WSL, AMD Ryzen 7 7800X3D (16 logical cores, 15.6 GiB), Ubuntu 24.04.1, WSL2 kernel 5.15.167.4, ext4 on `/dev/sdc`, Bun 1.2.20, Node v26.14.0, pnpm 12.11.2, git 2.43.0, grove source commit `347cc19` (the squash merge of PR 14).
+The file keeps the name of the first Linux run, which used grove `3a02d75`.
+That run could not measure cleanup, because `grove rm` refused every removal on WSL2: the kernel hides `/proc/<pid>/task/<tid>/exe` of some same-UID processes (here the user `systemd`, pid 778), and grove treated that as unverifiable.
+PR 14 fixed that, and this run replaces the first one.
+In its cleanup table `grove rm` exits 0 for both fixtures and `grove restore --apply` brings back the untracked file and the uncommitted edit.
+The gitignored `.env.local` is not restored, which the harness records as `gitignoredEnvLocalRestored: false`.
 
 ## Layout
 
