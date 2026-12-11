@@ -1181,14 +1181,23 @@ fn resolve_safe_git_binary() -> PathBuf {
     resolve_safe_git_binary_from(std::env::var_os("PATH").as_deref())
 }
 
+/// Fixed install directories for `git`. A `PATH` entry here is accepted even when an ancestor is a
+/// repository, since Homebrew keeps its prefix (`/opt/homebrew`) under git.
+const SYSTEM_GIT_DIRS: [&str; 3] = ["/usr/bin", "/opt/homebrew/bin", "/usr/local/bin"];
+
 fn resolve_safe_git_binary_from(path_var: Option<&OsStr>) -> PathBuf {
+    resolve_git_binary_with(path_var, &SYSTEM_GIT_DIRS)
+}
+
+fn resolve_git_binary_with(path_var: Option<&OsStr>, system_dirs: &[&str]) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     use std::path::Component;
     if let Some(path_var) = path_var {
         for dir in std::env::split_paths(path_var) {
             if !dir.is_absolute()
                 || dir.components().any(|c| matches!(c, Component::ParentDir))
-                || path_entry_inside_repo(&dir)
+                || (path_entry_inside_repo(&dir)
+                    && !system_dirs.iter().any(|s| dir == Path::new(s)))
             {
                 continue;
             }
@@ -1200,12 +1209,9 @@ fn resolve_safe_git_binary_from(path_var: Option<&OsStr>) -> PathBuf {
             }
         }
     }
-    for fallback in [
-        "/usr/bin/git",
-        "/opt/homebrew/bin/git",
-        "/usr/local/bin/git",
-    ] {
-        let p = Path::new(fallback);
+    for fallback in system_dirs {
+        let p = Path::new(fallback).join("git");
+        let p = p.as_path();
         if let Ok(meta) = fs::metadata(p) {
             if meta.is_file() && (meta.permissions().mode() & 0o111) != 0 {
                 return p.to_path_buf();
@@ -1291,6 +1297,14 @@ mod tests {
         assert_ne!(
             resolved, planted,
             "a git inside a repository must not be used"
+        );
+
+        // A listed system directory is accepted even inside a repository (Homebrew's prefix).
+        let system = bin.to_string_lossy().into_owned();
+        let resolved = resolve_git_binary_with(Some(path.as_os_str()), &[system.as_str()]);
+        assert_eq!(
+            resolved, planted,
+            "a listed system dir inside a repo is trusted"
         );
     }
 

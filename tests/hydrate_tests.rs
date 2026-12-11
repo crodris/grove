@@ -1048,6 +1048,82 @@ fn untrusted_pr_classification_is_sticky_and_overrides_trusted_remote_exemption(
     );
 }
 
+/// A worktree that was already Full-Trust hydrated and then switches to a fork PR evaluates as
+/// `BlockedTrustDowngrade`, not `UntrustedPr`. That state must set the sticky flag too, or pushing
+/// the fork commit to a trusted remote branch would launder it back to Full Trust.
+#[test]
+fn blocked_trust_downgrade_on_fork_pr_is_sticky_too() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_with_origin("main");
+    repo.commit_file(".gitignore", ".env\nnode_modules/\n", "gitignore");
+    repo.git(&["push", "origin", "main"]);
+    fs::write(repo.path.join(".env"), "API_KEY=super-secret\n").expect("write main .env");
+
+    let wt = repo.add_worktree("wt-sticky-downgrade", "pr-downgrade");
+    let fake_bin = home_tmp.path().join("bin-downgrade");
+    write_executable(&fake_bin, "pnpm", "#!/bin/sh\nexit 0\n");
+    enroll_repo(
+        &home,
+        &repo,
+        "sticky-downgrade-0001",
+        vec![fake_bin.clone()],
+        HydrateConfigPatch::default(),
+    );
+    let new_path = base_path_with(&fake_bin);
+    let hydrate = |wt: &Path| {
+        AssertCommand::cargo_bin("grove")
+            .expect("grove binary")
+            .current_dir(wt)
+            .env("GROVE_HOME", &home.root)
+            .env("PATH", &new_path)
+            .args(["hydrate"])
+            .output()
+            .expect("run grove hydrate")
+    };
+
+    // 1. Baseline-ancestor commit: Full Trust, so the worktree has a prior Full-Trust hydration.
+    assert_eq!(hydrate(&wt).status.code(), Some(0));
+
+    // 2. The worktree switches to a fork PR commit.
+    fs::write(wt.join("pr.txt"), "external pr change\n").expect("write pr file");
+    git_ok(&wt, &["add", "pr.txt"]);
+    git_ok(&wt, &["commit", "-m", "external pr commit"]);
+    git_ok(
+        &wt,
+        &[
+            "config",
+            "branch.pr-downgrade.github-pr-owner-number",
+            "evil:7",
+        ],
+    );
+    let blocked = hydrate(&wt);
+    assert_ne!(
+        blocked.status.code(),
+        Some(0),
+        "fork PR must not be Full Trust"
+    );
+
+    // 3. The PR signals disappear and the commit reaches a trusted remote branch.
+    git_ok(
+        &wt,
+        &[
+            "config",
+            "--unset",
+            "branch.pr-downgrade.github-pr-owner-number",
+        ],
+    );
+    git_ok(&wt, &["push", "origin", "HEAD:refs/heads/laundered"]);
+    git_ok(&wt, &["fetch", "origin"]);
+    let after = hydrate(&wt);
+    assert_ne!(
+        after.status.code(),
+        Some(0),
+        "sticky PR flag must survive a BlockedTrustDowngrade evaluation, stderr={}",
+        String::from_utf8_lossy(&after.stderr)
+    );
+}
+
 #[test]
 fn git_post_checkout_pass_through_skips_flag_zero_and_in_progress_ops() {
     let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());

@@ -629,11 +629,18 @@ fn copied_parent_directories_carry_the_source_directory_mode() {
     let repo = TestRepo::new_local("main");
     repo.commit_file(
         ".gitignore",
-        ".worktreeinclude\nprivate/\n",
-        "ignore private dir",
+        ".worktreeinclude\nprivate/\nreadonly/\n",
+        "ignore private dirs",
     );
-    fs::write(repo.path.join(".worktreeinclude"), "private/notes.conf\n")
-        .expect("write .worktreeinclude");
+    fs::write(
+        repo.path.join(".worktreeinclude"),
+        "private/notes.conf\nreadonly/notes.conf\n",
+    )
+    .expect("write .worktreeinclude");
+    let readonly = repo.path.join("readonly");
+    fs::create_dir_all(&readonly).expect("mkdir readonly");
+    fs::write(readonly.join("notes.conf"), "mode=dev\n").expect("write readonly notes.conf");
+    fs::set_permissions(&readonly, fs::Permissions::from_mode(0o500)).expect("chmod readonly");
     let private = repo.path.join("private");
     fs::create_dir_all(&private).expect("mkdir private");
     fs::write(private.join("notes.conf"), "mode=dev\n").expect("write notes.conf");
@@ -651,6 +658,12 @@ fn copied_parent_directories_carry_the_source_directory_mode() {
     })
     .expect("sync");
 
+    // Restore write access so the temp dir can be cleaned up.
+    fs::set_permissions(&readonly, fs::Permissions::from_mode(0o700)).expect("restore readonly");
+    // A source directory without owner write still yields a usable target directory.
+    assert!(report
+        .copied
+        .contains(&PathBuf::from("readonly/notes.conf")));
     assert!(report.copied.contains(&PathBuf::from("private/notes.conf")));
     let dir_mode = fs::metadata(wt.join("private"))
         .unwrap()

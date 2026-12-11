@@ -563,11 +563,12 @@ pub fn sync_local_files(params: &EnvSyncParams) -> Result<EnvSyncReport, GroveEr
         };
 
         // Created parent directories carry the source directory's mode, so a private source
-        // directory (for example `0700`) is not recreated world-readable in the worktree.
+        // directory (for example `0700`) is not recreated world-readable in the worktree. The owner
+        // keeps rwx so the file write that follows can enter the new directory.
         let parent_dir_mode = match rel.parent().filter(|p| !p.as_os_str().is_empty()) {
             Some(parent) => source_root
                 .lstat(parent)?
-                .map_or(0o755, |entry| entry.mode & 0o755),
+                .map_or(0o755, |entry| (entry.mode & 0o755) | 0o700),
             None => 0o755,
         };
 

@@ -7697,7 +7697,12 @@ fn run_hydrate_with_io_inner(
     }
 
     // Recorded before `--trust` can turn the state into FullTrust, so a confirmed PR stays flagged.
-    let evaluated_untrusted_pr = matches!(trust_state, TrustState::UntrustedPr { .. });
+    // A previously Full-Trust worktree reports the same PR signal as `BlockedTrustDowngrade`.
+    let evaluated_untrusted_pr = match &trust_state {
+        TrustState::UntrustedPr { .. } => true,
+        TrustState::BlockedTrustDowngrade { reason } => reason.contains("untrusted PR"),
+        _ => false,
+    };
 
     // Interactive TTY `--trust` confirmation & `grove-trusted.json` receipt writing (§6.4).
     let mut reanchored_start_on_trust = false;
