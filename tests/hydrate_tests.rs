@@ -71,6 +71,17 @@ fn setup_grove_home() -> (TempDir, GroveHome) {
     (temp, home)
 }
 
+/// Returns a port base whose first slot (`base + 1`) is free on loopback right now.
+///
+/// Tests that assert the allocated port cannot use a fixed base. The allocator probes each slot's
+/// port, and a probe that overlaps another process probing or holding the same port (a second test
+/// run on the same machine) reports it in use, so the allocator skips to the next slot and the
+/// assertion sees `base + 2`. A port the kernel just handed out makes that overlap unlikely.
+fn free_port_base() -> u16 {
+    let probe = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind an ephemeral port");
+    probe.local_addr().expect("local addr").port() - 1
+}
+
 fn enroll_repo(
     home: &GroveHome,
     repo: &TestRepo,
@@ -1409,11 +1420,12 @@ fn tty_trust_receipt_honored_by_hydrate_and_ports_and_blocked_trust_downgrade_pr
 
     fs::write(repo.path.join(".env"), "SECRET=keep-me\n").expect("write main .env");
 
-    // Create an untrusted PR worktree whose HEAD `.grove.toml` defines a custom API_PORT = 4500.
+    // Create an untrusted PR worktree whose HEAD `.grove.toml` defines a custom API_PORT base.
+    let api_base = free_port_base();
     let wt = repo.add_worktree("wt-receipt", "pr-77");
     fs::write(
         wt.join(".grove.toml"),
-        "version = 1\n[ports.vars]\nAPI_PORT = 4500\n",
+        format!("version = 1\n[ports.vars]\nAPI_PORT = {api_base}\n"),
     )
     .expect("write PR .grove.toml");
     git_ok(&wt, &["add", ".grove.toml"]);
@@ -1492,7 +1504,7 @@ fn tty_trust_receipt_honored_by_hydrate_and_ports_and_blocked_trust_downgrade_pr
         serde_json::from_slice(&ports_out.stdout).expect("parse ports json");
     assert_eq!(
         ports_json["vars"]["API_PORT"].as_u64(),
-        Some(4501),
+        Some(u64::from(api_base) + 1),
         "grove ports must honor grove-trusted.json receipt and read HEAD:.grove.toml: {ports_json}"
     );
 
@@ -1686,10 +1698,11 @@ fn tty_trust_receipt_survives_worktreeinclude_npmrc_copy_without_downgrade() {
     )
     .expect("write main .npmrc");
 
+    let api_base = free_port_base();
     let wt = repo.add_worktree("wt-pr-npmrc", "pr-101");
     fs::write(
         wt.join(".grove.toml"),
-        "version = 1\n[ports.vars]\nAPI_PORT = 4600\n",
+        format!("version = 1\n[ports.vars]\nAPI_PORT = {api_base}\n"),
     )
     .expect("write PR .grove.toml");
     git_ok(&wt, &["add", ".grove.toml"]);
@@ -1774,7 +1787,10 @@ fn tty_trust_receipt_survives_worktreeinclude_npmrc_copy_without_downgrade() {
     assert!(ports_out.status.success());
     let ports_json: serde_json::Value =
         serde_json::from_slice(&ports_out.stdout).expect("parse ports json");
-    assert_eq!(ports_json["vars"]["API_PORT"].as_u64(), Some(4601));
+    assert_eq!(
+        ports_json["vars"]["API_PORT"].as_u64(),
+        Some(u64::from(api_base) + 1)
+    );
 }
 
 #[test]
@@ -1783,9 +1799,10 @@ fn untrusted_pr_with_invalid_head_grove_toml_classifies_cleanly_and_uses_baselin
     let (_home_tmp, home) = setup_grove_home();
     let repo = TestRepo::new_with_origin("main");
     repo.commit_file(".gitignore", ".env.local\n", "gitignore");
+    let base_port = free_port_base();
     repo.commit_file(
         ".grove.toml",
-        "version = 1\n[ports.vars]\nBASE_PORT = 4100\n",
+        &format!("version = 1\n[ports.vars]\nBASE_PORT = {base_port}\n"),
         "baseline grove.toml",
     );
     repo.git(&["push", "origin", "main"]);
@@ -1831,7 +1848,7 @@ fn untrusted_pr_with_invalid_head_grove_toml_classifies_cleanly_and_uses_baselin
         outcome.trust_state
     );
     let slot = outcome.slot.expect("expected secret-free baseline slot");
-    assert_eq!(slot.vars.get("BASE_PORT").copied(), Some(4101));
+    assert_eq!(slot.vars.get("BASE_PORT").copied(), Some(base_port + 1));
 
     // Confirming `--trust` on the invalid `HEAD:.grove.toml` MUST reject it rather than writing a broken receipt.
     let mut input = std::io::Cursor::new(b"trust\n".to_vec());
