@@ -2,10 +2,43 @@
 
 use grove::SCRUBBED_GIT_ENV_VARS;
 use std::fs;
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use tempfile::TempDir;
+
+/// Writes `body` to `path` as an executable script without this process ever holding the file open
+/// for writing.
+///
+/// Tests run on parallel threads of one process. A thread that writes a script and then executes it
+/// fails with `ETXTBSY` ("Text file busy") if another thread forked while the write fd was open,
+/// because the forked child keeps a copy of that fd until it execs. Closing, `fsync`, or renaming
+/// the file does not help: the copy lives in the child and refers to the same inode. A short-lived
+/// `sh` does the write instead, so the only writable fd exists in a process that exits before the
+/// caller can exec the script.
+pub fn write_executable_script(path: &Path, body: &str) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("create script parent dir");
+    }
+    let mut writer = Command::new("sh")
+        .args(["-c", r#"cat > "$1" && chmod 755 "$1""#, "sh"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("spawn script writer");
+    writer
+        .stdin
+        .take()
+        .expect("script writer stdin")
+        .write_all(body.as_bytes())
+        .expect("send script body");
+    assert!(
+        writer.wait().expect("wait for script writer").success(),
+        "script writer failed for {}",
+        path.display()
+    );
+}
 
 /// Runs `git` in `cwd` with scrubbed local-git env vars and deterministic
 /// author/committer identity (bypassing global/system config so user GPG

@@ -149,9 +149,7 @@ fn collect_relative_files(root: &Path) -> BTreeSet<PathBuf> {
 
 fn install_mock_gh(bin_dir: &Path, script_body: &str) {
     fs::create_dir_all(bin_dir).expect("create mock bin_dir");
-    let gh_path = bin_dir.join("gh");
-    fs::write(&gh_path, script_body).expect("write mock gh");
-    fs::set_permissions(&gh_path, fs::Permissions::from_mode(0o755)).expect("chmod mock gh");
+    support::write_executable_script(&bin_dir.join("gh"), script_body);
 }
 
 #[test]
@@ -2280,11 +2278,10 @@ fn background_sync_failed_spawn_does_not_throttle_next_attempt() {
 
     // 3. Fix `$GROVE_HOME/bin/grove` -> next call immediately spawns (not suppressed!) and updates throttle.
     let spawned_marker = tmp.path().join("bg-spawn-ran");
-    fs::write(
+    support::write_executable_script(
         &launcher_path,
-        format!("#!/bin/sh\ntouch '{}'\nexit 0\n", spawned_marker.display()),
-    )
-    .unwrap();
+        &format!("#!/bin/sh\ntouch '{}'\nexit 0\n", spawned_marker.display()),
+    );
     fs::set_permissions(&launcher_path, fs::Permissions::from_mode(0o700)).unwrap();
 
     spawn_background_sync_if_due(&home, &repo_id, &repo.common_dir(), 15);

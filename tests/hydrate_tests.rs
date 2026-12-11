@@ -109,8 +109,7 @@ fn worktree_gitdir(wt_path: &Path) -> PathBuf {
 fn write_executable(dir: &Path, name: &str, body: &str) -> PathBuf {
     fs::create_dir_all(dir).expect("create bin dir");
     let path = dir.join(name);
-    fs::write(&path, body).expect("write executable");
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod +x");
+    support::write_executable_script(&path, body);
     path
 }
 
