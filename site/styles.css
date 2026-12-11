@@ -47,6 +47,15 @@
   unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
 }
 
+@font-face {
+  font-family: "Yellowtail";
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url("fonts/yellowtail-latin-400-normal.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
 :root {
   color-scheme: light;
   --bg: #f5f7f5;
@@ -70,6 +79,10 @@
   --rule-strong: rgba(17, 36, 28, 0.24);
   --forest-rule: rgba(244, 247, 245, 0.14);
   --warn: #e9b86b;
+  /* Failure color: --bad on page surfaces, --bad-bright on the dark callout. */
+  --bad: #c8553d;
+  --bad-soft: rgba(200, 85, 61, 0.16);
+  --bad-bright: #ec8a72;
   --stage-shadow: 0 24px 48px -24px rgba(11, 25, 19, 0.42);
   --radius-sm: 8px;
   --radius-md: 12px;
@@ -78,8 +91,10 @@
   --gutter: clamp(18px, 4vw, 40px);
   --font-sans: "Hanken Grotesk", ui-sans-serif, system-ui, sans-serif;
   --font-display: "Young Serif", ui-serif, Georgia, serif;
+  --font-script: "Yellowtail", "Brush Script MT", cursive;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
   /* Entrance offsets; reduced motion sets them to 0 so only the fades remain. */
   --rise-y: 8px;
   --term-y: 3px;
@@ -106,6 +121,8 @@
   --rule: rgba(237, 243, 239, 0.12);
   --rule-strong: rgba(237, 243, 239, 0.22);
   --forest-rule: rgba(237, 243, 239, 0.14);
+  --bad: #ec8a72;
+  --bad-soft: rgba(236, 138, 114, 0.16);
   --stage-shadow: 0 24px 48px -20px rgba(0, 0, 0, 0.65);
 }
 
@@ -130,11 +147,14 @@
     --rule: rgba(237, 243, 239, 0.12);
     --rule-strong: rgba(237, 243, 239, 0.22);
     --forest-rule: rgba(237, 243, 239, 0.14);
+    --bad: #ec8a72;
+    --bad-soft: rgba(236, 138, 114, 0.16);
     --stage-shadow: 0 24px 48px -20px rgba(0, 0, 0, 0.65);
   }
 
   :root:not([data-theme="light"]) .brand img,
-  :root:not([data-theme="light"]) .footer-left img {
+  :root:not([data-theme="light"]) .footer-left img,
+  :root:not([data-theme="light"]) .mark-btn svg {
     box-shadow: 0 0 0 1px rgba(237, 243, 239, 0.16);
   }
 
@@ -209,8 +229,25 @@ kbd {
   font-variant-ligatures: none;
 }
 
+p code,
+.hero-meta code,
+.cmd-table td code {
+  font-size: 0.88em;
+  padding: 0.12em 0.4em;
+  border-radius: 5px;
+  background-color: color-mix(in srgb, var(--accent) 11%, transparent);
+  color: var(--accent);
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+
 p code {
   white-space: nowrap;
+}
+
+.band-forest p code {
+  background-color: rgba(126, 224, 173, 0.12);
+  color: var(--accent-soft);
 }
 
 .nowrap {
@@ -268,7 +305,8 @@ p code {
 }
 
 :root[data-theme="dark"] .brand img,
-:root[data-theme="dark"] .footer-left img {
+:root[data-theme="dark"] .footer-left img,
+:root[data-theme="dark"] .mark-btn svg {
   box-shadow: 0 0 0 1px rgba(237, 243, 239, 0.16);
 }
 
@@ -342,32 +380,138 @@ p code {
 
 /* Hero */
 .hero {
-  min-height: calc(100svh - 76px);
+  padding: clamp(40px, 6vh, 72px) 0 clamp(64px, 9vh, 108px);
+}
+
+.hero-center {
   display: flex;
+  flex-direction: column;
   align-items: center;
-  padding: clamp(48px, 7vh, 88px) 0 clamp(64px, 9vh, 108px);
+  text-align: center;
 }
 
-.hero-grid {
-  display: grid;
-  grid-template-columns: minmax(0, 1.02fr) minmax(0, 0.98fr);
-  gap: clamp(28px, 4vw, 52px);
-  align-items: center;
+/* The mark is a button so a click or Enter replays its animation. */
+.mark-btn {
+  appearance: none;
+  display: block;
+  width: 96px;
+  height: 96px;
+  padding: 0;
+  border: 0;
+  border-radius: 22px;
+  background: none;
+  cursor: pointer;
 }
 
-.hero-copy,
-.stage {
-  min-width: 0;
-  max-width: 100%;
+.mark-btn:focus-visible {
+  border-radius: 22px;
 }
 
-.hero-copy h1 {
-  margin: 0;
-  font-family: var(--font-display);
-  font-size: clamp(2.45rem, 4.4vw, 3.6rem);
+.mark-btn svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: 22px;
+}
+
+.mark-btn .tile {
+  animation: mark-fade 260ms var(--ease-out) both;
+}
+
+.mark-btn .bus {
+  transform-box: fill-box;
+  transform-origin: 0 50%;
+  animation: mark-bus 460ms var(--ease-out) 120ms both;
+}
+
+.mark-btn .node {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: mark-pop 340ms var(--ease-spring) both;
+  animation-delay: var(--d);
+}
+
+.mark-btn .trunk {
+  transform-box: fill-box;
+  transform-origin: 50% 100%;
+  animation: mark-grow 320ms var(--ease-out) both;
+  animation-delay: var(--d);
+}
+
+.mark-btn .crown {
+  transform-box: fill-box;
+  transform-origin: 50% 100%;
+  animation: mark-crown 620ms var(--ease-spring) both, mark-sway 8s ease-in-out infinite;
+  animation-delay: var(--d), calc(var(--d) + 2.2s);
+}
+
+@keyframes mark-fade {
+  from {
+    opacity: 0;
+  }
+}
+
+@keyframes mark-bus {
+  from {
+    transform: scaleX(0);
+  }
+}
+
+@keyframes mark-pop {
+  from {
+    transform: scale(0.3);
+    opacity: 0;
+  }
+}
+
+@keyframes mark-grow {
+  from {
+    transform: scaleY(0);
+  }
+}
+
+@keyframes mark-crown {
+  from {
+    transform: translateY(10px) scale(0.15);
+    opacity: 0;
+  }
+}
+
+@keyframes mark-sway {
+  0%,
+  84%,
+  100% {
+    rotate: 0deg;
+  }
+  88% {
+    rotate: -4deg;
+  }
+  92% {
+    rotate: 3deg;
+  }
+  96% {
+    rotate: -1deg;
+  }
+}
+
+/* Extra line-height and bottom padding keep the descender of the "g" clear of the tagline. */
+.wordmark {
+  /* Yellowtail has no capitals, so the line box leaves empty space above the letters. */
+  margin: -0.3em 0 0;
+  font-family: var(--font-script);
+  font-size: clamp(88px, 13vw, 150px);
   font-weight: 400;
-  line-height: 1.06;
-  letter-spacing: -0.015em;
+  line-height: 1.15;
+  padding-bottom: 0.12em;
+  color: var(--accent);
+}
+
+.tagline {
+  margin: 8px 0 0;
+  font-family: var(--font-mono);
+  font-size: 0.94rem;
+  line-height: 1.5;
+  color: var(--ink-muted);
   text-wrap: balance;
 }
 
@@ -387,14 +531,16 @@ p code {
   border: 1px solid var(--rule-strong);
   border-radius: var(--radius-md);
   overflow: hidden;
-  max-width: 100%;
+  width: 100%;
+  max-width: 660px;
+  text-align: left;
 }
 
 .install-code {
   flex: 1 1 auto;
   min-width: 0;
   padding: 13px 12px 13px 14px;
-  font-size: 0.72rem;
+  font-size: 0.76rem;
   line-height: 1.4;
   color: var(--ink);
   white-space: nowrap;
@@ -470,7 +616,8 @@ p code {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 18px;
+  justify-content: center;
+  gap: 8px 18px;
   font-size: 0.92rem;
   color: var(--ink-muted);
 }
@@ -484,7 +631,7 @@ p code {
   color: var(--accent-hover);
 }
 
-/* Hero entrance: one staggered rise on first view, CSS only. */
+/* Hero entrance: one staggered rise on first view, CSS only. The mark animates itself. */
 @keyframes rise {
   from {
     opacity: 0;
@@ -492,7 +639,8 @@ p code {
   }
 }
 
-.hero-copy h1,
+.wordmark,
+.tagline,
 .hero-lead,
 .install-box,
 .hero-meta,
@@ -500,24 +648,36 @@ p code {
   animation: rise 480ms var(--ease-out) both;
 }
 
-.hero-lead {
-  animation-delay: 50ms;
+.wordmark {
+  animation-delay: 60ms;
 }
 
-.install-box {
+.tagline {
   animation-delay: 100ms;
 }
 
-.stage {
-  animation-delay: 120ms;
+.hero-lead {
+  animation-delay: 140ms;
+}
+
+.install-box {
+  animation-delay: 180ms;
 }
 
 .hero-meta {
-  animation-delay: 150ms;
+  animation-delay: 220ms;
+}
+
+.stage {
+  animation-delay: 260ms;
 }
 
 /* Signature interactive terminal + Grove bus diagram */
 .stage {
+  width: 100%;
+  max-width: 760px;
+  margin-top: clamp(40px, 6vw, 64px);
+  text-align: left;
   background-color: var(--forest-deep);
   color: var(--forest-ink);
   border-radius: var(--radius-lg);
@@ -899,6 +1059,224 @@ p code {
   max-width: 50ch;
 }
 
+/* Benchmark: callout, platform and app switches, dot rows */
+.callout {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 8px 28px;
+  align-items: center;
+  max-width: 760px;
+  margin: 0 auto clamp(48px, 7vw, 80px);
+  padding: 26px 28px;
+  background-color: var(--forest-deep);
+  color: var(--forest-ink);
+  border: 1px solid rgba(50, 182, 122, 0.24);
+  border-radius: var(--radius-lg);
+}
+
+.callout-big {
+  margin: 0;
+  font-weight: 800;
+  font-size: clamp(44px, 6vw, 72px);
+  line-height: 1;
+  letter-spacing: -0.02em;
+  white-space: nowrap;
+  color: var(--bad-bright);
+}
+
+.callout-text p {
+  margin: 0;
+  color: var(--forest-muted);
+}
+
+.callout-text p + p {
+  margin-top: 10px;
+}
+
+.callout-text b {
+  color: var(--forest-ink);
+}
+
+.callout p code {
+  background-color: rgba(126, 224, 173, 0.12);
+  color: var(--accent-soft);
+}
+
+.bench-head h2 {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: clamp(1.85rem, 3vw, 2.45rem);
+  font-weight: 400;
+  line-height: 1.12;
+  letter-spacing: -0.01em;
+  text-wrap: balance;
+}
+
+.bench-head h2 code {
+  font-size: 0.78em;
+  color: var(--accent);
+}
+
+.bench-head p {
+  margin: 14px 0 0;
+  max-width: 62ch;
+  color: var(--ink-muted);
+}
+
+.bench-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin: 24px 0 8px;
+}
+
+/* The switches do nothing without JavaScript, so script.js sets data-ready on the section. */
+.bench:not([data-ready]) .bench-controls {
+  display: none;
+}
+
+.switch {
+  display: inline-flex;
+  gap: 4px;
+  padding: 4px;
+  border: 1px solid var(--rule-strong);
+  border-radius: 10px;
+  background-color: var(--surface);
+}
+
+.switch button {
+  appearance: none;
+  min-height: 36px;
+  padding: 8px 14px;
+  border: 0;
+  border-radius: 7px;
+  background: none;
+  color: var(--ink-muted);
+  font-family: var(--font-sans);
+  font-size: 0.9rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.switch button:hover {
+  color: var(--ink);
+}
+
+.switch button[aria-pressed="true"] {
+  background-color: var(--forest);
+  color: var(--forest-ink);
+}
+
+:root[data-theme="dark"] .switch button[aria-pressed="true"] {
+  background-color: var(--accent-bright);
+  color: var(--copy-ink);
+}
+
+.bench-body {
+  margin-top: 8px;
+}
+
+.metric {
+  display: grid;
+  grid-template-columns: minmax(0, 17em) minmax(0, 1fr);
+  gap: 8px 24px;
+  align-items: center;
+  padding: 18px 0;
+  border-top: 1px solid var(--rule);
+}
+
+.metric h3 {
+  margin: 0;
+  font-size: 1rem;
+  font-weight: 700;
+  line-height: 1.3;
+}
+
+.metric h3 small {
+  display: block;
+  margin-top: 2px;
+  font-size: 0.82rem;
+  font-weight: 400;
+  color: var(--ink-muted);
+}
+
+.metric h3 small code {
+  white-space: nowrap;
+}
+
+.drow {
+  display: grid;
+  grid-template-columns: 7.5em auto minmax(0, 1fr);
+  gap: 12px;
+  align-items: center;
+  margin: 4px 0;
+  font-size: 0.88rem;
+}
+
+.drow .who {
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  color: var(--ink-muted);
+}
+
+.dots {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.dot {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  animation: mark-pop 360ms var(--ease-spring) both;
+}
+
+.dot.ok {
+  background-color: var(--accent-bright);
+}
+
+.dot.no {
+  border: 2px solid var(--bad);
+  background-color: var(--bad-soft);
+}
+
+.drow .count {
+  color: var(--ink-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.metric-text p {
+  margin: 4px 0;
+  color: var(--ink-muted);
+}
+
+.metric-text b {
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+
+.bench-method {
+  margin-top: 22px;
+  max-width: 80ch;
+  font-size: 0.86rem;
+  color: var(--ink-muted);
+}
+
+.bench-method p {
+  margin: 0;
+}
+
+.bench-method p + p {
+  margin-top: 10px;
+}
+
+.bench-method a {
+  color: var(--accent);
+  font-weight: 600;
+}
+
 /* Command reference & safety */
 .commands-header {
   display: flex;
@@ -1067,7 +1445,7 @@ p code {
   text-decoration: underline;
 }
 
-@media (max-width: 1180px) {
+@media (max-width: 700px) {
   .install-box {
     flex-direction: column;
   }
@@ -1088,13 +1466,6 @@ p code {
 }
 
 @media (max-width: 960px) {
-  .hero {
-    min-height: auto;
-    display: block;
-    padding: 36px 0 56px;
-  }
-
-  .hero-grid,
   .section-split,
   .forest-grid {
     grid-template-columns: 1fr;
@@ -1119,8 +1490,17 @@ p code {
     display: none;
   }
 
-  .hero-copy h1 {
-    font-size: 2.15rem;
+  .tagline {
+    font-size: 0.84rem;
+  }
+
+  .metric {
+    grid-template-columns: 1fr;
+  }
+
+  .callout {
+    grid-template-columns: 1fr;
+    padding: 22px;
   }
 
   .terminal {
@@ -1164,6 +1544,29 @@ p code {
   }
 }
 
+@media (max-width: 520px) {
+  .drow {
+    grid-template-columns: auto minmax(0, 1fr);
+    grid-template-areas:
+      "who count"
+      "dots dots";
+    row-gap: 6px;
+    margin: 10px 0;
+  }
+
+  .drow .who {
+    grid-area: who;
+  }
+
+  .drow .dots {
+    grid-area: dots;
+  }
+
+  .drow .count {
+    grid-area: count;
+  }
+}
+
 @media (max-width: 400px) {
   .header-inner {
     flex-wrap: wrap;
@@ -1200,6 +1603,12 @@ p code {
   .theme-toggle:active,
   .copy-btn:active {
     transform: none;
+  }
+
+  /* The mark and the dots show their final state with no animation. */
+  .mark-btn svg *,
+  .dot {
+    animation: none !important;
   }
 
   .cmd-disclosure::details-content,

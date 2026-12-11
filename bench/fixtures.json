@@ -1,0 +1,20 @@
+[
+  {
+    "name": "next-hello",
+    "framework": "next",
+    "upstream": "vercel/next.js",
+    "sha": "f6b192c6d8e41056edd08f45dafee18eb9c72c76",
+    "subdir": "examples/hello-world",
+    "gitignoreFile": ".gitignore",
+    "defaultPort": 3000
+  },
+  {
+    "name": "vite-react-ts",
+    "framework": "vite",
+    "upstream": "vitejs/vite",
+    "sha": "38cc8c97838c2744e3052dbf999025d40243f13b",
+    "subdir": "packages/create-vite/template-react-ts",
+    "gitignoreFile": "_gitignore",
+    "defaultPort": 5173
+  }
+]

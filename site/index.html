@@ -9,12 +9,12 @@
     <title>grove: Git worktrees ready for parallel coding agents</title>
     <meta
       name="description"
-      content="Rust CLI for macOS and Linux that hydrates dependencies, syncs safe .env files, isolates dev-server ports, and safely cleans up Git worktrees across coding agents."
+      content="A Rust CLI for macOS and Linux. Each Git worktree your coding agents create gets its dependencies, its safe .env files, and its own dev-server port. Cleanup saves uncommitted work first."
     />
     <meta property="og:title" content="grove: Git worktrees ready for parallel coding agents" />
     <meta
       property="og:description"
-      content="Set up once with grove init --yes. Your coding agents handle dependencies, isolated ports, fork PR isolation, and safe worktree cleanup automatically."
+      content="Run grove init --yes once. Each worktree your coding agents create gets its dependencies, its .env files, and its own port."
     />
     <link rel="icon" type="image/svg+xml" href="grove.svg" />
     <link rel="icon" type="image/png" sizes="32x32" href="favicon-32.png" />
@@ -41,6 +41,7 @@
           <span>grove</span>
         </a>
         <nav class="nav" aria-label="Primary">
+          <a href="#benchmark">Benchmark</a>
           <a href="#start">Commands</a>
           <a href="#workflow">Features</a>
           <a href="#harnesses">Harnesses</a>
@@ -88,65 +89,67 @@
 
     <main id="top">
       <section class="hero">
-        <div class="wrap hero-grid">
-          <div class="hero-copy">
-            <h1>Git worktrees that stay ready for parallel agents.</h1>
-            <p class="hero-lead">
-              Run <code>grove init --yes</code> once. Grove hooks Git and installs a concise agent
-              skill so your coding agents handle dependencies, safe <code>.env</code> files,
-              ports, and cleanup automatically.
-            </p>
+        <div class="wrap hero-center">
+          <button id="mark-replay" class="mark-btn" type="button" aria-label="grove logo: replay the animation">
+            <svg viewBox="0 0 128 128" fill="none" aria-hidden="true" focusable="false"><rect class="tile" width="128" height="128" rx="28" fill="#11241c" /><rect class="bus" x="11" y="96" width="106" height="8" rx="4" fill="#f4f2ea" /><rect class="trunk" style="--d: 520ms" x="27" y="70" width="8" height="30" fill="#f4f2ea" /><rect class="trunk" style="--d: 640ms" x="60" y="62" width="8" height="38" fill="#f4f2ea" /><rect class="trunk" style="--d: 760ms" x="93" y="76" width="8" height="24" fill="#f4f2ea" /><circle class="node" style="--d: 380ms" cx="31" cy="100" r="9" fill="#f4f2ea" /><circle class="node" style="--d: 460ms" cx="64" cy="100" r="9" fill="#f4f2ea" /><circle class="node" style="--d: 540ms" cx="97" cy="100" r="9" fill="#f4f2ea" /><path class="crown" style="--d: 720ms" d="M28.8 34.5Q31 27 33.2 34.5L43.4 69.2Q44.5 73 40.5 73H21.5Q17.5 73 18.6 69.2Z" fill="#32b67a" /><path class="crown" style="--d: 860ms" d="M61.6 23.3Q64 15 66.4 23.3L77.3 60.9Q78.5 65 74.2 65H53.8Q49.5 65 50.7 60.9Z" fill="#32b67a" /><path class="crown" style="--d: 1000ms" d="M94.8 45.7Q97 39 99.2 45.7L108.7 75.1Q110 79 105.9 79H88.1Q84 79 85.3 75.1Z" fill="#32b67a" /></svg>
+          </button>
+          <h1 class="wordmark">grove</h1>
+          <p class="tagline">git worktrees your agents can actually run</p>
+          <p class="hero-lead">
+            Run <code>grove init --yes</code> once. Grove adds Git hooks and an agent skill to
+            your repo. Each new worktree then gets its dependencies, its <code>.env</code>
+            files, and its own port.
+          </p>
 
-            <div class="install-box">
-              <div id="install-code" class="install-code">
-                <span class="install-prompt" aria-hidden="true">$</span
-                ><code>cargo install <span class="nowrap">--git</span> https://github.com/crodris/grove <span class="nowrap">--locked</span></code>
-              </div>
-              <button
-                id="copy-install"
-                class="copy-btn"
-                type="button"
-                data-copied="false"
-              >
-                <span class="copy-icons" aria-hidden="true">
-                  <svg
-                    class="icon-copy"
-                    width="15"
-                    height="15"
-                    viewBox="0 0 16 16"
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-width="1.6"
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                  >
-                    <rect x="5.5" y="5.5" width="8" height="8" rx="1.5" />
-                    <path d="M10.5 5.5V3.5A1.5 1.5 0 0 0 9 2H3.5A1.5 1.5 0 0 0 2 3.5V9a1.5 1.5 0 0 0 1.5 1.5h2" />
-                  </svg>
-                  <svg
-                    class="icon-check"
-                    width="15"
-                    height="15"
-                    viewBox="0 0 16 16"
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-width="1.8"
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                  >
-                    <path d="M3 8.5l3.2 3L13 4.5" />
-                  </svg>
-                </span>
-                <span id="copy-label">Copy</span>
-              </button>
+          <div class="install-box">
+            <div id="install-code" class="install-code">
+              <span class="install-prompt" aria-hidden="true">$</span
+              ><code>cargo install <span class="nowrap">--git</span> https://github.com/crodris/grove <span class="nowrap">--locked</span></code>
             </div>
-            <span id="copy-status" class="sr-only" role="status" aria-live="polite"></span>
+            <button
+              id="copy-install"
+              class="copy-btn"
+              type="button"
+              data-copied="false"
+            >
+              <span class="copy-icons" aria-hidden="true">
+                <svg
+                  class="icon-copy"
+                  width="15"
+                  height="15"
+                  viewBox="0 0 16 16"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.6"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                >
+                  <rect x="5.5" y="5.5" width="8" height="8" rx="1.5" />
+                  <path d="M10.5 5.5V3.5A1.5 1.5 0 0 0 9 2H3.5A1.5 1.5 0 0 0 2 3.5V9a1.5 1.5 0 0 0 1.5 1.5h2" />
+                </svg>
+                <svg
+                  class="icon-check"
+                  width="15"
+                  height="15"
+                  viewBox="0 0 16 16"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.8"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                >
+                  <path d="M3 8.5l3.2 3L13 4.5" />
+                </svg>
+              </span>
+              <span id="copy-label">Copy</span>
+            </button>
+          </div>
+          <span id="copy-status" class="sr-only" role="status" aria-live="polite"></span>
 
-            <div class="hero-meta">
-              <span>Ships <code>grove</code> and <code>git grove</code></span>
-              <span>macOS &amp; Linux · Git 2.38+</span>
-              <a href="https://github.com/crodris/grove#setup">Read the docs</a>
-            </div>
+          <div class="hero-meta">
+            <span>Installs <code>grove</code> and <code>git grove</code></span>
+            <span>macOS and Linux · Git 2.38+</span>
+            <a href="https://github.com/crodris/grove#setup">Read the docs</a>
           </div>
 
           <div class="stage" role="region" aria-label="Example Grove CLI sessions">
@@ -227,7 +230,7 @@
               aria-labelledby="tab-new"
             >
               <span class="term-line t-cmd"><span class="t-prompt">$</span>wt="$(grove new feat/login)" &amp;&amp; cd "$wt"</span>
-              <span class="term-line t-dim"># quiet on success: prints only the worktree path</span>
+              <span class="term-line t-dim"># prints only the worktree path on success</span>
               <span class="term-line t-cmd"><span class="t-prompt">$</span>grove ports</span>
               <span class="term-line t-ok">GROVE_SLOT=1</span>
               <span class="term-line t-ok">PORT=3001</span>
@@ -239,30 +242,103 @@
         </div>
       </section>
 
+      <!-- Numbers in this section come from bench/results/2026-12-10-macos.json and 2026-12-10-linux.json.
+           "6 of 9" is the plain-worktree wrong-target count, and it holds for both apps on both platforms. -->
+      <section id="benchmark" class="section bench">
+        <div class="wrap">
+          <div class="callout">
+            <p class="callout-big">6 of 9</p>
+            <div class="callout-text">
+              <p>
+                Plain worktrees answered with <b>another agent's app</b> at the URL the agent
+                expected. Next.js and Vite move to the next free port when theirs is taken.
+              </p>
+              <p>With grove, 0 of 9 did. Each worktree gets its own <code>PORT</code>.</p>
+            </div>
+          </div>
+
+          <div class="bench-head">
+            <h2>Measured against plain <code>git worktree</code>.</h2>
+            <p>
+              Three agents start a dev server in three worktrees at the same time, for three
+              rounds. That is nine runs per tool, one dot each. A green dot worked. An empty ring
+              did not.
+            </p>
+          </div>
+
+          <div class="bench-controls">
+            <div class="switch" role="group" aria-label="Platform">
+              <button type="button" data-os="mac" aria-pressed="true">macOS</button>
+              <button type="button" data-os="linux" aria-pressed="false">Linux</button>
+            </div>
+            <div class="switch" role="group" aria-label="App">
+              <button type="button" data-app="next" aria-pressed="true">Next.js</button>
+              <button type="button" data-app="vite" aria-pressed="false">Vite</button>
+            </div>
+          </div>
+          <span id="bench-status" class="sr-only" role="status" aria-live="polite"></span>
+
+          <div id="bench-body" class="bench-body">
+            <p class="bench-fallback">
+              The results table needs JavaScript. The raw numbers are in
+              <a href="https://github.com/crodris/grove/tree/main/bench">bench/ on GitHub</a>.
+            </p>
+          </div>
+
+          <div class="bench-method">
+            <p data-platform="mac">
+              macOS run: Apple M4 (Mac16,13), 10 cores, 32 GiB, macOS 27.2.1, APFS. Node 26.3.0,
+              pnpm 12.11.2, Git 2.50.0. Grove at commit <code>347cc19</code>.
+            </p>
+            <p data-platform="linux">
+              Linux run: AMD Ryzen 7 7800X3D, 15.6 GiB, Ubuntu 24.04.1 on WSL2, ext4. Node 26.14.0,
+              pnpm 12.11.2, Git 2.43.0. Grove at commit <code>347cc19</code>.
+            </p>
+            <p>
+              Both runs used a warm pnpm store. Next.js is
+              <code>examples/hello-world</code> and Vite is <code>template-react-ts</code>, each at
+              a pinned upstream commit. Plain worktrees ran <code>pnpm dev</code> with no setup.
+              When the install and the <code>.env.local</code> copy were done by hand, 3 of 9 still
+              opened their own app. pnpm 12 installs missing dependencies on its own, so plain
+              worktrees did not fail for lack of them.
+            </p>
+            <p data-app="vite">
+              The grove runs for Vite use <code>grove run -- pnpm dev</code> with the flags
+              <code>--port {{PORT}} --strictPort</code>, because Vite does not read
+              <code>PORT</code>. Without the flags, 0 of 9 worktrees opened their own app at the assigned URL.
+            </p>
+            <p>
+              Each platform is one machine and nine runs per result. Raw results, fixtures, and the
+              harness are in <a href="https://github.com/crodris/grove/tree/main/bench">bench/ on GitHub</a>.
+            </p>
+          </div>
+        </div>
+      </section>
+
       <section id="start" class="section">
         <div class="wrap">
           <div class="commands-header">
-            <h2>Set up once. Hand off to your agent.</h2>
-            <p>Install, run <code>grove init --yes</code> in your repo, and let your agent drive the rest.</p>
+            <h2>Set it up once. Your agent runs the rest.</h2>
+            <p>Install Grove and run <code>grove init --yes</code> in your repo. Your agent runs the other commands.</p>
           </div>
 
           <table class="cmd-table">
             <tbody>
               <tr>
                 <td>grove init --yes</td>
-                <td>Enroll the repository once, wire hooks, and install Grove's agent skill into supported skill directories.</td>
+                <td>Enroll the repo once. This adds Git hooks and installs the Grove agent skill.</td>
               </tr>
               <tr>
                 <td>wt="$(grove new &lt;branch&gt;)" &amp;&amp; cd "$wt"</td>
-                <td>Create a hydrated, port-isolated worktree and switch into it only if creation succeeds.</td>
+                <td>Create a worktree with its dependencies, <code>.env</code> files, and port. The <code>cd</code> runs only if it succeeds.</td>
               </tr>
               <tr>
                 <td>grove run -- &lt;cmd...&gt;</td>
-                <td>Launch dev servers or test runners with the worktree's <code>PORT</code> injected (and <code>{{PORT}}</code> substitution for Vite).</td>
+                <td>Run a dev server or test runner with the worktree's <code>PORT</code> set. For tools like Vite that ignore <code>PORT</code>, write <code>{{PORT}}</code> in the command.</td>
               </tr>
               <tr>
                 <td>grove ls --pr</td>
-                <td>List every linked worktree across harnesses with origin, status, assigned port slot, and GitHub PR state.</td>
+                <td>List every linked worktree from every harness, with its origin, status, port slot, and GitHub PR state.</td>
               </tr>
             </tbody>
           </table>
@@ -271,25 +347,25 @@
             <summary><span>8 more commands (12 total)</span></summary>
             <p class="disclosure-note">
               Every command works as <code>grove &lt;cmd&gt;</code> or <code>git grove &lt;cmd&gt;</code>.
-              Hooks and the installed <code>SKILL.md</code> run these automatically when needed.
+              Hooks and the installed <code>SKILL.md</code> run them when they are needed.
             </p>
             <table class="cmd-table cmd-table-full">
               <tbody>
                 <tr>
                   <td>grove hydrate [path]</td>
-                  <td>Hydrate dependencies, safe <code>.env*</code> files, and ports on a worktree created by an external harness or Husky repo.</td>
+                  <td>Set up dependencies, safe <code>.env*</code> files, and a port in a worktree that another harness created, or in a Husky repo.</td>
                 </tr>
                 <tr>
                   <td>grove ports [--json | --shell]</td>
-                  <td>Inspect assigned ports read-only, or reallocate on conflict with <code>--reallocate</code>.</td>
+                  <td>Show assigned ports without changing them. Pass <code>--reallocate</code> to move off a port another process holds.</td>
                 </tr>
                 <tr>
                   <td>grove sync [--dry-run]</td>
-                  <td>Preview or prune merged and idle worktrees across harnesses after open-process scans and private rescue capture.</td>
+                  <td>Preview or remove merged and idle worktrees from every harness. It checks for running processes and saves a private rescue snapshot first.</td>
                 </tr>
                 <tr>
                   <td>grove rm &lt;branch-or-path&gt;</td>
-                  <td>Remove one worktree safely after saving a verified private rescue snapshot under <code>~/.grove</code>.</td>
+                  <td>Remove one worktree. Grove first saves and verifies a private rescue snapshot under <code>~/.grove</code>.</td>
                 </tr>
                 <tr>
                   <td>grove restore [branch]</td>
@@ -297,11 +373,11 @@
                 </tr>
                 <tr>
                   <td>grove doctor --scan</td>
-                  <td>Read-only check for Git version, Husky hooks, copy-on-write support, unignored nested worktrees, and secret denylist coverage.</td>
+                  <td>Check the Git version, Husky hooks, copy-on-write support, nested worktrees Git does not ignore, and the secret denylist. It changes nothing.</td>
                 </tr>
                 <tr>
                   <td>grove skill</td>
-                  <td>Print the bundled agent operating rules (<code>SKILL.md</code>) for any harness without global skill discovery.</td>
+                  <td>Print the bundled agent rules in <code>SKILL.md</code>, for harnesses that do not find global skills.</td>
                 </tr>
                 <tr>
                   <td>grove uninstall [--global]</td>
@@ -316,19 +392,19 @@
       <section id="workflow" class="section">
         <div class="wrap section-split">
           <div class="section-heading">
-            <h2>What Grove handles behind the scenes.</h2>
+            <h2>What Grove sets up and cleans up.</h2>
             <p>
-              Plain <code>git worktree add</code> stops at checking out files. Grove finishes setup
-              and guards teardown without trusting unverified branches.
+              Plain <code>git worktree add</code> only checks out files. Grove does the rest of the
+              setup, and it never runs hooks or installs packages from an untrusted branch.
             </p>
           </div>
 
           <ul class="spec-list">
             <li class="spec-item">
-              <h3>Dependencies install themselves</h3>
+              <h3>Installs dependencies</h3>
               <p>
-                Runs the package manager your lockfile names, skips cleanly when your tree has
-                uncommitted edits, and rolls back failed <code>npm ci</code> runs.
+                Runs the package manager your lockfile names. It skips the install when the worktree
+                has uncommitted edits, and it rolls back a failed <code>npm ci</code>.
               </p>
               <div class="spec-tags">
                 <span class="spec-tag">pnpm</span>
@@ -341,35 +417,35 @@
             </li>
 
             <li class="spec-item">
-              <h3>Safe local .env sync</h3>
+              <h3>Copies local .env files</h3>
               <p>
-                Copies allowed gitignored <code>.env*</code> files and local certs with
-                <code>0600</code> permissions while blocking denylisted filenames like
-                <code>.env.production</code>, <code>.envrc*</code>, and backup env files.
+                Copies gitignored <code>.env*</code> files and local certificates with mode
+                <code>0600</code>. It never copies denylisted files such as
+                <code>.env.production</code>, <code>.envrc*</code>, or env backups.
               </p>
             </li>
 
             <li class="spec-item">
-              <h3>Isolated ports per worktree</h3>
+              <h3>Gives each worktree its own port</h3>
               <p>
-                Assigns each worktree its own <code>PORT</code> slot and warns if an external
-                process already holds it, with one-flag reallocation via <code>--reallocate</code>.
+                Assigns each worktree a <code>PORT</code> slot. It warns when another process already
+                uses that port, and <code>--reallocate</code> moves the worktree to a free one.
               </p>
             </li>
 
             <li class="spec-item">
-              <h3>Untrusted fork PRs stay isolated</h3>
+              <h3>Isolates untrusted fork PRs</h3>
               <p>
-                During checkout and hydration, fetched fork PRs disable repo hooks, skip secrets,
-                and skip package installs. Granting trust requires an interactive terminal.
+                For a fork PR, Grove turns off repo hooks, copies no secrets, and installs no
+                packages. Only an interactive terminal can mark a fork as trusted.
               </p>
             </li>
 
             <li class="spec-item">
-              <h3>Private rescue before deletion</h3>
+              <h3>Saves your work before cleanup</h3>
               <p>
-                Active processes block removal, and dirty or untracked files are saved privately
-                under <code>~/.grove</code> before any checkout is deleted.
+                Grove will not remove a worktree that has running processes. It saves changed and
+                untracked files under <code>~/.grove</code> before it deletes a checkout.
               </p>
             </li>
           </ul>
@@ -379,10 +455,10 @@
       <section id="harnesses" class="section band-forest">
         <div class="wrap forest-grid">
           <div>
-            <h2>Works across every agent harness.</h2>
+            <h2>Finds worktrees from each agent harness.</h2>
             <p class="lead">
-              Grove discovers linked worktrees wherever your tools create them and tags each origin
-              in <code>grove ls</code> and <code>grove sync</code>.
+              Grove finds linked worktrees wherever your tools create them.
+              <code>grove ls</code> and <code>grove sync</code> show which tool made each one.
             </p>
 
             <div class="table-scroll">
@@ -421,7 +497,7 @@
                     <td><code>fathom</code></td>
                   </tr>
                   <tr>
-                    <td>Grove &amp; manual</td>
+                    <td>Grove and manual</td>
                     <td><code>&lt;repo&gt;-worktrees/*</code> or custom path</td>
                     <td><code>grove</code> / <code>manual</code></td>
                   </tr>
@@ -434,7 +510,7 @@
             <div class="autopilot-panel">
               <div class="config-head">
                 <span>grove init --yes</span>
-                <span>what gets wired once</span>
+                <span>what it sets up once</span>
               </div>
               <pre class="config-body"><code><span class="c-sec">Git hook</span>
   .git/hooks/post-checkout   (skipped if Husky)
@@ -448,9 +524,9 @@
             </div>
 
             <p class="config-note">
-              In Husky or custom <code>core.hooksPath</code> repos, Grove leaves your tracked hooks
-              untouched and relies on <code>SessionStart</code> plus the installed skill
-              (<code>grove hydrate</code>).
+              In a repo that uses Husky or a custom <code>core.hooksPath</code>, Grove does not touch
+              your tracked hooks. It uses the <code>SessionStart</code> hook and the installed
+              skill, which runs <code>grove hydrate</code>.
             </p>
 
             <details class="config-disclosure">
@@ -476,7 +552,7 @@ APP_URL = <span class="c-val">"http://localhost:{{PORT}}"</span></code></pre>
       <div class="wrap footer-inner">
         <div class="footer-left">
           <img src="grove.svg" width="22" height="22" alt="" />
-          <span>grove · MIT license · macOS &amp; Linux</span>
+          <span>grove · MIT license · macOS and Linux</span>
         </div>
         <div class="footer-links">
           <a href="https://github.com/crodris/grove">Repository</a>

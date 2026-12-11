@@ -4,7 +4,7 @@ const SCENES = {
     activeNode: 0,
     lines: [
       { cls: "t-cmd", prompt: true, text: 'wt="$(grove new feat/login)" && cd "$wt"' },
-      { cls: "t-dim", text: "# quiet on success: prints only the worktree path" },
+      { cls: "t-dim", text: "# prints only the worktree path on success" },
       { cls: "t-cmd", prompt: true, text: "grove ports" },
       { cls: "t-ok", text: "GROVE_SLOT=1" },
       { cls: "t-ok", text: "PORT=3001" },
@@ -46,7 +46,7 @@ const SCENES = {
     lines: [
       { cls: "t-cmd", prompt: true, text: "git fetch origin +pull/99/head:refs/remotes/origin/pr/99 && \\" },
       { cls: "t-cmd", text: '  wt="$(grove new "pr-99-$(git rev-parse --short=8 origin/pr/99)" origin/pr/99)" && cd "$wt"' },
-      { cls: "t-warn", text: "# source review only: hooks disabled, secrets & auto-install skipped" },
+      { cls: "t-warn", text: "# for code review only: no hooks, no secrets, no install" },
       { cls: "t-cmd", prompt: true, text: "grove ports" },
       { cls: "t-ok", text: "GROVE_SLOT=2" },
       { cls: "t-ok", text: "PORT=3002" },
@@ -167,6 +167,174 @@ function initCopy() {
   });
 }
 
+// Benchmark numbers, copied by hand from bench/results/2026-12-10-macos.json and
+// bench/results/2026-12-10-linux.json (and the .md tables next to them).
+// Each pair is [git worktree, grove]. Runs are out of 9, cleanup is out of 2 files.
+// "plain" is scenario 1 (`git worktree add`, `pnpm dev`, no setup). For Vite, "grove" is
+// scenario 3b (`grove run -- pnpm dev --port {{PORT}} --strictPort`).
+const BENCH = {
+  mac: {
+    label: "macOS",
+    next: { own: [3, 9], env: [0, 9], kept: [0, 2], secs: [4.5, 5.2] },
+    vite: { own: [3, 9], env: [0, 9], kept: [0, 2], secs: [2.3, 2.8] },
+  },
+  linux: {
+    label: "Linux",
+    next: { own: [3, 9], env: [0, 9], kept: [0, 2], secs: [4.0, 4.0] },
+    vite: { own: [3, 9], env: [0, 9], kept: [0, 2], secs: [2.0, 2.2] },
+  },
+};
+const APP_LABELS = { next: "Next.js", vite: "Vite" };
+const RUNS = 9;
+const FILES = 2;
+
+function dotRow(who, count, total) {
+  const row = document.createElement("div");
+  row.className = "drow";
+
+  const name = document.createElement("span");
+  name.className = "who";
+  name.textContent = who;
+  row.appendChild(name);
+
+  // The dots are decoration: the "3 of 9" text carries the same number.
+  const dots = document.createElement("span");
+  dots.className = "dots";
+  dots.setAttribute("aria-hidden", "true");
+  for (let i = 0; i < total; i++) {
+    const dot = document.createElement("span");
+    dot.className = `dot ${i < count ? "ok" : "no"}`;
+    dot.style.animationDelay = `${i * 40}ms`;
+    dots.appendChild(dot);
+  }
+  row.appendChild(dots);
+
+  const text = document.createElement("span");
+  text.className = "count";
+  text.textContent = `${count} of ${total}`;
+  row.appendChild(text);
+  return row;
+}
+
+function metric(title, sub, ...content) {
+  const el = document.createElement("div");
+  el.className = "metric";
+  const heading = document.createElement("h3");
+  heading.textContent = title;
+  const small = document.createElement("small");
+  small.append(...[sub].flat());
+  heading.appendChild(small);
+  const body = document.createElement("div");
+  body.append(...content);
+  el.append(heading, body);
+  return el;
+}
+
+function secondsMetric(secs) {
+  const [plain, grove] = secs;
+  const diff = Math.round((grove - plain) * 10) / 10;
+  const line = document.createElement("p");
+  line.append("git worktree ");
+  const a = document.createElement("b");
+  a.textContent = `${plain.toFixed(1)} s`;
+  line.append(a, ", grove ");
+  const b = document.createElement("b");
+  b.textContent = `${grove.toFixed(1)} s`;
+  line.append(b, ".");
+
+  const verdict = document.createElement("p");
+  verdict.textContent =
+    diff > 0 ? `grove took ${diff.toFixed(1)} s longer here.` : "The medians are the same.";
+
+  const wrap = document.createElement("div");
+  wrap.className = "metric-text";
+  wrap.append(line, verdict);
+  return metric(
+    "Seconds until the app answered",
+    `Median of ${RUNS}, timed from worktree creation. Lower is better.`,
+    wrap
+  );
+}
+
+function renderBench(os, app) {
+  const d = BENCH[os][app];
+
+  document
+    .getElementById("bench-body")
+    .replaceChildren(
+      metric(
+        "Opened its own app",
+        "at the URL the agent expected",
+        dotRow("git worktree", d.own[0], RUNS),
+        dotRow("grove", d.own[1], RUNS)
+      ),
+      metric(
+        "Had its .env.local",
+        "copied from the main checkout",
+        dotRow("git worktree", d.env[0], RUNS),
+        dotRow("grove", d.env[1], RUNS)
+      ),
+      metric(
+        "Kept uncommitted work on cleanup",
+        [
+          "one untracked file and one edited file. Plain git needs ",
+          Object.assign(document.createElement("code"), { textContent: "--force" }),
+          " to remove a dirty worktree.",
+        ],
+        dotRow("git worktree", d.kept[0], FILES),
+        dotRow("grove", d.kept[1], FILES)
+      ),
+      secondsMetric(d.secs)
+    );
+
+  document.querySelectorAll(".bench-method [data-platform]").forEach((el) => {
+    el.hidden = el.dataset.platform !== os;
+  });
+  document.querySelectorAll(".bench-method [data-app]").forEach((el) => {
+    el.hidden = el.dataset.app !== app;
+  });
+
+  const status = document.getElementById("bench-status");
+  if (status) status.textContent = `Showing ${BENCH[os].label} results for ${APP_LABELS[app]}.`;
+}
+
+function initBenchmark() {
+  const section = document.getElementById("benchmark");
+  if (!section) return;
+
+  const state = { os: "mac", app: "next" };
+  const buttons = section.querySelectorAll(".switch button");
+
+  function update() {
+    buttons.forEach((btn) => {
+      const pressed = btn.dataset.os ? btn.dataset.os === state.os : btn.dataset.app === state.app;
+      btn.setAttribute("aria-pressed", String(pressed));
+    });
+    renderBench(state.os, state.app);
+  }
+
+  buttons.forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (btn.dataset.os) state.os = btn.dataset.os;
+      else state.app = btn.dataset.app;
+      update();
+    });
+  });
+
+  section.dataset.ready = "";
+  update();
+}
+
+// Replacing the SVG with a copy restarts its CSS animations.
+function initMark() {
+  const btn = document.getElementById("mark-replay");
+  if (!btn) return;
+  btn.addEventListener("click", () => {
+    const svg = btn.querySelector("svg");
+    if (svg) svg.replaceWith(svg.cloneNode(true));
+  });
+}
+
 const THEME_KEY = "grove-theme";
 
 function applyTheme(theme, persist) {
@@ -223,4 +391,6 @@ document.addEventListener("DOMContentLoaded", () => {
   initTheme();
   initTabs();
   initCopy();
+  initMark();
+  initBenchmark();
 });
