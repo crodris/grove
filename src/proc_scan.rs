@@ -1464,60 +1464,14 @@ fn handle_linux_leader_fd_outcome(
     }
 }
 
-/// How long [`inspect_linux_proc_dir`] waits before it reads a denied process a second time.
-/// A process that is mid-`exec` or mid-exit is briefly unreadable to a same-UID scanner, and that
-/// window is far shorter than this.
-#[cfg(any(target_os = "linux", test))]
-const DENIAL_RETRY_PAUSE: std::time::Duration = std::time::Duration::from_millis(50);
-
-/// Inspects one `/proc/<pid>` entry with [`inspect_and_forgive_linux_proc_dir`], and reads it a
-/// second time after `pause` when the first read ends in a permission denial that would make
-/// `rm` refuse. The second read replaces the first: a process that exited or became readable
-/// gets its new result, and a process that is still denied refuses as before. It never reads a
-/// third time.
-///
-/// Only a permission denial is retried. A non-permission failure goes in `collector.failure`,
-/// which no read clears, so it can never be retried into a pass. The retry is also skipped, and
-/// the first result stands, when:
-/// - the scanner's capabilities are unreadable, since nothing then ties the denial to the
-///   kernel's ptrace rules and not to something that will persist, or
-/// - the scanner holds `CAP_SYS_PTRACE`, which bypasses those rules, so a denial has another cause.
-#[cfg(any(target_os = "linux", test))]
-fn inspect_linux_proc_dir(
-    proc_dir: &Path,
-    pid: u32,
-    euid: u32,
-    own_caps: Option<&LinuxCaps>,
-    canonical_target: &Path,
-    collector: &mut ScanCollector,
-    pause: &mut dyn FnMut(),
-) {
-    let denied_before = collector.permission_denied.clone();
-    inspect_and_forgive_linux_proc_dir(proc_dir, pid, euid, own_caps, canonical_target, collector);
-    let retryable = collector.permission_denied != denied_before
-        && own_caps.is_some_and(|caps| caps.effective & LINUX_CAP_SYS_PTRACE == 0);
-    if retryable {
-        collector.permission_denied = denied_before;
-        pause();
-        inspect_and_forgive_linux_proc_dir(
-            proc_dir,
-            pid,
-            euid,
-            own_caps,
-            canonical_target,
-            collector,
-        );
-    }
-}
-
-/// Inspects one `/proc/<pid>` entry once. A permission denial on a live same-UID process is
-/// forgiven only when [`linux_kernel_hides_process`] proves the kernel caused it, and never before
-/// the denial happened: a same-UID process in a child user namespace shows capabilities the
-/// scanner lacks yet stays readable, so it must still be inspected. A zombie or exiting leader is
+/// Inspects one `/proc/<pid>` entry. A permission denial on a live same-UID process is forgiven
+/// only when [`linux_kernel_hides_process`] proves the kernel caused it, and never before the
+/// denial happened: a same-UID process in a child user namespace shows capabilities the scanner
+/// lacks yet stays readable, so it must still be inspected. A zombie or exiting leader is
 /// excluded too, since the kernel gives its `/proc` files to root and its worker threads must
 /// still be read.
 #[cfg(any(target_os = "linux", test))]
-fn inspect_and_forgive_linux_proc_dir(
+fn inspect_linux_proc_dir(
     proc_dir: &Path,
     pid: u32,
     euid: u32,
@@ -1734,8 +1688,9 @@ fn scan_linux_proc_root(
     self_pid: u32,
     canonical_target: &Path,
 ) -> ProcScanResult {
+    // A process mid-`exec` or mid-exit is unreadable for far less than this.
     scan_linux_proc_root_with_pause(proc_root, euid, self_pid, canonical_target, &mut || {
-        std::thread::sleep(DENIAL_RETRY_PAUSE)
+        std::thread::sleep(std::time::Duration::from_millis(50))
     })
 }
 
@@ -1758,6 +1713,12 @@ fn scan_linux_proc_root_with_pause(
     };
 
     let own_caps = read_linux_caps(&proc_root.join("self/status"));
+    // A denied process may be mid-`exec` or mid-exit, so it is read once more after `pause`.
+    // Unreadable scanner caps prove nothing and CAP_SYS_PTRACE bypasses the ptrace rules, so
+    // neither retries. Non-permission failures stay in `failure`, which no retry clears.
+    let retry_denials = own_caps
+        .as_ref()
+        .is_some_and(|caps| caps.effective & LINUX_CAP_SYS_PTRACE == 0);
     let mut collector = ScanCollector::default();
     for entry_res in entries {
         let entry = match entry_res {
@@ -1790,15 +1751,28 @@ fn scan_linux_proc_root_with_pause(
             continue;
         }
 
+        let proc_dir = entry.path();
+        let clear_before = collector.permission_denied.is_none();
         inspect_linux_proc_dir(
-            &entry.path(),
+            &proc_dir,
             pid,
             euid,
             own_caps.as_ref(),
             canonical_target,
             &mut collector,
-            pause,
         );
+        if retry_denials && clear_before && collector.permission_denied.is_some() {
+            collector.permission_denied = None;
+            pause();
+            inspect_linux_proc_dir(
+                &proc_dir,
+                pid,
+                euid,
+                own_caps.as_ref(),
+                canonical_target,
+                &mut collector,
+            );
+        }
     }
 
     collector.finish()
