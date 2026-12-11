@@ -347,7 +347,8 @@ pub fn exec(
 }
 
 /// Creates the worktrees directory as `0700` (parents keep the default mode) and refuses an
-/// existing directory owned by another user, who could otherwise pre-plant entries in it.
+/// existing path that is a symlink, is world-writable, or is owned by another user, who could
+/// otherwise pre-plant entries in it.
 pub(crate) fn ensure_private_worktrees_dir(dir: &Path) -> Result<(), GroveError> {
     // SAFETY: `geteuid` has no preconditions and cannot fail.
     let euid = unsafe { libc::geteuid() };
@@ -364,10 +365,16 @@ fn ensure_private_worktrees_dir_for(dir: &Path, euid: u32) -> Result<(), GroveEr
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(e.into()),
     }
-    let meta = fs::metadata(dir)?;
+    let meta = fs::symlink_metadata(dir)?;
     if !meta.is_dir() {
         return Err(GroveError::SafetyRefusal(format!(
-            "refusing worktrees directory {}: not a directory",
+            "refusing worktrees directory {}: not a directory (symlinks are not followed)",
+            dir.display()
+        )));
+    }
+    if meta.mode() & 0o002 != 0 {
+        return Err(GroveError::SafetyRefusal(format!(
+            "refusing worktrees directory {}: world-writable",
             dir.display()
         )));
     }
@@ -568,5 +575,13 @@ mod tests {
             err.to_string().contains("not owned by the current user"),
             "{err}"
         );
+        // A world-writable or symlinked directory is refused even when the user owns it.
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).unwrap();
+        let err = ensure_private_worktrees_dir(&dir).unwrap_err();
+        assert!(err.to_string().contains("world-writable"), "{err}");
+        let link = tmp.path().join("link-worktrees");
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        let err = ensure_private_worktrees_dir(&link).unwrap_err();
+        assert!(err.to_string().contains("symlinks are not followed"), "{err}");
     }
 }
