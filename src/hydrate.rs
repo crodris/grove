@@ -766,8 +766,8 @@ const SKIP_PATH_MARKER_LOCK_WAIT: Duration = Duration::from_secs(5);
 ///
 /// The saved `post-checkout.grove-orig` hook often runs worktree content (pre-commit, husky),
 /// so the hook caller chains it only when HEAD evaluates as `FullTrust` here. When no saved
-/// hook exists nothing can chain, so the outcome is Full Trust and the evaluation only records
-/// PR provenance. Any evaluation failure counts as untrusted.
+/// hook exists nothing can chain, so the outcome is Full Trust when the evaluation, which also
+/// records PR provenance, succeeds. Any evaluation failure counts as untrusted.
 #[allow(clippy::too_many_arguments)]
 fn pass_through_skip_outcome(
     grove_home: Option<&Path>,
