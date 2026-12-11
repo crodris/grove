@@ -1,17 +1,33 @@
 @font-face {
-  font-family: "Bricolage Grotesque";
+  font-family: "Young Serif";
   font-style: normal;
-  font-weight: 300 800;
+  font-weight: 400;
   font-display: swap;
-  src: url("fonts/bricolage-grotesque-latin-ext.woff2") format("woff2");
+  src: url("fonts/young-serif-latin-ext-400-normal.woff2") format("woff2");
   unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF;
 }
 @font-face {
-  font-family: "Bricolage Grotesque";
+  font-family: "Young Serif";
   font-style: normal;
-  font-weight: 300 800;
+  font-weight: 400;
   font-display: swap;
-  src: url("fonts/bricolage-grotesque-latin.woff2") format("woff2");
+  src: url("fonts/young-serif-latin-400-normal.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: "Hanken Grotesk";
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url("fonts/hanken-grotesk-latin-ext-wght-normal.woff2") format("woff2");
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+@font-face {
+  font-family: "Hanken Grotesk";
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url("fonts/hanken-grotesk-latin-wght-normal.woff2") format("woff2");
   unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
 }
 @font-face {
@@ -60,8 +76,14 @@
   --radius-lg: 14px;
   --container: 1140px;
   --gutter: clamp(18px, 4vw, 40px);
-  --font-sans: "Bricolage Grotesque", ui-sans-serif, system-ui, sans-serif;
+  --font-sans: "Hanken Grotesk", ui-sans-serif, system-ui, sans-serif;
+  --font-display: "Young Serif", ui-serif, Georgia, serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  /* Entrance offsets; reduced motion sets them to 0 so only the fades remain. */
+  --rise-y: 8px;
+  --term-y: 3px;
+  interpolate-size: allow-keywords;
 }
 
 :root[data-theme="dark"] {
@@ -117,11 +139,13 @@
   }
 
   :root:not([data-theme="light"]) .theme-toggle .icon-sun {
-    display: block;
+    opacity: 1;
+    transform: none;
   }
 
   :root:not([data-theme="light"]) .theme-toggle .icon-moon {
-    display: none;
+    opacity: 0;
+    transform: rotate(-90deg) scale(0.5);
   }
 }
 
@@ -230,9 +254,10 @@ p code {
   align-items: center;
   gap: 11px;
   text-decoration: none;
-  font-weight: 700;
+  font-family: var(--font-display);
+  font-weight: 400;
   font-size: 1.15rem;
-  letter-spacing: -0.02em;
+  letter-spacing: -0.01em;
 }
 
 .brand img {
@@ -269,9 +294,6 @@ p code {
 
 .theme-toggle {
   appearance: none;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
   width: 34px;
   height: 34px;
   padding: 0;
@@ -281,6 +303,13 @@ p code {
   color: var(--ink);
   cursor: pointer;
   transition: background-color 140ms ease, border-color 140ms ease, transform 100ms ease;
+  display: inline-grid;
+  place-items: center;
+}
+
+.theme-toggle svg {
+  grid-area: 1 / 1;
+  transition: opacity 200ms var(--ease-out), transform 200ms var(--ease-out);
 }
 
 /* Without JavaScript nothing sets data-theme and the toggle has no handler, so hide it. */
@@ -297,19 +326,18 @@ p code {
 }
 
 .theme-toggle .icon-sun {
-  display: none;
-}
-
-.theme-toggle .icon-moon {
-  display: block;
+  opacity: 0;
+  transform: rotate(-90deg) scale(0.5);
 }
 
 :root[data-theme="dark"] .theme-toggle .icon-sun {
-  display: block;
+  opacity: 1;
+  transform: none;
 }
 
 :root[data-theme="dark"] .theme-toggle .icon-moon {
-  display: none;
+  opacity: 0;
+  transform: rotate(-90deg) scale(0.5);
 }
 
 /* Hero */
@@ -335,10 +363,11 @@ p code {
 
 .hero-copy h1 {
   margin: 0;
+  font-family: var(--font-display);
   font-size: clamp(2.45rem, 4.4vw, 3.6rem);
-  font-weight: 700;
-  line-height: 1.04;
-  letter-spacing: -0.03em;
+  font-weight: 400;
+  line-height: 1.06;
+  letter-spacing: -0.015em;
   text-wrap: balance;
 }
 
@@ -409,6 +438,28 @@ p code {
   transform: translateY(1px);
 }
 
+.copy-icons {
+  display: inline-grid;
+}
+
+.copy-icons svg {
+  grid-area: 1 / 1;
+  transition: opacity 160ms var(--ease-out), transform 160ms var(--ease-out), filter 160ms var(--ease-out);
+}
+
+.copy-btn .icon-check,
+.copy-btn[data-copied="true"] .icon-copy {
+  opacity: 0;
+  transform: scale(0.6);
+  filter: blur(2px);
+}
+
+.copy-btn[data-copied="true"] .icon-check {
+  opacity: 1;
+  transform: none;
+  filter: none;
+}
+
 .copy-btn[data-copied="true"] {
   background-color: var(--accent);
   color: var(--copy-ink);
@@ -431,6 +482,38 @@ p code {
 
 .hero-meta a:hover {
   color: var(--accent-hover);
+}
+
+/* Hero entrance: one staggered rise on first view, CSS only. */
+@keyframes rise {
+  from {
+    opacity: 0;
+    transform: translateY(var(--rise-y));
+  }
+}
+
+.hero-copy h1,
+.hero-lead,
+.install-box,
+.hero-meta,
+.stage {
+  animation: rise 480ms var(--ease-out) both;
+}
+
+.hero-lead {
+  animation-delay: 50ms;
+}
+
+.install-box {
+  animation-delay: 100ms;
+}
+
+.stage {
+  animation-delay: 120ms;
+}
+
+.hero-meta {
+  animation-delay: 150ms;
 }
 
 /* Signature interactive terminal + Grove bus diagram */
@@ -531,9 +614,24 @@ p code {
   overflow-x: auto;
 }
 
+@keyframes term-in {
+  from {
+    opacity: 0;
+    transform: translateY(var(--term-y));
+  }
+}
+
+/* script.js sets --i per line so each scene prints top to bottom. */
 .term-line {
   display: block;
   white-space: pre;
+  animation: term-in 180ms var(--ease-out) both;
+  animation-delay: calc(var(--i, 0) * 40ms);
+}
+
+/* On first load, wait for the hero entrance before printing. */
+.terminal[data-intro] .term-line {
+  animation-delay: calc(400ms + var(--i, 0) * 40ms);
 }
 
 .t-cmd {
@@ -589,10 +687,11 @@ p code {
 
 .section-heading h2 {
   margin: 0;
+  font-family: var(--font-display);
   font-size: clamp(1.85rem, 3vw, 2.45rem);
-  font-weight: 700;
-  line-height: 1.1;
-  letter-spacing: -0.025em;
+  font-weight: 400;
+  line-height: 1.12;
+  letter-spacing: -0.01em;
   text-wrap: balance;
 }
 
@@ -664,10 +763,11 @@ p code {
 
 .band-forest h2 {
   margin: 0;
+  font-family: var(--font-display);
   font-size: clamp(1.85rem, 3vw, 2.45rem);
-  font-weight: 700;
-  line-height: 1.1;
-  letter-spacing: -0.025em;
+  font-weight: 400;
+  line-height: 1.12;
+  letter-spacing: -0.01em;
   text-wrap: balance;
 }
 
@@ -811,9 +911,11 @@ p code {
 
 .commands-header h2 {
   margin: 0;
+  font-family: var(--font-display);
   font-size: clamp(1.85rem, 3vw, 2.45rem);
-  font-weight: 700;
-  letter-spacing: -0.025em;
+  font-weight: 400;
+  letter-spacing: -0.01em;
+  text-wrap: balance;
 }
 
 .commands-header p {
@@ -902,6 +1004,22 @@ p code {
 
 .cmd-table-full {
   margin-top: 14px;
+}
+
+/* Disclosures grow open. Without interpolate-size they fade in and snap shut; without ::details-content they snap as before. */
+.cmd-disclosure::details-content,
+.config-disclosure::details-content {
+  block-size: 0;
+  opacity: 0;
+  overflow: clip;
+  transition: block-size 240ms var(--ease-out), opacity 240ms var(--ease-out),
+    content-visibility 240ms allow-discrete;
+}
+
+.cmd-disclosure[open]::details-content,
+.config-disclosure[open]::details-content {
+  block-size: auto;
+  opacity: 1;
 }
 
 /* Footer */
@@ -1062,15 +1180,30 @@ p code {
   }
 }
 
+/* Reduced motion keeps the opacity fades and drops every movement. */
 @media (prefers-reduced-motion: reduce) {
   html {
     scroll-behavior: auto;
   }
 
-  *,
-  *::before,
-  *::after {
-    transition-duration: 0.01ms !important;
-    animation-duration: 0.01ms !important;
+  :root {
+    --rise-y: 0px;
+    --term-y: 0px;
+  }
+
+  .theme-toggle svg,
+  .copy-icons svg {
+    transform: none !important;
+    filter: none !important;
+  }
+
+  .theme-toggle:active,
+  .copy-btn:active {
+    transform: none;
+  }
+
+  .cmd-disclosure::details-content,
+  .config-disclosure::details-content {
+    transition-property: opacity, content-visibility;
   }
 }
