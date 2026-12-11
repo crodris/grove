@@ -940,6 +940,7 @@ fn lookup_process_identity(pid: u32) -> ProcessLookup {
 #[cfg(any(target_os = "linux", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct LinuxProcStat {
+    /// Process group id, or `0` when the kernel reports none (`-1` on a dead `X` task).
     pgid: u32,
     started_at_os: String,
     is_zombie_state: bool,
@@ -960,7 +961,9 @@ fn parse_linux_proc_stat_bytes(stat: &[u8]) -> Option<LinuxProcStat> {
     //   parts[17] -> field 20 (num_threads)
     //   parts[19] -> field 22 (starttime)
     let state = *parts.first()?;
-    let pgid = parts.get(2)?.parse::<u32>().ok()?;
+    // A task in its final exit (`state X`) reports `pgrp -1`. Map it to 0, which never matches a
+    // real group, so one dying process cannot fail an enumeration of all of `/proc`.
+    let pgid = u32::try_from(parts.get(2)?.parse::<i32>().ok()?).unwrap_or(0);
     let num_threads = parts.get(17)?.parse::<u32>().ok()?;
     let starttime = *parts.get(19)?;
     if starttime.is_empty() || !starttime.bytes().all(|b| b.is_ascii_digit()) {
@@ -9772,6 +9775,19 @@ mod tests {
                 started_at_os: "123456".to_string(),
                 is_zombie_state: true,
                 num_threads: 1,
+            })
+        );
+
+        // A task caught in its final exit (`state X`) has `pgrp -1`. Captured from a real kernel
+        // while enumerating `/proc` under process churn; it used to fail the whole enumeration.
+        let dying = b"926853 (true) X 0 -1 -1 0 -1 4227076 0 0 0 0 0 0 0 0 20 0 0 0 7196981 0 0 0 0 0 0 0 0 0 0 0 0 1 0 0 17 9 0 0 0 0 0 0 0 0 0 0 0 0 0\n";
+        assert_eq!(
+            parse_linux_proc_stat_bytes(dying),
+            Some(LinuxProcStat {
+                pgid: 0,
+                started_at_os: "7196981".to_string(),
+                is_zombie_state: true,
+                num_threads: 0,
             })
         );
 
