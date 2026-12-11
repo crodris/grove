@@ -2283,6 +2283,35 @@ mod tests {
         assert_eq!(pauses, 1);
     }
 
+    // A recorded denial is never cleared by a later process's retry. With two persistently denied
+    // processes only the first is re-read, so the scan pauses once whatever order `read_dir` uses.
+    #[test]
+    fn synthetic_linux_proc_root_retries_only_the_first_denied_process() {
+        let euid: u32 = unsafe { libc::geteuid() };
+        if euid == 0 {
+            return;
+        }
+        let temp = TempDir::new().expect("tempdir");
+        let (proc_root, canonical_target, _restore) =
+            proc_root_with_unreadable_process(&temp, NO_CAPS, NO_CAPS);
+        let second = proc_root.join("501");
+        let second_fd = second.join("fd");
+        fs::create_dir_all(&second_fd).expect("second fd dir");
+        fs::write(second.join("cmdline"), b"systemd\0--user\0").expect("cmdline");
+        fs::write(second.join("status"), NO_CAPS).expect("status");
+        fs::write(second.join("stat"), "501 (systemd) S 1 501 501\n").expect("stat");
+        symlink("/bin/sleep", second.join("exe")).expect("exe");
+        symlink("/", second.join("cwd")).expect("cwd");
+        fs::set_permissions(&second_fd, fs::Permissions::from_mode(0o000)).expect("chmod 000");
+        let _restore_second = ChmodRestore(second_fd);
+        let (res, pauses) = scan_counting_pauses(&proc_root, euid, &canonical_target, || {});
+        assert!(
+            matches!(res, ProcScanResult::SameUidPermissionDenied(_)),
+            "got {res:?}"
+        );
+        assert_eq!(pauses, 1);
+    }
+
     #[test]
     fn synthetic_linux_proc_root_does_not_retry_when_a_denial_cannot_be_transient() {
         let euid: u32 = unsafe { libc::geteuid() };
