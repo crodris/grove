@@ -652,7 +652,8 @@ pub fn restore_or_remove_post_checkout_hook(
 /// Chains ONLY when:
 /// - `trust` is [`TrustState::FullTrust`] (including pass-through skips such as a `flag=0` file
 ///   checkout or an in-progress Git op, which evaluate trust first), OR
-/// - `trust` is [`TrustState::Unenrolled`] (a repository Grove does not manage), OR
+/// - `is_pass_through == true` and `trust` is [`TrustState::Unenrolled`] (a repository Grove does
+///   not manage; forged-backlink and remote-pin refusals are not pass-through and never chain), OR
 /// - `chain_untrusted == true` (`[repos.<id>.hooks] chain_untrusted_orig = true`).
 ///
 /// Blocks chaining on `UntrustedPr`, `Unverified`, and `BlockedTrustDowngrade` unless `chain_untrusted == true`.
@@ -660,10 +661,19 @@ pub fn restore_or_remove_post_checkout_hook(
 pub fn maybe_chain_orig_post_checkout(
     common_dir: &Path,
     trust: &TrustState,
+    is_pass_through: bool,
     chain_untrusted: bool,
     args: &[String; 3],
 ) -> Result<i32, GroveError> {
-    maybe_chain_orig_post_checkout_in_dir(common_dir, None, false, trust, chain_untrusted, args)
+    maybe_chain_orig_post_checkout_in_dir(
+        common_dir,
+        None,
+        false,
+        trust,
+        is_pass_through,
+        chain_untrusted,
+        args,
+    )
 }
 
 /// Variant of [`maybe_chain_orig_post_checkout`] running `post-checkout.grove-orig` in `cwd`
@@ -674,11 +684,13 @@ pub fn maybe_chain_orig_post_checkout_in_dir(
     cwd: Option<&Path>,
     redirect_stdout_to_stderr: bool,
     trust: &TrustState,
+    is_pass_through: bool,
     chain_untrusted: bool,
     args: &[String; 3],
 ) -> Result<i32, GroveError> {
-    let allow_chain =
-        matches!(trust, TrustState::FullTrust { .. } | TrustState::Unenrolled) || chain_untrusted;
+    let allow_chain = matches!(trust, TrustState::FullTrust { .. })
+        || (is_pass_through && matches!(trust, TrustState::Unenrolled))
+        || chain_untrusted;
     if !allow_chain {
         return Ok(0);
     }

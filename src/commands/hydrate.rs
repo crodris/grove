@@ -85,6 +85,7 @@ pub fn exec(
             match hooks::maybe_chain_orig_post_checkout(
                 &common_dir,
                 &outcome.trust_state,
+                outcome.is_pass_through_skip,
                 chain_untrusted,
                 &args,
             ) {

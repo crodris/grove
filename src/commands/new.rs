@@ -276,6 +276,7 @@ pub fn exec(
                 true,
                 &outcome.trust_state,
                 false,
+                false,
                 &hook_args,
             ) {
                 Ok(0) => {}
