@@ -662,7 +662,7 @@ fn record_observed_untrusted_pr(
     // A stopped rebase or bisect leaves HEAD detached at commits that no ref reaches yet, which
     // evaluate as an untrusted PR even on the developer's own branch. That transient state must
     // not become permanent. A regular hydrate records the flag once the operation is over.
-    if detect_in_progress_git_op(gitdir).is_some() && head_is_detached(git, gitdir)? {
+    if detects_detaching_git_op(gitdir) && head_is_detached(git, gitdir)? {
         return Ok(());
     }
     let home = match grove_home {
@@ -675,6 +675,15 @@ fn record_observed_untrusted_pr(
     update_start_marker(
         git, common_dir, gitdir, head_oid, baseline, false, true, false,
     )
+}
+
+/// Whether a rebase or bisect is in progress, the operations that detach HEAD at commits no ref
+/// reaches yet. A merge, cherry-pick, revert, or squash in progress does not make a detached HEAD
+/// transient, so those never exempt a PR evaluation.
+fn detects_detaching_git_op(gitdir: &Path) -> bool {
+    ["rebase-merge", "rebase-apply", "BISECT_LOG", "BISECT_START"]
+        .iter()
+        .any(|marker| fs::symlink_metadata(gitdir.join(marker)).is_ok())
 }
 
 /// Whether `<gitdir>`'s HEAD is detached (not a symbolic ref).

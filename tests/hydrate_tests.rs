@@ -7399,7 +7399,8 @@ fn non_tty_trust_refusal_keeps_the_untrusted_pr_flag() {
 
 /// A stopped rebase leaves HEAD detached at a commit no ref reaches, which evaluates as an
 /// untrusted PR even on the developer's own branch. The skip path must not turn that transient
-/// state into the permanent flag, and must record it for the same state outside an operation.
+/// state into the permanent flag, and must record the same state under an operation that does
+/// not detach HEAD.
 #[test]
 fn skip_path_does_not_flag_a_detached_head_during_an_in_progress_operation() {
     let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
@@ -7477,11 +7478,13 @@ fn skip_path_does_not_flag_a_detached_head_during_an_in_progress_operation() {
         "a detached HEAD mid-rebase must not become a permanent PR flag"
     );
 
+    // A squash in progress does not detach HEAD, so it never exempts a PR evaluation.
     fs::remove_dir_all(gitdir.join("rebase-merge")).expect("finish fake rebase");
+    fs::write(gitdir.join("SQUASH_MSG"), "squash\n").expect("fake squash in progress");
     hook();
     assert_eq!(
         recorded_untrusted_pr(&gitdir),
         Some(true),
-        "the same detached state outside an operation is an untrusted PR and is recorded"
+        "the same detached state under a non-rebase operation is an untrusted PR and is recorded"
     );
 }
