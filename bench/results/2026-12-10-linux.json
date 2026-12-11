@@ -1,0 +1,2599 @@
+{
+  "schemaVersion": 1,
+  "startedAt": "2026-12-11T02:36:30.425Z",
+  "machine": {
+    "model": "WSL2",
+    "cpu": "AMD Ryzen 7 7800X3D 8-Core Processor",
+    "cores": 16,
+    "memoryGiB": 15.621414184570312,
+    "os": "Ubuntu 24.04.1 LTS",
+    "kernel": "Linux 5.15.167.4-microsoft-standard-WSL2",
+    "filesystem": "ext4   /dev/sdc"
+  },
+  "tools": {
+    "bun": "1.2.20",
+    "node": "v26.14.0",
+    "pnpm": "12.11.2",
+    "git": "2.43.0",
+    "rustc": "1.100.1 (20ddd0171 2026-11-25)"
+  },
+  "grove": {
+    "binarySha256": "43efb5d8ad6a83c4146d38c01fd2ccd293b3910181eb6c2d4e2fe7b189081169",
+    "repoHead": "a646fa8fa23e91ded3e19900ad98d749ae7062c9",
+    "sourceCommit": "3a02d7518b73ddef009cd0bd2f3f95a961e6d2d0",
+    "sourceDirtyAtRun": false,
+    "version": "grove 2.0.0-alpha.1"
+  },
+  "config": {
+    "rounds": 3,
+    "worktreesPerRound": 3,
+    "timeoutSeconds": 180,
+    "scenarios": [
+      "plain",
+      "manual",
+      "grove",
+      "grove-port-flag"
+    ],
+    "workDir": "/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work",
+    "sharedPnpmStore": "/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/pnpm-store"
+  },
+  "fixtures": [
+    {
+      "name": "next-hello",
+      "framework": "next",
+      "upstream": "vercel/next.js",
+      "sha": "f6b192c6d8e41056edd08f45dafee18eb9c72c76",
+      "subdir": "examples/hello-world",
+      "gitignoreFile": ".gitignore",
+      "defaultPort": 3000,
+      "lockfileSha256": "50bf11ddb1c7331949084a047e822fa413f004cb188cc7712919f14a9bc24a06",
+      "upstreamHead": "f6b192c6d8e41056edd08f45dafee18eb9c72c76"
+    },
+    {
+      "name": "vite-react-ts",
+      "framework": "vite",
+      "upstream": "vitejs/vite",
+      "sha": "38cc8c97838c2744e3052dbf999025d40243f13b",
+      "subdir": "packages/create-vite/template-react-ts",
+      "gitignoreFile": "_gitignore",
+      "defaultPort": 5173,
+      "lockfileSha256": "c0730bf109d02a8639acab5fcc1ce60d2b7f38bc39b35c175e9069031d02f79c",
+      "upstreamHead": "38cc8c97838c2744e3052dbf999025d40243f13b"
+    }
+  ],
+  "oneTime": [
+    {
+      "fixture": "next-hello",
+      "scenario": "grove",
+      "round": 1,
+      "step": "grove init --yes",
+      "ms": 106.31014899999718,
+      "code": 0,
+      "stderrTail": "orktree Sprawl & Recovery Disk Usage]\n  Worktrees (1 total): t3=0, claude=0, cursor=0, codex=0, fathom=0, grove=0, manual=1\n  Saved snapshots (/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/runs/next-hello/grove/r1/home/.grove-home/saved): 0 snapshot(s), 0 B (0 bytes)\n"
+    },
+    {
+      "fixture": "next-hello",
+      "scenario": "grove",
+      "round": 2,
+      "step": "grove init --yes",
+      "ms": 87.50248799999827,
+      "code": 0,
+      "stderrTail": "orktree Sprawl & Recovery Disk Usage]\n  Worktrees (1 total): t3=0, claude=0, cursor=0, codex=0, fathom=0, grove=0, manual=1\n  Saved snapshots (/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/runs/next-hello/grove/r2/home/.grove-home/saved): 0 snapshot(s), 0 B (0 bytes)\n"
+    },
+    {
+      "fixture": "next-hello",
+      "scenario": "grove",
+      "round": 3,
+      "step": "grove init --yes",
+      "ms": 114.02180899999803,
+      "code": 0,
+      "stderrTail": "orktree Sprawl & Recovery Disk Usage]\n  Worktrees (1 total): t3=0, claude=0, cursor=0, codex=0, fathom=0, grove=0, manual=1\n  Saved snapshots (/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/runs/next-hello/grove/r3/home/.grove-home/saved): 0 snapshot(s), 0 B (0 bytes)\n"
+    },
+    {
+      "fixture": "vite-react-ts",
+      "scenario": "grove",
+      "round": 1,
+      "step": "grove init --yes",
+      "ms": 90.35500399999728,
+      "code": 0,
+      "stderrTail": "tree Sprawl & Recovery Disk Usage]\n  Worktrees (1 total): t3=0, claude=0, cursor=0, codex=0, fathom=0, grove=0, manual=1\n  Saved snapshots (/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/runs/vite-react-ts/grove/r1/home/.grove-home/saved): 0 snapshot(s), 0 B (0 bytes)\n"
+    },
+    {
+      "fixture": "vite-react-ts",
+      "scenario": "grove-port-flag",
+      "round": 1,
+      "step": "grove init --yes",
+      "ms": 100.27219099999638,
+      "code": 0,
+      "stderrTail": "l & Recovery Disk Usage]\n  Worktrees (1 total): t3=0, claude=0, cursor=0, codex=0, fathom=0, grove=0, manual=1\n  Saved snapshots (/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/runs/vite-react-ts/grove-port-flag/r1/home/.grove-home/saved): 0 snapshot(s), 0 B (0 bytes)\n"
+    },
+    {
+      "fixture": "vite-react-ts",
+      "scenario": "grove",
+      "round": 2,
+      "step": "grove init --yes",
+      "ms": 107.2034960000019,
+      "code": 0,
+      "stderrTail": "tree Sprawl & Recovery Disk Usage]\n  Worktrees (1 total): t3=0, claude=0, cursor=0, codex=0, fathom=0, grove=0, manual=1\n  Saved snapshots (/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/runs/vite-react-ts/grove/r2/home/.grove-home/saved): 0 snapshot(s), 0 B (0 bytes)\n"
+    },
+    {
+      "fixture": "vite-react-ts",
+      "scenario": "grove-port-flag",
+      "round": 2,
+      "step": "grove init --yes",
+      "ms": 87.15406699999585,
+      "code": 0,
+      "stderrTail": "l & Recovery Disk Usage]\n  Worktrees (1 total): t3=0, claude=0, cursor=0, codex=0, fathom=0, grove=0, manual=1\n  Saved snapshots (/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/runs/vite-react-ts/grove-port-flag/r2/home/.grove-home/saved): 0 snapshot(s), 0 B (0 bytes)\n"
+    },
+    {
+      "fixture": "vite-react-ts",
+      "scenario": "grove",
+      "round": 3,
+      "step": "grove init --yes",
+      "ms": 86.25615099999413,
+      "code": 0,
+      "stderrTail": "tree Sprawl & Recovery Disk Usage]\n  Worktrees (1 total): t3=0, claude=0, cursor=0, codex=0, fathom=0, grove=0, manual=1\n  Saved snapshots (/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/runs/vite-react-ts/grove/r3/home/.grove-home/saved): 0 snapshot(s), 0 B (0 bytes)\n"
+    },
+    {
+      "fixture": "vite-react-ts",
+      "scenario": "grove-port-flag",
+      "round": 3,
+      "step": "grove init --yes",
+      "ms": 99.7369469999976,
+      "code": 0,
+      "stderrTail": "l & Recovery Disk Usage]\n  Worktrees (1 total): t3=0, claude=0, cursor=0, codex=0, fathom=0, grove=0, manual=1\n  Saved snapshots (/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/runs/vite-react-ts/grove-port-flag/r3/home/.grove-home/saved): 0 snapshot(s), 0 B (0 bytes)\n"
+    }
+  ],
+  "points": [
+    {
+      "fixture": "next-hello",
+      "scenario": "plain",
+      "round": 1,
+      "index": 0,
+      "id": "next-hello-plain-r1-wt0",
+      "branch": "bench-plain-r1-wt0",
+      "path": "/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/runs/next-hello/plain/r1/main-worktrees/bench-plain-r1-wt0",
+      "steps": [
+        {
+          "name": "git worktree add",
+          "ms": 8.57806900000105,
+          "ok": true
+        }
+      ],
+      "manualSteps": 0,
+      "envPresent": false,
+      "depsPresentBeforeDev": false,
+      "depsPresentAfterDev": true,
+      "devCommand": "pnpm dev",
+      "portEnv": null,
+      "expectedPort": 3000,
+      "printedPorts": [
+        3002
+      ],
+      "ready": true,
+      "readySeconds": 4.169991727999999,
+      "readyPort": 3002,
+      "expectedServes": "other:next-hello-plain-r1-wt1",
+      "wrongTarget": true,
+      "defaultPortServes": "other:next-hello-plain-r1-wt1",
+      "failureReason": null,
+      "devExit": null,
+      "logTail": "is at: /home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/pnpm-store/v11\n  Virtual store is at:             node_modules/.pnpm\n✓ Lockfile passes supply-chain policies (76 entries in 3.6s)\nLockfile is up to date, resolution step is skipped\nPackages: +33\n+++++++++++++++++++++++++++++++++\nProgress: resolved 33, reused 33, downloaded 0, added 33, done\n\ndependencies:\n+ next 16.5.1\n+ react 18.3.1\n+ react-dom 18.3.1\n\ndevDependencies:\n+ @types/node 20.10.8\n+ @types/react 18.2.47\n+ @types/react-dom 18.2.18\n+ typescript 5.9.3\n\nDone in 3.6s using pnpm v12.11.2\n$ next dev --turbopack\n⚠ Port 3000 is in use by an unknown process, using available port 3002 instead.\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3002\n- Network:       http://10.255.255.254:3002\n✓ Ready in 210ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 29ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
+    },
+    {
+      "fixture": "next-hello",
+      "scenario": "plain",
+      "round": 1,
+      "index": 1,
+      "id": "next-hello-plain-r1-wt1",
+      "branch": "bench-plain-r1-wt1",
+      "path": "/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/runs/next-hello/plain/r1/main-worktrees/bench-plain-r1-wt1",
+      "steps": [
+        {
+          "name": "git worktree add",
+          "ms": 7.673908999999185,
+          "ok": true
+        }
+      ],
+      "manualSteps": 0,
+      "envPresent": false,
+      "depsPresentBeforeDev": false,
+      "depsPresentAfterDev": true,
+      "devCommand": "pnpm dev",
+      "portEnv": null,
+      "expectedPort": 3000,
+      "printedPorts": [
+        3000
+      ],
+      "ready": true,
+      "readySeconds": 4.069252809,
+      "readyPort": 3000,
+      "expectedServes": "own",
+      "wrongTarget": false,
+      "defaultPortServes": "own",
+      "failureReason": null,
+      "devExit": null,
+      "logTail": "the content-addressable store to the virtual store.\n  Content-addressable store is at: /home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/pnpm-store/v11\n  Virtual store is at:             node_modules/.pnpm\n✓ Lockfile passes supply-chain policies (76 entries in 3.5s)\nLockfile is up to date, resolution step is skipped\nPackages: +33\n+++++++++++++++++++++++++++++++++\nProgress: resolved 33, reused 33, downloaded 0, added 33, done\n\ndependencies:\n+ next 16.5.1\n+ react 18.3.1\n+ react-dom 18.3.1\n\ndevDependencies:\n+ @types/node 20.10.8\n+ @types/react 18.2.47\n+ @types/react-dom 18.2.18\n+ typescript 5.9.3\n\nDone in 3.5s using pnpm v12.11.2\n$ next dev --turbopack\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3000\n- Network:       http://10.255.255.254:3000\n✓ Ready in 165ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 32ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
+    },
+    {
+      "fixture": "next-hello",
+      "scenario": "plain",
+      "round": 1,
+      "index": 2,
+      "id": "next-hello-plain-r1-wt2",
+      "branch": "bench-plain-r1-wt2",
+      "path": "/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/runs/next-hello/plain/r1/main-worktrees/bench-plain-r1-wt2",
+      "steps": [
+        {
+          "name": "git worktree add",
+          "ms": 6.343469999999797,
+          "ok": true
+        }
+      ],
+      "manualSteps": 0,
+      "envPresent": false,
+      "depsPresentBeforeDev": false,
+      "depsPresentAfterDev": true,
+      "devCommand": "pnpm dev",
+      "portEnv": null,
+      "expectedPort": 3000,
+      "printedPorts": [
+        3001
+      ],
+      "ready": true,
+      "readySeconds": 4.1704967480000015,
+      "readyPort": 3001,
+      "expectedServes": "other:next-hello-plain-r1-wt1",
+      "wrongTarget": true,
+      "defaultPortServes": "other:next-hello-plain-r1-wt1",
+      "failureReason": null,
+      "devExit": null,
+      "logTail": "is at: /home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/pnpm-store/v11\n  Virtual store is at:             node_modules/.pnpm\n✓ Lockfile passes supply-chain policies (76 entries in 3.5s)\nLockfile is up to date, resolution step is skipped\nPackages: +33\n+++++++++++++++++++++++++++++++++\nProgress: resolved 33, reused 33, downloaded 0, added 33, done\n\ndependencies:\n+ next 16.5.1\n+ react 18.3.1\n+ react-dom 18.3.1\n\ndevDependencies:\n+ @types/node 20.10.8\n+ @types/react 18.2.47\n+ @types/react-dom 18.2.18\n+ typescript 5.9.3\n\nDone in 3.6s using pnpm v12.11.2\n$ next dev --turbopack\n⚠ Port 3000 is in use by an unknown process, using available port 3001 instead.\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3001\n- Network:       http://10.255.255.254:3001\n✓ Ready in 244ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 29ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
+    },
+    {
+      "fixture": "next-hello",
+      "scenario": "manual",
+      "round": 1,
+      "index": 0,
+      "id": "next-hello-manual-r1-wt0",
+      "branch": "bench-manual-r1-wt0",
+      "path": "/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/runs/next-hello/manual/r1/main-worktrees/bench-manual-r1-wt0",
+      "steps": [
+        {
+          "name": "git worktree add",
+          "ms": 7.666902000000846,
+          "ok": true
+        },
+        {
+          "name": "pnpm install --frozen-lockfile",
+          "ms": 4138.227381000001,
+          "ok": true
+        },
+        {
+          "name": "cp .env.local",
+          "ms": 0.07066000000122585,
+          "ok": true
+        }
+      ],
+      "manualSteps": 2,
+      "envPresent": true,
+      "depsPresentBeforeDev": true,
+      "depsPresentAfterDev": true,
+      "devCommand": "pnpm dev",
+      "portEnv": null,
+      "expectedPort": 3000,
+      "printedPorts": [
+        3002
+      ],
+      "ready": true,
+      "readySeconds": 4.664063125,
+      "readyPort": 3002,
+      "expectedServes": "other:next-hello-manual-r1-wt2",
+      "wrongTarget": true,
+      "defaultPortServes": "other:next-hello-manual-r1-wt2",
+      "failureReason": null,
+      "devExit": null,
+      "logTail": "$ next dev --turbopack\n⚠ Port 3000 is in use by an unknown process, using available port 3002 instead.\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3002\n- Network:       http://10.255.255.254:3002\n- Environments: .env.local\n✓ Ready in 189ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 32ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
+    },
+    {
+      "fixture": "next-hello",
+      "scenario": "manual",
+      "round": 1,
+      "index": 1,
+      "id": "next-hello-manual-r1-wt1",
+      "branch": "bench-manual-r1-wt1",
+      "path": "/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/runs/next-hello/manual/r1/main-worktrees/bench-manual-r1-wt1",
+      "steps": [
+        {
+          "name": "git worktree add",
+          "ms": 8.154491000001144,
+          "ok": true
+        },
+        {
+          "name": "pnpm install --frozen-lockfile",
+          "ms": 4028.0599859999966,
+          "ok": true
+        },
+        {
+          "name": "cp .env.local",
+          "ms": 0.053289999999833526,
+          "ok": true
+        }
+      ],
+      "manualSteps": 2,
+      "envPresent": true,
+      "depsPresentBeforeDev": true,
+      "depsPresentAfterDev": true,
+      "devCommand": "pnpm dev",
+      "portEnv": null,
+      "expectedPort": 3000,
+      "printedPorts": [
+        3001
+      ],
+      "ready": true,
+      "readySeconds": 4.625100651999998,
+      "readyPort": 3001,
+      "expectedServes": "other:next-hello-manual-r1-wt2",
+      "wrongTarget": true,
+      "defaultPortServes": "other:next-hello-manual-r1-wt2",
+      "failureReason": null,
+      "devExit": null,
+      "logTail": "$ next dev --turbopack\n⚠ Port 3000 is in use by an unknown process, using available port 3001 instead.\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3001\n- Network:       http://10.255.255.254:3001\n- Environments: .env.local\n✓ Ready in 230ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 29ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
+    },
+    {
+      "fixture": "next-hello",
+      "scenario": "manual",
+      "round": 1,
+      "index": 2,
+      "id": "next-hello-manual-r1-wt2",
+      "branch": "bench-manual-r1-wt2",
+      "path": "/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/runs/next-hello/manual/r1/main-worktrees/bench-manual-r1-wt2",
+      "steps": [
+        {
+          "name": "git worktree add",
+          "ms": 7.442370999997365,
+          "ok": true
+        },
+        {
+          "name": "pnpm install --frozen-lockfile",
+          "ms": 3836.071656,
+          "ok": true
+        },
+        {
+          "name": "cp .env.local",
+          "ms": 0.07463999999890802,
+          "ok": true
+        }
+      ],
+      "manualSteps": 2,
+      "envPresent": true,
+      "depsPresentBeforeDev": true,
+      "depsPresentAfterDev": true,
+      "devCommand": "pnpm dev",
+      "portEnv": null,
+      "expectedPort": 3000,
+      "printedPorts": [
+        3000
+      ],
+      "ready": true,
+      "readySeconds": 4.367222336999999,
+      "readyPort": 3000,
+      "expectedServes": "own",
+      "wrongTarget": false,
+      "defaultPortServes": "own",
+      "failureReason": null,
+      "devExit": null,
+      "logTail": "$ next dev --turbopack\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3000\n- Network:       http://10.255.255.254:3000\n- Environments: .env.local\n✓ Ready in 178ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 33ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
+    },
+    {
+      "fixture": "next-hello",
+      "scenario": "grove",
+      "round": 1,
+      "index": 0,
+      "id": "next-hello-grove-r1-wt0",
+      "branch": "bench-grove-r1-wt0",
+      "path": "/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/runs/next-hello/grove/r1/main-worktrees/bench-grove-r1-wt0",
+      "steps": [
+        {
+          "name": "grove new",
+          "ms": 4052.6814319999976,
+          "ok": true
+        }
+      ],
+      "manualSteps": 0,
+      "envPresent": true,
+      "depsPresentBeforeDev": true,
+      "depsPresentAfterDev": true,
+      "devCommand": "grove run -- pnpm dev",
+      "portEnv": 3001,
+      "expectedPort": 3001,
+      "printedPorts": [
+        3001
+      ],
+      "ready": true,
+      "readySeconds": 4.590401677999998,
+      "readyPort": 3001,
+      "expectedServes": "own",
+      "wrongTarget": false,
+      "defaultPortServes": "nothing",
+      "failureReason": null,
+      "devExit": null,
+      "logTail": "$ next dev --turbopack\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3001\n- Network:       http://10.255.255.254:3001\n- Environments: .env.local\n✓ Ready in 164ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 30ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
+    },
+    {
+      "fixture": "next-hello",
+      "scenario": "grove",
+      "round": 1,
+      "index": 1,
+      "id": "next-hello-grove-r1-wt1",
+      "branch": "bench-grove-r1-wt1",
+      "path": "/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/runs/next-hello/grove/r1/main-worktrees/bench-grove-r1-wt1",
+      "steps": [
+        {
+          "name": "grove new",
+          "ms": 3510.074747999999,
+          "ok": true
+        }
+      ],
+      "manualSteps": 0,
+      "envPresent": true,
+      "depsPresentBeforeDev": true,
+      "depsPresentAfterDev": true,
+      "devCommand": "grove run -- pnpm dev",
+      "portEnv": 3003,
+      "expectedPort": 3003,
+      "printedPorts": [
+        3003
+      ],
+      "ready": true,
+      "readySeconds": 4.119282621999999,
+      "readyPort": 3003,
+      "expectedServes": "own",
+      "wrongTarget": false,
+      "defaultPortServes": "nothing",
+      "failureReason": null,
+      "devExit": null,
+      "logTail": "$ next dev --turbopack\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3003\n- Network:       http://10.255.255.254:3003\n- Environments: .env.local\n✓ Ready in 178ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 41ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
+    },
+    {
+      "fixture": "next-hello",
+      "scenario": "grove",
+      "round": 1,
+      "index": 2,
+      "id": "next-hello-grove-r1-wt2",
+      "branch": "bench-grove-r1-wt2",
+      "path": "/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/runs/next-hello/grove/r1/main-worktrees/bench-grove-r1-wt2",
+      "steps": [
+        {
+          "name": "grove new",
+          "ms": 3733.788446999999,
+          "ok": true
+        }
+      ],
+      "manualSteps": 0,
+      "envPresent": true,
+      "depsPresentBeforeDev": true,
+      "depsPresentAfterDev": true,
+      "devCommand": "grove run -- pnpm dev",
+      "portEnv": 3002,
+      "expectedPort": 3002,
+      "printedPorts": [
+        3002
+      ],
+      "ready": true,
+      "readySeconds": 4.292735192,
+      "readyPort": 3002,
+      "expectedServes": "own",
+      "wrongTarget": false,
+      "defaultPortServes": "nothing",
+      "failureReason": null,
+      "devExit": null,
+      "logTail": "$ next dev --turbopack\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3002\n- Network:       http://10.255.255.254:3002\n- Environments: .env.local\n✓ Ready in 173ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 31ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
+    },
+    {
+      "fixture": "next-hello",
+      "scenario": "manual",
+      "round": 2,
+      "index": 0,
+      "id": "next-hello-manual-r2-wt0",
+      "branch": "bench-manual-r2-wt0",
+      "path": "/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/runs/next-hello/manual/r2/main-worktrees/bench-manual-r2-wt0",
+      "steps": [
+        {
+          "name": "git worktree add",
+          "ms": 7.250546999999642,
+          "ok": true
+        },
+        {
+          "name": "pnpm install --frozen-lockfile",
+          "ms": 3662.828828999998,
+          "ok": true
+        },
+        {
+          "name": "cp .env.local",
+          "ms": 0.05609999999796855,
+          "ok": true
+        }
+      ],
+      "manualSteps": 2,
+      "envPresent": true,
+      "depsPresentBeforeDev": true,
+      "depsPresentAfterDev": true,
+      "devCommand": "pnpm dev",
+      "portEnv": null,
+      "expectedPort": 3000,
+      "printedPorts": [
+        3002
+      ],
+      "ready": true,
+      "readySeconds": 4.330794260999999,
+      "readyPort": 3002,
+      "expectedServes": "other:next-hello-manual-r2-wt2",
+      "wrongTarget": true,
+      "defaultPortServes": "other:next-hello-manual-r2-wt2",
+      "failureReason": null,
+      "devExit": null,
+      "logTail": "$ next dev --turbopack\n⚠ Port 3000 is in use by an unknown process, using available port 3002 instead.\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3002\n- Network:       http://10.255.255.254:3002\n- Environments: .env.local\n✓ Ready in 299ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 43ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
+    },
+    {
+      "fixture": "next-hello",
+      "scenario": "manual",
+      "round": 2,
+      "index": 1,
+      "id": "next-hello-manual-r2-wt1",
+      "branch": "bench-manual-r2-wt1",
+      "path": "/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/runs/next-hello/manual/r2/main-worktrees/bench-manual-r2-wt1",
+      "steps": [
+        {
+          "name": "git worktree add",
+          "ms": 7.239536000000953,
+          "ok": true
+        },
+        {
+          "name": "pnpm install --frozen-lockfile",
+          "ms": 3431.5417990000024,
+          "ok": true
+        },
+        {
+          "name": "cp .env.local",
+          "ms": 0.05492000000231201,
+          "ok": true
+        }
+      ],
+      "manualSteps": 2,
+      "envPresent": true,
+      "depsPresentBeforeDev": true,
+      "depsPresentAfterDev": true,
+      "devCommand": "pnpm dev",
+      "portEnv": null,
+      "expectedPort": 3000,
+      "printedPorts": [
+        3001
+      ],
+      "ready": true,
+      "readySeconds": 4.120995061000001,
+      "readyPort": 3001,
+      "expectedServes": "other:next-hello-manual-r2-wt2",
+      "wrongTarget": true,
+      "defaultPortServes": "other:next-hello-manual-r2-wt2",
+      "failureReason": null,
+      "devExit": null,
+      "logTail": "$ next dev --turbopack\n⚠ Port 3000 is in use by an unknown process, using available port 3001 instead.\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3001\n- Network:       http://10.255.255.254:3001\n- Environments: .env.local\n✓ Ready in 287ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 45ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
+    },
+    {
+      "fixture": "next-hello",
+      "scenario": "manual",
+      "round": 2,
+      "index": 2,
+      "id": "next-hello-manual-r2-wt2",
+      "branch": "bench-manual-r2-wt2",
+      "path": "/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/runs/next-hello/manual/r2/main-worktrees/bench-manual-r2-wt2",
+      "steps": [
+        {
+          "name": "git worktree add",
+          "ms": 7.256255999996938,
+          "ok": true
+        },
+        {
+          "name": "pnpm install --frozen-lockfile",
+          "ms": 3246.2488109999977,
+          "ok": true
+        },
+        {
+          "name": "cp .env.local",
+          "ms": 0.06229000000166707,
+          "ok": true
+        }
+      ],
+      "manualSteps": 2,
+      "envPresent": true,
+      "depsPresentBeforeDev": true,
+      "depsPresentAfterDev": true,
+      "devCommand": "pnpm dev",
+      "portEnv": null,
+      "expectedPort": 3000,
+      "printedPorts": [
+        3000
+      ],
+      "ready": true,
+      "readySeconds": 3.820854316000001,
+      "readyPort": 3000,
+      "expectedServes": "own",
+      "wrongTarget": false,
+      "defaultPortServes": "own",
+      "failureReason": null,
+      "devExit": null,
+      "logTail": "$ next dev --turbopack\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3000\n- Network:       http://10.255.255.254:3000\n- Environments: .env.local\n✓ Ready in 186ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 37ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
+    },
+    {
+      "fixture": "next-hello",
+      "scenario": "grove",
+      "round": 2,
+      "index": 0,
+      "id": "next-hello-grove-r2-wt0",
+      "branch": "bench-grove-r2-wt0",
+      "path": "/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/runs/next-hello/grove/r2/main-worktrees/bench-grove-r2-wt0",
+      "steps": [
+        {
+          "name": "grove new",
+          "ms": 3105.679302999997,
+          "ok": true
+        }
+      ],
+      "manualSteps": 0,
+      "envPresent": true,
+      "depsPresentBeforeDev": true,
+      "depsPresentAfterDev": true,
+      "devCommand": "grove run -- pnpm dev",
+      "portEnv": 3002,
+      "expectedPort": 3002,
+      "printedPorts": [
+        3002
+      ],
+      "ready": true,
+      "readySeconds": 3.6872803859999985,
+      "readyPort": 3002,
+      "expectedServes": "own",
+      "wrongTarget": false,
+      "defaultPortServes": "nothing",
+      "failureReason": null,
+      "devExit": null,
+      "logTail": "$ next dev --turbopack\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3002\n- Network:       http://10.255.255.254:3002\n- Environments: .env.local\n✓ Ready in 175ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 33ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
+    },
+    {
+      "fixture": "next-hello",
+      "scenario": "grove",
+      "round": 2,
+      "index": 1,
+      "id": "next-hello-grove-r2-wt1",
+      "branch": "bench-grove-r2-wt1",
+      "path": "/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/runs/next-hello/grove/r2/main-worktrees/bench-grove-r2-wt1",
+      "steps": [
+        {
+          "name": "grove new",
+          "ms": 3369.439130999999,
+          "ok": true
+        }
+      ],
+      "manualSteps": 0,
+      "envPresent": true,
+      "depsPresentBeforeDev": true,
+      "depsPresentAfterDev": true,
+      "devCommand": "grove run -- pnpm dev",
+      "portEnv": 3001,
+      "expectedPort": 3001,
+      "printedPorts": [
+        3001
+      ],
+      "ready": true,
+      "readySeconds": 3.9276428700000032,
+      "readyPort": 3001,
+      "expectedServes": "own",
+      "wrongTarget": false,
+      "defaultPortServes": "nothing",
+      "failureReason": null,
+      "devExit": null,
+      "logTail": "$ next dev --turbopack\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3001\n- Network:       http://10.255.255.254:3001\n- Environments: .env.local\n✓ Ready in 175ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 35ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
+    },
+    {
+      "fixture": "next-hello",
+      "scenario": "grove",
+      "round": 2,
+      "index": 2,
+      "id": "next-hello-grove-r2-wt2",
+      "branch": "bench-grove-r2-wt2",
+      "path": "/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/runs/next-hello/grove/r2/main-worktrees/bench-grove-r2-wt2",
+      "steps": [
+        {
+          "name": "grove new",
+          "ms": 3811.605319999995,
+          "ok": true
+        }
+      ],
+      "manualSteps": 0,
+      "envPresent": true,
+      "depsPresentBeforeDev": true,
+      "depsPresentAfterDev": true,
+      "devCommand": "grove run -- pnpm dev",
+      "portEnv": 3003,
+      "expectedPort": 3003,
+      "printedPorts": [
+        3003
+      ],
+      "ready": true,
+      "readySeconds": 4.348607486000001,
+      "readyPort": 3003,
+      "expectedServes": "own",
+      "wrongTarget": false,
+      "defaultPortServes": "nothing",
+      "failureReason": null,
+      "devExit": null,
+      "logTail": "$ next dev --turbopack\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3003\n- Network:       http://10.255.255.254:3003\n- Environments: .env.local\n✓ Ready in 160ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 30ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
+    },
+    {
+      "fixture": "next-hello",
+      "scenario": "plain",
+      "round": 2,
+      "index": 0,
+      "id": "next-hello-plain-r2-wt0",
+      "branch": "bench-plain-r2-wt0",
+      "path": "/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/runs/next-hello/plain/r2/main-worktrees/bench-plain-r2-wt0",
+      "steps": [
+        {
+          "name": "git worktree add",
+          "ms": 7.9907050000038,
+          "ok": true
+        }
+      ],
+      "manualSteps": 0,
+      "envPresent": false,
+      "depsPresentBeforeDev": false,
+      "depsPresentAfterDev": true,
+      "devCommand": "pnpm dev",
+      "portEnv": null,
+      "expectedPort": 3000,
+      "printedPorts": [
+        3002
+      ],
+      "ready": true,
+      "readySeconds": 4.209853331999999,
+      "readyPort": 3002,
+      "expectedServes": "other:next-hello-plain-r2-wt1",
+      "wrongTarget": true,
+      "defaultPortServes": "other:next-hello-plain-r2-wt1",
+      "failureReason": null,
+      "devExit": null,
+      "logTail": "is at: /home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/pnpm-store/v11\n  Virtual store is at:             node_modules/.pnpm\n✓ Lockfile passes supply-chain policies (76 entries in 3.6s)\nLockfile is up to date, resolution step is skipped\nPackages: +33\n+++++++++++++++++++++++++++++++++\nProgress: resolved 33, reused 33, downloaded 0, added 33, done\n\ndependencies:\n+ next 16.5.1\n+ react 18.3.1\n+ react-dom 18.3.1\n\ndevDependencies:\n+ @types/node 20.10.8\n+ @types/react 18.2.47\n+ @types/react-dom 18.2.18\n+ typescript 5.9.3\n\nDone in 3.6s using pnpm v12.11.2\n$ next dev --turbopack\n⚠ Port 3000 is in use by an unknown process, using available port 3002 instead.\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3002\n- Network:       http://10.255.255.254:3002\n✓ Ready in 176ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 28ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
+    },
+    {
+      "fixture": "next-hello",
+      "scenario": "plain",
+      "round": 2,
+      "index": 1,
+      "id": "next-hello-plain-r2-wt1",
+      "branch": "bench-plain-r2-wt1",
+      "path": "/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/runs/next-hello/plain/r2/main-worktrees/bench-plain-r2-wt1",
+      "steps": [
+        {
+          "name": "git worktree add",
+          "ms": 7.223555999997188,
+          "ok": true
+        }
+      ],
+      "manualSteps": 0,
+      "envPresent": false,
+      "depsPresentBeforeDev": false,
+      "depsPresentAfterDev": true,
+      "devCommand": "pnpm dev",
+      "portEnv": null,
+      "expectedPort": 3000,
+      "printedPorts": [
+        3000
+      ],
+      "ready": true,
+      "readySeconds": 3.9505001090000005,
+      "readyPort": 3000,
+      "expectedServes": "own",
+      "wrongTarget": false,
+      "defaultPortServes": "own",
+      "failureReason": null,
+      "devExit": null,
+      "logTail": "the content-addressable store to the virtual store.\n  Content-addressable store is at: /home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/pnpm-store/v11\n  Virtual store is at:             node_modules/.pnpm\n✓ Lockfile passes supply-chain policies (76 entries in 3.4s)\nLockfile is up to date, resolution step is skipped\nPackages: +33\n+++++++++++++++++++++++++++++++++\nProgress: resolved 33, reused 33, downloaded 0, added 33, done\n\ndependencies:\n+ next 16.5.1\n+ react 18.3.1\n+ react-dom 18.3.1\n\ndevDependencies:\n+ @types/node 20.10.8\n+ @types/react 18.2.47\n+ @types/react-dom 18.2.18\n+ typescript 5.9.3\n\nDone in 3.4s using pnpm v12.11.2\n$ next dev --turbopack\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3000\n- Network:       http://10.255.255.254:3000\n✓ Ready in 170ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 30ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
+    },
+    {
+      "fixture": "next-hello",
+      "scenario": "plain",
+      "round": 2,
+      "index": 2,
+      "id": "next-hello-plain-r2-wt2",
+      "branch": "bench-plain-r2-wt2",
+      "path": "/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/runs/next-hello/plain/r2/main-worktrees/bench-plain-r2-wt2",
+      "steps": [
+        {
+          "name": "git worktree add",
+          "ms": 7.89457499999844,
+          "ok": true
+        }
+      ],
+      "manualSteps": 0,
+      "envPresent": false,
+      "depsPresentBeforeDev": false,
+      "depsPresentAfterDev": true,
+      "devCommand": "pnpm dev",
+      "portEnv": null,
+      "expectedPort": 3000,
+      "printedPorts": [
+        3001
+      ],
+      "ready": true,
+      "readySeconds": 4.208696162,
+      "readyPort": 3001,
+      "expectedServes": "other:next-hello-plain-r2-wt1",
+      "wrongTarget": true,
+      "defaultPortServes": "other:next-hello-plain-r2-wt1",
+      "failureReason": null,
+      "devExit": null,
+      "logTail": "is at: /home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/pnpm-store/v11\n  Virtual store is at:             node_modules/.pnpm\n✓ Lockfile passes supply-chain policies (76 entries in 3.5s)\nLockfile is up to date, resolution step is skipped\nPackages: +33\n+++++++++++++++++++++++++++++++++\nProgress: resolved 33, reused 33, downloaded 0, added 33, done\n\ndependencies:\n+ next 16.5.1\n+ react 18.3.1\n+ react-dom 18.3.1\n\ndevDependencies:\n+ @types/node 20.10.8\n+ @types/react 18.2.47\n+ @types/react-dom 18.2.18\n+ typescript 5.9.3\n\nDone in 3.5s using pnpm v12.11.2\n$ next dev --turbopack\n⚠ Port 3000 is in use by an unknown process, using available port 3001 instead.\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3001\n- Network:       http://10.255.255.254:3001\n✓ Ready in 241ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 29ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
+    },
+    {
+      "fixture": "next-hello",
+      "scenario": "grove",
+      "round": 3,
+      "index": 0,
+      "id": "next-hello-grove-r3-wt0",
+      "branch": "bench-grove-r3-wt0",
+      "path": "/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/runs/next-hello/grove/r3/main-worktrees/bench-grove-r3-wt0",
+      "steps": [
+        {
+          "name": "grove new",
+          "ms": 3293.7816810000004,
+          "ok": true
+        }
+      ],
+      "manualSteps": 0,
+      "envPresent": true,
+      "depsPresentBeforeDev": true,
+      "depsPresentAfterDev": true,
+      "devCommand": "grove run -- pnpm dev",
+      "portEnv": 3001,
+      "expectedPort": 3001,
+      "printedPorts": [
+        3001
+      ],
+      "ready": true,
+      "readySeconds": 3.8367085529999967,
+      "readyPort": 3001,
+      "expectedServes": "own",
+      "wrongTarget": false,
+      "defaultPortServes": "nothing",
+      "failureReason": null,
+      "devExit": null,
+      "logTail": "$ next dev --turbopack\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3001\n- Network:       http://10.255.255.254:3001\n- Environments: .env.local\n✓ Ready in 164ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 34ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
+    },
+    {
+      "fixture": "next-hello",
+      "scenario": "grove",
+      "round": 3,
+      "index": 1,
+      "id": "next-hello-grove-r3-wt1",
+      "branch": "bench-grove-r3-wt1",
+      "path": "/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/runs/next-hello/grove/r3/main-worktrees/bench-grove-r3-wt1",
+      "steps": [
+        {
+          "name": "grove new",
+          "ms": 3658.884505000002,
+          "ok": true
+        }
+      ],
+      "manualSteps": 0,
+      "envPresent": true,
+      "depsPresentBeforeDev": true,
+      "depsPresentAfterDev": true,
+      "devCommand": "grove run -- pnpm dev",
+      "portEnv": 3003,
+      "expectedPort": 3003,
+      "printedPorts": [
+        3003
+      ],
+      "ready": true,
+      "readySeconds": 4.196424452,
+      "readyPort": 3003,
+      "expectedServes": "own",
+      "wrongTarget": false,
+      "defaultPortServes": "nothing",
+      "failureReason": null,
+      "devExit": null,
+      "logTail": "$ next dev --turbopack\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3003\n- Network:       http://10.255.255.254:3003\n- Environments: .env.local\n✓ Ready in 163ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 36ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
+    },
+    {
+      "fixture": "next-hello",
+      "scenario": "grove",
+      "round": 3,
+      "index": 2,
+      "id": "next-hello-grove-r3-wt2",
+      "branch": "bench-grove-r3-wt2",
+      "path": "/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/runs/next-hello/grove/r3/main-worktrees/bench-grove-r3-wt2",
+      "steps": [
+        {
+          "name": "grove new",
+          "ms": 3495.295892000002,
+          "ok": true
+        }
+      ],
+      "manualSteps": 0,
+      "envPresent": true,
+      "depsPresentBeforeDev": true,
+      "depsPresentAfterDev": true,
+      "devCommand": "grove run -- pnpm dev",
+      "portEnv": 3002,
+      "expectedPort": 3002,
+      "printedPorts": [
+        3002
+      ],
+      "ready": true,
+      "readySeconds": 4.0399955690000064,
+      "readyPort": 3002,
+      "expectedServes": "own",
+      "wrongTarget": false,
+      "defaultPortServes": "nothing",
+      "failureReason": null,
+      "devExit": null,
+      "logTail": "$ next dev --turbopack\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3002\n- Network:       http://10.255.255.254:3002\n- Environments: .env.local\n✓ Ready in 168ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 31ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
+    },
+    {
+      "fixture": "next-hello",
+      "scenario": "plain",
+      "round": 3,
+      "index": 0,
+      "id": "next-hello-plain-r3-wt0",
+      "branch": "bench-plain-r3-wt0",
+      "path": "/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/runs/next-hello/plain/r3/main-worktrees/bench-plain-r3-wt0",
+      "steps": [
+        {
+          "name": "git worktree add",
+          "ms": 7.359506000000692,
+          "ok": true
+        }
+      ],
+      "manualSteps": 0,
+      "envPresent": false,
+      "depsPresentBeforeDev": false,
+      "depsPresentAfterDev": true,
+      "devCommand": "pnpm dev",
+      "portEnv": null,
+      "expectedPort": 3000,
+      "printedPorts": [
+        3002
+      ],
+      "ready": true,
+      "readySeconds": 3.939624183,
+      "readyPort": 3002,
+      "expectedServes": "other:next-hello-plain-r3-wt1",
+      "wrongTarget": true,
+      "defaultPortServes": "other:next-hello-plain-r3-wt1",
+      "failureReason": null,
+      "devExit": null,
+      "logTail": "is at: /home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/pnpm-store/v11\n  Virtual store is at:             node_modules/.pnpm\n✓ Lockfile passes supply-chain policies (76 entries in 3.2s)\nLockfile is up to date, resolution step is skipped\nPackages: +33\n+++++++++++++++++++++++++++++++++\nProgress: resolved 33, reused 33, downloaded 0, added 33, done\n\ndependencies:\n+ next 16.5.1\n+ react 18.3.1\n+ react-dom 18.3.1\n\ndevDependencies:\n+ @types/node 20.10.8\n+ @types/react 18.2.47\n+ @types/react-dom 18.2.18\n+ typescript 5.9.3\n\nDone in 3.3s using pnpm v12.11.2\n$ next dev --turbopack\n⚠ Port 3000 is in use by an unknown process, using available port 3002 instead.\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3002\n- Network:       http://10.255.255.254:3002\n✓ Ready in 197ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 29ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
+    },
+    {
+      "fixture": "next-hello",
+      "scenario": "plain",
+      "round": 3,
+      "index": 1,
+      "id": "next-hello-plain-r3-wt1",
+      "branch": "bench-plain-r3-wt1",
+      "path": "/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/runs/next-hello/plain/r3/main-worktrees/bench-plain-r3-wt1",
+      "steps": [
+        {
+          "name": "git worktree add",
+          "ms": 8.032615999996779,
+          "ok": true
+        }
+      ],
+      "manualSteps": 0,
+      "envPresent": false,
+      "depsPresentBeforeDev": false,
+      "depsPresentAfterDev": true,
+      "devCommand": "pnpm dev",
+      "portEnv": null,
+      "expectedPort": 3000,
+      "printedPorts": [
+        3000
+      ],
+      "ready": true,
+      "readySeconds": 3.681970346999995,
+      "readyPort": 3000,
+      "expectedServes": "own",
+      "wrongTarget": false,
+      "defaultPortServes": "own",
+      "failureReason": null,
+      "devExit": null,
+      "logTail": "the content-addressable store to the virtual store.\n  Content-addressable store is at: /home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/pnpm-store/v11\n  Virtual store is at:             node_modules/.pnpm\n✓ Lockfile passes supply-chain policies (76 entries in 3.1s)\nLockfile is up to date, resolution step is skipped\nPackages: +33\n+++++++++++++++++++++++++++++++++\nProgress: resolved 33, reused 33, downloaded 0, added 33, done\n\ndependencies:\n+ next 16.5.1\n+ react 18.3.1\n+ react-dom 18.3.1\n\ndevDependencies:\n+ @types/node 20.10.8\n+ @types/react 18.2.47\n+ @types/react-dom 18.2.18\n+ typescript 5.9.3\n\nDone in 3.2s using pnpm v12.11.2\n$ next dev --turbopack\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3000\n- Network:       http://10.255.255.254:3000\n✓ Ready in 176ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 30ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
+    },
+    {
+      "fixture": "next-hello",
+      "scenario": "plain",
+      "round": 3,
+      "index": 2,
+      "id": "next-hello-plain-r3-wt2",
+      "branch": "bench-plain-r3-wt2",
+      "path": "/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/runs/next-hello/plain/r3/main-worktrees/bench-plain-r3-wt2",
+      "steps": [
+        {
+          "name": "git worktree add",
+          "ms": 7.390950999993947,
+          "ok": true
+        }
+      ],
+      "manualSteps": 0,
+      "envPresent": false,
+      "depsPresentBeforeDev": false,
+      "depsPresentAfterDev": true,
+      "devCommand": "pnpm dev",
+      "portEnv": null,
+      "expectedPort": 3000,
+      "printedPorts": [
+        3001
+      ],
+      "ready": true,
+      "readySeconds": 3.940196563999998,
+      "readyPort": 3001,
+      "expectedServes": "other:next-hello-plain-r3-wt1",
+      "wrongTarget": true,
+      "defaultPortServes": "other:next-hello-plain-r3-wt1",
+      "failureReason": null,
+      "devExit": null,
+      "logTail": "is at: /home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/pnpm-store/v11\n  Virtual store is at:             node_modules/.pnpm\n✓ Lockfile passes supply-chain policies (76 entries in 3.2s)\nLockfile is up to date, resolution step is skipped\nPackages: +33\n+++++++++++++++++++++++++++++++++\nProgress: resolved 33, reused 33, downloaded 0, added 33, done\n\ndependencies:\n+ next 16.5.1\n+ react 18.3.1\n+ react-dom 18.3.1\n\ndevDependencies:\n+ @types/node 20.10.8\n+ @types/react 18.2.47\n+ @types/react-dom 18.2.18\n+ typescript 5.9.3\n\nDone in 3.2s using pnpm v12.11.2\n$ next dev --turbopack\n⚠ Port 3000 is in use by an unknown process, using available port 3001 instead.\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3001\n- Network:       http://10.255.255.254:3001\n✓ Ready in 233ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 29ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
+    },
+    {
+      "fixture": "next-hello",
+      "scenario": "manual",
+      "round": 3,
+      "index": 0,
+      "id": "next-hello-manual-r3-wt0",
+      "branch": "bench-manual-r3-wt0",
+      "path": "/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/runs/next-hello/manual/r3/main-worktrees/bench-manual-r3-wt0",
+      "steps": [
+        {
+          "name": "git worktree add",
+          "ms": 6.743076999999175,
+          "ok": true
+        },
+        {
+          "name": "pnpm install --frozen-lockfile",
+          "ms": 3582.672418000002,
+          "ok": true
+        },
+        {
+          "name": "cp .env.local",
+          "ms": 0.06132999999681488,
+          "ok": true
+        }
+      ],
+      "manualSteps": 2,
+      "envPresent": true,
+      "depsPresentBeforeDev": true,
+      "depsPresentAfterDev": true,
+      "devCommand": "pnpm dev",
+      "portEnv": null,
+      "expectedPort": 3000,
+      "printedPorts": [
+        3001
+      ],
+      "ready": true,
+      "readySeconds": 4.220254890999997,
+      "readyPort": 3001,
+      "expectedServes": "other:next-hello-manual-r3-wt1",
+      "wrongTarget": true,
+      "defaultPortServes": "other:next-hello-manual-r3-wt1",
+      "failureReason": null,
+      "devExit": null,
+      "logTail": "$ next dev --turbopack\n⚠ Port 3000 is in use by an unknown process, using available port 3001 instead.\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3001\n- Network:       http://10.255.255.254:3001\n- Environments: .env.local\n✓ Ready in 310ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 28ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
+    },
+    {
+      "fixture": "next-hello",
+      "scenario": "manual",
+      "round": 3,
+      "index": 1,
+      "id": "next-hello-manual-r3-wt1",
+      "branch": "bench-manual-r3-wt1",
+      "path": "/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/runs/next-hello/manual/r3/main-worktrees/bench-manual-r3-wt1",
+      "steps": [
+        {
+          "name": "git worktree add",
+          "ms": 6.9825979999950505,
+          "ok": true
+        },
+        {
+          "name": "pnpm install --frozen-lockfile",
+          "ms": 3385.992575000004,
+          "ok": true
+        },
+        {
+          "name": "cp .env.local",
+          "ms": 0.05455000000074506,
+          "ok": true
+        }
+      ],
+      "manualSteps": 2,
+      "envPresent": true,
+      "depsPresentBeforeDev": true,
+      "depsPresentAfterDev": true,
+      "devCommand": "pnpm dev",
+      "portEnv": null,
+      "expectedPort": 3000,
+      "printedPorts": [
+        3000
+      ],
+      "ready": true,
+      "readySeconds": 3.908403114000001,
+      "readyPort": 3000,
+      "expectedServes": "own",
+      "wrongTarget": false,
+      "defaultPortServes": "own",
+      "failureReason": null,
+      "devExit": null,
+      "logTail": "$ next dev --turbopack\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3000\n- Network:       http://10.255.255.254:3000\n- Environments: .env.local\n✓ Ready in 179ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 33ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
+    },
+    {
+      "fixture": "next-hello",
+      "scenario": "manual",
+      "round": 3,
+      "index": 2,
+      "id": "next-hello-manual-r3-wt2",
+      "branch": "bench-manual-r3-wt2",
+      "path": "/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/runs/next-hello/manual/r3/main-worktrees/bench-manual-r3-wt2",
+      "steps": [
+        {
+          "name": "git worktree add",
+          "ms": 6.522098000001279,
+          "ok": true
+        },
+        {
+          "name": "pnpm install --frozen-lockfile",
+          "ms": 3725.618328000004,
+          "ok": true
+        },
+        {
+          "name": "cp .env.local",
+          "ms": 0.09603999999671942,
+          "ok": true
+        }
+      ],
+      "manualSteps": 2,
+      "envPresent": true,
+      "depsPresentBeforeDev": true,
+      "depsPresentAfterDev": true,
+      "devCommand": "pnpm dev",
+      "portEnv": null,
+      "expectedPort": 3000,
+      "printedPorts": [
+        3002
+      ],
+      "ready": true,
+      "readySeconds": 4.2283421830000005,
+      "readyPort": 3002,
+      "expectedServes": "other:next-hello-manual-r3-wt1",
+      "wrongTarget": true,
+      "defaultPortServes": "other:next-hello-manual-r3-wt1",
+      "failureReason": null,
+      "devExit": null,
+      "logTail": "$ next dev --turbopack\n⚠ Port 3000 is in use by an unknown process, using available port 3002 instead.\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3002\n- Network:       http://10.255.255.254:3002\n- Environments: .env.local\n✓ Ready in 177ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 28ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
+    },
+    {
+      "fixture": "vite-react-ts",
+      "scenario": "plain",
+      "round": 1,
+      "index": 0,
+      "id": "vite-react-ts-plain-r1-wt0",
+      "branch": "bench-plain-r1-wt0",
+      "path": "/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/runs/vite-react-ts/plain/r1/main-worktrees/bench-plain-r1-wt0",
+      "steps": [
+        {
+          "name": "git worktree add",
+          "ms": 7.931409999997413,
+          "ok": true
+        }
+      ],
+      "manualSteps": 0,
+      "envPresent": false,
+      "depsPresentBeforeDev": false,
+      "depsPresentAfterDev": true,
+      "devCommand": "pnpm dev",
+      "portEnv": null,
+      "expectedPort": 5173,
+      "printedPorts": [
+        5174
+      ],
+      "ready": true,
+      "readySeconds": 2.531200932,
+      "readyPort": 5174,
+      "expectedServes": "other:vite-react-ts-plain-r1-wt1",
+      "wrongTarget": true,
+      "defaultPortServes": "other:vite-react-ts-plain-r1-wt1",
+      "failureReason": null,
+      "devExit": null,
+      "logTail": "? Verifying lockfile against supply-chain policies (92 entries)...\nPackages are hard linked from the content-addressable store to the virtual store.\n  Content-addressable store is at: /home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/pnpm-store/v11\n  Virtual store is at:             node_modules/.pnpm\n✓ Lockfile passes supply-chain policies (92 entries in 2.1s)\nLockfile is up to date, resolution step is skipped\nPackages: +28\n++++++++++++++++++++++++++++\nProgress: resolved 28, reused 28, downloaded 0, added 28, done\n\ndependencies:\n+ react 19.3.1\n+ react-dom 19.3.1\n\ndevDependencies:\n+ @types/node 26.6.11\n+ @types/react 19.3.3\n+ @types/react-dom 19.3.0\n+ @vitejs/plugin-react 6.3.1\n+ oxlint 1.97.0\n+ typescript 7.0.2\n+ vite 8.4.2\n\nDone in 2.2s using pnpm v12.11.2\n$ vite\nPort 5173 is in use, trying another one...\n\n  VITE v8.4.2  ready in 134 ms\n\n  ➜  Local:   http://localhost:5174/\n  ➜  Network: use --host to expose\n"
+    },
+    {
+      "fixture": "vite-react-ts",
+      "scenario": "plain",
+      "round": 1,
+      "index": 1,
+      "id": "vite-react-ts-plain-r1-wt1",
+      "branch": "bench-plain-r1-wt1",
+      "path": "/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/runs/vite-react-ts/plain/r1/main-worktrees/bench-plain-r1-wt1",
+      "steps": [
+        {
+          "name": "git worktree add",
+          "ms": 7.286022999993293,
+          "ok": true
+        }
+      ],
+      "manualSteps": 0,
+      "envPresent": false,
+      "depsPresentBeforeDev": false,
+      "depsPresentAfterDev": true,
+      "devCommand": "pnpm dev",
+      "portEnv": null,
+      "expectedPort": 5173,
+      "printedPorts": [
+        5173
+      ],
+      "ready": true,
+      "readySeconds": 2.2742005439999993,
+      "readyPort": 5173,
+      "expectedServes": "own",
+      "wrongTarget": false,
+      "defaultPortServes": "own",
+      "failureReason": null,
+      "devExit": null,
+      "logTail": "? Verifying lockfile against supply-chain policies (92 entries)...\nPackages are hard linked from the content-addressable store to the virtual store.\n  Content-addressable store is at: /home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/pnpm-store/v11\n  Virtual store is at:             node_modules/.pnpm\n✓ Lockfile passes supply-chain policies (92 entries in 1.9s)\nLockfile is up to date, resolution step is skipped\nPackages: +28\n++++++++++++++++++++++++++++\nProgress: resolved 28, reused 28, downloaded 0, added 28, done\n\ndependencies:\n+ react 19.3.1\n+ react-dom 19.3.1\n\ndevDependencies:\n+ @types/node 26.6.11\n+ @types/react 19.3.3\n+ @types/react-dom 19.3.0\n+ @vitejs/plugin-react 6.3.1\n+ oxlint 1.97.0\n+ typescript 7.0.2\n+ vite 8.4.2\n\nDone in 2s using pnpm v12.11.2\n$ vite\n\n  VITE v8.4.2  ready in 150 ms\n\n  ➜  Local:   http://localhost:5173/\n  ➜  Network: use --host to expose\n"
+    },
+    {
+      "fixture": "vite-react-ts",
+      "scenario": "plain",
+      "round": 1,
+      "index": 2,
+      "id": "vite-react-ts-plain-r1-wt2",
+      "branch": "bench-plain-r1-wt2",
+      "path": "/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/runs/vite-react-ts/plain/r1/main-worktrees/bench-plain-r1-wt2",
+      "steps": [
+        {
+          "name": "git worktree add",
+          "ms": 7.767689000000246,
+          "ok": true
+        }
+      ],
+      "manualSteps": 0,
+      "envPresent": false,
+      "depsPresentBeforeDev": false,
+      "depsPresentAfterDev": true,
+      "devCommand": "pnpm dev",
+      "portEnv": null,
+      "expectedPort": 5173,
+      "printedPorts": [
+        5175
+      ],
+      "ready": true,
+      "readySeconds": 2.530655693000001,
+      "readyPort": 5175,
+      "expectedServes": "other:vite-react-ts-plain-r1-wt1",
+      "wrongTarget": true,
+      "defaultPortServes": "other:vite-react-ts-plain-r1-wt1",
+      "failureReason": null,
+      "devExit": null,
+      "logTail": "? Verifying lockfile against supply-chain policies (92 entries)...\nPackages are hard linked from the content-addressable store to the virtual store.\n  Content-addressable store is at: /home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/pnpm-store/v11\n  Virtual store is at:             node_modules/.pnpm\n✓ Lockfile passes supply-chain policies (92 entries in 2.2s)\nLockfile is up to date, resolution step is skipped\nPackages: +28\n++++++++++++++++++++++++++++\nProgress: resolved 28, reused 28, downloaded 0, added 28, done\n\ndependencies:\n+ react 19.3.1\n+ react-dom 19.3.1\n\ndevDependencies:\n+ @types/node 26.6.11\n+ @types/react 19.3.3\n+ @types/react-dom 19.3.0\n+ @vitejs/plugin-react 6.3.1\n+ oxlint 1.97.0\n+ typescript 7.0.2\n+ vite 8.4.2\n\nDone in 2.2s using pnpm v12.11.2\n$ vite\nPort 5173 is in use, trying another one...\nPort 5174 is in use, trying another one...\n\n  VITE v8.4.2  ready in 130 ms\n\n  ➜  Local:   http://localhost:5175/\n  ➜  Network: use --host to expose\n"
+    },
+    {
+      "fixture": "vite-react-ts",
+      "scenario": "manual",
+      "round": 1,
+      "index": 0,
+      "id": "vite-react-ts-manual-r1-wt0",
+      "branch": "bench-manual-r1-wt0",
+      "path": "/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/runs/vite-react-ts/manual/r1/main-worktrees/bench-manual-r1-wt0",
+      "steps": [
+        {
+          "name": "git worktree add",
+          "ms": 7.852601999999024,
+          "ok": true
+        },
+        {
+          "name": "pnpm install --frozen-lockfile",
+          "ms": 2002.6917959999992,
+          "ok": true
+        },
+        {
+          "name": "cp .env.local",
+          "ms": 0.052179999998770654,
+          "ok": true
+        }
+      ],
+      "manualSteps": 2,
+      "envPresent": true,
+      "depsPresentBeforeDev": true,
+      "depsPresentAfterDev": true,
+      "devCommand": "pnpm dev",
+      "portEnv": null,
+      "expectedPort": 5173,
+      "printedPorts": [
+        5174
+      ],
+      "ready": true,
+      "readySeconds": 2.26687427,
+      "readyPort": 5174,
+      "expectedServes": "other:vite-react-ts-manual-r1-wt2",
+      "wrongTarget": true,
+      "defaultPortServes": "other:vite-react-ts-manual-r1-wt2",
+      "failureReason": null,
+      "devExit": null,
+      "logTail": "$ vite\nPort 5173 is in use, trying another one...\n\n  VITE v8.4.2  ready in 139 ms\n\n  ➜  Local:   http://localhost:5174/\n  ➜  Network: use --host to expose\n"
+    },
+    {
+      "fixture": "vite-react-ts",
+      "scenario": "manual",
+      "round": 1,
+      "index": 1,
+      "id": "vite-react-ts-manual-r1-wt1",
+      "branch": "bench-manual-r1-wt1",
+      "path": "/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/runs/vite-react-ts/manual/r1/main-worktrees/bench-manual-r1-wt1",
+      "steps": [
+        {
+          "name": "git worktree add",
+          "ms": 7.275622000001022,
+          "ok": true
+        },
+        {
+          "name": "pnpm install --frozen-lockfile",
+          "ms": 2215.2991410000104,
+          "ok": true
+        },
+        {
+          "name": "cp .env.local",
+          "ms": 0.060429999997722916,
+          "ok": true
+        }
+      ],
+      "manualSteps": 2,
+      "envPresent": true,
+      "depsPresentBeforeDev": true,
+      "depsPresentAfterDev": true,
+      "devCommand": "pnpm dev",
+      "portEnv": null,
+      "expectedPort": 5173,
+      "printedPorts": [
+        5175
+      ],
+      "ready": true,
+      "readySeconds": 2.4830793520000007,
+      "readyPort": 5175,
+      "expectedServes": "other:vite-react-ts-manual-r1-wt2",
+      "wrongTarget": true,
+      "defaultPortServes": "other:vite-react-ts-manual-r1-wt2",
+      "failureReason": null,
+      "devExit": null,
+      "logTail": "$ vite\nPort 5173 is in use, trying another one...\nPort 5174 is in use, trying another one...\n\n  VITE v8.4.2  ready in 135 ms\n\n  ➜  Local:   http://localhost:5175/\n  ➜  Network: use --host to expose\n"
+    },
+    {
+      "fixture": "vite-react-ts",
+      "scenario": "manual",
+      "round": 1,
+      "index": 2,
+      "id": "vite-react-ts-manual-r1-wt2",
+      "branch": "bench-manual-r1-wt2",
+      "path": "/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/runs/vite-react-ts/manual/r1/main-worktrees/bench-manual-r1-wt2",
+      "steps": [
+        {
+          "name": "git worktree add",
+          "ms": 7.651421999995364,
+          "ok": true
+        },
+        {
+          "name": "pnpm install --frozen-lockfile",
+          "ms": 2009.0911470000137,
+          "ok": true
+        },
+        {
+          "name": "cp .env.local",
+          "ms": 0.04291000000375789,
+          "ok": true
+        }
+      ],
+      "manualSteps": 2,
+      "envPresent": true,
+      "depsPresentBeforeDev": true,
+      "depsPresentAfterDev": true,
+      "devCommand": "pnpm dev",
+      "portEnv": null,
+      "expectedPort": 5173,
+      "printedPorts": [
+        5173
+      ],
+      "ready": true,
+      "readySeconds": 2.2681782680000033,
+      "readyPort": 5173,
+      "expectedServes": "own",
+      "wrongTarget": false,
+      "defaultPortServes": "own",
+      "failureReason": null,
+      "devExit": null,
+      "logTail": "$ vite\n\n  VITE v8.4.2  ready in 133 ms\n\n  ➜  Local:   http://localhost:5173/\n  ➜  Network: use --host to expose\n"
+    },
+    {
+      "fixture": "vite-react-ts",
+      "scenario": "grove",
+      "round": 1,
+      "index": 0,
+      "id": "vite-react-ts-grove-r1-wt0",
+      "branch": "bench-grove-r1-wt0",
+      "path": "/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/runs/vite-react-ts/grove/r1/main-worktrees/bench-grove-r1-wt0",
+      "steps": [
+        {
+          "name": "grove new",
+          "ms": 2240.4417359999934,
+          "ok": true
+        }
+      ],
+      "manualSteps": 0,
+      "envPresent": true,
+      "depsPresentBeforeDev": true,
+      "depsPresentAfterDev": true,
+      "devCommand": "grove run -- pnpm dev",
+      "portEnv": 3001,
+      "expectedPort": 3001,
+      "printedPorts": [
+        5174
+      ],
+      "ready": true,
+      "readySeconds": 2.5210590809999993,
+      "readyPort": 5174,
+      "expectedServes": "nothing",
+      "wrongTarget": false,
+      "defaultPortServes": "other:vite-react-ts-grove-r1-wt1",
+      "failureReason": null,
+      "devExit": null,
+      "logTail": "$ vite\nPort 5173 is in use, trying another one...\n\n  VITE v8.4.2  ready in 136 ms\n\n  ➜  Local:   http://localhost:5174/\n  ➜  Network: use --host to expose\n"
+    },
+    {
+      "fixture": "vite-react-ts",
+      "scenario": "grove",
+      "round": 1,
+      "index": 1,
+      "id": "vite-react-ts-grove-r1-wt1",
+      "branch": "bench-grove-r1-wt1",
+      "path": "/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/runs/vite-react-ts/grove/r1/main-worktrees/bench-grove-r1-wt1",
+      "steps": [
+        {
+          "name": "grove new",
+          "ms": 2232.288910999996,
+          "ok": true
+        }
+      ],
+      "manualSteps": 0,
+      "envPresent": true,
+      "depsPresentBeforeDev": true,
+      "depsPresentAfterDev": true,
+      "devCommand": "grove run -- pnpm dev",
+      "portEnv": 3003,
+      "expectedPort": 3003,
+      "printedPorts": [
+        5173
+      ],
+      "ready": true,
+      "readySeconds": 2.5164313970000074,
+      "readyPort": 5173,
+      "expectedServes": "nothing",
+      "wrongTarget": false,
+      "defaultPortServes": "own",
+      "failureReason": null,
+      "devExit": null,
+      "logTail": "$ vite\n\n  VITE v8.4.2  ready in 137 ms\n\n  ➜  Local:   http://localhost:5173/\n  ➜  Network: use --host to expose\n"
+    },
+    {
+      "fixture": "vite-react-ts",
+      "scenario": "grove",
+      "round": 1,
+      "index": 2,
+      "id": "vite-react-ts-grove-r1-wt2",
+      "branch": "bench-grove-r1-wt2",
+      "path": "/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/runs/vite-react-ts/grove/r1/main-worktrees/bench-grove-r1-wt2",
+      "steps": [
+        {
+          "name": "grove new",
+          "ms": 2565.3590910000057,
+          "ok": true
+        }
+      ],
+      "manualSteps": 0,
+      "envPresent": true,
+      "depsPresentBeforeDev": true,
+      "depsPresentAfterDev": true,
+      "devCommand": "grove run -- pnpm dev",
+      "portEnv": 3002,
+      "expectedPort": 3002,
+      "printedPorts": [
+        5175
+      ],
+      "ready": true,
+      "readySeconds": 2.8467567960000015,
+      "readyPort": 5175,
+      "expectedServes": "nothing",
+      "wrongTarget": false,
+      "defaultPortServes": "other:vite-react-ts-grove-r1-wt1",
+      "failureReason": null,
+      "devExit": null,
+      "logTail": "$ vite\nPort 5173 is in use, trying another one...\nPort 5174 is in use, trying another one...\n\n  VITE v8.4.2  ready in 133 ms\n\n  ➜  Local:   http://localhost:5175/\n  ➜  Network: use --host to expose\n"
+    },
+    {
+      "fixture": "vite-react-ts",
+      "scenario": "grove-port-flag",
+      "round": 1,
+      "index": 0,
+      "id": "vite-react-ts-grove-port-flag-r1-wt0",
+      "branch": "bench-grove-port-flag-r1-wt0",
+      "path": "/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/runs/vite-react-ts/grove-port-flag/r1/main-worktrees/bench-grove-port-flag-r1-wt0",
+      "steps": [
+        {
+          "name": "grove new",
+          "ms": 2376.0769940000027,
+          "ok": true
+        }
+      ],
+      "manualSteps": 0,
+      "envPresent": true,
+      "depsPresentBeforeDev": true,
+      "depsPresentAfterDev": true,
+      "devCommand": "grove run -- pnpm dev --port {{PORT}} --strictPort",
+      "portEnv": 3002,
+      "expectedPort": 3002,
+      "printedPorts": [
+        3002
+      ],
+      "ready": true,
+      "readySeconds": 2.6580038729999944,
+      "readyPort": 3002,
+      "expectedServes": "own",
+      "wrongTarget": false,
+      "defaultPortServes": "nothing",
+      "failureReason": null,
+      "devExit": null,
+      "logTail": "$ vite --port 3002 --strictPort\n\n  VITE v8.4.2  ready in 129 ms\n\n  ➜  Local:   http://localhost:3002/\n  ➜  Network: use --host to expose\n"
+    },
+    {
+      "fixture": "vite-react-ts",
+      "scenario": "grove-port-flag",
+      "round": 1,
+      "index": 1,
+      "id": "vite-react-ts-grove-port-flag-r1-wt1",
+      "branch": "bench-grove-port-flag-r1-wt1",
+      "path": "/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/runs/vite-react-ts/grove-port-flag/r1/main-worktrees/bench-grove-port-flag-r1-wt1",
+      "steps": [
+        {
+          "name": "grove new",
+          "ms": 2219.9446619999944,
+          "ok": true
+        }
+      ],
+      "manualSteps": 0,
+      "envPresent": true,
+      "depsPresentBeforeDev": true,
+      "depsPresentAfterDev": true,
+      "devCommand": "grove run -- pnpm dev --port {{PORT}} --strictPort",
+      "portEnv": 3001,
+      "expectedPort": 3001,
+      "printedPorts": [
+        3001
+      ],
+      "ready": true,
+      "readySeconds": 2.500832681,
+      "readyPort": 3001,
+      "expectedServes": "own",
+      "wrongTarget": false,
+      "defaultPortServes": "nothing",
+      "failureReason": null,
+      "devExit": null,
+      "logTail": "$ vite --port 3001 --strictPort\n\n  VITE v8.4.2  ready in 139 ms\n\n  ➜  Local:   http://localhost:3001/\n  ➜  Network: use --host to expose\n"
+    },
+    {
+      "fixture": "vite-react-ts",
+      "scenario": "grove-port-flag",
+      "round": 1,
+      "index": 2,
+      "id": "vite-react-ts-grove-port-flag-r1-wt2",
+      "branch": "bench-grove-port-flag-r1-wt2",
+      "path": "/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/runs/vite-react-ts/grove-port-flag/r1/main-worktrees/bench-grove-port-flag-r1-wt2",
+      "steps": [
+        {
+          "name": "grove new",
+          "ms": 2086.6786460000003,
+          "ok": true
+        }
+      ],
+      "manualSteps": 0,
+      "envPresent": true,
+      "depsPresentBeforeDev": true,
+      "depsPresentAfterDev": true,
+      "devCommand": "grove run -- pnpm dev --port {{PORT}} --strictPort",
+      "portEnv": 3003,
+      "expectedPort": 3003,
+      "printedPorts": [
+        3003
+      ],
+      "ready": true,
+      "readySeconds": 2.3717323409999955,
+      "readyPort": 3003,
+      "expectedServes": "own",
+      "wrongTarget": false,
+      "defaultPortServes": "nothing",
+      "failureReason": null,
+      "devExit": null,
+      "logTail": "$ vite --port 3003 --strictPort\n\n  VITE v8.4.2  ready in 135 ms\n\n  ➜  Local:   http://localhost:3003/\n  ➜  Network: use --host to expose\n"
+    },
+    {
+      "fixture": "vite-react-ts",
+      "scenario": "manual",
+      "round": 2,
+      "index": 0,
+      "id": "vite-react-ts-manual-r2-wt0",
+      "branch": "bench-manual-r2-wt0",
+      "path": "/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/runs/vite-react-ts/manual/r2/main-worktrees/bench-manual-r2-wt0",
+      "steps": [
+        {
+          "name": "git worktree add",
+          "ms": 8.541592000008677,
+          "ok": true
+        },
+        {
+          "name": "pnpm install --frozen-lockfile",
+          "ms": 1794.6109169999982,
+          "ok": true
+        },
+        {
+          "name": "cp .env.local",
+          "ms": 0.061780000003636815,
+          "ok": true
+        }
+      ],
+      "manualSteps": 2,
+      "envPresent": true,
+      "depsPresentBeforeDev": true,
+      "depsPresentAfterDev": true,
+      "devCommand": "pnpm dev",
+      "portEnv": null,
+      "expectedPort": 5173,
+      "printedPorts": [
+        5174
+      ],
+      "ready": true,
+      "readySeconds": 2.065998225999996,
+      "readyPort": 5174,
+      "expectedServes": "other:vite-react-ts-manual-r2-wt1",
+      "wrongTarget": true,
+      "defaultPortServes": "other:vite-react-ts-manual-r2-wt1",
+      "failureReason": null,
+      "devExit": null,
+      "logTail": "$ vite\nPort 5173 is in use, trying another one...\n\n  VITE v8.4.2  ready in 141 ms\n\n  ➜  Local:   http://localhost:5174/\n  ➜  Network: use --host to expose\n"
+    },
+    {
+      "fixture": "vite-react-ts",
+      "scenario": "manual",
+      "round": 2,
+      "index": 1,
+      "id": "vite-react-ts-manual-r2-wt1",
+      "branch": "bench-manual-r2-wt1",
+      "path": "/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/runs/vite-react-ts/manual/r2/main-worktrees/bench-manual-r2-wt1",
+      "steps": [
+        {
+          "name": "git worktree add",
+          "ms": 7.99072800000431,
+          "ok": true
+        },
+        {
+          "name": "pnpm install --frozen-lockfile",
+          "ms": 1795.4623690000008,
+          "ok": true
+        },
+        {
+          "name": "cp .env.local",
+          "ms": 0.0488199999963399,
+          "ok": true
+        }
+      ],
+      "manualSteps": 2,
+      "envPresent": true,
+      "depsPresentBeforeDev": true,
+      "depsPresentAfterDev": true,
+      "devCommand": "pnpm dev",
+      "portEnv": null,
+      "expectedPort": 5173,
+      "printedPorts": [
+        5173
+      ],
+      "ready": true,
+      "readySeconds": 2.061734727000003,
+      "readyPort": 5173,
+      "expectedServes": "own",
+      "wrongTarget": false,
+      "defaultPortServes": "own",
+      "failureReason": null,
+      "devExit": null,
+      "logTail": "$ vite\n\n  VITE v8.4.2  ready in 135 ms\n\n  ➜  Local:   http://localhost:5173/\n  ➜  Network: use --host to expose\n"
+    },
+    {
+      "fixture": "vite-react-ts",
+      "scenario": "manual",
+      "round": 2,
+      "index": 2,
+      "id": "vite-react-ts-manual-r2-wt2",
+      "branch": "bench-manual-r2-wt2",
+      "path": "/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/runs/vite-react-ts/manual/r2/main-worktrees/bench-manual-r2-wt2",
+      "steps": [
+        {
+          "name": "git worktree add",
+          "ms": 7.4578829999954905,
+          "ok": true
+        },
+        {
+          "name": "pnpm install --frozen-lockfile",
+          "ms": 1834.681429999997,
+          "ok": true
+        },
+        {
+          "name": "cp .env.local",
+          "ms": 0.06463999999687076,
+          "ok": true
+        }
+      ],
+      "manualSteps": 2,
+      "envPresent": true,
+      "depsPresentBeforeDev": true,
+      "depsPresentAfterDev": true,
+      "devCommand": "pnpm dev",
+      "portEnv": null,
+      "expectedPort": 5173,
+      "printedPorts": [
+        5175
+      ],
+      "ready": true,
+      "readySeconds": 2.0997268789999946,
+      "readyPort": 5175,
+      "expectedServes": "other:vite-react-ts-manual-r2-wt1",
+      "wrongTarget": true,
+      "defaultPortServes": "other:vite-react-ts-manual-r2-wt1",
+      "failureReason": null,
+      "devExit": null,
+      "logTail": "$ vite\nPort 5173 is in use, trying another one...\nPort 5174 is in use, trying another one...\n\n  VITE v8.4.2  ready in 140 ms\n\n  ➜  Local:   http://localhost:5175/\n  ➜  Network: use --host to expose\n"
+    },
+    {
+      "fixture": "vite-react-ts",
+      "scenario": "grove",
+      "round": 2,
+      "index": 0,
+      "id": "vite-react-ts-grove-r2-wt0",
+      "branch": "bench-grove-r2-wt0",
+      "path": "/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/runs/vite-react-ts/grove/r2/main-worktrees/bench-grove-r2-wt0",
+      "steps": [
+        {
+          "name": "grove new",
+          "ms": 2156.115849000009,
+          "ok": true
+        }
+      ],
+      "manualSteps": 0,
+      "envPresent": true,
+      "depsPresentBeforeDev": true,
+      "depsPresentAfterDev": true,
+      "devCommand": "grove run -- pnpm dev",
+      "portEnv": 3002,
+      "expectedPort": 3002,
+      "printedPorts": [
+        5174
+      ],
+      "ready": true,
+      "readySeconds": 2.4389961259999984,
+      "readyPort": 5174,
+      "expectedServes": "nothing",
+      "wrongTarget": false,
+      "defaultPortServes": "other:vite-react-ts-grove-r2-wt2",
+      "failureReason": null,
+      "devExit": null,
+      "logTail": "$ vite\nPort 5173 is in use, trying another one...\n\n  VITE v8.4.2  ready in 144 ms\n\n  ➜  Local:   http://localhost:5174/\n  ➜  Network: use --host to expose\n"
+    },
+    {
+      "fixture": "vite-react-ts",
+      "scenario": "grove",
+      "round": 2,
+      "index": 1,
+      "id": "vite-react-ts-grove-r2-wt1",
+      "branch": "bench-grove-r2-wt1",
+      "path": "/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/runs/vite-react-ts/grove/r2/main-worktrees/bench-grove-r2-wt1",
+      "steps": [
+        {
+          "name": "grove new",
+          "ms": 2174.7432400000107,
+          "ok": true
+        }
+      ],
+      "manualSteps": 0,
+      "envPresent": true,
+      "depsPresentBeforeDev": true,
+      "depsPresentAfterDev": true,
+      "devCommand": "grove run -- pnpm dev",
+      "portEnv": 3003,
+      "expectedPort": 3003,
+      "printedPorts": [
+        5175
+      ],
+      "ready": true,
+      "readySeconds": 2.4572604710000014,
+      "readyPort": 5175,
+      "expectedServes": "nothing",
+      "wrongTarget": false,
+      "defaultPortServes": "other:vite-react-ts-grove-r2-wt2",
+      "failureReason": null,
+      "devExit": null,
+      "logTail": "$ vite\nPort 5173 is in use, trying another one...\nPort 5174 is in use, trying another one...\n\n  VITE v8.4.2  ready in 140 ms\n\n  ➜  Local:   http://localhost:5175/\n  ➜  Network: use --host to expose\n"
+    },
+    {
+      "fixture": "vite-react-ts",
+      "scenario": "grove",
+      "round": 2,
+      "index": 2,
+      "id": "vite-react-ts-grove-r2-wt2",
+      "branch": "bench-grove-r2-wt2",
+      "path": "/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/runs/vite-react-ts/grove/r2/main-worktrees/bench-grove-r2-wt2",
+      "steps": [
+        {
+          "name": "grove new",
+          "ms": 2036.8706289999973,
+          "ok": true
+        }
+      ],
+      "manualSteps": 0,
+      "envPresent": true,
+      "depsPresentBeforeDev": true,
+      "depsPresentAfterDev": true,
+      "devCommand": "grove run -- pnpm dev",
+      "portEnv": 3001,
+      "expectedPort": 3001,
+      "printedPorts": [
+        5173
+      ],
+      "ready": true,
+      "readySeconds": 2.3213863649999986,
+      "readyPort": 5173,
+      "expectedServes": "nothing",
+      "wrongTarget": false,
+      "defaultPortServes": "own",
+      "failureReason": null,
+      "devExit": null,
+      "logTail": "$ vite\n\n  VITE v8.4.2  ready in 136 ms\n\n  ➜  Local:   http://localhost:5173/\n  ➜  Network: use --host to expose\n"
+    },
+    {
+      "fixture": "vite-react-ts",
+      "scenario": "grove-port-flag",
+      "round": 2,
+      "index": 0,
+      "id": "vite-react-ts-grove-port-flag-r2-wt0",
+      "branch": "bench-grove-port-flag-r2-wt0",
+      "path": "/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/runs/vite-react-ts/grove-port-flag/r2/main-worktrees/bench-grove-port-flag-r2-wt0",
+      "steps": [
+        {
+          "name": "grove new",
+          "ms": 2102.813024999996,
+          "ok": true
+        }
+      ],
+      "manualSteps": 0,
+      "envPresent": true,
+      "depsPresentBeforeDev": true,
+      "depsPresentAfterDev": true,
+      "devCommand": "grove run -- pnpm dev --port {{PORT}} --strictPort",
+      "portEnv": 3001,
+      "expectedPort": 3001,
+      "printedPorts": [
+        3001
+      ],
+      "ready": true,
+      "readySeconds": 2.384465586999999,
+      "readyPort": 3001,
+      "expectedServes": "own",
+      "wrongTarget": false,
+      "defaultPortServes": "nothing",
+      "failureReason": null,
+      "devExit": null,
+      "logTail": "$ vite --port 3001 --strictPort\n\n  VITE v8.4.2  ready in 137 ms\n\n  ➜  Local:   http://localhost:3001/\n  ➜  Network: use --host to expose\n"
+    },
+    {
+      "fixture": "vite-react-ts",
+      "scenario": "grove-port-flag",
+      "round": 2,
+      "index": 1,
+      "id": "vite-react-ts-grove-port-flag-r2-wt1",
+      "branch": "bench-grove-port-flag-r2-wt1",
+      "path": "/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/runs/vite-react-ts/grove-port-flag/r2/main-worktrees/bench-grove-port-flag-r2-wt1",
+      "steps": [
+        {
+          "name": "grove new",
+          "ms": 2173.9488999999885,
+          "ok": true
+        }
+      ],
+      "manualSteps": 0,
+      "envPresent": true,
+      "depsPresentBeforeDev": true,
+      "depsPresentAfterDev": true,
+      "devCommand": "grove run -- pnpm dev --port {{PORT}} --strictPort",
+      "portEnv": 3002,
+      "expectedPort": 3002,
+      "printedPorts": [
+        3002
+      ],
+      "ready": true,
+      "readySeconds": 2.455970761000004,
+      "readyPort": 3002,
+      "expectedServes": "own",
+      "wrongTarget": false,
+      "defaultPortServes": "nothing",
+      "failureReason": null,
+      "devExit": null,
+      "logTail": "$ vite --port 3002 --strictPort\n\n  VITE v8.4.2  ready in 134 ms\n\n  ➜  Local:   http://localhost:3002/\n  ➜  Network: use --host to expose\n"
+    },
+    {
+      "fixture": "vite-react-ts",
+      "scenario": "grove-port-flag",
+      "round": 2,
+      "index": 2,
+      "id": "vite-react-ts-grove-port-flag-r2-wt2",
+      "branch": "bench-grove-port-flag-r2-wt2",
+      "path": "/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/runs/vite-react-ts/grove-port-flag/r2/main-worktrees/bench-grove-port-flag-r2-wt2",
+      "steps": [
+        {
+          "name": "grove new",
+          "ms": 2099.340805999993,
+          "ok": true
+        }
+      ],
+      "manualSteps": 0,
+      "envPresent": true,
+      "depsPresentBeforeDev": true,
+      "depsPresentAfterDev": true,
+      "devCommand": "grove run -- pnpm dev --port {{PORT}} --strictPort",
+      "portEnv": 3003,
+      "expectedPort": 3003,
+      "printedPorts": [
+        3003
+      ],
+      "ready": true,
+      "readySeconds": 2.3827659859999986,
+      "readyPort": 3003,
+      "expectedServes": "own",
+      "wrongTarget": false,
+      "defaultPortServes": "nothing",
+      "failureReason": null,
+      "devExit": null,
+      "logTail": "$ vite --port 3003 --strictPort\n\n  VITE v8.4.2  ready in 134 ms\n\n  ➜  Local:   http://localhost:3003/\n  ➜  Network: use --host to expose\n"
+    },
+    {
+      "fixture": "vite-react-ts",
+      "scenario": "plain",
+      "round": 2,
+      "index": 0,
+      "id": "vite-react-ts-plain-r2-wt0",
+      "branch": "bench-plain-r2-wt0",
+      "path": "/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/runs/vite-react-ts/plain/r2/main-worktrees/bench-plain-r2-wt0",
+      "steps": [
+        {
+          "name": "git worktree add",
+          "ms": 8.095365000001038,
+          "ok": true
+        }
+      ],
+      "manualSteps": 0,
+      "envPresent": false,
+      "depsPresentBeforeDev": false,
+      "depsPresentAfterDev": true,
+      "devCommand": "pnpm dev",
+      "portEnv": null,
+      "expectedPort": 5173,
+      "printedPorts": [
+        5175
+      ],
+      "ready": true,
+      "readySeconds": 3.2813786880000118,
+      "readyPort": 5175,
+      "expectedServes": "other:vite-react-ts-plain-r2-wt2",
+      "wrongTarget": true,
+      "defaultPortServes": "other:vite-react-ts-plain-r2-wt2",
+      "failureReason": null,
+      "devExit": null,
+      "logTail": "? Verifying lockfile against supply-chain policies (92 entries)...\nPackages are hard linked from the content-addressable store to the virtual store.\n  Content-addressable store is at: /home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/pnpm-store/v11\n  Virtual store is at:             node_modules/.pnpm\n✓ Lockfile passes supply-chain policies (92 entries in 2.9s)\nLockfile is up to date, resolution step is skipped\nPackages: +28\n++++++++++++++++++++++++++++\nProgress: resolved 28, reused 28, downloaded 0, added 28, done\n\ndependencies:\n+ react 19.3.1\n+ react-dom 19.3.1\n\ndevDependencies:\n+ @types/node 26.6.11\n+ @types/react 19.3.3\n+ @types/react-dom 19.3.0\n+ @vitejs/plugin-react 6.3.1\n+ oxlint 1.97.0\n+ typescript 7.0.2\n+ vite 8.4.2\n\nDone in 2.9s using pnpm v12.11.2\n$ vite\nPort 5173 is in use, trying another one...\nPort 5174 is in use, trying another one...\n\n  VITE v8.4.2  ready in 133 ms\n\n  ➜  Local:   http://localhost:5175/\n  ➜  Network: use --host to expose\n"
+    },
+    {
+      "fixture": "vite-react-ts",
+      "scenario": "plain",
+      "round": 2,
+      "index": 1,
+      "id": "vite-react-ts-plain-r2-wt1",
+      "branch": "bench-plain-r2-wt1",
+      "path": "/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/runs/vite-react-ts/plain/r2/main-worktrees/bench-plain-r2-wt1",
+      "steps": [
+        {
+          "name": "git worktree add",
+          "ms": 8.478766000000178,
+          "ok": true
+        }
+      ],
+      "manualSteps": 0,
+      "envPresent": false,
+      "depsPresentBeforeDev": false,
+      "depsPresentAfterDev": true,
+      "devCommand": "pnpm dev",
+      "portEnv": null,
+      "expectedPort": 5173,
+      "printedPorts": [
+        5174
+      ],
+      "ready": true,
+      "readySeconds": 2.5307385919999943,
+      "readyPort": 5174,
+      "expectedServes": "other:vite-react-ts-plain-r2-wt2",
+      "wrongTarget": true,
+      "defaultPortServes": "other:vite-react-ts-plain-r2-wt2",
+      "failureReason": null,
+      "devExit": null,
+      "logTail": "? Verifying lockfile against supply-chain policies (92 entries)...\nPackages are hard linked from the content-addressable store to the virtual store.\n  Content-addressable store is at: /home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/pnpm-store/v11\n  Virtual store is at:             node_modules/.pnpm\n✓ Lockfile passes supply-chain policies (92 entries in 2.2s)\nLockfile is up to date, resolution step is skipped\nPackages: +28\n++++++++++++++++++++++++++++\nProgress: resolved 28, reused 28, downloaded 0, added 28, done\n\ndependencies:\n+ react 19.3.1\n+ react-dom 19.3.1\n\ndevDependencies:\n+ @types/node 26.6.11\n+ @types/react 19.3.3\n+ @types/react-dom 19.3.0\n+ @vitejs/plugin-react 6.3.1\n+ oxlint 1.97.0\n+ typescript 7.0.2\n+ vite 8.4.2\n\nDone in 2.3s using pnpm v12.11.2\n$ vite\nPort 5173 is in use, trying another one...\n\n  VITE v8.4.2  ready in 137 ms\n\n  ➜  Local:   http://localhost:5174/\n  ➜  Network: use --host to expose\n"
+    },
+    {
+      "fixture": "vite-react-ts",
+      "scenario": "plain",
+      "round": 2,
+      "index": 2,
+      "id": "vite-react-ts-plain-r2-wt2",
+      "branch": "bench-plain-r2-wt2",
+      "path": "/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/runs/vite-react-ts/plain/r2/main-worktrees/bench-plain-r2-wt2",
+      "steps": [
+        {
+          "name": "git worktree add",
+          "ms": 7.978203999999096,
+          "ok": true
+        }
+      ],
+      "manualSteps": 0,
+      "envPresent": false,
+      "depsPresentBeforeDev": false,
+      "depsPresentAfterDev": true,
+      "devCommand": "pnpm dev",
+      "portEnv": null,
+      "expectedPort": 5173,
+      "printedPorts": [
+        5173
+      ],
+      "ready": true,
+      "readySeconds": 2.5261756519999907,
+      "readyPort": 5173,
+      "expectedServes": "own",
+      "wrongTarget": false,
+      "defaultPortServes": "own",
+      "failureReason": null,
+      "devExit": null,
+      "logTail": "? Verifying lockfile against supply-chain policies (92 entries)...\nPackages are hard linked from the content-addressable store to the virtual store.\n  Content-addressable store is at: /home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/pnpm-store/v11\n  Virtual store is at:             node_modules/.pnpm\n✓ Lockfile passes supply-chain policies (92 entries in 2.2s)\nLockfile is up to date, resolution step is skipped\nPackages: +28\n++++++++++++++++++++++++++++\nProgress: resolved 28, reused 28, downloaded 0, added 28, done\n\ndependencies:\n+ react 19.3.1\n+ react-dom 19.3.1\n\ndevDependencies:\n+ @types/node 26.6.11\n+ @types/react 19.3.3\n+ @types/react-dom 19.3.0\n+ @vitejs/plugin-react 6.3.1\n+ oxlint 1.97.0\n+ typescript 7.0.2\n+ vite 8.4.2\n\nDone in 2.2s using pnpm v12.11.2\n$ vite\n\n  VITE v8.4.2  ready in 140 ms\n\n  ➜  Local:   http://localhost:5173/\n  ➜  Network: use --host to expose\n"
+    },
+    {
+      "fixture": "vite-react-ts",
+      "scenario": "grove",
+      "round": 3,
+      "index": 0,
+      "id": "vite-react-ts-grove-r3-wt0",
+      "branch": "bench-grove-r3-wt0",
+      "path": "/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/runs/vite-react-ts/grove/r3/main-worktrees/bench-grove-r3-wt0",
+      "steps": [
+        {
+          "name": "grove new",
+          "ms": 2220.4184430000023,
+          "ok": true
+        }
+      ],
+      "manualSteps": 0,
+      "envPresent": true,
+      "depsPresentBeforeDev": true,
+      "depsPresentAfterDev": true,
+      "devCommand": "grove run -- pnpm dev",
+      "portEnv": 3003,
+      "expectedPort": 3003,
+      "printedPorts": [
+        5174
+      ],
+      "ready": true,
+      "readySeconds": 2.503131128000008,
+      "readyPort": 5174,
+      "expectedServes": "nothing",
+      "wrongTarget": false,
+      "defaultPortServes": "other:vite-react-ts-grove-r3-wt2",
+      "failureReason": null,
+      "devExit": null,
+      "logTail": "$ vite\nPort 5173 is in use, trying another one...\n\n  VITE v8.4.2  ready in 135 ms\n\n  ➜  Local:   http://localhost:5174/\n  ➜  Network: use --host to expose\n"
+    },
+    {
+      "fixture": "vite-react-ts",
+      "scenario": "grove",
+      "round": 3,
+      "index": 1,
+      "id": "vite-react-ts-grove-r3-wt1",
+      "branch": "bench-grove-r3-wt1",
+      "path": "/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/runs/vite-react-ts/grove/r3/main-worktrees/bench-grove-r3-wt1",
+      "steps": [
+        {
+          "name": "grove new",
+          "ms": 2461.7997640000103,
+          "ok": true
+        }
+      ],
+      "manualSteps": 0,
+      "envPresent": true,
+      "depsPresentBeforeDev": true,
+      "depsPresentAfterDev": true,
+      "devCommand": "grove run -- pnpm dev",
+      "portEnv": 3001,
+      "expectedPort": 3001,
+      "printedPorts": [
+        5175
+      ],
+      "ready": true,
+      "readySeconds": 2.742758479000011,
+      "readyPort": 5175,
+      "expectedServes": "nothing",
+      "wrongTarget": false,
+      "defaultPortServes": "other:vite-react-ts-grove-r3-wt2",
+      "failureReason": null,
+      "devExit": null,
+      "logTail": "$ vite\nPort 5173 is in use, trying another one...\nPort 5174 is in use, trying another one...\n\n  VITE v8.4.2  ready in 132 ms\n\n  ➜  Local:   http://localhost:5175/\n  ➜  Network: use --host to expose\n"
+    },
+    {
+      "fixture": "vite-react-ts",
+      "scenario": "grove",
+      "round": 3,
+      "index": 2,
+      "id": "vite-react-ts-grove-r3-wt2",
+      "branch": "bench-grove-r3-wt2",
+      "path": "/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/runs/vite-react-ts/grove/r3/main-worktrees/bench-grove-r3-wt2",
+      "steps": [
+        {
+          "name": "grove new",
+          "ms": 2035.1830749999936,
+          "ok": true
+        }
+      ],
+      "manualSteps": 0,
+      "envPresent": true,
+      "depsPresentBeforeDev": true,
+      "depsPresentAfterDev": true,
+      "devCommand": "grove run -- pnpm dev",
+      "portEnv": 3002,
+      "expectedPort": 3002,
+      "printedPorts": [
+        5173
+      ],
+      "ready": true,
+      "readySeconds": 2.3196263600000093,
+      "readyPort": 5173,
+      "expectedServes": "nothing",
+      "wrongTarget": false,
+      "defaultPortServes": "own",
+      "failureReason": null,
+      "devExit": null,
+      "logTail": "$ vite\n\n  VITE v8.4.2  ready in 140 ms\n\n  ➜  Local:   http://localhost:5173/\n  ➜  Network: use --host to expose\n"
+    },
+    {
+      "fixture": "vite-react-ts",
+      "scenario": "grove-port-flag",
+      "round": 3,
+      "index": 0,
+      "id": "vite-react-ts-grove-port-flag-r3-wt0",
+      "branch": "bench-grove-port-flag-r3-wt0",
+      "path": "/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/runs/vite-react-ts/grove-port-flag/r3/main-worktrees/bench-grove-port-flag-r3-wt0",
+      "steps": [
+        {
+          "name": "grove new",
+          "ms": 2349.5460109999985,
+          "ok": true
+        }
+      ],
+      "manualSteps": 0,
+      "envPresent": true,
+      "depsPresentBeforeDev": true,
+      "depsPresentAfterDev": true,
+      "devCommand": "grove run -- pnpm dev --port {{PORT}} --strictPort",
+      "portEnv": 3001,
+      "expectedPort": 3001,
+      "printedPorts": [
+        3001
+      ],
+      "ready": true,
+      "readySeconds": 2.6307048480000086,
+      "readyPort": 3001,
+      "expectedServes": "own",
+      "wrongTarget": false,
+      "defaultPortServes": "nothing",
+      "failureReason": null,
+      "devExit": null,
+      "logTail": "$ vite --port 3001 --strictPort\n\n  VITE v8.4.2  ready in 143 ms\n\n  ➜  Local:   http://localhost:3001/\n  ➜  Network: use --host to expose\n"
+    },
+    {
+      "fixture": "vite-react-ts",
+      "scenario": "grove-port-flag",
+      "round": 3,
+      "index": 1,
+      "id": "vite-react-ts-grove-port-flag-r3-wt1",
+      "branch": "bench-grove-port-flag-r3-wt1",
+      "path": "/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/runs/vite-react-ts/grove-port-flag/r3/main-worktrees/bench-grove-port-flag-r3-wt1",
+      "steps": [
+        {
+          "name": "grove new",
+          "ms": 2209.4190709999966,
+          "ok": true
+        }
+      ],
+      "manualSteps": 0,
+      "envPresent": true,
+      "depsPresentBeforeDev": true,
+      "depsPresentAfterDev": true,
+      "devCommand": "grove run -- pnpm dev --port {{PORT}} --strictPort",
+      "portEnv": 3003,
+      "expectedPort": 3003,
+      "printedPorts": [
+        3003
+      ],
+      "ready": true,
+      "readySeconds": 2.4922245949999926,
+      "readyPort": 3003,
+      "expectedServes": "own",
+      "wrongTarget": false,
+      "defaultPortServes": "nothing",
+      "failureReason": null,
+      "devExit": null,
+      "logTail": "$ vite --port 3003 --strictPort\n\n  VITE v8.4.2  ready in 139 ms\n\n  ➜  Local:   http://localhost:3003/\n  ➜  Network: use --host to expose\n"
+    },
+    {
+      "fixture": "vite-react-ts",
+      "scenario": "grove-port-flag",
+      "round": 3,
+      "index": 2,
+      "id": "vite-react-ts-grove-port-flag-r3-wt2",
+      "branch": "bench-grove-port-flag-r3-wt2",
+      "path": "/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/runs/vite-react-ts/grove-port-flag/r3/main-worktrees/bench-grove-port-flag-r3-wt2",
+      "steps": [
+        {
+          "name": "grove new",
+          "ms": 2651.500946999993,
+          "ok": true
+        }
+      ],
+      "manualSteps": 0,
+      "envPresent": true,
+      "depsPresentBeforeDev": true,
+      "depsPresentAfterDev": true,
+      "devCommand": "grove run -- pnpm dev --port {{PORT}} --strictPort",
+      "portEnv": 3002,
+      "expectedPort": 3002,
+      "printedPorts": [
+        3002
+      ],
+      "ready": true,
+      "readySeconds": 2.9333336039999995,
+      "readyPort": 3002,
+      "expectedServes": "own",
+      "wrongTarget": false,
+      "defaultPortServes": "nothing",
+      "failureReason": null,
+      "devExit": null,
+      "logTail": "$ vite --port 3002 --strictPort\n\n  VITE v8.4.2  ready in 135 ms\n\n  ➜  Local:   http://localhost:3002/\n  ➜  Network: use --host to expose\n"
+    },
+    {
+      "fixture": "vite-react-ts",
+      "scenario": "plain",
+      "round": 3,
+      "index": 0,
+      "id": "vite-react-ts-plain-r3-wt0",
+      "branch": "bench-plain-r3-wt0",
+      "path": "/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/runs/vite-react-ts/plain/r3/main-worktrees/bench-plain-r3-wt0",
+      "steps": [
+        {
+          "name": "git worktree add",
+          "ms": 8.125166999991052,
+          "ok": true
+        }
+      ],
+      "manualSteps": 0,
+      "envPresent": false,
+      "depsPresentBeforeDev": false,
+      "depsPresentAfterDev": true,
+      "devCommand": "pnpm dev",
+      "portEnv": null,
+      "expectedPort": 5173,
+      "printedPorts": [
+        5175
+      ],
+      "ready": true,
+      "readySeconds": 2.2799310830000032,
+      "readyPort": 5175,
+      "expectedServes": "other:vite-react-ts-plain-r3-wt2",
+      "wrongTarget": true,
+      "defaultPortServes": "other:vite-react-ts-plain-r3-wt2",
+      "failureReason": null,
+      "devExit": null,
+      "logTail": "? Verifying lockfile against supply-chain policies (92 entries)...\nPackages are hard linked from the content-addressable store to the virtual store.\n  Content-addressable store is at: /home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/pnpm-store/v11\n  Virtual store is at:             node_modules/.pnpm\n✓ Lockfile passes supply-chain policies (92 entries in 2s)\nLockfile is up to date, resolution step is skipped\nPackages: +28\n++++++++++++++++++++++++++++\nProgress: resolved 28, reused 28, downloaded 0, added 28, done\n\ndependencies:\n+ react 19.3.1\n+ react-dom 19.3.1\n\ndevDependencies:\n+ @types/node 26.6.11\n+ @types/react 19.3.3\n+ @types/react-dom 19.3.0\n+ @vitejs/plugin-react 6.3.1\n+ oxlint 1.97.0\n+ typescript 7.0.2\n+ vite 8.4.2\n\nDone in 2s using pnpm v12.11.2\n$ vite\nPort 5173 is in use, trying another one...\nPort 5174 is in use, trying another one...\n\n  VITE v8.4.2  ready in 143 ms\n\n  ➜  Local:   http://localhost:5175/\n  ➜  Network: use --host to expose\n"
+    },
+    {
+      "fixture": "vite-react-ts",
+      "scenario": "plain",
+      "round": 3,
+      "index": 1,
+      "id": "vite-react-ts-plain-r3-wt1",
+      "branch": "bench-plain-r3-wt1",
+      "path": "/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/runs/vite-react-ts/plain/r3/main-worktrees/bench-plain-r3-wt1",
+      "steps": [
+        {
+          "name": "git worktree add",
+          "ms": 7.384523000000627,
+          "ok": true
+        }
+      ],
+      "manualSteps": 0,
+      "envPresent": false,
+      "depsPresentBeforeDev": false,
+      "depsPresentAfterDev": true,
+      "devCommand": "pnpm dev",
+      "portEnv": null,
+      "expectedPort": 5173,
+      "printedPorts": [
+        5174
+      ],
+      "ready": true,
+      "readySeconds": 2.2785442659999973,
+      "readyPort": 5174,
+      "expectedServes": "other:vite-react-ts-plain-r3-wt2",
+      "wrongTarget": true,
+      "defaultPortServes": "other:vite-react-ts-plain-r3-wt2",
+      "failureReason": null,
+      "devExit": null,
+      "logTail": "? Verifying lockfile against supply-chain policies (92 entries)...\nPackages are hard linked from the content-addressable store to the virtual store.\n  Content-addressable store is at: /home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/pnpm-store/v11\n  Virtual store is at:             node_modules/.pnpm\n✓ Lockfile passes supply-chain policies (92 entries in 1.9s)\nLockfile is up to date, resolution step is skipped\nPackages: +28\n++++++++++++++++++++++++++++\nProgress: resolved 28, reused 28, downloaded 0, added 28, done\n\ndependencies:\n+ react 19.3.1\n+ react-dom 19.3.1\n\ndevDependencies:\n+ @types/node 26.6.11\n+ @types/react 19.3.3\n+ @types/react-dom 19.3.0\n+ @vitejs/plugin-react 6.3.1\n+ oxlint 1.97.0\n+ typescript 7.0.2\n+ vite 8.4.2\n\nDone in 1.9s using pnpm v12.11.2\n$ vite\nPort 5173 is in use, trying another one...\n\n  VITE v8.4.2  ready in 149 ms\n\n  ➜  Local:   http://localhost:5174/\n  ➜  Network: use --host to expose\n"
+    },
+    {
+      "fixture": "vite-react-ts",
+      "scenario": "plain",
+      "round": 3,
+      "index": 2,
+      "id": "vite-react-ts-plain-r3-wt2",
+      "branch": "bench-plain-r3-wt2",
+      "path": "/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/runs/vite-react-ts/plain/r3/main-worktrees/bench-plain-r3-wt2",
+      "steps": [
+        {
+          "name": "git worktree add",
+          "ms": 8.129073999996763,
+          "ok": true
+        }
+      ],
+      "manualSteps": 0,
+      "envPresent": false,
+      "depsPresentBeforeDev": false,
+      "depsPresentAfterDev": true,
+      "devCommand": "pnpm dev",
+      "portEnv": null,
+      "expectedPort": 5173,
+      "printedPorts": [
+        5173
+      ],
+      "ready": true,
+      "readySeconds": 2.2752432439999977,
+      "readyPort": 5173,
+      "expectedServes": "own",
+      "wrongTarget": false,
+      "defaultPortServes": "own",
+      "failureReason": null,
+      "devExit": null,
+      "logTail": "? Verifying lockfile against supply-chain policies (92 entries)...\nPackages are hard linked from the content-addressable store to the virtual store.\n  Content-addressable store is at: /home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/pnpm-store/v11\n  Virtual store is at:             node_modules/.pnpm\n✓ Lockfile passes supply-chain policies (92 entries in 1.9s)\nLockfile is up to date, resolution step is skipped\nPackages: +28\n++++++++++++++++++++++++++++\nProgress: resolved 28, reused 28, downloaded 0, added 28, done\n\ndependencies:\n+ react 19.3.1\n+ react-dom 19.3.1\n\ndevDependencies:\n+ @types/node 26.6.11\n+ @types/react 19.3.3\n+ @types/react-dom 19.3.0\n+ @vitejs/plugin-react 6.3.1\n+ oxlint 1.97.0\n+ typescript 7.0.2\n+ vite 8.4.2\n\nDone in 1.9s using pnpm v12.11.2\n$ vite\n\n  VITE v8.4.2  ready in 147 ms\n\n  ➜  Local:   http://localhost:5173/\n  ➜  Network: use --host to expose\n"
+    },
+    {
+      "fixture": "vite-react-ts",
+      "scenario": "manual",
+      "round": 3,
+      "index": 0,
+      "id": "vite-react-ts-manual-r3-wt0",
+      "branch": "bench-manual-r3-wt0",
+      "path": "/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/runs/vite-react-ts/manual/r3/main-worktrees/bench-manual-r3-wt0",
+      "steps": [
+        {
+          "name": "git worktree add",
+          "ms": 8.143696999992244,
+          "ok": true
+        },
+        {
+          "name": "pnpm install --frozen-lockfile",
+          "ms": 1920.9436270000006,
+          "ok": true
+        },
+        {
+          "name": "cp .env.local",
+          "ms": 0.08504000000539236,
+          "ok": true
+        }
+      ],
+      "manualSteps": 2,
+      "envPresent": true,
+      "depsPresentBeforeDev": true,
+      "depsPresentAfterDev": true,
+      "devCommand": "pnpm dev",
+      "portEnv": null,
+      "expectedPort": 5173,
+      "printedPorts": [
+        5174
+      ],
+      "ready": true,
+      "readySeconds": 2.1876531160000012,
+      "readyPort": 5174,
+      "expectedServes": "other:vite-react-ts-manual-r3-wt2",
+      "wrongTarget": true,
+      "defaultPortServes": "other:vite-react-ts-manual-r3-wt2",
+      "failureReason": null,
+      "devExit": null,
+      "logTail": "$ vite\nPort 5173 is in use, trying another one...\n\n  VITE v8.4.2  ready in 158 ms\n\n  ➜  Local:   http://localhost:5174/\n  ➜  Network: use --host to expose\n"
+    },
+    {
+      "fixture": "vite-react-ts",
+      "scenario": "manual",
+      "round": 3,
+      "index": 1,
+      "id": "vite-react-ts-manual-r3-wt1",
+      "branch": "bench-manual-r3-wt1",
+      "path": "/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/runs/vite-react-ts/manual/r3/main-worktrees/bench-manual-r3-wt1",
+      "steps": [
+        {
+          "name": "git worktree add",
+          "ms": 7.692500000004657,
+          "ok": true
+        },
+        {
+          "name": "pnpm install --frozen-lockfile",
+          "ms": 2089.026438999994,
+          "ok": true
+        },
+        {
+          "name": "cp .env.local",
+          "ms": 0.05311000000801869,
+          "ok": true
+        }
+      ],
+      "manualSteps": 2,
+      "envPresent": true,
+      "depsPresentBeforeDev": true,
+      "depsPresentAfterDev": true,
+      "devCommand": "pnpm dev",
+      "portEnv": null,
+      "expectedPort": 5173,
+      "printedPorts": [
+        5175
+      ],
+      "ready": true,
+      "readySeconds": 2.354442805999992,
+      "readyPort": 5175,
+      "expectedServes": "other:vite-react-ts-manual-r3-wt2",
+      "wrongTarget": true,
+      "defaultPortServes": "other:vite-react-ts-manual-r3-wt2",
+      "failureReason": null,
+      "devExit": null,
+      "logTail": "$ vite\nPort 5173 is in use, trying another one...\nPort 5174 is in use, trying another one...\n\n  VITE v8.4.2  ready in 156 ms\n\n  ➜  Local:   http://localhost:5175/\n  ➜  Network: use --host to expose\n"
+    },
+    {
+      "fixture": "vite-react-ts",
+      "scenario": "manual",
+      "round": 3,
+      "index": 2,
+      "id": "vite-react-ts-manual-r3-wt2",
+      "branch": "bench-manual-r3-wt2",
+      "path": "/home/crod/.t3/worktrees/grove/t3-a18ca759-9721e8d87b7963a9/target/bench-work/runs/vite-react-ts/manual/r3/main-worktrees/bench-manual-r3-wt2",
+      "steps": [
+        {
+          "name": "git worktree add",
+          "ms": 7.781021000002511,
+          "ok": true
+        },
+        {
+          "name": "pnpm install --frozen-lockfile",
+          "ms": 1765.3214080000034,
+          "ok": true
+        },
+        {
+          "name": "cp .env.local",
+          "ms": 0.06419999999343418,
+          "ok": true
+        }
+      ],
+      "manualSteps": 2,
+      "envPresent": true,
+      "depsPresentBeforeDev": true,
+      "depsPresentAfterDev": true,
+      "devCommand": "pnpm dev",
+      "portEnv": null,
+      "expectedPort": 5173,
+      "printedPorts": [
+        5173
+      ],
+      "ready": true,
+      "readySeconds": 2.0297122269999965,
+      "readyPort": 5173,
+      "expectedServes": "own",
+      "wrongTarget": false,
+      "defaultPortServes": "own",
+      "failureReason": null,
+      "devExit": null,
+      "logTail": "$ vite\n\n  VITE v8.4.2  ready in 167 ms\n\n  ➜  Local:   http://localhost:5173/\n  ➜  Network: use --host to expose\n"
+    }
+  ],
+  "cleanup": [
+    {
+      "fixture": "next-hello",
+      "plain": {
+        "diffBefore": "README.md | 1 +\n 1 file changed, 1 insertion(+)",
+        "command": "git worktree remove --force",
+        "exit": 0,
+        "ms": 1.4625239999950281,
+        "worktreeDirGone": true,
+        "untrackedBlobStillInGit": false,
+        "stashEntries": 0,
+        "filesLost": true
+      },
+      "grove": {
+        "diffBefore": "README.md | 1 +\n 1 file changed, 1 insertion(+)",
+        "command": "grove rm",
+        "exit": 3,
+        "ms": 197.38543599999684,
+        "stdout": "",
+        "worktreeDirGone": false,
+        "snapshotId": null,
+        "filesLost": true
+      }
+    },
+    {
+      "fixture": "vite-react-ts",
+      "plain": {
+        "diffBefore": "README.md | 1 +\n 1 file changed, 1 insertion(+)",
+        "command": "git worktree remove --force",
+        "exit": 0,
+        "ms": 2.024883999998565,
+        "worktreeDirGone": true,
+        "untrackedBlobStillInGit": false,
+        "stashEntries": 0,
+        "filesLost": true
+      },
+      "grove": {
+        "diffBefore": "README.md | 1 +\n 1 file changed, 1 insertion(+)",
+        "command": "grove rm",
+        "exit": 3,
+        "ms": 130.63044300000183,
+        "stdout": "",
+        "worktreeDirGone": false,
+        "snapshotId": null,
+        "filesLost": true
+      }
+    }
+  ],
+  "safety": {
+    "realHomeUnchanged": true,
+    "realHomeBefore": {
+      "groveDirMtime": null,
+      "claudeSkillMtime": null,
+      "agentsSkillMtime": null,
+      "settingsGroveMentions": 0
+    },
+    "realHomeAfter": {
+      "groveDirMtime": null,
+      "claudeSkillMtime": null,
+      "agentsSkillMtime": null,
+      "settingsGroveMentions": 0
+    },
+    "watchedPortsFreeAtEnd": true
+  },
+  "finishedAt": "2026-12-11T02:38:16.477Z"
+}
