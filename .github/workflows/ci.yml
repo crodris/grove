@@ -17,31 +17,9 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # Picks the runner for PR gates. Later jobs follow `needs.changes.outputs.runner`.
-  # Uses a self-hosted runner (setup and sandbox: .github/runner/setup.sh) only when all hold:
-  # the repo variable PR_RUNNER (maintained by the central gha-pick-runner timer) names its
-  # label (`pc` for Chris-PC, `box` for the box), the PR comes from a branch of this repo, and
-  # its author has write access (OWNER, MEMBER, or COLLABORATOR). Pushes to main,
-  # workflow_dispatch, and PRs from outsiders (such as Dependabot or forks) skip or fall back
-  # to `ubuntu-latest`.
-  changes:
-    name: Pick CI Runner
-    if: github.event_name == 'pull_request'
-    runs-on: ${{ github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association) && vars.PR_RUNNER || 'ubuntu-latest' }}
-    timeout-minutes: 2
-    outputs:
-      runner: ${{ runner.environment == 'self-hosted' && vars.PR_RUNNER || 'ubuntu-latest' }}
-    steps:
-      - name: Record selected runner
-        shell: bash
-        run: |
-          echo "Runner: ${RUNNER_NAME:-unknown} (${{ runner.environment }})"
-
   ci:
     name: Rust (Linux)
-    needs: [changes]
-    if: always() && !cancelled() && (needs.changes.result == 'success' || needs.changes.result == 'skipped')
-    runs-on: ${{ needs.changes.outputs.runner || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 25
 
     steps:
@@ -71,18 +49,6 @@ jobs:
             echo "ERROR: git >= 2.38 is required, found $ver" >&2
             exit 1
           fi
-
-      - name: Ensure rustup is installed
-        shell: bash
-        run: |
-          set -euo pipefail
-          t0=$(date +%s)
-          export PATH="$HOME/.cargo/bin:$PATH"
-          if ! command -v rustup >/dev/null 2>&1; then
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none --profile minimal
-          fi
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          echo -e "Ensure rustup\t$(($(date +%s) - t0))" >> "$CI_TIMER_FILE"
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -159,9 +125,7 @@ jobs:
 
   framework-smoke:
     name: JS compatibility fixture smoke (Linux)
-    needs: [changes]
-    if: always() && !cancelled() && (needs.changes.result == 'success' || needs.changes.result == 'skipped')
-    runs-on: ${{ needs.changes.outputs.runner || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 15
 
     steps:
@@ -175,18 +139,6 @@ jobs:
           echo "SMOKE_TIMER_FILE=$timer_file" >> "$GITHUB_ENV"
 
       - uses: actions/checkout@v4
-
-      - name: Ensure rustup is installed
-        shell: bash
-        run: |
-          set -euo pipefail
-          t0=$(date +%s)
-          export PATH="$HOME/.cargo/bin:$PATH"
-          if ! command -v rustup >/dev/null 2>&1; then
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none --profile minimal
-          fi
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          echo -e "Ensure rustup\t$(($(date +%s) - t0))" >> "$SMOKE_TIMER_FILE"
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
