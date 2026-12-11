@@ -1295,7 +1295,7 @@ fn materialize_fresh_recovery_worktree(
             .as_ref()
             .and_then(|e| e.worktrees_dir.clone())
             .unwrap_or_else(|| default_worktrees_dir(common_dir));
-        fs::create_dir_all(&worktrees_dir)?;
+        crate::commands::new::ensure_private_worktrees_dir(&worktrees_dir)?;
         allocate_recovery_worktree_path(
             &worktrees_dir,
             manifest.branch.as_deref(),
