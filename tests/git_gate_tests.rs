@@ -7,7 +7,6 @@ use grove::git::{
 };
 use std::ffi::OsStr;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::thread;
 use std::time::Duration;
@@ -314,12 +313,10 @@ fn disable_all_filter_args_covers_custom_non_lfs_drivers() {
     let evil_hooks = repo.root.join("evil-hooks");
     fs::create_dir_all(&evil_hooks).unwrap();
     let hook_script = evil_hooks.join("post-checkout");
-    fs::write(
+    support::write_executable_script(
         &hook_script,
-        format!("#!/bin/sh\ntouch {}\n", pwned_marker.display()),
-    )
-    .unwrap();
-    fs::set_permissions(&hook_script, fs::Permissions::from_mode(0o755)).unwrap();
+        &format!("#!/bin/sh\ntouch {}\n", pwned_marker.display()),
+    );
 
     repo.git(&["config", "diff.external", &smudge_cmd]);
     repo.git(&["config", "core.hooksPath", evil_hooks.to_str().unwrap()]);
@@ -1008,12 +1005,10 @@ fn without_transports_blocks_custom_remote_helper_allowed_by_config() {
     fs::create_dir_all(&exec_dir).unwrap();
     let ran = tmp.path().join("helper-ran");
     let helper = exec_dir.join("git-remote-frog");
-    fs::write(
+    support::write_executable_script(
         &helper,
-        format!("#!/bin/sh\ntouch '{}'\nexit 1\n", ran.display()),
-    )
-    .unwrap();
-    fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+        &format!("#!/bin/sh\ntouch '{}'\nexit 1\n", ran.display()),
+    );
     let exec_arg = format!("--exec-path={}", exec_dir.display());
     let args = [
         OsStr::new(exec_arg.as_str()),
@@ -1054,15 +1049,13 @@ fn readonly_and_pretrust_modes_override_program_selecting_config() {
     let tmp = TempDir::new().unwrap();
     let env_dump = tmp.path().join("env-dump");
     let wrapper = tmp.path().join("git-wrapper");
-    fs::write(
+    support::write_executable_script(
         &wrapper,
-        format!(
+        &format!(
             "#!/bin/sh\nprintf '%s\\n' \"$GIT_NO_LAZY_FETCH\" >> '{}'\nexec git \"$@\"\n",
             env_dump.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let wrapped = grove::git::GitRunner::with_binary(&wrapper);
     for mode in [GitMode::ReadOnly, GitMode::PreTrust] {
         let _ = fs::remove_file(&env_dump);

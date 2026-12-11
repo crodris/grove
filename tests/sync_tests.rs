@@ -1900,15 +1900,13 @@ fn sync_dry_run_partial_clone_never_fetches_promisor_or_writes_objects() {
     // Install upload-pack trap recording any promisor fetch attempt.
     let upload_pack_sentinel = root.join("upload-pack-invoked");
     let upload_pack_wrapper = root.join("trap-upload-pack.sh");
-    fs::write(
+    support::write_executable_script(
         &upload_pack_wrapper,
-        format!(
+        &format!(
             "#!/bin/sh\ntouch '{}'\nexec git-upload-pack \"$@\"\n",
             upload_pack_sentinel.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&upload_pack_wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     git_ok(
         &clone,
         &[
@@ -2252,7 +2250,7 @@ fn background_sync_failed_spawn_does_not_throttle_next_attempt() {
 
     // 1. Replace `$GROVE_HOME/bin/grove` with an executable referencing a nonexistent interpreter
     //    so `Command::spawn()` fails with ENOENT.
-    fs::write(&launcher_path, "#!/nonexistent/grove-missing-interpreter\n").unwrap();
+    support::write_executable_script(&launcher_path, "#!/nonexistent/grove-missing-interpreter\n");
     fs::set_permissions(&launcher_path, fs::Permissions::from_mode(0o700)).unwrap();
 
     // No throttle file exists initially -> failed spawn must NOT write a throttle entry!
@@ -2795,15 +2793,13 @@ fn sync_dry_run_partial_clone_with_clean_filter_keeps_candidate_without_promisor
     // Arm upload-pack trap so any implicit promisor fetch fails the test immediately.
     let upload_pack_sentinel = root.join("pc-flt-upload-pack-ran");
     let upload_pack_wrapper = root.join("trap-upload-pack-flt.sh");
-    fs::write(
+    support::write_executable_script(
         &upload_pack_wrapper,
-        format!(
+        &format!(
             "#!/bin/sh\ntouch '{}'\nexec git-upload-pack \"$@\"\n",
             upload_pack_sentinel.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&upload_pack_wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     git_ok(
         &clone,
         &[

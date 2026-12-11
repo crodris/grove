@@ -3592,8 +3592,6 @@ mod tests {
 
     #[test]
     fn stream_attr_blobs_into_root_declines_oversized_stream_without_buffering() {
-        use std::os::unix::fs::PermissionsExt;
-
         let tmp = tempfile::TempDir::new().expect("tempdir");
         let root_dir = tmp.path().join("attr_root");
         std::fs::create_dir_all(&root_dir).expect("mkdir attr_root");
@@ -3605,9 +3603,7 @@ mod tests {
         let script = format!(
             "#!/bin/sh\ncase \"$*\" in\n  *\"cat-file --batch\"*)\n    printf '%s blob %s\\n' '{oid}' '{oversized}'\n    exit 0\n    ;;\n  *\"config\"*)\n    exit 1\n    ;;\nesac\nexit 0\n"
         );
-        std::fs::write(&fake_git, script).expect("write fake git");
-        std::fs::set_permissions(&fake_git, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod fake git");
+        crate::test_util::write_executable_script(&fake_git, &script);
 
         let git = GitRunner::with_binary(&fake_git);
         let entries = vec![(oid.to_string(), PathBuf::from(".gitattributes"))];

@@ -2428,23 +2428,19 @@ fn interrupted_runtime_probe_aborts_without_launching_installer() {
     let pm_ran = bin_dir.join("pm-ran");
 
     let node_path = bin_dir.join("node");
-    fs::write(
+    support::write_executable_script(
         &node_path,
-        format!(
+        &format!(
             "#!/bin/sh\necho started > '{}'\nsleep 30\necho v20.11.0\n",
             probe_started.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&node_path, fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let pnpm_path = bin_dir.join("pnpm");
-    fs::write(
+    support::write_executable_script(
         &pnpm_path,
-        format!("#!/bin/sh\necho ran > '{}'\nexit 0\n", pm_ran.display()),
-    )
-    .unwrap();
-    fs::set_permissions(&pnpm_path, fs::Permissions::from_mode(0o755)).unwrap();
+        &format!("#!/bin/sh\necho ran > '{}'\nexit 0\n", pm_ran.display()),
+    );
 
     enroll_repo(
         &home,
@@ -2523,15 +2519,13 @@ fn active_install_journal_write_failure_terminates_child_and_restores_npm_backup
     let bin_dir = canonical(bin_tmp.path());
     let npm_pid_file = bin_dir.join("npm.pid");
     let npm_path = bin_dir.join("npm");
-    fs::write(
+    support::write_executable_script(
         &npm_path,
-        format!(
+        &format!(
             "#!/bin/sh\necho $$ > '{}'\nsleep 30\n",
             npm_pid_file.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&npm_path, fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     enroll_repo(
         &home,

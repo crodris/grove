@@ -40,6 +40,22 @@ pub fn write_executable_script(path: &Path, body: &str) {
     );
 }
 
+/// Copies the executable `src` to `dst` with `cp`, so this process never holds a writable fd on
+/// `dst`. See [`write_executable_script`] for why that matters before running the copy.
+pub fn copy_executable(src: &Path, dst: &Path) {
+    let status = Command::new("cp")
+        .arg(src)
+        .arg(dst)
+        .status()
+        .expect("spawn cp");
+    assert!(
+        status.success(),
+        "cp {} {} failed",
+        src.display(),
+        dst.display()
+    );
+}
+
 /// Runs `git` in `cwd` with scrubbed local-git env vars and deterministic
 /// author/committer identity (bypassing global/system config so user GPG
 /// signing or custom hooks never break tests).

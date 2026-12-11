@@ -9632,8 +9632,6 @@ mod tests {
 
     #[test]
     fn resolve_npm_workspaces_fails_closed_when_located_map_workspaces_errors() {
-        use std::os::unix::fs::PermissionsExt;
-
         let tool_env = SanitizedToolEnv {
             path: std::env::var_os("PATH").unwrap_or_else(|| OsString::from("/usr/bin:/bin")),
             normalized_roots: Vec::new(),
@@ -9663,8 +9661,7 @@ mod tests {
         let mw_dir = prefix.join("lib/node_modules/npm/node_modules/@npmcli/map-workspaces");
         fs::create_dir_all(npm_bin.parent().unwrap()).unwrap();
         fs::create_dir_all(&mw_dir).unwrap();
-        fs::write(&npm_bin, "#!/bin/sh\nexit 0\n").unwrap();
-        fs::set_permissions(&npm_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_util::write_executable_script(&npm_bin, "#!/bin/sh\nexit 0\n");
         fs::write(
             mw_dir.join("package.json"),
             r#"{"name":"@npmcli/map-workspaces","main":"index.js"}"#,
@@ -10567,8 +10564,6 @@ mod tests {
 
     #[test]
     fn run_ecosystem_install_preserves_npm_backup_when_active_write_fails_with_held_lock() {
-        use std::os::unix::fs::PermissionsExt;
-
         struct PidKillGuard {
             pid: Option<u32>,
             pid_file: PathBuf,
@@ -10606,8 +10601,7 @@ mod tests {
             close_fds_trigger.display(),
             closed_fds_ready.display()
         );
-        fs::write(&fake_npm_detached, detached_script).unwrap();
-        fs::set_permissions(&fake_npm_detached, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_util::write_executable_script(&fake_npm_detached, &detached_script);
 
         let target = DetectedEcosystem {
             dir_key: ".".to_string(),
@@ -10793,15 +10787,13 @@ mod tests {
         //    and the npm backup IS restored cleanly.
         let invoked_marker = tmp.path().join("pre-spawn-npm-invoked.txt");
         let fake_npm_never = tmp.path().join("fake-npm-never");
-        fs::write(
+        crate::test_util::write_executable_script(
             &fake_npm_never,
-            format!(
+            &format!(
                 "#!/bin/sh\necho invoked > '{}'\nexit 0\n",
                 invoked_marker.display()
             ),
-        )
-        .unwrap();
-        fs::set_permissions(&fake_npm_never, fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let mut failing_pre_spawn_writer =
             |_path: &Path, record: &ActiveInstallRecord| -> Result<(), GroveError> {
@@ -10850,8 +10842,7 @@ mod tests {
         //    (PGID exited AND lock is free), the pre_spawn sentinel and lock are unlinked and
         //    the npm backup IS restored cleanly.
         let fake_npm_clean = tmp.path().join("fake-npm-clean");
-        fs::write(&fake_npm_clean, "#!/bin/sh\n/bin/sleep 30\n").unwrap();
-        fs::set_permissions(&fake_npm_clean, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_util::write_executable_script(&fake_npm_clean, "#!/bin/sh\n/bin/sleep 30\n");
 
         let mut failing_post_spawn_clean =
             |path: &Path, record: &ActiveInstallRecord| -> Result<(), GroveError> {
@@ -11004,8 +10995,7 @@ mod tests {
             helper_close_gate.display(),
             helper_closed_marker.display(),
         );
-        fs::write(&fake_npm, script).unwrap();
-        fs::set_permissions(&fake_npm, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_util::write_executable_script(&fake_npm, &script);
 
         let tool_env = SanitizedToolEnv {
             path: OsString::from("/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"),
@@ -11150,8 +11140,6 @@ mod tests {
 
     #[test]
     fn resolve_npm_workspaces_node_resolver_accepts_utf8_bom_manifest() {
-        use std::os::unix::fs::PermissionsExt;
-
         let tool_env = SanitizedToolEnv {
             path: std::env::var_os("PATH").unwrap_or_else(|| OsString::from("/usr/bin:/bin")),
             normalized_roots: Vec::new(),
@@ -11179,8 +11167,7 @@ mod tests {
         let mw_dir = prefix.join("lib/node_modules/npm/node_modules/@npmcli/map-workspaces");
         fs::create_dir_all(npm_bin.parent().unwrap()).unwrap();
         fs::create_dir_all(&mw_dir).unwrap();
-        fs::write(&npm_bin, "#!/bin/sh\nexit 0\n").unwrap();
-        fs::set_permissions(&npm_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_util::write_executable_script(&npm_bin, "#!/bin/sh\nexit 0\n");
         fs::write(
             mw_dir.join("package.json"),
             r#"{"name":"@npmcli/map-workspaces","main":"index.js"}"#,
@@ -11236,8 +11223,6 @@ mod tests {
 
     #[test]
     fn npm_workspace_resolution_and_install_respect_expired_and_short_deadlines() {
-        use std::os::unix::fs::PermissionsExt;
-
         let tool_env = SanitizedToolEnv {
             path: std::env::var_os("PATH").unwrap_or_else(|| OsString::from("/usr/bin:/bin")),
             normalized_roots: Vec::new(),
@@ -11271,15 +11256,13 @@ mod tests {
         let mw_dir = prefix.join("lib/node_modules/npm/node_modules/@npmcli/map-workspaces");
         fs::create_dir_all(npm_bin.parent().unwrap()).unwrap();
         fs::create_dir_all(&mw_dir).unwrap();
-        fs::write(
+        crate::test_util::write_executable_script(
             &npm_bin,
-            format!(
+            &format!(
                 "#!/bin/sh\necho invoked > '{}'\nexit 0\n",
                 npm_invoked.display()
             ),
-        )
-        .unwrap();
-        fs::set_permissions(&npm_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        );
         fs::write(
             mw_dir.join("package.json"),
             r#"{"name":"@npmcli/map-workspaces","main":"index.js"}"#,
@@ -11670,8 +11653,7 @@ mod tests {
             wt = wt.display(),
             marker = ui_partial_marker.display()
         );
-        fs::write(&fake_npm_ui, ui_script).unwrap();
-        fs::set_permissions(&fake_npm_ui, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_util::write_executable_script(&fake_npm_ui, &ui_script);
 
         let ui_res = run_ecosystem_install(
             &ui_target,
@@ -11731,8 +11713,7 @@ mod tests {
             wt = wt.display(),
             marker = standalone_partial_marker.display()
         );
-        fs::write(&fake_npm_standalone, standalone_script).unwrap();
-        fs::set_permissions(&fake_npm_standalone, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_util::write_executable_script(&fake_npm_standalone, &standalone_script);
 
         let standalone_res = run_ecosystem_install(
             &standalone_target,
@@ -11792,15 +11773,13 @@ mod tests {
 
         let invoked = tmp.path().join("ext-npm-invoked.txt");
         let fake_npm_ext = tmp.path().join("fake-npm-ext");
-        fs::write(
+        crate::test_util::write_executable_script(
             &fake_npm_ext,
-            format!(
+            &format!(
                 "#!/bin/sh\necho invoked > '{}'\nexit 0\n",
                 invoked.display()
             ),
-        )
-        .unwrap();
-        fs::set_permissions(&fake_npm_ext, fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let ext_target = DetectedEcosystem {
             dir_key: ".".to_string(),
@@ -11861,8 +11840,7 @@ mod tests {
             gate_file.display(),
             sentinel_path.display()
         );
-        fs::write(&transient_cmd, transient_script).unwrap();
-        fs::set_permissions(&transient_cmd, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_util::write_executable_script(&transient_cmd, &transient_script);
 
         let sp_clone = sentinel_path.clone();
         let mut transient_writer =
@@ -11923,8 +11901,7 @@ mod tests {
         //    completion retry fails and returns the cleanup error separately alongside the
         //    successful `Exited` outcome so callers can still commit backups first.
         let persistent_cmd = tmp.path().join("persistent-cmd");
-        fs::write(&persistent_cmd, "#!/bin/sh\nexit 0\n").unwrap();
-        fs::set_permissions(&persistent_cmd, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_util::write_executable_script(&persistent_cmd, "#!/bin/sh\nexit 0\n");
 
         let sp_clone2 = sentinel_path.clone();
         let mut persistent_writer =
@@ -12038,8 +12015,7 @@ mod tests {
             "#!/bin/sh\nset -e\necho run >> '{}'\nmkdir -p node_modules\ncp package-lock.json node_modules/ver.txt\nexit 0\n",
             npm_runs.display()
         );
-        fs::write(&fake_npm, npm_script).unwrap();
-        fs::set_permissions(&fake_npm, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_util::write_executable_script(&fake_npm, &npm_script);
 
         let mut cfg = UserConfig::default();
         cfg.repos.insert(
@@ -12340,15 +12316,13 @@ mod tests {
 
         let invoked = tmp.path().join("space-npm-invoked.txt");
         let fake_npm = tmp.path().join("fake-npm-space");
-        fs::write(
+        crate::test_util::write_executable_script(
             &fake_npm,
-            format!(
+            &format!(
                 "#!/bin/sh\necho invoked > '{}'\nexit 0\n",
                 invoked.display()
             ),
-        )
-        .unwrap();
-        fs::set_permissions(&fake_npm, fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let tool_env = SanitizedToolEnv {
             path: OsString::from("/usr/bin:/bin"),
@@ -12449,8 +12423,7 @@ mod tests {
             wt = wt.display(),
             marker = partial_marker.display()
         );
-        fs::write(&fake_npm, script).unwrap();
-        fs::set_permissions(&fake_npm, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_util::write_executable_script(&fake_npm, &script);
 
         let target = DetectedEcosystem {
             dir_key: "apps/group/ui".to_string(),
@@ -12526,12 +12499,7 @@ mod tests {
         // 1. Successful `npm ci` + persistent sentinel unlink failure -> MUST commit new deps
         //    (NOT roll back to old deps) AND still report the sentinel cleanup error!
         let fake_npm_ok = tmp.path().join("fake-npm-ok");
-        fs::write(
-            &fake_npm_ok,
-            "#!/bin/sh\nset -e\nmkdir -p node_modules\necho new-deps > node_modules/state.txt\nexit 0\n",
-        )
-        .unwrap();
-        fs::set_permissions(&fake_npm_ok, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_util::write_executable_script(&fake_npm_ok, "#!/bin/sh\nset -e\nmkdir -p node_modules\necho new-deps > node_modules/state.txt\nexit 0\n");
 
         let sentinel_path = gitdir.join(ACTIVE_INSTALL_PRE_SPAWN_SENTINEL);
         let sp_ok = sentinel_path.clone();
@@ -12580,12 +12548,10 @@ mod tests {
         // 2. Failed `npm ci` + persistent sentinel unlink failure -> MUST restore previous deps
         //    AND still report the sentinel cleanup error!
         let fake_npm_fail = tmp.path().join("fake-npm-fail");
-        fs::write(
+        crate::test_util::write_executable_script(
             &fake_npm_fail,
             "#!/bin/sh\nmkdir -p node_modules\necho broken-deps > node_modules/state.txt\nexit 1\n",
-        )
-        .unwrap();
-        fs::set_permissions(&fake_npm_fail, fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let sp_fail = sentinel_path.clone();
         let mut writer_fail =
@@ -12891,29 +12857,19 @@ mod tests {
 
         let canon_wt = canonicalize_best_effort(&wt);
         let fake_node = bin_dir.join("node");
-        fs::write(
-            &fake_node,
-            format!(
+        crate::test_util::write_executable_script(&fake_node, &format!(
                 "#!/bin/sh\nif [ \"$5\" = '{}' ]; then\n  printf '%s\\n' '[\"packages/ui\"]'\nelse\n  printf '[]\\n'\nfi\n",
                 canon_wt.display()
-            ),
-        )
-        .unwrap();
-        fs::set_permissions(&fake_node, fs::Permissions::from_mode(0o755)).unwrap();
+            ));
 
         let npm_started = tmp.path().join("npm-started.txt");
         let backed_up_marker = tmp.path().join("ui-backed-up.txt");
         let fake_npm = bin_dir.join("npm");
-        fs::write(
-            &fake_npm,
-            format!(
+        crate::test_util::write_executable_script(&fake_npm, &format!(
                 "#!/bin/sh\necho started >> '{}'\nif [ ! -e node_modules ] && [ ! -e packages/ui/node_modules ]; then\n  echo ok > '{}'\nfi\nmkdir -p node_modules packages/ui/node_modules\necho clobbered > packages/ui/node_modules/keep.txt\nexit 1\n",
                 npm_started.display(),
                 backed_up_marker.display(),
-            ),
-        )
-        .unwrap();
-        fs::set_permissions(&fake_npm, fs::Permissions::from_mode(0o755)).unwrap();
+            ));
 
         let tool_env = SanitizedToolEnv {
             path: OsString::from(format!("{}:/usr/bin:/bin", bin_dir.display())),
@@ -13040,12 +12996,7 @@ mod tests {
         // 1. npm exits 0 + spawns a helper + persist_surviving_helpers fails, BUT Grove
         //    terminates the helper cleanly -> MUST commit new_deps BEFORE returning the error!
         let fake_npm_ok = tmp.path().join("fake-npm-helper-ok");
-        fs::write(
-            &fake_npm_ok,
-            "#!/bin/sh\nset -e\nmkdir -p node_modules\necho new-deps > node_modules/state.txt\n/bin/sleep 30 &\nexit 0\n",
-        )
-        .unwrap();
-        fs::set_permissions(&fake_npm_ok, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_util::write_executable_script(&fake_npm_ok, "#!/bin/sh\nset -e\nmkdir -p node_modules\necho new-deps > node_modules/state.txt\n/bin/sleep 30 &\nexit 0\n");
 
         let observed_ok = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let mut guard_ok = HelperGuard {
@@ -13115,12 +13066,7 @@ mod tests {
         // 2. npm exits 1 + spawns a helper + persist_surviving_helpers fails, AND Grove
         //    terminates the helper cleanly -> MUST restore previous deps BEFORE returning error!
         let fake_npm_fail = tmp.path().join("fake-npm-helper-fail");
-        fs::write(
-            &fake_npm_fail,
-            "#!/bin/sh\nmkdir -p node_modules\necho broken-deps > node_modules/state.txt\n/bin/sleep 30 &\nexit 1\n",
-        )
-        .unwrap();
-        fs::set_permissions(&fake_npm_fail, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_util::write_executable_script(&fake_npm_fail, "#!/bin/sh\nmkdir -p node_modules\necho broken-deps > node_modules/state.txt\n/bin/sleep 30 &\nexit 1\n");
 
         let observed_fail = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let mut guard_fail = HelperGuard {
