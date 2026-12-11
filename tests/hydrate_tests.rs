@@ -76,10 +76,23 @@ fn setup_grove_home() -> (TempDir, GroveHome) {
 /// Tests that assert the allocated port cannot use a fixed base. The allocator probes each slot's
 /// port, and a probe that overlaps another process probing or holding the same port (a second test
 /// run on the same machine) reports it in use, so the allocator skips to the next slot and the
-/// assertion sees `base + 2`. A port the kernel just handed out makes that overlap unlikely.
+/// assertion sees `base + 2`. A port the kernel just handed out makes that overlap unlikely, and
+/// [`assert_slot_port_near`] accepts a later slot when another process takes the port anyway.
 fn free_port_base() -> u16 {
     let probe = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind an ephemeral port");
     probe.local_addr().expect("local addr").port() - 1
+}
+
+/// Asserts that an allocated port came from the slots just above `base`. The port probe in
+/// [`free_port_base`] is released before the allocator runs, so another process may take the
+/// first slot, and the allocator then correctly picks a later one.
+fn assert_slot_port_near(actual: Option<u64>, base: u16, context: &str) {
+    let first = u64::from(base) + 1;
+    assert!(
+        actual.is_some_and(|port| (first..first + 8).contains(&port)),
+        "{context}: expected a port in {first}..{}, got {actual:?}",
+        first + 8
+    );
 }
 
 fn enroll_repo(
@@ -1502,10 +1515,12 @@ fn tty_trust_receipt_honored_by_hydrate_and_ports_and_blocked_trust_downgrade_pr
     );
     let ports_json: serde_json::Value =
         serde_json::from_slice(&ports_out.stdout).expect("parse ports json");
-    assert_eq!(
+    assert_slot_port_near(
         ports_json["vars"]["API_PORT"].as_u64(),
-        Some(u64::from(api_base) + 1),
-        "grove ports must honor grove-trusted.json receipt and read HEAD:.grove.toml: {ports_json}"
+        api_base,
+        &format!(
+            "grove ports must honor grove-trusted.json receipt and read HEAD:.grove.toml: {ports_json}"
+        ),
     );
 
     // 3. Switching the previously Full-Trust hydrated worktree to a new untrusted PR commit
@@ -1787,9 +1802,10 @@ fn tty_trust_receipt_survives_worktreeinclude_npmrc_copy_without_downgrade() {
     assert!(ports_out.status.success());
     let ports_json: serde_json::Value =
         serde_json::from_slice(&ports_out.stdout).expect("parse ports json");
-    assert_eq!(
+    assert_slot_port_near(
         ports_json["vars"]["API_PORT"].as_u64(),
-        Some(u64::from(api_base) + 1)
+        api_base,
+        "grove ports after the npmrc copy",
     );
 }
 
@@ -1848,7 +1864,11 @@ fn untrusted_pr_with_invalid_head_grove_toml_classifies_cleanly_and_uses_baselin
         outcome.trust_state
     );
     let slot = outcome.slot.expect("expected secret-free baseline slot");
-    assert_eq!(slot.vars.get("BASE_PORT").copied(), Some(base_port + 1));
+    assert_slot_port_near(
+        slot.vars.get("BASE_PORT").map(|&port| u64::from(port)),
+        base_port,
+        "baseline slot",
+    );
 
     // Confirming `--trust` on the invalid `HEAD:.grove.toml` MUST reject it rather than writing a broken receipt.
     let mut input = std::io::Cursor::new(b"trust\n".to_vec());

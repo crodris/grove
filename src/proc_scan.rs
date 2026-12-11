@@ -213,7 +213,11 @@ fn is_git_fsmonitor_daemon_cmdline(exe: Option<&Path>, argv: &[&[u8]]) -> bool {
 struct ScanCollector {
     hits: Vec<ActiveProcessHit>,
     seen: HashSet<(u32, String, PathBuf)>,
+    /// First EPERM/EACCES denial on a same-UID process. The Linux wrapper may forgive it when the
+    /// kernel provably caused it.
     permission_denied: Option<String>,
+    /// First other read failure (EMFILE, ENOMEM, ...). Never forgiven, so the scan fails closed.
+    failure: Option<String>,
 }
 
 impl ScanCollector {
@@ -234,12 +238,18 @@ impl ScanCollector {
         }
     }
 
+    fn record_failure(&mut self, msg: String) {
+        if self.failure.is_none() {
+            self.failure = Some(msg);
+        }
+    }
+
     fn finish(mut self) -> ProcScanResult {
         if !self.hits.is_empty() {
             self.hits
                 .sort_by(|a, b| (a.pid, &a.reason, &a.path).cmp(&(b.pid, &b.reason, &b.path)));
             ProcScanResult::Busy(self.hits)
-        } else if let Some(msg) = self.permission_denied {
+        } else if let Some(msg) = self.failure.or(self.permission_denied) {
             ProcScanResult::SameUidPermissionDenied(msg)
         } else {
             ProcScanResult::Clear
@@ -962,8 +972,8 @@ fn read_linux_caps(status_path: &Path) -> Option<LinuxCaps> {
 /// True when the kernel's `ptrace_may_access` rules would deny a same-UID reader the links under
 /// `/proc/<pid>` (`exe`, `cwd`, `fd`), for a reason grove can verify from `status`. Call it only
 /// after a real denial, since a process can hold such capabilities and still be readable:
-/// - the process holds permitted capabilities the scanner lacks (WSL2's `systemd --user` has
-///   `CAP_WAKE_ALARM`), or
+/// - the process holds permitted capabilities missing from the scanner's effective set (WSL2's
+///   `systemd --user` has `CAP_WAKE_ALARM`), or
 /// - the process is non-dumpable (it changed credentials, like `(sd-pam)`), which makes the kernel
 ///   give its `/proc/<pid>/*` files to root instead of the process owner.
 ///
@@ -988,8 +998,13 @@ fn ptrace_read_denied_by_kernel_rules(
     status_owner: Option<u32>,
     euid: u32,
 ) -> bool {
+    // Both explanations come from the same status file, so a status whose contents cannot be
+    // read proves nothing, even when its owner looks wrong.
+    let Some(target) = target else { return false };
     let non_dumpable = status_owner.is_some_and(|uid| uid != euid);
-    let holds_caps_we_lack = target.is_some_and(|caps| caps.permitted & !own.permitted != 0);
+    // /proc link reads use PTRACE_MODE_READ_FSCREDS, so the kernel compares the target's permitted
+    // set with the scanner's effective set.
+    let holds_caps_we_lack = target.permitted & !own.effective != 0;
     non_dumpable || holds_caps_we_lack
 }
 
@@ -1153,7 +1168,7 @@ fn read_linux_task_cmdline(
             return None;
         }
         Err(err) => {
-            collector.record_permission_denied(format!(
+            collector.record_failure(format!(
                 "failed to read /proc/{}/task/{tid}/cmdline for same-UID process: {err}",
                 target.pid
             ));
@@ -1175,7 +1190,7 @@ fn read_linux_task_cmdline(
             None
         }
         Err(err) => {
-            collector.record_permission_denied(format!(
+            collector.record_failure(format!(
                 "failed to read /proc/{}/cmdline for same-UID process: {err}",
                 target.pid
             ));
@@ -1208,7 +1223,7 @@ fn inspect_linux_live_task(
                     ));
                 }
             } else {
-                collector.record_permission_denied(format!(
+                collector.record_failure(format!(
                     "failed to read /proc/{pid}/task/{tid}/stat for same-UID process: {err}"
                 ));
             }
@@ -1228,7 +1243,7 @@ fn inspect_linux_live_task(
             return;
         }
         Err(err) => {
-            collector.record_permission_denied(format!(
+            collector.record_failure(format!(
                 "failed to read /proc/{pid}/task/{tid}/exe for same-UID process: {err}"
             ));
             None
@@ -1266,7 +1281,7 @@ fn inspect_linux_live_task(
             return;
         }
         Err(err) => {
-            collector.record_permission_denied(format!(
+            collector.record_failure(format!(
                 "failed to read /proc/{pid}/task/{tid}/cwd for same-UID process: {err}"
             ));
         }
@@ -1288,7 +1303,7 @@ fn inspect_linux_live_task(
             }
         }
         LinuxFdCheckOutcome::OtherError(err) => {
-            collector.record_permission_denied(format!(
+            collector.record_failure(format!(
                 "failed to read /proc/{pid}/task/{tid}/fd for same-UID process: {err}"
             ));
         }
@@ -1324,7 +1339,7 @@ fn inspect_linux_tasks(
             return;
         }
         Err(err) => {
-            collector.record_permission_denied(format!(
+            collector.record_failure(format!(
                 "failed to read /proc/{pid}/task for same-UID process: {err}"
             ));
             return;
@@ -1341,7 +1356,7 @@ fn inspect_linux_tasks(
                 return;
             }
             Err(err) => {
-                collector.record_permission_denied(format!(
+                collector.record_failure(format!(
                     "failed enumerating /proc/{pid}/task for same-UID process: {err}"
                 ));
                 return;
@@ -1430,7 +1445,7 @@ fn handle_linux_leader_fd_outcome(
             );
         }
         LinuxFdCheckOutcome::OtherError(err) => {
-            collector.record_permission_denied(format!(
+            collector.record_failure(format!(
                 "failed to read /proc/{}/fd for same-UID process: {err}",
                 target.pid
             ));
@@ -1464,12 +1479,14 @@ fn inspect_linux_proc_dir(
 ) {
     let denied_before = collector.permission_denied.clone();
     inspect_same_uid_linux_process(proc_dir, pid, euid, canonical_target, collector);
+    // Read the leader's state after the ownership evidence, so a leader that exits in between
+    // (and turns its /proc files root-owned) is not mistaken for a hidden process.
     if collector.permission_denied != denied_before
+        && linux_kernel_hides_process(own_caps, proc_dir, euid)
         && matches!(
             read_linux_stat_state(&proc_dir.join("stat")),
             LinuxStatRead::Live
         )
-        && linux_kernel_hides_process(own_caps, proc_dir, euid)
     {
         collector.permission_denied = denied_before;
     }
@@ -1491,7 +1508,7 @@ fn inspect_same_uid_linux_process(
             return;
         }
         Err(err) => {
-            collector.record_permission_denied(format!(
+            collector.record_failure(format!(
                 "failed to stat /proc/{pid} for same-UID process: {err}"
             ));
             return;
@@ -1524,7 +1541,7 @@ fn inspect_same_uid_linux_process(
             if is_permission_denied(&err) {
                 record_linux_perm_if_same_uid(proc_dir, pid, euid, "stat", &err, collector);
             } else {
-                collector.record_permission_denied(format!(
+                collector.record_failure(format!(
                     "failed to read /proc/{pid}/stat for same-UID process: {err}"
                 ));
             }
@@ -1552,7 +1569,7 @@ fn inspect_same_uid_linux_process(
             return;
         }
         Err(err) => {
-            collector.record_permission_denied(format!(
+            collector.record_failure(format!(
                 "failed to read /proc/{pid}/exe for same-UID process: {err}"
             ));
             None
@@ -1599,7 +1616,7 @@ fn inspect_same_uid_linux_process(
             return;
         }
         Err(err) => {
-            collector.record_permission_denied(format!(
+            collector.record_failure(format!(
                 "failed to read /proc/{pid}/cmdline for same-UID process: {err}"
             ));
             false
@@ -1646,7 +1663,7 @@ fn inspect_same_uid_linux_process(
             return;
         }
         Err(err) => {
-            collector.record_permission_denied(format!(
+            collector.record_failure(format!(
                 "failed to read /proc/{pid}/cwd for same-UID process: {err}"
             ));
         }
@@ -1693,7 +1710,7 @@ fn scan_linux_proc_root(
                 continue;
             }
             Err(err) => {
-                collector.record_permission_denied(format!(
+                collector.record_failure(format!(
                     "failed enumerating {} entries: {err}",
                     proc_root.display()
                 ));
@@ -2040,8 +2057,26 @@ mod tests {
             Some(1000),
             1000
         ));
-        // Unreadable status: nothing is proven.
+        // Unreadable status: nothing is proven, even when the file's owner looks non-dumpable.
         assert!(!ptrace_read_denied_by_kernel_rules(&own, None, None, 1000));
+        assert!(!ptrace_read_denied_by_kernel_rules(
+            &own,
+            None,
+            Some(0),
+            1000
+        ));
+        // The kernel compares the target's permitted set with the scanner's effective set, so a
+        // scanner whose capability is only permitted still cannot read the target.
+        let permitted_only = LinuxCaps {
+            permitted: 1 << 35,
+            effective: 0,
+        };
+        assert!(ptrace_read_denied_by_kernel_rules(
+            &permitted_only,
+            Some(caps(1 << 35)),
+            Some(1000),
+            1000
+        ));
     }
 
     /// Builds a synthetic `/proc` with one same-UID process (pid 500) whose `fd` directory is
@@ -2074,7 +2109,7 @@ mod tests {
 
     // WSL2's `systemd --user` holds CAP_WAKE_ALARM, so the kernel refuses `/proc/<pid>/{exe,cwd,fd}`
     // to a same-UID reader without that capability. Such a process is skipped, not treated as
-    // unverifiable, only when its permitted caps are provably not a subset of ours.
+    // unverifiable, only when its permitted caps are provably not a subset of our effective caps.
     #[test]
     fn synthetic_linux_proc_root_skips_same_uid_process_holding_caps_we_lack() {
         let euid: u32 = unsafe { libc::geteuid() };
@@ -2100,9 +2135,9 @@ mod tests {
             return;
         }
         let cases = [
-            // Target caps are a subset of ours: the denial has another cause.
+            // Target caps are a subset of our effective caps: the denial has another cause.
             (
-                "CapPrm:\t0000000800000000\nCapEff:\t0000000000000000\n",
+                "CapPrm:\t0000000800000000\nCapEff:\t0000000800000000\n",
                 "CapPrm:\t0000000800000000\nCapEff:\t0000000800000000\n",
             ),
             // We hold CAP_SYS_PTRACE (bit 19), so caps cannot explain the denial.
@@ -2123,6 +2158,30 @@ mod tests {
                 "self={self_caps:?} target={target_caps:?}: got {res:?}"
             );
         }
+    }
+
+    // A failure that is not EPERM or EACCES (here ENOTDIR on `fd`, standing in for EMFILE or
+    // ENOMEM) says nothing about kernel hiding, so a process holding caps we lack cannot excuse it.
+    #[test]
+    fn synthetic_linux_proc_root_does_not_forgive_non_permission_failures() {
+        let euid: u32 = unsafe { libc::geteuid() };
+        if euid == 0 {
+            return;
+        }
+        let temp = TempDir::new().expect("tempdir");
+        let (proc_root, canonical_target, restore) = proc_root_with_unreadable_process(
+            &temp,
+            "CapPrm:\t0000000000000000\nCapEff:\t0000000000000000\n",
+            "CapPrm:\t0000000800000000\nCapEff:\t0000000800000000\n",
+        );
+        fs::set_permissions(&restore.0, fs::Permissions::from_mode(0o755)).expect("chmod fd");
+        fs::remove_dir(&restore.0).expect("remove fd dir");
+        fs::write(proc_root.join("500/fd"), "").expect("fd as a file");
+        let res = scan_linux_proc_root(&proc_root, euid, 100, &canonical_target);
+        assert!(
+            matches!(res, ProcScanResult::SameUidPermissionDenied(_)),
+            "got {res:?}"
+        );
     }
 
     // A same-UID process in a child user namespace (`unshare -Ur`, rootless containers) shows
