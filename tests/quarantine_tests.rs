@@ -1092,9 +1092,21 @@ fn sole_worktree_lock_survives_removing_and_recreating_entire_worktrees_dir() {
     );
 
     // Recreate `.git/worktrees` and `only-wt` with fresh inodes on both dirs.
-    fs::create_dir_all(repo.common_dir().join("inode-bump")).expect("bump parent inode");
-    fs::create_dir_all(&worktrees_dir).expect("recreate .git/worktrees");
-    fs::create_dir_all(worktrees_dir.join("inode-bump-leaf")).expect("bump leaf inode");
+    // Filesystems such as ext4 reuse a freed inode number at once, so keep creating directories
+    // until the recreated `.git/worktrees` really has a new inode.
+    for n in 0..64 {
+        fs::create_dir_all(repo.common_dir().join(format!("inode-bump-{n}")))
+            .expect("bump parent inode");
+        fs::create_dir_all(&worktrees_dir).expect("recreate .git/worktrees");
+        if fs::metadata(&worktrees_dir).unwrap().ino() != orig_worktrees_ino {
+            break;
+        }
+        fs::remove_dir(&worktrees_dir).expect("retry with a fresh inode");
+    }
+    for n in 0..64 {
+        fs::create_dir_all(worktrees_dir.join(format!("inode-bump-leaf-{n}")))
+            .expect("bump leaf inode");
+    }
     reconstruct_gitdir_from_admin_backup(&aq.record).expect("reconstruct only_gd");
     assert_ne!(
         fs::metadata(&worktrees_dir).unwrap().ino(),
