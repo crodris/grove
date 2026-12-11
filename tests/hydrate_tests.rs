@@ -639,7 +639,7 @@ fn hydrate_refuses_remaining_installers_when_head_moves_during_install() {
     write_executable(
         &fake_bin,
         "pnpm",
-        "#!/bin/sh\ngit symbolic-ref HEAD refs/heads/other-head\nmkdir -p node_modules\nexit 0\n",
+        "#!/bin/sh\ngit symbolic-ref HEAD refs/heads/other-head || exit 1\nmkdir -p node_modules\nexit 0\n",
     );
     write_executable(
         &fake_bin,
@@ -673,6 +673,11 @@ fn hydrate_refuses_remaining_installers_when_head_moves_during_install() {
         matches!(res, Err(GroveError::TrustRefusal(_))),
         "expected a trust refusal after HEAD moved, got {res:?}"
     );
+    assert_eq!(
+        git_ok(&wt, &["symbolic-ref", "HEAD"]),
+        "refs/heads/other-head",
+        "the first installer must have moved HEAD, or the refusal came from somewhere else"
+    );
     assert!(
         !uv_ran.exists(),
         "the second installer must not run after HEAD moved"
@@ -703,7 +708,7 @@ fn hydrate_refuses_bundle_install_when_head_moves_during_bundle_check() {
         &fake_bin,
         "bundle",
         &format!(
-            "#!/bin/sh\nif [ \"$1\" = check ]; then git symbolic-ref HEAD refs/heads/other-head; exit 1; fi\ntouch \"{}\"\nexit 0\n",
+            "#!/bin/sh\nif [ \"$1\" = check ]; then git symbolic-ref HEAD refs/heads/other-head || exit 2; exit 1; fi\ntouch \"{}\"\nexit 0\n",
             installed.display()
         ),
     );
@@ -733,6 +738,11 @@ fn hydrate_refuses_bundle_install_when_head_moves_during_bundle_check() {
     assert!(
         matches!(res, Err(GroveError::TrustRefusal(_))),
         "expected a trust refusal after HEAD moved, got {res:?}"
+    );
+    assert_eq!(
+        git_ok(&wt, &["symbolic-ref", "HEAD"]),
+        "refs/heads/other-head",
+        "`bundle check` must have moved HEAD, or the refusal came from somewhere else"
     );
     assert!(
         !installed.exists(),
@@ -7255,7 +7265,7 @@ fn installer_holds_the_index_lock_so_a_concurrent_checkout_fails() {
         &fake_bin,
         "npm",
         &format!(
-            "#!/bin/sh\nif [ \"$1\" = ci ]; then\n  git checkout other >{r} 2>&1\n  echo \"exit=$?\" >>{r}\n  mkdir -p node_modules\nfi\nexit 0\n",
+            "#!/bin/sh\nif [ \"$1\" = ci ]; then\n  git checkout other >\"{r}\" 2>&1\n  echo \"exit=$?\" >>\"{r}\"\n  mkdir -p node_modules\nfi\nexit 0\n",
             r = report.display()
         ),
     );
@@ -7486,5 +7496,183 @@ fn skip_path_does_not_flag_a_detached_head_during_an_in_progress_operation() {
         recorded_untrusted_pr(&gitdir),
         Some(true),
         "the same detached state under a non-rebase operation is an untrusted PR and is recorded"
+    );
+}
+
+/// Recovery must keep a dead Grove's index hold while an installer may still be running. Removed
+/// early, the hold would unpin the checkout of an installer that outlived Grove.
+#[test]
+fn recovery_keeps_the_index_hold_while_an_installer_may_still_run() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = TempDir::new().expect("tempdir");
+    let wt = tmp.path().join("wt");
+    let gitdir = tmp.path().join("gitdir");
+    fs::create_dir_all(&wt).expect("create wt");
+    fs::create_dir_all(&gitdir).expect("create gitdir");
+    let lock = gitdir.join("index.lock");
+
+    let mut child = Command::new("true").spawn().expect("spawn true");
+    let dead_pid = child.id();
+    child.wait().expect("reap child");
+    fs::write(&lock, format!("grove-install-hold pid={dead_pid}\n")).expect("write dead hold");
+
+    // A pre-spawn sentinel means the installer's group cannot be proven gone.
+    let sentinel = gitdir.join("grove-active-install.pre-spawn");
+    fs::write(&sentinel, "pending\n").expect("write sentinel");
+    recover_crashed_install(&gitdir, &wt).expect_err("sentinel must fail closed");
+    assert!(
+        lock.exists(),
+        "the hold must stay while recovery fails closed"
+    );
+
+    // An installer that still holds its group lock keeps the hold too.
+    fs::remove_file(&sentinel).expect("clear sentinel");
+    let group_lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(gitdir.join("grove-install-group.lock"))
+        .expect("create group lock");
+    assert_eq!(
+        unsafe {
+            libc::flock(
+                std::os::unix::io::AsRawFd::as_raw_fd(&group_lock),
+                libc::LOCK_EX,
+            )
+        },
+        0
+    );
+    // `flock` locks belong to the open file description, so a second open sees the lock as held.
+    recover_crashed_install(&gitdir, &wt).expect_err("a held installer lock must fail recovery");
+    assert!(
+        lock.exists(),
+        "the hold must stay while the installer lock is held"
+    );
+
+    // Once the installer is gone, the stale hold is removed.
+    drop(group_lock);
+    recover_crashed_install(&gitdir, &wt).expect("recovery");
+    assert!(
+        !lock.exists(),
+        "a dead Grove's hold goes once the installer is gone"
+    );
+}
+
+/// With no saved original hook the skip path assumes nothing can chain, but it must still record
+/// PR provenance, or a PR commit pushed to a trusted remote branch later reads as Full Trust.
+#[test]
+fn skip_path_records_the_untrusted_pr_flag_without_a_saved_hook() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_with_origin("main");
+    repo.commit_file(".gitignore", ".env\n", "gitignore");
+    repo.git(&["push", "origin", "main"]);
+    let wt = repo.add_worktree("wt-no-hook", "pr-no-hook");
+    fs::write(wt.join("pr.txt"), "external pr change\n").expect("write pr file");
+    git_ok(&wt, &["add", "pr.txt"]);
+    git_ok(&wt, &["commit", "-m", "external pr commit"]);
+    git_ok(
+        &wt,
+        &[
+            "config",
+            "branch.pr-no-hook.github-pr-owner-number",
+            "evil:7",
+        ],
+    );
+    let fake_bin = home_tmp.path().join("bin-no-hook");
+    fs::create_dir_all(&fake_bin).expect("create fake bin");
+    enroll_repo(
+        &home,
+        &repo,
+        "no-hook-repo-0001",
+        vec![fake_bin.clone()],
+        HydrateConfigPatch::default(),
+    );
+    let new_path = base_path_with(&fake_bin);
+    let head = git_ok(&wt, &["rev-parse", "HEAD"]);
+    let hook = AssertCommand::cargo_bin("grove")
+        .expect("grove binary")
+        .current_dir(&wt)
+        .env("GROVE_HOME", &home.root)
+        .env("PATH", &new_path)
+        .args([
+            "hydrate",
+            "--quiet",
+            "--git-post-checkout",
+            &head,
+            &head,
+            "0",
+        ])
+        .output()
+        .expect("run hook hydrate");
+    assert!(hook.status.success(), "hook must exit 0");
+    assert_eq!(
+        recorded_untrusted_pr(&worktree_gitdir(&wt)),
+        Some(true),
+        "the skip path must record the PR flag even with no saved hook"
+    );
+}
+
+/// A confirmed `--trust` that then fails before the receipt exists (here, an unparsable committed
+/// `.grove.toml`) must still keep the PR flag it observed.
+#[test]
+fn trust_confirmation_that_fails_before_the_receipt_keeps_the_untrusted_pr_flag() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_with_origin("main");
+    repo.commit_file(".gitignore", ".env\n", "gitignore");
+    repo.git(&["push", "origin", "main"]);
+    let wt = repo.add_worktree("wt-bad-toml", "pr-bad-toml");
+    fs::write(wt.join(".grove.toml"), "version = [not toml\n").expect("write bad toml");
+    git_ok(&wt, &["add", ".grove.toml"]);
+    git_ok(&wt, &["commit", "-m", "external pr commit"]);
+    git_ok(
+        &wt,
+        &[
+            "config",
+            "branch.pr-bad-toml.github-pr-owner-number",
+            "evil:7",
+        ],
+    );
+    let fake_bin = home_tmp.path().join("bin-bad-toml");
+    fs::create_dir_all(&fake_bin).expect("create fake bin");
+    enroll_repo(
+        &home,
+        &repo,
+        "bad-toml-repo-0001",
+        vec![fake_bin.clone()],
+        HydrateConfigPatch::default(),
+    );
+    let new_path = base_path_with(&fake_bin);
+    let _env = EnvGuard::set(&[
+        ("GROVE_HOME", Some(home.root.as_os_str())),
+        ("PATH", Some(&new_path)),
+    ]);
+    let mut input = std::io::Cursor::new(b"trust\n".to_vec());
+    let mut output = Vec::new();
+    let res = run_hydrate_with_io(
+        &HydrateOptions {
+            target_path: Some(wt.clone()),
+            global_repo: None,
+            quiet: true,
+            git_post_checkout: None,
+            session_start: false,
+            trust: true,
+            allow_dirty: false,
+        },
+        true,
+        &mut input,
+        &mut output,
+    );
+    assert!(res.is_err(), "an unparsable .grove.toml must fail --trust");
+    let gitdir = worktree_gitdir(&wt);
+    assert!(
+        !gitdir.join("grove-trusted.json").exists(),
+        "no receipt may exist"
+    );
+    assert_eq!(
+        recorded_untrusted_pr(&gitdir),
+        Some(true),
+        "the observed PR flag must survive a --trust that fails before the receipt"
     );
 }

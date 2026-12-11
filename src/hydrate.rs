@@ -547,7 +547,9 @@ const INDEX_LOCK_HOLD_PREFIX: &str = "grove-install-hold pid=";
 /// instead of swapping `package.json` or the lockfile under the installer. A HEAD comparison
 /// alone cannot give that guarantee, because a checkout can still run between the comparison
 /// and the installer reading its files. The lock is removed on drop; recovery removes one left
-/// behind by a crashed Grove (see [`remove_stale_index_lock_hold`]).
+/// behind by a crashed Grove (see [`remove_stale_index_lock_hold`]). Installer scripts that write
+/// the Git index (`git add`) fail while it is held, since Git cannot take the lock either.
+#[derive(Debug)]
 struct IndexLockHold {
     path: PathBuf,
 }
@@ -555,29 +557,41 @@ struct IndexLockHold {
 impl IndexLockHold {
     fn acquire(gitdir: &Path) -> Result<Self, GroveError> {
         let path = gitdir.join("index.lock");
+        let staged = gitdir.join(format!("index.lock.grove-{}", std::process::id()));
+        // The owner line is written before the lock is published, so a crash can never leave an
+        // empty `index.lock` that recovery would mistake for one that Git owns. `link` fails
+        // when `index.lock` exists, which keeps the refusal when Git already holds it.
+        let _ = fs::remove_file(&staged);
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW)
-            .open(&path)
+            .open(&staged)
             .map_err(|err| {
-                if err.kind() == io::ErrorKind::AlreadyExists {
-                    GroveError::TrustRefusal(format!(
-                        "a Git operation holds {}; retry once it finishes",
-                        path.display()
-                    ))
-                } else {
-                    GroveError::Operational(format!(
-                        "cannot take {} to pin the approved commit during install: {err}",
-                        path.display()
-                    ))
-                }
+                GroveError::Operational(format!(
+                    "cannot stage {} to pin the approved commit during install: {err}",
+                    staged.display()
+                ))
             })?;
-        // Created before it is written, so remove it again if the owner line cannot be written.
-        let hold = Self { path };
-        writeln!(file, "{INDEX_LOCK_HOLD_PREFIX}{}", std::process::id())?;
-        Ok(hold)
+        let written = writeln!(file, "{INDEX_LOCK_HOLD_PREFIX}{}", std::process::id())
+            .and_then(|()| file.sync_all());
+        drop(file);
+        let linked = written.and_then(|()| fs::hard_link(&staged, &path));
+        let _ = fs::remove_file(&staged);
+        match linked {
+            Ok(()) => Ok(Self { path }),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                Err(GroveError::TrustRefusal(format!(
+                    "a Git operation holds {}; retry once it finishes",
+                    path.display()
+                )))
+            }
+            Err(err) => Err(GroveError::Operational(format!(
+                "cannot take {} to pin the approved commit during install: {err}",
+                path.display()
+            ))),
+        }
     }
 }
 
@@ -615,6 +629,39 @@ fn remove_stale_index_lock_hold(gitdir: &Path) -> Option<String> {
         "removed {} left by a crashed installer (pid {pid})",
         path.display()
     ))
+}
+
+/// Refuses to continue when the index no longer matches the commit that trust approved.
+///
+/// `git checkout` writes the new worktree and commits the index before it updates HEAD, so
+/// holding `index.lock` after a HEAD comparison can still pin a half-finished checkout. With the
+/// lock held no checkout is mid-write: an index that equals the approved tree means the worktree
+/// files were written for it.
+fn ensure_index_matches_commit(
+    git: &GitRunner,
+    gitdir: &Path,
+    approved_oid: &str,
+) -> Result<(), GroveError> {
+    let out = git.run(
+        GitMode::PreTrust,
+        gitdir,
+        &[
+            OsStr::new("--no-replace-objects"),
+            OsStr::new("--git-dir"),
+            gitdir.as_os_str(),
+            OsStr::new("diff-index"),
+            OsStr::new("--cached"),
+            OsStr::new("--quiet"),
+            OsStr::new(approved_oid),
+            OsStr::new("--"),
+        ],
+    )?;
+    if out.status.success() {
+        return Ok(());
+    }
+    Err(GroveError::TrustRefusal(format!(
+        "the index does not match {approved_oid}, which trust approved; a checkout from another terminal may have been mid-write"
+    )))
 }
 
 /// Refuses to continue when the worktree's HEAD no longer matches the commit that trust approved.
@@ -686,7 +733,8 @@ fn detects_detaching_git_op(gitdir: &Path) -> bool {
         .any(|marker| fs::symlink_metadata(gitdir.join(marker)).is_ok())
 }
 
-/// Whether `<gitdir>`'s HEAD is detached (not a symbolic ref).
+/// Whether `<gitdir>`'s HEAD is detached (not a symbolic ref). `git symbolic-ref --quiet` exits
+/// 1 for a detached HEAD and 128 for an error, which must not read as detached.
 fn head_is_detached(git: &GitRunner, gitdir: &Path) -> Result<bool, GroveError> {
     let out = git.run(
         GitMode::PreTrust,
@@ -700,7 +748,15 @@ fn head_is_detached(git: &GitRunner, gitdir: &Path) -> Result<bool, GroveError> 
             OsStr::new("HEAD"),
         ],
     )?;
-    Ok(!out.status.success())
+    match out.status.code() {
+        Some(0) => Ok(false),
+        Some(1) => Ok(true),
+        _ => Err(GroveError::Operational(format!(
+            "cannot inspect HEAD of {} (status={})",
+            gitdir.display(),
+            out.status
+        ))),
+    }
 }
 
 /// How long a skip path waits for `worktree.lock` to record PR provenance.
@@ -710,8 +766,8 @@ const SKIP_PATH_MARKER_LOCK_WAIT: Duration = Duration::from_secs(5);
 ///
 /// The saved `post-checkout.grove-orig` hook often runs worktree content (pre-commit, husky),
 /// so the hook caller chains it only when HEAD evaluates as `FullTrust` here. When no saved
-/// hook exists nothing can chain, so the evaluation is skipped. Any evaluation failure counts
-/// as untrusted.
+/// hook exists nothing can chain, so the outcome is Full Trust and the evaluation only records
+/// PR provenance. Any evaluation failure counts as untrusted.
 #[allow(clippy::too_many_arguments)]
 fn pass_through_skip_outcome(
     grove_home: Option<&Path>,
@@ -760,6 +816,19 @@ fn pass_through_skip_outcome(
             reason: format!("could not evaluate trust: {err}"),
         })
     } else {
+        // Nothing can chain, so the outcome stays Full Trust. The evaluation still records PR
+        // provenance, or a PR commit later pushed to a trusted remote branch would lose it. A
+        // failed evaluation changes nothing here, since no hook can chain.
+        let _ = evaluate_pass_through_trust(
+            grove_home,
+            user_config,
+            repo_id,
+            enrollment,
+            target_dir,
+            &common_dir,
+            &gitdir,
+            &effective,
+        );
         TrustState::FullTrust {
             source: FullTrustSource::BaselineAncestor,
         }
@@ -809,8 +878,9 @@ fn evaluate_pass_through_trust(
         current_grove_toml_hash: hashes.as_ref().and_then(|h| h.grove_toml_hash.clone()),
         current_worktreeinclude_hash: hashes.as_ref().and_then(|h| h.worktreeinclude_hash.clone()),
     })?;
-    // A failed write returns an error, which the caller turns into `Unverified`, so the saved hook
-    // is still not chained.
+    // A failed write returns an error, which the caller turns into `Unverified`. Like
+    // `UntrustedPr`, that state chains the saved hook only when `hooks.chain_untrusted_orig` is
+    // set and the baseline remote pin is unchanged.
     record_observed_untrusted_pr(
         grove_home, &git, common_dir, gitdir, &head_oid, &baseline, &state,
     )
@@ -3737,9 +3807,6 @@ pub fn recover_crashed_install(
 ) -> Result<Vec<String>, GroveError> {
     let mut notes = Vec::new();
 
-    // A crashed Grove can leave the index lock that pinned the checkout during an install.
-    notes.extend(remove_stale_index_lock_hold(gitdir));
-
     // 0. If the separate pre-spawn sentinel file is still present, a previous installer either
     //    crashed before recording its PGID or encountered an ambiguous post-spawn journal write
     //    failure (such as a post-rename directory `fsync` error that replaced
@@ -3824,6 +3891,10 @@ pub fn recover_crashed_install(
             }
         }
     }
+
+    // The installer is provably gone, so an index lock that a crashed Grove left behind no longer
+    // pins anything. Removed earlier, it would unpin the checkout of an installer that outlived Grove.
+    notes.extend(remove_stale_index_lock_hold(gitdir));
 
     // 2. Recover any interrupted `grove-npm-backup.json` journal.
     let journal_path = gitdir.join("grove-npm-backup.json");
@@ -7924,20 +7995,26 @@ fn run_hydrate_with_io_inner(
     // Interactive TTY `--trust` confirmation & `grove-trusted.json` receipt writing (§6.4).
     let mut reanchored_start_on_trust = false;
     if opts.trust {
+        // A refusal, a decline, or a failure before the receipt exists must not forget what was
+        // observed: keep the PR flag, but write no receipt and do not re-anchor the start marker.
+        let persist_observed_pr = || -> Result<(), GroveError> {
+            if evaluated_untrusted_pr {
+                update_start_marker(
+                    &git,
+                    &common_dir,
+                    &gitdir,
+                    &head_oid,
+                    &baseline,
+                    false,
+                    true,
+                    false,
+                )?;
+            }
+            Ok(())
+        };
         let prompt = prompt_tty_trust(&trust_state, is_tty, input, output);
-        if !matches!(prompt, Ok(true)) && evaluated_untrusted_pr {
-            // A declined prompt or a non-TTY refusal must not forget what was observed: keep the
-            // PR flag, but write no receipt and do not re-anchor the start marker.
-            update_start_marker(
-                &git,
-                &common_dir,
-                &gitdir,
-                &head_oid,
-                &baseline,
-                false,
-                true,
-                false,
-            )?;
+        if !matches!(prompt, Ok(true)) {
+            persist_observed_pr()?;
         }
         if !prompt? {
             return Err(GroveError::TrustRefusal(
@@ -7945,7 +8022,13 @@ fn run_hydrate_with_io_inner(
             ));
         }
         if !matches!(trust_state, TrustState::FullTrust { .. }) {
-            let hashes = hashes_res?;
+            let hashes = match hashes_res {
+                Ok(hashes) => hashes,
+                Err(err) => {
+                    persist_observed_pr()?;
+                    return Err(err);
+                }
+            };
             let pr_confirmed = matches!(
                 trust_state,
                 TrustState::UntrustedPr { .. } | TrustState::BlockedTrustDowngrade { .. }
@@ -8548,6 +8631,11 @@ fn run_hydrate_with_io_inner(
         // so the installer can only read the approved commit's manifests and lockfile.
         let index_lock = IndexLockHold::acquire(&gitdir)?;
         ensure_head_unchanged(&git, &gitdir, &head_oid)?;
+        // `--allow-dirty` accepts staged changes, which this comparison cannot tell from a
+        // checkout that is mid-write.
+        if !opts.allow_dirty {
+            ensure_index_matches_commit(&git, &gitdir, &head_oid)?;
+        }
         let install_res = run_ecosystem_install_with_context(
             target,
             &detected,
@@ -9131,12 +9219,14 @@ fn update_start_marker(
     let mut changed = true;
     let updated = match existing {
         Some(mut marker) if !force_reanchor && marker.branch == current_branch => {
+            changed = false;
             if is_untrusted_pr && !marker.untrusted_pr {
                 marker.untrusted_pr = true;
-            } else if !head_on_baseline && marker.last_unmerged_sha.as_deref() != Some(head_oid) {
+                changed = true;
+            }
+            if !head_on_baseline && marker.last_unmerged_sha.as_deref() != Some(head_oid) {
                 marker.last_unmerged_sha = Some(head_oid.to_string());
-            } else {
-                changed = false;
+                changed = true;
             }
             marker
         }
@@ -13161,5 +13251,168 @@ mod tests {
             "failed npm ci MUST restore previous deps before returning helper persistence error"
         );
         assert!(!gitdir.join("grove-npm-backup.json").exists());
+    }
+
+    fn git_in(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.com")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.com")
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn committed_repo() -> (TempDir, PathBuf, String) {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        git_in(&repo, &["init", "-b", "main"]);
+        fs::write(repo.join("package-lock.json"), "{\"rev\":\"A\"}\n").unwrap();
+        git_in(&repo, &["add", "."]);
+        git_in(&repo, &["commit", "-m", "A"]);
+        let head = git_in(&repo, &["rev-parse", "HEAD"]);
+        (tmp, repo, head)
+    }
+
+    /// A checkout commits the index before it moves HEAD, so a HEAD that still names the approved
+    /// commit can sit next to an index that already holds the next one.
+    #[test]
+    fn ensure_index_matches_commit_refuses_an_index_that_moved_ahead_of_head() {
+        let (_tmp, repo, approved) = committed_repo();
+        let git = GitRunner::new();
+        let gitdir = repo.join(".git");
+        ensure_index_matches_commit(&git, &gitdir, &approved).expect("clean index matches");
+
+        fs::write(repo.join("package-lock.json"), "{\"rev\":\"B\"}\n").unwrap();
+        git_in(&repo, &["add", "package-lock.json"]);
+        let err = ensure_index_matches_commit(&git, &gitdir, &approved)
+            .expect_err("a staged next commit must be refused");
+        assert!(matches!(err, GroveError::TrustRefusal(_)), "got {err}");
+    }
+
+    /// The hold is published with its owner line already in it, never as an empty file, and a lock
+    /// that Git owns is refused and left untouched.
+    #[test]
+    fn index_lock_hold_publishes_its_owner_line_and_refuses_a_git_owned_lock() {
+        let tmp = TempDir::new().unwrap();
+        let gitdir = tmp.path().to_path_buf();
+        let lock = gitdir.join("index.lock");
+
+        {
+            let _hold = IndexLockHold::acquire(&gitdir).expect("acquire");
+            assert_eq!(
+                fs::read_to_string(&lock).unwrap(),
+                format!("{INDEX_LOCK_HOLD_PREFIX}{}\n", std::process::id())
+            );
+            let leftovers: Vec<_> = fs::read_dir(&gitdir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|n| n.starts_with("index.lock.grove-"))
+                .collect();
+            assert!(
+                leftovers.is_empty(),
+                "staged file left behind: {leftovers:?}"
+            );
+            assert!(matches!(
+                IndexLockHold::acquire(&gitdir),
+                Err(GroveError::TrustRefusal(_))
+            ));
+        }
+        assert!(!lock.exists(), "drop must release the hold");
+
+        fs::write(&lock, "").unwrap();
+        let err = IndexLockHold::acquire(&gitdir).expect_err("Git-owned lock must be refused");
+        assert!(matches!(err, GroveError::TrustRefusal(_)), "got {err}");
+        assert_eq!(
+            fs::read_to_string(&lock).unwrap(),
+            "",
+            "Git's lock must stay as it was"
+        );
+    }
+
+    /// `symbolic-ref` exits 1 for a detached HEAD and 128 on an error, which must not read as detached.
+    #[test]
+    fn head_is_detached_separates_detached_from_an_inspection_error() {
+        let (tmp, repo, head) = committed_repo();
+        let git = GitRunner::new();
+        let gitdir = repo.join(".git");
+        assert!(!head_is_detached(&git, &gitdir).unwrap());
+        git_in(&repo, &["checkout", "--detach", &head]);
+        assert!(head_is_detached(&git, &gitdir).unwrap());
+        // A corrupt config makes git exit 128, which is an inspection error, not a detached HEAD.
+        git_in(&repo, &["checkout", "main"]);
+        fs::write(gitdir.join("config"), "[core\n").unwrap();
+        assert!(head_is_detached(&git, &gitdir).is_err());
+        let _ = &tmp;
+    }
+
+    /// Marking the PR flag on an existing marker must also refresh a stale `last_unmerged_sha`.
+    #[test]
+    fn update_start_marker_updates_both_fields_in_one_write() {
+        let (_tmp, repo, _a) = committed_repo();
+        let git = GitRunner::new();
+        let gitdir = repo.join(".git");
+        let baseline_oid = git_in(&repo, &["rev-parse", "HEAD"]);
+        let baseline = ResolvedBaseline {
+            ref_name: "refs/heads/main".to_string(),
+            branch_name: "main".to_string(),
+            remote_name: None,
+            oid: baseline_oid,
+        };
+        git_in(&repo, &["checkout", "-b", "feat"]);
+        fs::write(repo.join("a.txt"), "a\n").unwrap();
+        git_in(&repo, &["add", "."]);
+        git_in(&repo, &["commit", "-m", "unmerged A"]);
+        let unmerged_a = git_in(&repo, &["rev-parse", "HEAD"]);
+        update_start_marker(
+            &git,
+            &gitdir,
+            &gitdir,
+            &unmerged_a,
+            &baseline,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        let first: StartMarker = read_json(&gitdir.join("grove-start.json")).unwrap();
+        assert!(!first.untrusted_pr);
+        assert_eq!(
+            first.last_unmerged_sha.as_deref(),
+            Some(unmerged_a.as_str())
+        );
+
+        fs::write(repo.join("b.txt"), "b\n").unwrap();
+        git_in(&repo, &["add", "."]);
+        git_in(&repo, &["commit", "-m", "unmerged B"]);
+        let unmerged_b = git_in(&repo, &["rev-parse", "HEAD"]);
+        update_start_marker(
+            &git,
+            &gitdir,
+            &gitdir,
+            &unmerged_b,
+            &baseline,
+            false,
+            true,
+            false,
+        )
+        .unwrap();
+        let second: StartMarker = read_json(&gitdir.join("grove-start.json")).unwrap();
+        assert!(second.untrusted_pr);
+        assert_eq!(
+            second.last_unmerged_sha.as_deref(),
+            Some(unmerged_b.as_str()),
+            "the PR flag write must refresh the stale unmerged sha too"
+        );
     }
 }
