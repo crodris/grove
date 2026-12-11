@@ -562,13 +562,28 @@ pub fn sync_local_files(params: &EnvSyncParams) -> Result<EnvSyncReport, GroveEr
             src_mode & 0o755
         };
 
+        // Created parent directories carry the source directory's mode, so a private source
+        // directory (for example `0700`) is not recreated world-readable in the worktree.
+        let parent_dir_mode = match rel.parent().filter(|p| !p.as_os_str().is_empty()) {
+            Some(parent) => source_root
+                .lstat(parent)?
+                .map_or(0o755, |entry| entry.mode & 0o755),
+            None => 0o755,
+        };
+
         let src_norm_sha = normalized_sha256_hex(rel, &src_bytes);
         let rel_key = rel_path_key(rel)?;
 
         match target_root.lstat(rel)? {
             None => {
                 match target_root
-                    .write_atomic_noreplace_reporting_sync(rel, &src_bytes, write_mode, is_secret)?
+                    .write_atomic_noreplace_reporting_sync(
+                        rel,
+                        &src_bytes,
+                        write_mode,
+                        is_secret,
+                        parent_dir_mode,
+                    )?
                 {
                     (WriteOutcome::Created, sync_err) => {
                         sums.files.insert(

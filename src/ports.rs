@@ -4400,6 +4400,7 @@ where
                     &item.new_bytes,
                     secret_mode,
                     true,
+                    0o755,
                 ) {
                     Ok((WriteOutcome::Created, None)) => {
                         published_indices.push(idx);

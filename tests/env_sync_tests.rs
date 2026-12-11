@@ -622,6 +622,40 @@ fn secret_mode_0640_untracked_worktreeinclude_and_none_env_source() {
     assert_eq!(env_mode, 0o640);
 }
 
+/// A private (`0700`) source directory must not be recreated `0755` in the worktree when a
+/// non-secret file under it is copied.
+#[test]
+fn copied_parent_directories_carry_the_source_directory_mode() {
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(
+        ".gitignore",
+        ".worktreeinclude\nprivate/\n",
+        "ignore private dir",
+    );
+    fs::write(repo.path.join(".worktreeinclude"), "private/notes.conf\n")
+        .expect("write .worktreeinclude");
+    let private = repo.path.join("private");
+    fs::create_dir_all(&private).expect("mkdir private");
+    fs::write(private.join("notes.conf"), "mode=dev\n").expect("write notes.conf");
+    fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).expect("chmod private");
+
+    let wt = repo.add_worktree("wt-dirmode", "feat/dirmode");
+    let gitdir = worktree_gitdir(&repo, &wt);
+    let report = sync_local_files(&EnvSyncParams {
+        git: GitRunner::new(),
+        trust_state: full_trust(),
+        env_source: Some(repo.path.clone()),
+        worktree_path: wt.clone(),
+        gitdir,
+        env_config: EnvConfig::default(),
+    })
+    .expect("sync");
+
+    assert!(report.copied.contains(&PathBuf::from("private/notes.conf")));
+    let dir_mode = fs::metadata(wt.join("private")).unwrap().permissions().mode() & 0o777;
+    assert_eq!(dir_mode & 0o077, 0, "created parent dir mode was {dir_mode:o}");
+}
+
 #[test]
 fn synthesized_port_only_env_upgrades_when_unedited_and_keeps_user_edits() {
     const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
