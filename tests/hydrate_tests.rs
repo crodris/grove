@@ -7235,6 +7235,56 @@ fn primary_checkout_records_the_untrusted_pr_flag_it_evaluated() {
     );
 }
 
+/// A primary checkout that evaluates as an untrusted PR must record the flag before the baseline
+/// `.grove.toml` loads, or a config that does not parse skips the write.
+#[test]
+fn primary_checkout_records_the_pr_flag_before_a_bad_baseline_config_fails() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_with_origin("main");
+    repo.commit_file(".gitignore", ".env\n", "gitignore");
+    repo.commit_file(".grove.toml", "[ports\n", "unparseable grove config");
+    repo.git(&["push", "origin", "main"]);
+    let fake_bin = home_tmp.path().join("bin-primary-bad-config");
+    fs::create_dir_all(&fake_bin).expect("create fake bin");
+    enroll_repo(
+        &home,
+        &repo,
+        "primary-bad-config-0001",
+        vec![fake_bin.clone()],
+        HydrateConfigPatch::default(),
+    );
+    let new_path = base_path_with(&fake_bin);
+    repo.git(&["checkout", "-b", "pr-primary-bad"]);
+    fs::write(repo.path.join("pr.txt"), "external pr change\n").expect("write pr file");
+    repo.git(&["add", "pr.txt"]);
+    repo.git(&["commit", "-m", "external pr commit"]);
+    repo.git(&[
+        "config",
+        "branch.pr-primary-bad.github-pr-owner-number",
+        "evil:7",
+    ]);
+    let out = AssertCommand::cargo_bin("grove")
+        .expect("grove binary")
+        .current_dir(&repo.path)
+        .env("GROVE_HOME", &home.root)
+        .env("PATH", &new_path)
+        .args(["hydrate"])
+        .output()
+        .expect("run grove hydrate");
+    assert!(
+        !out.status.success(),
+        "the unparseable config must still fail the run, stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        recorded_untrusted_pr(&worktree_gitdir(&repo.path)),
+        Some(true),
+        "the PR flag must be stored before the config error, stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// `--trust` without a TTY is refused before any prompt. The refusal must keep the PR flag too.
 #[test]
 fn non_tty_trust_refusal_keeps_the_untrusted_pr_flag() {
@@ -7506,9 +7556,21 @@ fn trust_confirmation_that_fails_before_the_receipt_keeps_the_untrusted_pr_flag(
 }
 
 /// With no saved hook, a skip path that cannot record PR provenance must say so through an
-/// `Unverified` outcome instead of reporting Full Trust.
+/// `Unverified` outcome instead of reporting Full Trust. A read-only gitdir lets the trust
+/// classification succeed and fails only the provenance write. A marker path that is a directory
+/// fails the classification itself, which must report a different reason.
 #[test]
 fn skip_path_without_a_saved_hook_reports_a_failed_provenance_write() {
+    use std::os::unix::fs::PermissionsExt;
+
+    /// Restores the gitdir's mode so the temp dir can be removed even when an assertion fails.
+    struct RestoreMode(PathBuf);
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+        }
+    }
+
     let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let (home_tmp, home) = setup_grove_home();
     let repo = TestRepo::new_with_origin("main");
@@ -7527,8 +7589,6 @@ fn skip_path_without_a_saved_hook_reports_a_failed_provenance_write() {
         ],
     );
     let gitdir = worktree_gitdir(&wt);
-    // A directory where the marker belongs makes the marker read fail.
-    fs::create_dir(gitdir.join("grove-start.json")).expect("block the marker path");
     let fake_bin = home_tmp.path().join("bin-no-hook-fail");
     fs::create_dir_all(&fake_bin).expect("create fake bin");
     enroll_repo(
@@ -7544,26 +7604,51 @@ fn skip_path_without_a_saved_hook_reports_a_failed_provenance_write() {
         ("PATH", Some(&new_path)),
     ]);
     let head = git_ok(&wt, &["rev-parse", "HEAD"]);
-    let mut input = std::io::Cursor::new(Vec::new());
-    let mut output = Vec::new();
-    let out = run_hydrate_with_io(
-        &HydrateOptions {
-            target_path: Some(wt.clone()),
-            global_repo: None,
-            quiet: true,
-            git_post_checkout: Some((head.clone(), head, "0".to_string())),
-            session_start: false,
-            trust: false,
-            allow_dirty: false,
-        },
-        false,
-        &mut input,
-        &mut output,
-    )
-    .expect("hook mode never errors");
+    let hook = || {
+        let mut input = std::io::Cursor::new(Vec::new());
+        let mut output = Vec::new();
+        run_hydrate_with_io(
+            &HydrateOptions {
+                target_path: Some(wt.clone()),
+                global_repo: None,
+                quiet: true,
+                git_post_checkout: Some((head.clone(), head.clone(), "0".to_string())),
+                session_start: false,
+                trust: false,
+                allow_dirty: false,
+            },
+            false,
+            &mut input,
+            &mut output,
+        )
+        .expect("hook mode never errors")
+    };
+    let unverified_reason = |out: grove::hydrate::HydrateOutcome| match out.trust_state {
+        TrustState::Unverified { reason } => reason,
+        other => panic!("a failed evaluation must not read as trusted, got {other:?}"),
+    };
+
+    // Classification succeeds, so only the provenance write can fail.
+    let _restore = RestoreMode(gitdir.clone());
+    fs::set_permissions(&gitdir, fs::Permissions::from_mode(0o555)).expect("make gitdir read-only");
+    if fs::File::create(gitdir.join("write-probe")).is_ok() {
+        // Running as root: the mode does not block the write, so this path cannot be reached.
+        let _ = fs::remove_file(gitdir.join("write-probe"));
+        return;
+    }
+    let reason = unverified_reason(hook());
     assert!(
-        matches!(out.trust_state, TrustState::Unverified { .. }),
-        "a failed provenance write must not read as Full Trust, got {:?}",
-        out.trust_state
+        reason.contains("could not record PR provenance"),
+        "expected the provenance write failure, got: {reason}"
+    );
+    fs::set_permissions(&gitdir, fs::Permissions::from_mode(0o755)).expect("restore gitdir");
+
+    // A directory where the marker belongs fails the classification, before any write.
+    fs::create_dir(gitdir.join("grove-start.json")).expect("block the marker path");
+    let reason = unverified_reason(hook());
+    assert!(
+        reason.contains("could not evaluate trust")
+            && !reason.contains("could not record PR provenance"),
+        "a classification failure must not read as a failed write, got: {reason}"
     );
 }

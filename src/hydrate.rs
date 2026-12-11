@@ -7689,6 +7689,21 @@ fn run_hydrate_with_io_inner(
                 .and_then(|h| h.worktreeinclude_hash.clone()),
         })?;
 
+        // Recorded before the tracked config loads, so a config parse error cannot skip it.
+        // The flag is sticky like a linked worktree's. A primary has no `--trust` receipt path, so
+        // clear it by deleting `<gitdir>/grove-start.json` once the PR commit is gone.
+        if let Err(err) = record_observed_untrusted_pr(
+            overrides.as_ref().and_then(|o| o.grove_home),
+            &git,
+            &common_dir,
+            &gitdir,
+            &head_oid,
+            &baseline,
+            &trust_state,
+        ) {
+            warnings.push(format!("could not record PR provenance: {err}"));
+        }
+
         let tracked =
             load_tracked_grove_toml(&git, &gitdir, &worktree_path, &trust_state, &baseline)?;
         let effective_config = EffectiveConfig::merge(
@@ -7714,20 +7729,6 @@ fn run_hydrate_with_io_inner(
         } else {
             None
         };
-
-        // The flag is sticky like a linked worktree's. A primary has no `--trust` receipt path, so
-        // clear it by deleting `<gitdir>/grove-start.json` once the PR commit is gone.
-        if let Err(err) = record_observed_untrusted_pr(
-            overrides.as_ref().and_then(|o| o.grove_home),
-            &git,
-            &common_dir,
-            &gitdir,
-            &head_oid,
-            &baseline,
-            &trust_state,
-        ) {
-            warnings.push(format!("could not record PR provenance: {err}"));
-        }
 
         let is_pass_through_skip = matches!(trust_state, TrustState::FullTrust { .. });
         return Ok(make_outcome(
