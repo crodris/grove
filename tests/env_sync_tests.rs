@@ -686,11 +686,7 @@ fn copied_parent_directories_carry_the_source_directory_mode() {
     assert!(report
         .copied
         .contains(&PathBuf::from("outer/inner/notes.conf")));
-    let outer_mode = fs::metadata(wt.join("outer"))
-        .unwrap()
-        .permissions()
-        .mode()
-        & 0o777;
+    let outer_mode = fs::metadata(wt.join("outer")).unwrap().permissions().mode() & 0o777;
     assert_eq!(
         outer_mode & 0o077,
         0,

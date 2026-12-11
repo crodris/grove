@@ -3217,7 +3217,12 @@ fn post_checkout_flag_zero_does_not_chain_saved_hook_when_remote_url_changed() {
             .success();
     };
 
-    repo.git(&["remote", "set-url", "origin", "https://example.invalid/other.git"]);
+    repo.git(&[
+        "remote",
+        "set-url",
+        "origin",
+        "https://example.invalid/other.git",
+    ]);
     run_hook();
     assert!(
         !marker.exists(),
