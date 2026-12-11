@@ -1167,12 +1167,29 @@ pub(crate) fn normalize_lexical(path: &Path) -> PathBuf {
     out
 }
 
+/// Returns `true` when `dir` lies inside a repository checkout, a `.git` directory, or a bare
+/// repository, whose tracked files (including a file named `git`) are untrusted content.
+fn path_entry_inside_repo(dir: &Path) -> bool {
+    let canon = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    canon.ancestors().any(|ancestor| {
+        fs::symlink_metadata(ancestor.join(".git")).is_ok()
+            || (ancestor.join("HEAD").is_file() && ancestor.join("objects").is_dir())
+    })
+}
+
 fn resolve_safe_git_binary() -> PathBuf {
+    resolve_safe_git_binary_from(std::env::var_os("PATH").as_deref())
+}
+
+fn resolve_safe_git_binary_from(path_var: Option<&OsStr>) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     use std::path::Component;
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            if !dir.is_absolute() || dir.components().any(|c| matches!(c, Component::ParentDir)) {
+    if let Some(path_var) = path_var {
+        for dir in std::env::split_paths(path_var) {
+            if !dir.is_absolute()
+                || dir.components().any(|c| matches!(c, Component::ParentDir))
+                || path_entry_inside_repo(&dir)
+            {
                 continue;
             }
             let cand = dir.join("git");
@@ -1239,6 +1256,26 @@ mod tests {
     use super::*;
     use crate::SCRUBBED_GIT_ENV_VARS;
     use tempfile::TempDir;
+
+    #[test]
+    fn git_binary_resolution_skips_path_entries_inside_a_repository() {
+        use std::os::unix::fs::PermissionsExt;
+        let repo = TempDir::new().expect("tempdir");
+        fs::create_dir_all(repo.path().join(".git")).unwrap();
+        let bin = repo.path().join("tools");
+        fs::create_dir_all(&bin).unwrap();
+        let planted = bin.join("git");
+        fs::write(&planted, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&planted, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let path = std::env::join_paths([bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")])
+            .unwrap();
+        let resolved = resolve_safe_git_binary_from(Some(path.as_os_str()));
+        assert_ne!(
+            resolved, planted,
+            "a git inside a repository must not be used"
+        );
+    }
 
     #[test]
     fn validate_filter_driver_name_rejects_equals_newlines_and_nul() {
