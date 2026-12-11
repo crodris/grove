@@ -1,3 +1,5 @@
+mod support;
+
 use grove::proc_scan::{
     current_process_start_id, is_pid_start_alive, scan_open_processes_under, ProcScanResult,
 };
@@ -159,7 +161,7 @@ fn proc_scan_detects_child_executing_binary_inside_target() {
 
     let exe_copy = target.join("bin").join("proc_scan_helper");
     let current_exe = std::env::current_exe().expect("current_exe");
-    fs::copy(&current_exe, &exe_copy).expect("copy test binary");
+    support::copy_executable(&current_exe, &exe_copy);
 
     #[cfg(unix)]
     {

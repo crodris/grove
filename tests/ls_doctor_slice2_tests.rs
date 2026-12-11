@@ -9,7 +9,6 @@ use grove::SCRUBBED_GIT_ENV_VARS;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use support::{canonical, git_ok, ReadOnlyGuard, TestRepo};
 use tempfile::TempDir;
@@ -34,11 +33,7 @@ fn grove_cmd(home_dir: &Path, grove_home: &Path, cwd: &Path) -> AssertCommand {
 }
 
 fn write_executable(path: &Path, script: &str) {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).expect("create parent dir");
-    }
-    fs::write(path, script).expect("write script");
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod 755");
+    support::write_executable_script(path, script);
 }
 
 fn enrolled_repo_id(grove_home: &Path, common_dir: &Path) -> String {

@@ -480,12 +480,10 @@ fn rm_then_restore_apply_roundtrips_dirty_worktree_without_polluting_shared_refs
     // `grove restore --apply` disables hooks during restoration.
     let hook_sentinel = repo.root.join("hook-ran.sentinel");
     let hook_path = repo.common_dir().join("hooks/post-checkout");
-    fs::write(
+    support::write_executable_script(
         &hook_path,
-        format!("#!/bin/sh\ntouch '{}'\nexit 0\n", hook_sentinel.display()),
-    )
-    .unwrap();
-    fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755)).unwrap();
+        &format!("#!/bin/sh\ntouch '{}'\nexit 0\n", hook_sentinel.display()),
+    );
 
     // Create target worktree via `grove new feat/dirty` (allocates a slot).
     let new_out = grove_cmd(&home_dir, &grove_home, &repo.path)
@@ -1847,12 +1845,10 @@ fn restore_apply_in_place_with_nested_updates_existing_nested_repo_head_and_over
     let hooks_dir = dst_nested.join(".git/hooks");
     fs::create_dir_all(&hooks_dir).unwrap();
     let hook_path = hooks_dir.join("post-checkout");
-    fs::write(
+    support::write_executable_script(
         &hook_path,
-        format!("#!/bin/sh\ntouch \"{}\"\n", hook_sentinel.display()),
-    )
-    .unwrap();
-    fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755)).unwrap();
+        &format!("#!/bin/sh\ntouch \"{}\"\n", hook_sentinel.display()),
+    );
 
     // Dirty nested repo without `--force` must be refused with exit 3 cleanly.
     fs::write(dst_nested.join("dirty.txt"), "unsaved\n").unwrap();
@@ -2333,12 +2329,10 @@ fn nested_repo_never_runs_clean_or_smudge_filters_during_rm_or_restore_with_nest
     let hook_sentinel = repo.root.join("nested-filter-hook-ran");
     let hook_path = dst_nested.join(".git/hooks/post-checkout");
     fs::create_dir_all(hook_path.parent().unwrap()).unwrap();
-    fs::write(
+    support::write_executable_script(
         &hook_path,
-        format!("#!/bin/sh\ntouch \"{}\"\n", hook_sentinel.display()),
-    )
-    .unwrap();
-    fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755)).unwrap();
+        &format!("#!/bin/sh\ntouch \"{}\"\n", hook_sentinel.display()),
+    );
 
     grove_cmd(&home_dir, &grove_home, &wt_dst)
         .args([

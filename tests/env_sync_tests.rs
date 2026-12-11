@@ -248,8 +248,7 @@ fn copies_missing_gitignored_files_pruning_nested_worktrees_and_dot_grove_dirs()
     .expect("write .npmrc");
     fs::create_dir_all(repo.path.join("scripts")).expect("mkdir scripts");
     let helper_src = repo.path.join("scripts/local-helper.sh");
-    fs::write(&helper_src, "#!/bin/sh\necho hi\n").expect("write helper");
-    fs::set_permissions(&helper_src, fs::Permissions::from_mode(0o755)).expect("chmod helper");
+    support::write_executable_script(&helper_src, "#!/bin/sh\necho hi\n");
 
     // Nested registered worktree inside main/.claude/worktrees/other
     let nested_wt = repo.path.join(".claude/worktrees/other");

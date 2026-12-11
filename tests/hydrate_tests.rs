@@ -71,6 +71,29 @@ fn setup_grove_home() -> (TempDir, GroveHome) {
     (temp, home)
 }
 
+/// Returns a port base whose first slot (`base + 1`) is free on loopback right now.
+///
+/// Tests that assert the allocated port cannot use a fixed base. The allocator probes each slot's
+/// port, and a probe that overlaps another process probing or holding the same port (a second test
+/// run on the same machine) reports it in use, so the allocator skips to the next slot and the
+/// assertion sees `base + 2`. A port the kernel just handed out makes that overlap unlikely, and
+/// [`assert_port_derives_from_slot`] accepts a later slot when another process takes the port anyway.
+fn free_port_base() -> u16 {
+    let probe = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind an ephemeral port");
+    probe.local_addr().expect("local addr").port() - 1
+}
+
+/// Asserts that an allocated port is the configured `base` plus the slot grove reports, whatever
+/// slot that is. The port probe in [`free_port_base`] is released before the allocator runs, so
+/// another process may take the first slot, and the allocator then correctly picks a later one.
+/// These tests set no `base_stride`, so the stride is 1.
+fn assert_port_derives_from_slot(port: Option<u64>, slot: Option<u64>, base: u16, context: &str) {
+    assert!(
+        slot.is_some_and(|slot| slot >= 1) && port == slot.map(|slot| u64::from(base) + slot),
+        "{context}: expected port = base {base} + slot, got port {port:?}, slot {slot:?}",
+    );
+}
+
 fn enroll_repo(
     home: &GroveHome,
     repo: &TestRepo,
@@ -109,8 +132,7 @@ fn worktree_gitdir(wt_path: &Path) -> PathBuf {
 fn write_executable(dir: &Path, name: &str, body: &str) -> PathBuf {
     fs::create_dir_all(dir).expect("create bin dir");
     let path = dir.join(name);
-    fs::write(&path, body).expect("write executable");
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod +x");
+    support::write_executable_script(&path, body);
     path
 }
 
@@ -1410,11 +1432,12 @@ fn tty_trust_receipt_honored_by_hydrate_and_ports_and_blocked_trust_downgrade_pr
 
     fs::write(repo.path.join(".env"), "SECRET=keep-me\n").expect("write main .env");
 
-    // Create an untrusted PR worktree whose HEAD `.grove.toml` defines a custom API_PORT = 4500.
+    // Create an untrusted PR worktree whose HEAD `.grove.toml` defines a custom API_PORT base.
+    let api_base = free_port_base();
     let wt = repo.add_worktree("wt-receipt", "pr-77");
     fs::write(
         wt.join(".grove.toml"),
-        "version = 1\n[ports.vars]\nAPI_PORT = 4500\n",
+        format!("version = 1\n[ports.vars]\nAPI_PORT = {api_base}\n"),
     )
     .expect("write PR .grove.toml");
     git_ok(&wt, &["add", ".grove.toml"]);
@@ -1491,10 +1514,13 @@ fn tty_trust_receipt_honored_by_hydrate_and_ports_and_blocked_trust_downgrade_pr
     );
     let ports_json: serde_json::Value =
         serde_json::from_slice(&ports_out.stdout).expect("parse ports json");
-    assert_eq!(
+    assert_port_derives_from_slot(
         ports_json["vars"]["API_PORT"].as_u64(),
-        Some(4501),
-        "grove ports must honor grove-trusted.json receipt and read HEAD:.grove.toml: {ports_json}"
+        ports_json["slot"].as_u64(),
+        api_base,
+        &format!(
+            "grove ports must honor grove-trusted.json receipt and read HEAD:.grove.toml: {ports_json}"
+        ),
     );
 
     // 3. Switching the previously Full-Trust hydrated worktree to a new untrusted PR commit
@@ -1687,10 +1713,11 @@ fn tty_trust_receipt_survives_worktreeinclude_npmrc_copy_without_downgrade() {
     )
     .expect("write main .npmrc");
 
+    let api_base = free_port_base();
     let wt = repo.add_worktree("wt-pr-npmrc", "pr-101");
     fs::write(
         wt.join(".grove.toml"),
-        "version = 1\n[ports.vars]\nAPI_PORT = 4600\n",
+        format!("version = 1\n[ports.vars]\nAPI_PORT = {api_base}\n"),
     )
     .expect("write PR .grove.toml");
     git_ok(&wt, &["add", ".grove.toml"]);
@@ -1775,7 +1802,12 @@ fn tty_trust_receipt_survives_worktreeinclude_npmrc_copy_without_downgrade() {
     assert!(ports_out.status.success());
     let ports_json: serde_json::Value =
         serde_json::from_slice(&ports_out.stdout).expect("parse ports json");
-    assert_eq!(ports_json["vars"]["API_PORT"].as_u64(), Some(4601));
+    assert_port_derives_from_slot(
+        ports_json["vars"]["API_PORT"].as_u64(),
+        ports_json["slot"].as_u64(),
+        api_base,
+        "grove ports after the npmrc copy",
+    );
 }
 
 #[test]
@@ -1784,9 +1816,10 @@ fn untrusted_pr_with_invalid_head_grove_toml_classifies_cleanly_and_uses_baselin
     let (_home_tmp, home) = setup_grove_home();
     let repo = TestRepo::new_with_origin("main");
     repo.commit_file(".gitignore", ".env.local\n", "gitignore");
+    let base_port = free_port_base();
     repo.commit_file(
         ".grove.toml",
-        "version = 1\n[ports.vars]\nBASE_PORT = 4100\n",
+        &format!("version = 1\n[ports.vars]\nBASE_PORT = {base_port}\n"),
         "baseline grove.toml",
     );
     repo.git(&["push", "origin", "main"]);
@@ -1832,7 +1865,12 @@ fn untrusted_pr_with_invalid_head_grove_toml_classifies_cleanly_and_uses_baselin
         outcome.trust_state
     );
     let slot = outcome.slot.expect("expected secret-free baseline slot");
-    assert_eq!(slot.vars.get("BASE_PORT").copied(), Some(4101));
+    assert_port_derives_from_slot(
+        slot.vars.get("BASE_PORT").map(|&port| u64::from(port)),
+        Some(u64::from(slot.slot)),
+        base_port,
+        "baseline slot",
+    );
 
     // Confirming `--trust` on the invalid `HEAD:.grove.toml` MUST reject it rather than writing a broken receipt.
     let mut input = std::io::Cursor::new(b"trust\n".to_vec());
@@ -2429,23 +2467,19 @@ fn interrupted_runtime_probe_aborts_without_launching_installer() {
     let pm_ran = bin_dir.join("pm-ran");
 
     let node_path = bin_dir.join("node");
-    fs::write(
+    support::write_executable_script(
         &node_path,
-        format!(
+        &format!(
             "#!/bin/sh\necho started > '{}'\nsleep 30\necho v20.11.0\n",
             probe_started.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&node_path, fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let pnpm_path = bin_dir.join("pnpm");
-    fs::write(
+    support::write_executable_script(
         &pnpm_path,
-        format!("#!/bin/sh\necho ran > '{}'\nexit 0\n", pm_ran.display()),
-    )
-    .unwrap();
-    fs::set_permissions(&pnpm_path, fs::Permissions::from_mode(0o755)).unwrap();
+        &format!("#!/bin/sh\necho ran > '{}'\nexit 0\n", pm_ran.display()),
+    );
 
     enroll_repo(
         &home,
@@ -2524,15 +2558,13 @@ fn active_install_journal_write_failure_terminates_child_and_restores_npm_backup
     let bin_dir = canonical(bin_tmp.path());
     let npm_pid_file = bin_dir.join("npm.pid");
     let npm_path = bin_dir.join("npm");
-    fs::write(
+    support::write_executable_script(
         &npm_path,
-        format!(
+        &format!(
             "#!/bin/sh\necho $$ > '{}'\nsleep 30\n",
             npm_pid_file.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&npm_path, fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     enroll_repo(
         &home,

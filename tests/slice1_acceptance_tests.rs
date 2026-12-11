@@ -275,15 +275,10 @@ fn parallel_real_dev_servers_bind_distinct_ports_and_husky_repo_hydrates_cleanly
     let pnpm_log = repo.root.join("pnpm-invocations.log");
     fs::create_dir_all(&tool_bin).expect("create tool-bin");
     let pnpm_shim = tool_bin.join("pnpm");
-    fs::write(
-        &pnpm_shim,
-        format!(
+    support::write_executable_script(&pnpm_shim, &format!(
             "#!/bin/sh\nset -eu\nprintf '%s|%s\\n' \"$PWD\" \"$*\" >> '{}'\nmkdir -p node_modules apps/web/node_modules\ntouch node_modules/.modules.yaml\n",
             pnpm_log.display()
-        ),
-    )
-    .expect("write pnpm shim");
-    fs::set_permissions(&pnpm_shim, fs::Permissions::from_mode(0o755)).expect("chmod pnpm shim");
+        ));
 
     // Build disposable pnpm monorepo fixture with Next.js + Vite configs,
     // real HTTP dev server scripts, `.grove.toml`, and Husky v9 hooks.
@@ -393,9 +388,7 @@ VITE_API_URL = "http://localhost:{{PORT}}"
     fs::create_dir_all(&husky_dir).expect("create .husky/_");
     let husky_post_checkout = husky_dir.join("post-checkout");
     let husky_script = "#!/bin/sh\n# husky v9 post-checkout hook\nexit 0\n";
-    fs::write(&husky_post_checkout, husky_script).expect("write husky post-checkout");
-    fs::set_permissions(&husky_post_checkout, fs::Permissions::from_mode(0o755))
-        .expect("chmod husky post-checkout");
+    support::write_executable_script(&husky_post_checkout, husky_script);
     repo.git(&["config", "core.hooksPath", ".husky/_"]);
 
     // Prepare an untrusted fork PR ref (`origin/pr/99`) whose commit modifies

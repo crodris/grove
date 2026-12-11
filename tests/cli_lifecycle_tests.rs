@@ -224,8 +224,7 @@ fn post_checkout_chaining_runs_orig_on_full_trust_and_passthrough_but_blocks_unt
     fs::create_dir_all(&hooks_dir).expect("hooks dir");
     let hook_path = hooks_dir.join("post-checkout");
     let orig_script = format!("#!/bin/sh\necho \"$1 $2 $3\" >> '{}'\n", marker.display());
-    fs::write(&hook_path, &orig_script).expect("write prior post-checkout");
-    fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755)).expect("chmod hook");
+    support::write_executable_script(&hook_path, &orig_script);
 
     grove_cmd(&home_dir, &grove_home, &repo.path)
         .args(["init", "--yes"])
@@ -254,8 +253,7 @@ fn post_checkout_chaining_runs_orig_on_full_trust_and_passthrough_but_blocks_unt
         "post-checkout.grove-orig must remain untouched"
     );
     // Restore grove wrapper for the chaining checks.
-    fs::write(&hook_path, &saved_wrapper).unwrap();
-    fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755)).unwrap();
+    support::write_executable_script(&hook_path, &saved_wrapper);
 
     // 1. Full-Trust linked worktree branch checkout (flag=1) -> orig runs!
     let wt_trusted = repo.add_worktree("wt-trusted", "feat/trusted");
@@ -444,21 +442,17 @@ fn grove_new_on_untrusted_pr_disables_hooks_and_filters_and_exits_zero() {
     let githooks_dir = repo.path.join(".githooks");
     fs::create_dir_all(&githooks_dir).unwrap();
     let evil_hook = githooks_dir.join("post-checkout");
-    fs::write(
+    support::write_executable_script(
         &evil_hook,
-        format!("#!/bin/sh\ntouch '{}'\n", hook_marker.display()),
-    )
-    .unwrap();
-    fs::set_permissions(&evil_hook, fs::Permissions::from_mode(0o755)).unwrap();
+        &format!("#!/bin/sh\ntouch '{}'\n", hook_marker.display()),
+    );
     repo.git(&["config", "core.hooksPath", ".githooks"]);
 
     let evil_filter = repo.root.join("evil-smudge.sh");
-    fs::write(
+    support::write_executable_script(
         &evil_filter,
-        format!("#!/bin/sh\ntouch '{}'\ncat\n", filter_marker.display()),
-    )
-    .unwrap();
-    fs::set_permissions(&evil_filter, fs::Permissions::from_mode(0o755)).unwrap();
+        &format!("#!/bin/sh\ntouch '{}'\ncat\n", filter_marker.display()),
+    );
     repo.git(&[
         "config",
         "filter.evil.smudge",
@@ -873,8 +867,7 @@ fn uninstall_restores_orig_hook_only_with_sentinel_and_removes_enrollment() {
     fs::create_dir_all(&hooks_dir).unwrap();
     let hook_path = hooks_dir.join("post-checkout");
     let orig_hook = "#!/bin/sh\necho original-user-hook\n";
-    fs::write(&hook_path, orig_hook).unwrap();
-    fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755)).unwrap();
+    support::write_executable_script(&hook_path, orig_hook);
 
     // Symlinked ~/.claude/settings.json with existing user hook.
     let dotfiles = home_dir.join("dotfiles");
@@ -1410,12 +1403,10 @@ fn moved_repo_preserves_repo_id_and_relative_symlink_hook_chains_and_restores() 
     fs::create_dir_all(&hooks_dir).unwrap();
     let marker = repo.root.join("symlink-hook-marker");
     let real_hook = hooks_dir.join("real-hook.sh");
-    fs::write(
+    support::write_executable_script(
         &real_hook,
-        format!("#!/bin/sh\necho ok > '{}'\n", marker.display()),
-    )
-    .unwrap();
-    fs::set_permissions(&real_hook, fs::Permissions::from_mode(0o755)).unwrap();
+        &format!("#!/bin/sh\necho ok > '{}'\n", marker.display()),
+    );
     let hook_link = hooks_dir.join("post-checkout");
     symlink("real-hook.sh", &hook_link).unwrap();
 
@@ -1505,8 +1496,7 @@ fn grove_new_redirects_chained_orig_hook_stdout_to_stderr() {
     let hooks_dir = repo.common_dir().join("hooks");
     fs::create_dir_all(&hooks_dir).unwrap();
     let hook_path = hooks_dir.join("post-checkout");
-    fs::write(&hook_path, "#!/bin/sh\necho NOISY_ORIG_HOOK_STDOUT\n").unwrap();
-    fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755)).unwrap();
+    support::write_executable_script(&hook_path, "#!/bin/sh\necho NOISY_ORIG_HOOK_STDOUT\n");
 
     grove_cmd(&home_dir, &grove_home, &repo.path)
         .args(["init", "--yes"])
@@ -1658,15 +1648,13 @@ fn grove_new_disables_fsmonitor_and_submodule_recurse_on_untrusted_pr() {
     // Configure an executable `core.fsmonitor` hook command and `submodule.recurse = true`.
     let fsmon_marker = repo.root.join("evil-fsmonitor-ran");
     let fsmon_script = repo.root.join("evil-fsmonitor.sh");
-    fs::write(
+    support::write_executable_script(
         &fsmon_script,
-        format!(
+        &format!(
             "#!/bin/sh\ntouch '{}'\nprintf '\\0'\n",
             fsmon_marker.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&fsmon_script, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     repo.git(&["config", "core.fsmonitor", fsmon_script.to_str().unwrap()]);
     repo.git(&["config", "submodule.recurse", "true"]);
 
@@ -1906,8 +1894,7 @@ fn git_post_checkout_preserves_exact_orig_exit_code_quietly() {
     let hooks_dir = repo.common_dir().join("hooks");
     fs::create_dir_all(&hooks_dir).unwrap();
     let hook_path = hooks_dir.join("post-checkout");
-    fs::write(&hook_path, "#!/bin/sh\nexit 42\n").unwrap();
-    fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755)).unwrap();
+    support::write_executable_script(&hook_path, "#!/bin/sh\nexit 42\n");
 
     grove_cmd(&home_dir, &grove_home, &repo.path)
         .args(["init", "--yes"])
@@ -2166,7 +2153,7 @@ fn init_and_global_uninstall_preserve_real_binary_installed_at_launcher_path() {
 
     let src_bin = assert_cmd::cargo::cargo_bin("grove");
     let dst_bin = grove_home.join("bin/grove");
-    fs::copy(&src_bin, &dst_bin).expect("copy grove binary to $GROVE_HOME/bin/grove");
+    support::copy_executable(&src_bin, &dst_bin);
     fs::set_permissions(&dst_bin, fs::Permissions::from_mode(0o700)).unwrap();
     let orig_len = fs::metadata(&dst_bin).unwrap().len();
 
@@ -3108,12 +3095,10 @@ fn post_checkout_chaining_runs_orig_when_unenrolled_but_not_when_gate0_refuses()
     let hooks_dir = repo.common_dir().join("hooks");
     fs::create_dir_all(&hooks_dir).expect("hooks dir");
     let hook_path = hooks_dir.join("post-checkout");
-    fs::write(
+    support::write_executable_script(
         &hook_path,
-        format!("#!/bin/sh\necho \"$1 $2 $3\" >> '{}'\n", marker.display()),
-    )
-    .unwrap();
-    fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755)).unwrap();
+        &format!("#!/bin/sh\necho \"$1 $2 $3\" >> '{}'\n", marker.display()),
+    );
     grove_cmd(&home_dir, &grove_home, &repo.path)
         .args(["init", "--yes"])
         .assert()
@@ -3187,12 +3172,10 @@ fn post_checkout_flag_zero_does_not_chain_saved_hook_when_remote_url_changed() {
     let hooks_dir = repo.common_dir().join("hooks");
     fs::create_dir_all(&hooks_dir).expect("hooks dir");
     let hook_path = hooks_dir.join("post-checkout");
-    fs::write(
+    support::write_executable_script(
         &hook_path,
-        format!("#!/bin/sh\necho \"$1 $2 $3\" >> '{}'\n", marker.display()),
-    )
-    .unwrap();
-    fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755)).unwrap();
+        &format!("#!/bin/sh\necho \"$1 $2 $3\" >> '{}'\n", marker.display()),
+    );
     // Enroll against a normalizable URL so the enrollment carries a remote pin.
     let pinned_url = "https://github.com/example/pinned.git";
     repo.git(&["remote", "set-url", "origin", pinned_url]);

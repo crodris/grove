@@ -1322,14 +1322,12 @@ mod tests {
 
     #[test]
     fn git_binary_resolution_skips_path_entries_inside_a_repository() {
-        use std::os::unix::fs::PermissionsExt;
         let repo = TempDir::new().expect("tempdir");
         fs::create_dir_all(repo.path().join(".git")).unwrap();
         let bin = repo.path().join("tools");
         fs::create_dir_all(&bin).unwrap();
         let planted = bin.join("git");
-        fs::write(&planted, "#!/bin/sh\nexit 0\n").unwrap();
-        fs::set_permissions(&planted, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_util::write_executable_script(&planted, "#!/bin/sh\nexit 0\n");
 
         let path = std::env::join_paths([bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")])
             .unwrap();
@@ -1352,14 +1350,12 @@ mod tests {
 
     #[test]
     fn git_binary_resolution_fails_closed_when_only_repo_candidates_exist() {
-        use std::os::unix::fs::PermissionsExt;
         let repo = TempDir::new().expect("tempdir");
         fs::create_dir_all(repo.path().join(".git")).unwrap();
         let bin = repo.path().join("tools");
         fs::create_dir_all(&bin).unwrap();
         let planted = bin.join("git");
-        fs::write(&planted, "#!/bin/sh\nexit 0\n").unwrap();
-        fs::set_permissions(&planted, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_util::write_executable_script(&planted, "#!/bin/sh\nexit 0\n");
 
         let path = std::env::join_paths([bin.as_path()]).unwrap();
         let resolved = resolve_git_binary_with(Some(path.as_os_str()), &[]);
@@ -1384,12 +1380,11 @@ mod tests {
 
     #[test]
     fn git_binary_resolution_follows_symlinks_into_repositories() {
-        use std::os::unix::fs::{symlink, PermissionsExt};
+        use std::os::unix::fs::symlink;
         let repo = TempDir::new().expect("tempdir");
         fs::create_dir_all(repo.path().join(".git")).unwrap();
         let planted = repo.path().join("git-real");
-        fs::write(&planted, "#!/bin/sh\nexit 0\n").unwrap();
-        fs::set_permissions(&planted, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_util::write_executable_script(&planted, "#!/bin/sh\nexit 0\n");
 
         // A safe directory outside any repository holds one link into the repo and one link out.
         let safe = TempDir::new().expect("tempdir");
@@ -1399,8 +1394,7 @@ mod tests {
         fs::create_dir_all(&good_dir).unwrap();
         symlink(&planted, bad_dir.join("git")).unwrap();
         let outside = good_dir.join("git-real");
-        fs::write(&outside, "#!/bin/sh\nexit 0\n").unwrap();
-        fs::set_permissions(&outside, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_util::write_executable_script(&outside, "#!/bin/sh\nexit 0\n");
         symlink(&outside, good_dir.join("git")).unwrap();
 
         let path = std::env::join_paths([bad_dir.as_path(), good_dir.as_path()]).unwrap();
