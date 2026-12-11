@@ -821,6 +821,26 @@ fn doctor_scan_escapes_control_characters_in_repo_controlled_paths() {
 
     let name = ".env.x\n  COPY: forged\x1b[2J";
     fs::write(repo.path.join(name), "A=1\n").unwrap();
+    // Denylist reason, lifecycle finding, and nested-worktree warning paths.
+    fs::write(repo.path.join(".env.prod.\x1b[31m"), "A=1\n").unwrap();
+    let pkg_dir = repo.path.join("pkg\n  Lifecycle script: forged\x1b[32m");
+    fs::create_dir_all(&pkg_dir).unwrap();
+    fs::write(
+        pkg_dir.join("package.json"),
+        "{\"scripts\":{\"postinstall\":\"echo hi\"}}\n",
+    )
+    .unwrap();
+    let nested_wt = repo.path.join("nested\n  WARNING: forged\x1b[33m");
+    git_ok(
+        &repo.path,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat/nested-ctrl",
+            nested_wt.to_str().unwrap(),
+        ],
+    );
 
     let out = grove_cmd(&home_dir, &grove_home, &repo.path)
         .args(["doctor", "--scan"])
@@ -829,7 +849,10 @@ fn doctor_scan_escapes_control_characters_in_repo_controlled_paths() {
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
-        !stdout.contains('\x1b') && !stdout.contains("\n  COPY: forged"),
+        !stdout.contains('\x1b')
+            && !stdout.contains("\n  COPY: forged")
+            && !stdout.contains("\n  Lifecycle script: forged")
+            && !stdout.contains("\n  WARNING: forged"),
         "doctor output must escape control characters in file names; got:\n{stdout}"
     );
     assert!(
@@ -3070,6 +3093,85 @@ fn uninstall_global_with_repo_flags_in_cwd_runs_repo_and_global_cleanup() {
         !grove_home.join("bin/grove").exists(),
         "global launcher must also be removed"
     );
+}
+
+/// The saved post-checkout hook chains for a repository with no Grove enrollment id, but not
+/// when Gate 0 refuses the repository (forged id file, moved enrollment).
+#[test]
+fn post_checkout_chaining_runs_orig_when_unenrolled_but_not_when_gate0_refuses() {
+    let repo = TestRepo::new_with_origin("main");
+    let home_tmp = TempDir::new().expect("home temp");
+    let home_dir = canonical(home_tmp.path());
+    let grove_home = home_dir.join(".grove");
+    let marker = repo.root.join("orig-hook-marker.log");
+
+    let hooks_dir = repo.common_dir().join("hooks");
+    fs::create_dir_all(&hooks_dir).expect("hooks dir");
+    let hook_path = hooks_dir.join("post-checkout");
+    fs::write(
+        &hook_path,
+        format!("#!/bin/sh\necho \"$1 $2 $3\" >> '{}'\n", marker.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755)).unwrap();
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+
+    let head = repo.head_oid();
+    let zeros = "0000000000000000000000000000000000000000";
+    let run_hook = || {
+        grove_cmd(&home_dir, &grove_home, &repo.path)
+            .args([
+                "--grove-v2",
+                "hydrate",
+                "--quiet",
+                "--git-post-checkout",
+                zeros,
+                &head,
+                "1",
+            ])
+            .assert()
+            .success();
+    };
+
+    // Moved enrollment (config points at another path): Gate 0 refuses, saved hook stays quiet.
+    let config_path = grove_home.join("config.toml");
+    let saved_config = fs::read_to_string(&config_path).unwrap();
+    let id_path = repo.common_dir().join("grove/id");
+    let saved_id = fs::read_to_string(&id_path).unwrap();
+    let moved = saved_config.replace(
+        &repo.common_dir().display().to_string(),
+        &repo.root.join("elsewhere/.git").display().to_string(),
+    );
+    assert_ne!(
+        moved, saved_config,
+        "config must name the repo's common dir"
+    );
+    fs::write(&config_path, moved).unwrap();
+    run_hook();
+    assert!(
+        !marker.exists(),
+        "moved enrollment must not chain the saved hook"
+    );
+    fs::write(&config_path, &saved_config).unwrap();
+
+    // Forged id (symlink): Gate 0 refuses, saved hook stays quiet.
+    fs::remove_file(&id_path).unwrap();
+    symlink(repo.root.join("elsewhere-id"), &id_path).unwrap();
+    run_hook();
+    assert!(
+        !marker.exists(),
+        "forged grove/id must not chain the saved hook"
+    );
+    fs::remove_file(&id_path).unwrap();
+
+    // No id file at all: plain unenrolled pass-through, saved hook chains.
+    run_hook();
+    let logged = fs::read_to_string(&marker).expect("unenrolled pass-through chains");
+    assert!(logged.contains(&format!("{zeros} {head} 1")));
+    fs::write(&id_path, saved_id).unwrap();
 }
 
 /// `grove new <branch> <base>` must resolve `<base>` against the enrolled repository, not the

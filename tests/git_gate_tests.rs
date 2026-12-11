@@ -1026,6 +1026,41 @@ fn readonly_and_pretrust_modes_override_program_selecting_config() {
     let repo = support::TestRepo::new_local("main");
     repo.git(&["config", "gpg.program", "./evil.sh"]);
     repo.git(&["config", "log.showSignature", "true"]);
+
+    // Both modes must also stop git from lazy-fetching missing objects from a promisor remote.
+    let tmp = TempDir::new().unwrap();
+    let env_dump = tmp.path().join("env-dump");
+    let wrapper = tmp.path().join("git-wrapper");
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$GIT_NO_LAZY_FETCH\" >> '{}'\nexec git \"$@\"\n",
+            env_dump.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    let wrapped = grove::git::GitRunner::with_binary(&wrapper);
+    for mode in [GitMode::ReadOnly, GitMode::PreTrust] {
+        let _ = fs::remove_file(&env_dump);
+        let mut attempts = 0;
+        while let Err(grove::exit::GroveError::Io(err)) =
+            wrapped.run(mode, &repo.path, &[OsStr::new("status")])
+        {
+            assert!(
+                err.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 10,
+                "{err}"
+            );
+            attempts += 1;
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let dumped = fs::read_to_string(&env_dump).unwrap();
+        assert!(
+            dumped.lines().all(|l| l == "1") && !dumped.is_empty(),
+            "{mode:?} must set GIT_NO_LAZY_FETCH=1, saw {dumped:?}"
+        );
+    }
+
     let git = grove::git::GitRunner::new();
     for mode in [GitMode::ReadOnly, GitMode::PreTrust] {
         for (key, expected) in [("gpg.program", "false"), ("log.showSignature", "false")] {

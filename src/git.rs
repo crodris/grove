@@ -1256,6 +1256,23 @@ mod tests {
     use super::*;
     use crate::SCRUBBED_GIT_ENV_VARS;
     use tempfile::TempDir;
+    #[test]
+    fn nested_repo_args_pin_work_tree_and_block_program_and_transport_config() {
+        let args: Vec<String> = GitRunner::nested_repo_args(Path::new("/g"), Path::new("/w"))
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let joined = args.join(" ");
+        for needle in [
+            "--git-dir /g",
+            "--work-tree /w",
+            "core.sshCommand=false",
+            "protocol.allow=never",
+            "gpg.program=false",
+        ] {
+            assert!(joined.contains(needle), "missing {needle} in {joined}");
+        }
+    }
 
     #[test]
     fn git_binary_resolution_skips_path_entries_inside_a_repository() {
