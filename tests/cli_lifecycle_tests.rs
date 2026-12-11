@@ -3174,6 +3174,64 @@ fn post_checkout_chaining_runs_orig_when_unenrolled_but_not_when_gate0_refuses()
     fs::write(&id_path, saved_id).unwrap();
 }
 
+/// A file checkout (flag 0) skips hydration but may still chain the saved hook. A changed baseline
+/// remote URL must stop that chain, as it stops the full hydrate path.
+#[test]
+fn post_checkout_flag_zero_does_not_chain_saved_hook_when_remote_url_changed() {
+    let repo = TestRepo::new_with_origin("main");
+    let home_tmp = TempDir::new().expect("home temp");
+    let home_dir = canonical(home_tmp.path());
+    let grove_home = home_dir.join(".grove");
+    let marker = repo.root.join("orig-hook-marker.log");
+
+    let hooks_dir = repo.common_dir().join("hooks");
+    fs::create_dir_all(&hooks_dir).expect("hooks dir");
+    let hook_path = hooks_dir.join("post-checkout");
+    fs::write(
+        &hook_path,
+        format!("#!/bin/sh\necho \"$1 $2 $3\" >> '{}'\n", marker.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755)).unwrap();
+    // Enroll against a normalizable URL so the enrollment carries a remote pin.
+    let pinned_url = "https://github.com/example/pinned.git";
+    repo.git(&["remote", "set-url", "origin", pinned_url]);
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+
+    let head = repo.head_oid();
+    let run_hook = || {
+        grove_cmd(&home_dir, &grove_home, &repo.path)
+            .args([
+                "--grove-v2",
+                "hydrate",
+                "--quiet",
+                "--git-post-checkout",
+                &head,
+                &head,
+                "0",
+            ])
+            .assert()
+            .success();
+    };
+
+    repo.git(&["remote", "set-url", "origin", "https://example.invalid/other.git"]);
+    run_hook();
+    assert!(
+        !marker.exists(),
+        "a changed remote URL must not chain the saved hook"
+    );
+
+    repo.git(&["remote", "set-url", "origin", pinned_url]);
+    run_hook();
+    assert!(
+        marker.exists(),
+        "with the pinned URL restored the saved hook chains"
+    );
+}
+
 /// `grove new <branch> <base>` must resolve `<base>` against the enrolled repository, not the
 /// repository git discovers from the caller's cwd (a bare repo planted inside an untrusted tree).
 #[test]

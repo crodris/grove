@@ -605,6 +605,18 @@ fn evaluate_pass_through_trust(
     effective: &EffectiveConfig,
 ) -> Result<TrustState, GroveError> {
     let git = GitRunner::new();
+    // The full hydrate path refuses a changed baseline remote before it evaluates trust, so a
+    // chained hook sees the same answer here: a changed pin never reaches FullTrust.
+    if let RemotePinStatus::Changed { expected, actual } =
+        check_remote_url_pin(&git, common_dir, enrollment)?
+    {
+        return Ok(TrustState::Unverified {
+            reason: format!(
+                "baseline remote URL changed from `{expected}` to `{}`",
+                actual.as_deref().unwrap_or("<none>")
+            ),
+        });
+    }
     let worktree_path = resolve_worktree_root(&git, GitMode::PreTrust, target_dir)?;
     let baseline = resolve_baseline(&git, common_dir, enrollment.default_branch.as_deref())?;
     let Some(head_oid) = resolve_head_oid_pretrust(&git, gitdir)? else {
