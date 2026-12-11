@@ -671,10 +671,12 @@ fn pass_through_skip_outcome(
     } else {
         None
     };
+    // Why the outcome is `Unverified` because something failed, so the hook caller can print it.
+    let mut diagnostic = pin_change.clone();
     let trust_state = if let Some(reason) = pin_change.clone() {
         TrustState::Unverified { reason }
     } else if has_saved_hook {
-        evaluate_pass_through_trust(
+        match evaluate_pass_through_trust(
             grove_home,
             user_config,
             repo_id,
@@ -683,10 +685,14 @@ fn pass_through_skip_outcome(
             &common_dir,
             &gitdir,
             &effective,
-        )
-        .unwrap_or_else(|err| TrustState::Unverified {
-            reason: format!("could not evaluate trust: {err}"),
-        })
+        ) {
+            Ok(state) => state,
+            Err(err) => {
+                let reason = format!("could not evaluate trust: {err}");
+                diagnostic = Some(reason.clone());
+                TrustState::Unverified { reason }
+            }
+        }
     } else {
         // Nothing can chain, so the outcome stays Full Trust. The evaluation still records PR
         // provenance, or a PR commit later pushed to a trusted remote branch would lose it. A
@@ -705,9 +711,11 @@ fn pass_through_skip_outcome(
             Ok(_) => TrustState::FullTrust {
                 source: FullTrustSource::BaselineAncestor,
             },
-            Err(err) => TrustState::Unverified {
-                reason: format!("could not evaluate trust: {err}"),
-            },
+            Err(err) => {
+                let reason = format!("could not evaluate trust: {err}");
+                diagnostic = Some(reason.clone());
+                TrustState::Unverified { reason }
+            }
         }
     };
     let mut out = HydrateOutcome::pass_through(trust_state, Some(common_dir));
@@ -716,6 +724,7 @@ fn pass_through_skip_outcome(
     if pin_change.is_none() {
         out.effective_config = Some(effective);
     }
+    out.warnings.extend(diagnostic);
     out.warnings.extend(warning);
     out
 }
@@ -8659,11 +8668,15 @@ fn run_hydrate_with_io_inner(
             hook(&mut deadline);
         }
 
+        // The last installer has no later pre-check, so compare HEAD again before any outcome is
+        // recorded and the approved trust state is returned. A failed, timed out, or interrupted
+        // installer can run after a checkout too. `HelpersSurvived` already aborts the run with
+        // its own error that keeps the recovery state.
+        if !matches!(install_res.outcome, InstallOutcome::HelpersSurvived) {
+            ensure_head_unchanged(&git, &gitdir, &head_oid)?;
+        }
         match install_res.outcome {
             InstallOutcome::Success => {
-                // The last installer has no later pre-check, so compare HEAD again before the
-                // fingerprint is published and the approved trust state is returned.
-                ensure_head_unchanged(&git, &gitdir, &head_oid)?;
                 if let Some(sig) = SignalTrapGuard::take_signal() {
                     timed_out = true;
                     warnings.push(format!(

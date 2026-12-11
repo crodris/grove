@@ -748,6 +748,71 @@ fn hydrate_refuses_success_when_head_moves_during_the_final_installer() {
     );
 }
 
+/// A failed installer can also run after a checkout. Hydrate must compare HEAD for every installer
+/// outcome, or a failed final installer returns the trust state evaluated for the previous commit.
+#[test]
+fn hydrate_refuses_when_head_moves_during_a_failing_final_installer() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(".gitignore", "node_modules/\n", "add gitignore");
+    repo.commit_file(
+        "pnpm-lock.yaml",
+        "lockfileVersion: '9.0'\n",
+        "add pnpm lockfile",
+    );
+    repo.commit_file(
+        "package.json",
+        "{\"name\":\"failing-race\"}\n",
+        "add package.json",
+    );
+
+    let wt = repo.add_worktree("wt-failing-race", "feat/failing-race");
+    git_ok(&wt, &["commit", "--allow-empty", "-m", "other"]);
+    git_ok(&wt, &["branch", "other-head"]);
+    git_ok(&wt, &["reset", "--hard", "HEAD~1"]);
+
+    let fake_bin = home_tmp.path().join("bin-failing-race");
+    // The only installer switches HEAD to another commit, then fails.
+    write_executable(
+        &fake_bin,
+        "pnpm",
+        "#!/bin/sh\ngit symbolic-ref HEAD refs/heads/other-head || exit 1\nexit 3\n",
+    );
+    enroll_repo(
+        &home,
+        &repo,
+        "failing-race-repo-0001",
+        vec![fake_bin.clone()],
+        HydrateConfigPatch::default(),
+    );
+    let new_path = base_path_with(&fake_bin);
+    let _env = EnvGuard::set(&[
+        ("GROVE_HOME", Some(home.root.as_os_str())),
+        ("PATH", Some(&new_path)),
+        ("CI", None),
+    ]);
+
+    let res = run_hydrate(&HydrateOptions {
+        target_path: Some(wt.clone()),
+        global_repo: None,
+        quiet: true,
+        git_post_checkout: None,
+        session_start: false,
+        trust: false,
+        allow_dirty: false,
+    });
+    assert!(
+        matches!(res, Err(GroveError::TrustRefusal(_))),
+        "expected a trust refusal after HEAD moved during a failing installer, got {res:?}"
+    );
+    assert_eq!(
+        git_ok(&wt, &["symbolic-ref", "HEAD"]),
+        "refs/heads/other-head",
+        "the installer must have moved HEAD, or the refusal came from somewhere else"
+    );
+}
+
 /// `bundle check` runs the Gemfile of the approved commit. If HEAD moves during it, the
 /// following `bundle install` must not run on the new commit.
 #[test]
@@ -7761,7 +7826,15 @@ fn no_hook_skip_path_reason(name: &str, prepare: impl FnOnce(&Path) -> bool) -> 
     )
     .expect("hook mode never errors");
     match out.trust_state {
-        TrustState::Unverified { reason } => Some(reason),
+        TrustState::Unverified { reason } => {
+            // The hook caller prints the warnings, so a failure must reach them, not only the state.
+            assert!(
+                out.warnings.contains(&reason),
+                "the failure must be reported in the warnings, got {:?}",
+                out.warnings
+            );
+            Some(reason)
+        }
         other => panic!("a failed evaluation must not read as trusted, got {other:?}"),
     }
 }
