@@ -51,8 +51,10 @@ pub fn is_pid_start_alive(pid: u32, expected_start_id: &str) -> bool {
 /// Ignores `self` PID, other-UID processes (including root daemons), `ENOENT`/`ESRCH` exit races,
 /// `git fsmonitor--daemon`, and live same-UID processes whose `EPERM`/`EACCES` the kernel's ptrace
 /// rules explain and grove can verify (extra capabilities or non-dumpable, for example WSL2's
-/// `systemd --user` and `(sd-pam)`). Fails safe with [`ProcScanResult::SameUidPermissionDenied`]
-/// when inspecting any other same-UID process returns `EPERM`/`EACCES`.
+/// `systemd --user` and `(sd-pam)`). On Linux, a denial that is not explained is read again once
+/// after a short pause, since a process in the middle of `exec` or exit is briefly unreadable.
+/// Fails safe with [`ProcScanResult::SameUidPermissionDenied`] when inspecting any other same-UID
+/// process still returns `EPERM`/`EACCES`.
 pub fn scan_open_processes_under(target_dir: &Path) -> ProcScanResult {
     let canonical_target = match canonicalize_target_dir(target_dir) {
         Ok(path) => path,
@@ -1686,6 +1688,20 @@ fn scan_linux_proc_root(
     self_pid: u32,
     canonical_target: &Path,
 ) -> ProcScanResult {
+    // A process mid-`exec` or mid-exit is unreadable for far less than this.
+    scan_linux_proc_root_with_pause(proc_root, euid, self_pid, canonical_target, &mut || {
+        std::thread::sleep(std::time::Duration::from_millis(50))
+    })
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn scan_linux_proc_root_with_pause(
+    proc_root: &Path,
+    euid: u32,
+    self_pid: u32,
+    canonical_target: &Path,
+    pause: &mut dyn FnMut(),
+) -> ProcScanResult {
     let entries = match fs::read_dir(proc_root) {
         Ok(rd) => rd,
         Err(err) => {
@@ -1697,6 +1713,12 @@ fn scan_linux_proc_root(
     };
 
     let own_caps = read_linux_caps(&proc_root.join("self/status"));
+    // A denied process may be mid-`exec` or mid-exit, so it is read once more after `pause`.
+    // Unreadable scanner caps prove nothing and CAP_SYS_PTRACE bypasses the ptrace rules, so
+    // neither retries. Non-permission failures stay in `failure`, which no retry clears.
+    let retry_denials = own_caps
+        .as_ref()
+        .is_some_and(|caps| caps.effective & LINUX_CAP_SYS_PTRACE == 0);
     let mut collector = ScanCollector::default();
     for entry_res in entries {
         let entry = match entry_res {
@@ -1729,14 +1751,28 @@ fn scan_linux_proc_root(
             continue;
         }
 
+        let proc_dir = entry.path();
+        let clear_before = collector.permission_denied.is_none();
         inspect_linux_proc_dir(
-            &entry.path(),
+            &proc_dir,
             pid,
             euid,
             own_caps.as_ref(),
             canonical_target,
             &mut collector,
         );
+        if retry_denials && clear_before && collector.permission_denied.is_some() {
+            collector.permission_denied = None;
+            pause();
+            inspect_linux_proc_dir(
+                &proc_dir,
+                pid,
+                euid,
+                own_caps.as_ref(),
+                canonical_target,
+                &mut collector,
+            );
+        }
     }
 
     collector.finish()
@@ -2160,6 +2196,153 @@ mod tests {
         }
     }
 
+    // A process that is mid-exec or mid-exit is briefly unreadable. A denial that no kernel rule
+    // explains is therefore read a second time after a pause, and the second read decides.
+    const NO_CAPS: &str = "CapPrm:\t0000000000000000\nCapEff:\t0000000000000000\n";
+
+    fn scan_counting_pauses(
+        proc_root: &Path,
+        euid: u32,
+        canonical_target: &Path,
+        mut on_pause: impl FnMut(),
+    ) -> (ProcScanResult, u32) {
+        let mut pauses = 0;
+        let res =
+            scan_linux_proc_root_with_pause(proc_root, euid, 100, canonical_target, &mut || {
+                pauses += 1;
+                on_pause();
+            });
+        (res, pauses)
+    }
+
+    #[test]
+    fn synthetic_linux_proc_root_accepts_denied_process_that_becomes_readable_on_retry() {
+        let euid: u32 = unsafe { libc::geteuid() };
+        if euid == 0 {
+            return;
+        }
+        let temp = TempDir::new().expect("tempdir");
+        let (proc_root, canonical_target, restore) =
+            proc_root_with_unreadable_process(&temp, NO_CAPS, NO_CAPS);
+        let (res, pauses) = scan_counting_pauses(&proc_root, euid, &canonical_target, || {
+            fs::set_permissions(&restore.0, fs::Permissions::from_mode(0o755)).expect("chmod");
+        });
+        assert_eq!(res, ProcScanResult::Clear);
+        assert_eq!(pauses, 1);
+    }
+
+    #[test]
+    fn synthetic_linux_proc_root_accepts_denied_process_that_exits_before_retry() {
+        let euid: u32 = unsafe { libc::geteuid() };
+        if euid == 0 {
+            return;
+        }
+        let temp = TempDir::new().expect("tempdir");
+        let (proc_root, canonical_target, restore) =
+            proc_root_with_unreadable_process(&temp, NO_CAPS, NO_CAPS);
+        let (res, pauses) = scan_counting_pauses(&proc_root, euid, &canonical_target, || {
+            fs::set_permissions(&restore.0, fs::Permissions::from_mode(0o755)).expect("chmod");
+            fs::remove_dir_all(proc_root.join("500")).expect("remove process");
+        });
+        assert_eq!(res, ProcScanResult::Clear);
+        assert_eq!(pauses, 1);
+    }
+
+    #[test]
+    fn synthetic_linux_proc_root_retry_still_reports_process_holding_target() {
+        let euid: u32 = unsafe { libc::geteuid() };
+        if euid == 0 {
+            return;
+        }
+        let temp = TempDir::new().expect("tempdir");
+        let (proc_root, canonical_target, restore) =
+            proc_root_with_unreadable_process(&temp, NO_CAPS, NO_CAPS);
+        let (res, pauses) = scan_counting_pauses(&proc_root, euid, &canonical_target, || {
+            fs::set_permissions(&restore.0, fs::Permissions::from_mode(0o755)).expect("chmod");
+            fs::remove_file(proc_root.join("500/cwd")).expect("remove cwd");
+            symlink(&canonical_target, proc_root.join("500/cwd")).expect("cwd in target");
+        });
+        assert!(matches!(res, ProcScanResult::Busy(_)), "got {res:?}");
+        assert_eq!(pauses, 1);
+    }
+
+    #[test]
+    fn synthetic_linux_proc_root_retries_a_persistent_denial_once_then_refuses() {
+        let euid: u32 = unsafe { libc::geteuid() };
+        if euid == 0 {
+            return;
+        }
+        let temp = TempDir::new().expect("tempdir");
+        let (proc_root, canonical_target, _restore) =
+            proc_root_with_unreadable_process(&temp, NO_CAPS, NO_CAPS);
+        let (res, pauses) = scan_counting_pauses(&proc_root, euid, &canonical_target, || {});
+        assert!(
+            matches!(res, ProcScanResult::SameUidPermissionDenied(_)),
+            "got {res:?}"
+        );
+        assert_eq!(pauses, 1);
+    }
+
+    // A recorded denial is never cleared by a later process's retry. With two persistently denied
+    // processes only the first is re-read, so the scan pauses once whatever order `read_dir` uses.
+    #[test]
+    fn synthetic_linux_proc_root_retries_only_the_first_denied_process() {
+        let euid: u32 = unsafe { libc::geteuid() };
+        if euid == 0 {
+            return;
+        }
+        let temp = TempDir::new().expect("tempdir");
+        let (proc_root, canonical_target, _restore) =
+            proc_root_with_unreadable_process(&temp, NO_CAPS, NO_CAPS);
+        let second = proc_root.join("501");
+        let second_fd = second.join("fd");
+        fs::create_dir_all(&second_fd).expect("second fd dir");
+        fs::write(second.join("cmdline"), b"systemd\0--user\0").expect("cmdline");
+        fs::write(second.join("status"), NO_CAPS).expect("status");
+        fs::write(second.join("stat"), "501 (systemd) S 1 501 501\n").expect("stat");
+        symlink("/bin/sleep", second.join("exe")).expect("exe");
+        symlink("/", second.join("cwd")).expect("cwd");
+        fs::set_permissions(&second_fd, fs::Permissions::from_mode(0o000)).expect("chmod 000");
+        let _restore_second = ChmodRestore(second_fd);
+        let (res, pauses) = scan_counting_pauses(&proc_root, euid, &canonical_target, || {});
+        assert!(
+            matches!(res, ProcScanResult::SameUidPermissionDenied(_)),
+            "got {res:?}"
+        );
+        assert_eq!(pauses, 1);
+    }
+
+    #[test]
+    fn synthetic_linux_proc_root_does_not_retry_when_a_denial_cannot_be_transient() {
+        let euid: u32 = unsafe { libc::geteuid() };
+        if euid == 0 {
+            return;
+        }
+        // (scanner status, why the retry must not run)
+        let cases = [
+            // The scanner holds CAP_SYS_PTRACE (bit 19), so the ptrace rules do not apply.
+            (
+                "CapPrm:\t0000000000080000\nCapEff:\t0000000000080000\n",
+                "scanner holds CAP_SYS_PTRACE",
+            ),
+            // Unreadable scanner capabilities prove nothing about the denial.
+            ("", "scanner capabilities unreadable"),
+        ];
+        for (self_caps, why) in cases {
+            let temp = TempDir::new().expect("tempdir");
+            let (proc_root, canonical_target, restore) =
+                proc_root_with_unreadable_process(&temp, self_caps, NO_CAPS);
+            let (res, pauses) = scan_counting_pauses(&proc_root, euid, &canonical_target, || {
+                fs::set_permissions(&restore.0, fs::Permissions::from_mode(0o755)).expect("chmod");
+            });
+            assert!(
+                matches!(res, ProcScanResult::SameUidPermissionDenied(_)),
+                "{why}: got {res:?}"
+            );
+            assert_eq!(pauses, 0, "{why}");
+        }
+    }
+
     // A failure that is not EPERM or EACCES (here ENOTDIR on `fd`, standing in for EMFILE or
     // ENOMEM) says nothing about kernel hiding, so a process holding caps we lack cannot excuse it.
     #[test]
@@ -2177,11 +2360,12 @@ mod tests {
         fs::set_permissions(&restore.0, fs::Permissions::from_mode(0o755)).expect("chmod fd");
         fs::remove_dir(&restore.0).expect("remove fd dir");
         fs::write(proc_root.join("500/fd"), "").expect("fd as a file");
-        let res = scan_linux_proc_root(&proc_root, euid, 100, &canonical_target);
+        let (res, pauses) = scan_counting_pauses(&proc_root, euid, &canonical_target, || {});
         assert!(
             matches!(res, ProcScanResult::SameUidPermissionDenied(_)),
             "got {res:?}"
         );
+        assert_eq!(pauses, 0, "a non-permission failure must not be retried");
     }
 
     // A same-UID process in a child user namespace (`unshare -Ur`, rootless containers) shows
