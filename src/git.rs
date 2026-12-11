@@ -170,6 +170,13 @@ impl GitRunner {
             OsString::from("-c"),
             OsString::from("protocol.allow=never"),
         ];
+        // `protocol.allow` is only the default: nested repo config can set `protocol.<name>.allow`
+        // (for example `ext` to run a program), and that per-name value wins. Command-line `-c`
+        // outranks repo config, so pin every transport explicitly.
+        for name in NESTED_PROTOCOLS {
+            args.push(OsString::from("-c"));
+            args.push(OsString::from(format!("protocol.{name}.allow=never")));
+        }
         args.extend(NO_CONFIG_PROGRAM_ARGS.iter().map(OsString::from));
         args
     }
@@ -1181,6 +1188,9 @@ fn resolve_safe_git_binary() -> PathBuf {
     resolve_safe_git_binary_from(std::env::var_os("PATH").as_deref())
 }
 
+/// Transports a nested repository's config could re-enable with `protocol.<name>.allow`.
+const NESTED_PROTOCOLS: [&str; 6] = ["ext", "file", "git", "http", "https", "ssh"];
+
 /// Fixed install directories for `git`. A `PATH` entry here is accepted even when an ancestor is a
 /// repository, since Homebrew keeps its prefix (`/opt/homebrew`) under git.
 const SYSTEM_GIT_DIRS: [&str; 3] = ["/usr/bin", "/opt/homebrew/bin", "/usr/local/bin"];
@@ -1274,6 +1284,12 @@ mod tests {
             "--work-tree /w",
             "core.sshCommand=false",
             "protocol.allow=never",
+            "protocol.ext.allow=never",
+            "protocol.file.allow=never",
+            "protocol.git.allow=never",
+            "protocol.http.allow=never",
+            "protocol.https.allow=never",
+            "protocol.ssh.allow=never",
             "gpg.program=false",
         ] {
             assert!(joined.contains(needle), "missing {needle} in {joined}");
