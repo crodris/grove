@@ -117,7 +117,8 @@ const localDate = (() => {
   const p = (n: number) => String(n).padStart(2, "0");
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
 })();
-const outPath = resolve(flags.get("out") ?? join(benchDir, "results", `${localDate}-macos.json`));
+const platformName = process.platform === "darwin" ? "macos" : process.platform;
+const outPath = resolve(flags.get("out") ?? join(benchDir, "results", `${localDate}-${platformName}.json`));
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 const sha256 = (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex");
@@ -134,8 +135,8 @@ const STORE_DIR = join(workDir, "pnpm-store");
 
 /** Fresh sandbox HOME whose pnpm store is the shared, pre-warmed one. */
 function makeHome(dir: string): string {
-  // pnpm 11+ ignores store-dir in ~/.npmrc; its macOS global config is this yaml file.
-  const config = join(dir, "Library", "Preferences", "pnpm");
+  // pnpm 11+ ignores store-dir in ~/.npmrc; its global config is this yaml file (macOS path, else XDG default).
+  const config = process.platform === "darwin" ? join(dir, "Library", "Preferences", "pnpm") : join(dir, ".config", "pnpm");
   mkdirSync(config, { recursive: true });
   writeFileSync(join(config, "config.yaml"), `storeDir: ${STORE_DIR}\nupdateNotifier: false\n`);
   return dir;
@@ -461,15 +462,30 @@ function spawnOk(argv: string[], cwd: string, env: Env): boolean {
 // ---------------------------------------------------------------- main
 
 function machine(env: Env) {
-  const sys = (k: string) => sh(["sysctl", "-n", k], { env }).trim();
+  if (process.platform === "darwin") {
+    const sys = (k: string) => sh(["sysctl", "-n", k], { env }).trim();
+    return {
+      model: sys("hw.model"),
+      cpu: sys("machdep.cpu.brand_string"),
+      cores: Number(sys("hw.ncpu")),
+      memoryGiB: Number(sys("hw.memsize")) / 2 ** 30,
+      os: `macOS ${sh(["sw_vers", "-productVersion"], { env }).trim()} (${sh(["sw_vers", "-buildVersion"], { env }).trim()})`,
+      kernel: sh(["uname", "-sr"], { env }).trim(),
+      filesystem: sh(["sh", "-c", `diskutil info "$(df "${workDir}" | tail -1 | awk '{print $1}')" | grep -m1 'File System Personality' | sed 's/^ *//'`], { env }).trim(),
+    };
+  }
+  const kernel = sh(["uname", "-sr"], { env }).trim();
+  const osRelease = readFileSync("/etc/os-release", "utf8");
+  const meminfo = readFileSync("/proc/meminfo", "utf8");
+  const cpuinfo = readFileSync("/proc/cpuinfo", "utf8");
   return {
-    model: sys("hw.model"),
-    cpu: sys("machdep.cpu.brand_string"),
-    cores: Number(sys("hw.ncpu")),
-    memoryGiB: Number(sys("hw.memsize")) / 2 ** 30,
-    os: `macOS ${sh(["sw_vers", "-productVersion"], { env }).trim()} (${sh(["sw_vers", "-buildVersion"], { env }).trim()})`,
-    kernel: sh(["uname", "-sr"], { env }).trim(),
-    filesystem: sh(["sh", "-c", `diskutil info "$(df "${workDir}" | tail -1 | awk '{print $1}')" | grep -m1 'File System Personality' | sed 's/^ *//'`], { env }).trim(),
+    model: /microsoft/i.test(kernel) ? "WSL2" : "Linux",
+    cpu: /^model name\s*:\s*(.+)$/m.exec(cpuinfo)?.[1]?.trim() ?? "unknown",
+    cores: Number(sh(["nproc"], { env }).trim()),
+    memoryGiB: Number(/^MemTotal:\s+(\d+) kB/m.exec(meminfo)?.[1] ?? 0) / 2 ** 20,
+    os: /^PRETTY_NAME="?([^"\n]+)"?$/m.exec(osRelease)?.[1] ?? "Linux",
+    kernel,
+    filesystem: sh(["findmnt", "-no", "FSTYPE,SOURCE", "-T", workDir], { env }).trim(),
   };
 }
 

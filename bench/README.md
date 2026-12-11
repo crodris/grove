@@ -17,14 +17,14 @@ Nothing is retried to improve a number.
 
 ```sh
 cargo build --release --locked                  # the harness runs target/release/grove
-bun bench/run.ts                                # full run: 3 rounds, writes bench/results/<date>-macos.json
-bun bench/summarize.ts bench/results/<date>-macos.json   # writes the .md table next to the JSON
+bun bench/run.ts                                # full run: 3 rounds, writes bench/results/<date>-<macos|linux>.json
+bun bench/summarize.ts bench/results/<date>-<macos|linux>.json   # writes the .md table next to the JSON
 ```
 
 Flags for `run.ts`: `--rounds N`, `--fixtures a,b`, `--scenarios plain,manual,grove,grove-port-flag`, `--timeout SECONDS`, `--work DIR` (default `target/bench-work`), `--out FILE`, `--keep` (keep run directories).
 Use `--out` and `--work` outside `bench/results` for trial runs.
 
-Needs macOS, Bun, Node, pnpm, git, `lsof`, and network access for two things only: one sparse `git fetch` of each pinned upstream repo, and the first `pnpm install` of each fixture (which fills the shared pnpm store).
+Needs macOS or Linux, Bun, Node, pnpm, git, `lsof`, and network access for two things only: one sparse `git fetch` of each pinned upstream repo, and the first `pnpm install` of each fixture (which fills the shared pnpm store).
 Ports 3000-3010 and 5173-5183 must be free.
 The harness refuses to start otherwise and never kills processes it did not start.
 
@@ -115,6 +115,17 @@ Grove: `grove rm`, then `grove restore --apply <id>`, then compare the restored 
   It does not count the one-time `grove init --yes`.
 - A trial run with one round was used to find harness bugs before the measured run and was discarded.
   The measured run was started once.
+
+## Linux
+
+The harness first assumed macOS in three places, now handled by `process.platform`:
+
+- `machine()` read `sysctl`, `sw_vers`, and `diskutil`. On Linux it reads `/proc/cpuinfo`, `/proc/meminfo`, `/etc/os-release`, `uname -sr`, and `findmnt` (filesystem type and device).
+- The sandbox pnpm config is written to `.config/pnpm/config.yaml` (the XDG default) instead of `Library/Preferences/pnpm/config.yaml`.
+- The default output file is `<date>-linux.json` instead of `<date>-macos.json`.
+
+The method, fixtures, scenarios, and metrics are unchanged.
+On WSL2, run from the WSL ext4 filesystem, not `/mnt/c`.
 
 ## Reference run
 
