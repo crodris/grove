@@ -3779,6 +3779,9 @@ fn rm_refuses_replacement_registration_reusing_same_worktree_gitdir_and_branch()
     );
     let orig_gitdir = find_worktree_gitdir(&git, &repo.path, &wt);
     let orig_gd_ino = fs::metadata(&orig_gitdir).unwrap().ino();
+    // An open handle keeps the removed gitdir's inode allocated, so the replacement cannot get the
+    // same number. Creating other directories first does not guarantee that under parallel load.
+    let _hold_original_gitdir = fs::File::open(&orig_gitdir).unwrap();
     fs::write(wt.join("old.txt"), "old registration\n").unwrap();
 
     let repo_hook = repo.path.clone();
