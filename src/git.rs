@@ -1197,7 +1197,7 @@ fn resolve_safe_git_binary() -> PathBuf {
 }
 
 /// Transports a nested repository's config could re-enable with `protocol.<name>.allow`.
-const NESTED_PROTOCOLS: [&str; 6] = ["ext", "file", "git", "http", "https", "ssh"];
+const NESTED_PROTOCOLS: [&str; 8] = ["ext", "file", "ftp", "ftps", "git", "http", "https", "ssh"];
 
 /// Fixed install directories for `git`. A `PATH` entry here is accepted even when an ancestor is a
 /// repository, since Homebrew keeps its prefix (`/opt/homebrew`) under git.
@@ -1300,6 +1300,8 @@ mod tests {
             "protocol.allow=never",
             "protocol.ext.allow=never",
             "protocol.file.allow=never",
+            "protocol.ftp.allow=never",
+            "protocol.ftps.allow=never",
             "protocol.git.allow=never",
             "protocol.http.allow=never",
             "protocol.https.allow=never",
