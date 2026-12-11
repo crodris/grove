@@ -65,6 +65,7 @@ pub fn exec(
         repo_id,
         enrollment,
         common_dir,
+        gitdir: caller_gitdir,
         ..
     } = require_enrolled_gate0(&target_dir, &user_config)?;
 
@@ -120,7 +121,7 @@ pub fn exec(
     } else {
         let resolved_base_oid = match base {
             Some(base_ref) => {
-                resolve_base_commit_oid(&git, &common_dir, base_ref)?.ok_or_else(|| {
+                resolve_base_commit_oid(&git, &caller_gitdir, base_ref)?.ok_or_else(|| {
                     GroveError::Operational(format!(
                         "base ref '{base_ref}' does not resolve to a commit"
                     ))
@@ -274,7 +275,6 @@ pub fn exec(
                 Some(&canon_wt),
                 true,
                 &outcome.trust_state,
-                false,
                 false,
                 &hook_args,
             ) {
@@ -434,21 +434,22 @@ fn path_collides(candidate: &Path, existing_worktrees: &[WorktreeInfo]) -> bool 
         .any(|wt| wt.path == candidate || wt.path == canon_cand)
 }
 
-/// Resolves `rev` against the enrolled repository's common dir, never the caller's cwd, which
-/// may sit inside untrusted tree content that git would discover as a repository.
+/// Resolves `rev` against the Gate-0-verified gitdir of the calling worktree (so `FETCH_HEAD`
+/// still resolves), never the caller's cwd, which may sit inside untrusted tree content that git
+/// would discover as a repository.
 fn resolve_base_commit_oid(
     git: &GitRunner,
-    common_dir: &Path,
+    caller_gitdir: &Path,
     rev: &str,
 ) -> Result<Option<String>, GroveError> {
     let spec = format!("{rev}^{{commit}}");
     let out = git.run(
         GitMode::PreTrust,
-        common_dir,
+        caller_gitdir,
         &[
             OsStr::new("--no-replace-objects"),
             OsStr::new("--git-dir"),
-            common_dir.as_os_str(),
+            caller_gitdir.as_os_str(),
             OsStr::new("rev-parse"),
             OsStr::new("--verify"),
             OsStr::new("--quiet"),

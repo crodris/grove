@@ -322,6 +322,47 @@ fn post_checkout_chaining_runs_orig_on_full_trust_and_passthrough_but_blocks_unt
         "post-checkout.grove-orig MUST NOT run on UntrustedPr when chain_untrusted_orig = false"
     );
 
+    // 3b. File checkout (flag=0) and in-progress Git ops on the untrusted PR worktree are
+    // pass-through skips for hydration, but must NOT chain the saved hook either.
+    grove_cmd(&home_dir, &grove_home, &wt_pr_review)
+        .args([
+            "--grove-v2",
+            "hydrate",
+            "--quiet",
+            "--git-post-checkout",
+            &pr_oid,
+            &pr_oid,
+            "0",
+        ])
+        .assert()
+        .success();
+    assert!(
+        !marker.exists(),
+        "post-checkout.grove-orig MUST NOT run on a flag=0 file checkout in an untrusted PR worktree"
+    );
+    let pr_gitdir = PathBuf::from(git_ok(
+        &wt_pr_review,
+        &["rev-parse", "--path-format=absolute", "--git-dir"],
+    ));
+    fs::write(pr_gitdir.join("MERGE_HEAD"), format!("{pr_oid}\n")).unwrap();
+    grove_cmd(&home_dir, &grove_home, &wt_pr_review)
+        .args([
+            "--grove-v2",
+            "hydrate",
+            "--quiet",
+            "--git-post-checkout",
+            zeros,
+            &pr_oid,
+            "1",
+        ])
+        .assert()
+        .success();
+    fs::remove_file(pr_gitdir.join("MERGE_HEAD")).unwrap();
+    assert!(
+        !marker.exists(),
+        "post-checkout.grove-orig MUST NOT run during an in-progress Git op in an untrusted PR worktree"
+    );
+
     // 4. Enable `hooks.chain_untrusted_orig = true` -> orig runs on UntrustedPr.
     let mut cfg = UserConfig::load(&grove_home.join("config.toml")).unwrap();
     for entry in cfg.repos.values_mut() {

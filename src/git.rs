@@ -166,6 +166,9 @@ impl GitRunner {
             nested_wt.as_os_str().to_os_string(),
             OsString::from("-c"),
             OsString::from("core.sshCommand=false"),
+            // Mutating nested calls (reset --hard) must not lazy-fetch from a planted promisor.
+            OsString::from("-c"),
+            OsString::from("protocol.allow=never"),
         ];
         args.extend(NO_CONFIG_PROGRAM_ARGS.iter().map(OsString::from));
         args

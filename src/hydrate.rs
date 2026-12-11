@@ -536,6 +536,86 @@ impl HydrateOutcome {
     }
 }
 
+/// Outcome for a hydration skip on a file checkout or during an in-progress Git operation.
+///
+/// The saved `post-checkout.grove-orig` hook often runs worktree content (pre-commit, husky),
+/// so the hook caller chains it only when HEAD evaluates as `FullTrust` here. When no saved
+/// hook exists nothing can chain, so the evaluation is skipped. Any evaluation failure counts
+/// as untrusted.
+fn pass_through_skip_outcome(
+    user_config: &UserConfig,
+    repo_id: &str,
+    enrollment: &crate::config::RepoEnrollment,
+    target_dir: &Path,
+    common_dir: PathBuf,
+    gitdir: PathBuf,
+    warning: Option<String>,
+) -> HydrateOutcome {
+    let effective =
+        EffectiveConfig::merge(user_config, Some(repo_id), None, &CliOverrides::default());
+    let has_saved_hook =
+        fs::symlink_metadata(common_dir.join("hooks/post-checkout.grove-orig")).is_ok();
+    let trust_state = if has_saved_hook {
+        evaluate_pass_through_trust(
+            user_config,
+            repo_id,
+            enrollment,
+            target_dir,
+            &common_dir,
+            &gitdir,
+            &effective,
+        )
+        .unwrap_or_else(|err| TrustState::Unverified {
+            reason: format!("could not evaluate trust: {err}"),
+        })
+    } else {
+        TrustState::FullTrust {
+            source: FullTrustSource::BaselineAncestor,
+        }
+    };
+    let mut out = HydrateOutcome::pass_through(trust_state, Some(common_dir));
+    out.gitdir = Some(gitdir);
+    out.repo_id = Some(repo_id.to_string());
+    out.effective_config = Some(effective);
+    out.warnings.extend(warning);
+    out
+}
+
+fn evaluate_pass_through_trust(
+    user_config: &UserConfig,
+    repo_id: &str,
+    enrollment: &crate::config::RepoEnrollment,
+    target_dir: &Path,
+    common_dir: &Path,
+    gitdir: &Path,
+    effective: &EffectiveConfig,
+) -> Result<TrustState, GroveError> {
+    let git = GitRunner::new();
+    let worktree_path = resolve_worktree_root(&git, GitMode::PreTrust, target_dir)?;
+    let baseline = resolve_baseline(&git, common_dir, enrollment.default_branch.as_deref())?;
+    let Some(head_oid) = resolve_head_oid_pretrust(&git, gitdir)? else {
+        return Ok(TrustState::Unverified {
+            reason: "unborn HEAD".to_string(),
+        });
+    };
+    let hashes =
+        compute_trust_hashes_for_head(&git, gitdir, &worktree_path, user_config, Some(repo_id))
+            .ok();
+    evaluate_trust(&TrustContext {
+        git,
+        enrolled: true,
+        common_dir: common_dir.to_path_buf(),
+        worktree_path,
+        gitdir: gitdir.to_path_buf(),
+        trust_config: effective.trust.clone(),
+        baseline,
+        target_head_oid: Some(head_oid),
+        current_manifest_hash: hashes.as_ref().map(|h| h.manifest_hash.clone()),
+        current_grove_toml_hash: hashes.as_ref().and_then(|h| h.grove_toml_hash.clone()),
+        current_worktreeinclude_hash: hashes.as_ref().and_then(|h| h.worktreeinclude_hash.clone()),
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Platform-Native `started_at_os` & Process-Group Control (§5.2, §6.3)
 // ---------------------------------------------------------------------------
@@ -7291,32 +7371,31 @@ fn run_hydrate_with_io_inner(
     // Fast `--git-post-checkout` `flag == "0"` (file checkout) pass-through skip (§6.1, §6.3).
     if let Some((_, _, ref flag)) = opts.git_post_checkout {
         if flag == "0" {
-            let mut out = HydrateOutcome::pass_through(
-                TrustState::FullTrust {
-                    source: FullTrustSource::BaselineAncestor,
-                },
-                Some(common_dir),
-            );
-            out.gitdir = Some(gitdir);
-            out.repo_id = Some(repo_id);
-            return Ok(out);
+            return Ok(pass_through_skip_outcome(
+                &user_config,
+                &repo_id,
+                &enrollment,
+                &target_dir,
+                common_dir,
+                gitdir,
+                None,
+            ));
         }
     }
 
     // Fast skip during any in-progress Git operation (§6.3).
     if let Some(op) = detect_in_progress_git_op(&gitdir) {
-        let mut out = HydrateOutcome::pass_through(
-            TrustState::FullTrust {
-                source: FullTrustSource::BaselineAncestor,
-            },
-            Some(common_dir),
-        );
-        out.gitdir = Some(gitdir);
-        out.repo_id = Some(repo_id);
-        out.warnings.push(format!(
-            "skipping hydration during in-progress Git operation ({op})"
+        return Ok(pass_through_skip_outcome(
+            &user_config,
+            &repo_id,
+            &enrollment,
+            &target_dir,
+            common_dir,
+            gitdir,
+            Some(format!(
+                "skipping hydration during in-progress Git operation ({op})"
+            )),
         ));
-        return Ok(out);
     }
 
     let git = GitRunner::new();
