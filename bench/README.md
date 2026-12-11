@@ -116,6 +116,10 @@ Grove: `grove rm`, then `grove restore --apply <id>`, then compare the restored 
 - A trial run with one round was used to find harness bugs before the measured run and was discarded.
   The measured run was started once.
 
+## Reference run
+
+`results/2026-12-10-macos.json` (raw) and `results/2026-12-10-macos.md` (generated summary): MacBook Air Mac16,13 (Apple M4, 10 cores, 32 GiB), macOS 27.2.1, APFS, Bun 1.2.20, Node v26.3.0, pnpm 12.11.2, git 2.50.0, grove source commit `3a02d75` (unchanged through `2fe41a2`).
+
 ## Layout
 
 ```text

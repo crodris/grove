@@ -51,7 +51,7 @@ const out = (s = "") => lines.push(s);
 out(`# Agent-ready worktree benchmark: results`);
 out();
 out(`Raw data: \`${path.split("/").slice(-2).join("/")}\`. Started ${doc.startedAt}, finished ${doc.finishedAt ?? "(incomplete)"}.`);
-out(`Machine: ${doc.machine.model}, ${doc.machine.cpu}, ${doc.machine.cores} cores, ${doc.machine.memoryGiB} GiB, ${doc.machine.os}, ${doc.machine.filesystem}.`);
+out(`Machine: ${doc.machine.model}, ${doc.machine.cpu}, ${doc.machine.cores} cores, ${doc.machine.memoryGiB} GiB, ${doc.machine.os}, ${String(doc.machine.filesystem).replace(/^File System Personality:\s*/, "")}.`);
 out(`Tools: ${Object.entries(doc.tools).map(([k, v]) => `${k} ${v}`).join("; ")}.`);
 out(`Grove: source commit ${String(doc.grove.sourceCommit).slice(0, 7)} (dirty at run: ${doc.grove.sourceDirtyAtRun}), binary sha256 ${String(doc.grove.binarySha256).slice(0, 12)}.`);
 out(`Design: ${doc.config.worktreesPerRound} parallel worktrees x ${doc.config.rounds} rounds per scenario, ${doc.config.timeoutSeconds} s timeout.`);
