@@ -730,6 +730,83 @@ fn rm_then_restore_apply_roundtrips_dirty_worktree_without_polluting_shared_refs
     );
 }
 
+/// `grove restore` must reapply the sticky untrusted-PR flag: the restored detached worktree
+/// otherwise evaluates as a plain unverified checkout with the weaker `y` prompt.
+#[test]
+fn restore_apply_reapplies_sticky_untrusted_pr_flag() {
+    let (_tmp, home_dir, grove_home, home, _locks) = init_env();
+    let repo = TestRepo::new_with_origin("main");
+    let git = GitRunner::new();
+    repo.commit_file(".gitignore", ".env\n", "gitignore");
+    repo.git(&["push", "origin", "main"]);
+
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+
+    let wt = repo.add_worktree("wt-pr-restore", "pr-restore");
+    fs::write(wt.join("pr.txt"), "fork change\n").unwrap();
+    git_ok(&wt, &["add", "pr.txt"]);
+    git_ok(&wt, &["commit", "-m", "fork commit"]);
+    git_ok(
+        &wt,
+        &[
+            "config",
+            "branch.pr-restore.github-pr-owner-number",
+            "fork#9",
+        ],
+    );
+    // First evaluation records the sticky flag (exit 10: untrusted PR).
+    let hydrate = grove_cmd(&home_dir, &grove_home, &wt)
+        .args(["hydrate"])
+        .output()
+        .expect("grove hydrate");
+    assert_eq!(hydrate.status.code(), Some(10));
+    fs::write(wt.join("scratch.txt"), "unsaved work\n").unwrap();
+
+    let rm_out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["rm", wt.to_str().unwrap()])
+        .output()
+        .expect("grove rm");
+    assert!(
+        rm_out.status.success(),
+        "grove rm failed: {}",
+        String::from_utf8_lossy(&rm_out.stderr)
+    );
+    let snapshots =
+        list_snapshots(&home, &git, Some(&repo.path), None, false, None).expect("list_snapshots");
+    assert_eq!(snapshots.len(), 1);
+    assert!(snapshots[0].manifest.untrusted_pr);
+    let snap_id = snapshots[0].manifest.snapshot_id.clone();
+
+    let restore_out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["restore", "--apply", &snap_id])
+        .output()
+        .expect("grove restore --apply");
+    assert!(
+        restore_out.status.success(),
+        "grove restore failed: {}",
+        String::from_utf8_lossy(&restore_out.stderr)
+    );
+    let restored = list_worktrees(&git, &repo.path)
+        .expect("list_worktrees")
+        .into_iter()
+        .find(|w| !w.is_bare && w.path != repo.path && w.is_detached)
+        .expect("detached recovery worktree");
+
+    let rehydrate = grove_cmd(&home_dir, &grove_home, &restored.path)
+        .args(["hydrate"])
+        .output()
+        .expect("grove hydrate on restored worktree");
+    let stderr = String::from_utf8_lossy(&rehydrate.stderr);
+    assert_eq!(rehydrate.status.code(), Some(10), "stderr={stderr}");
+    assert!(
+        stderr.contains("untrusted PR"),
+        "restored PR worktree must stay an untrusted PR, stderr={stderr}"
+    );
+}
+
 #[test]
 fn restore_apply_handles_unborn_head_in_place_lock_order_conflict_sidecars_and_recloned_repo() {
     let (_tmp, home_dir, grove_home, home, locks) = init_env();
@@ -1212,6 +1289,7 @@ fn restore_recover_quarantine_handles_rollback_and_finish_across_all_phases() {
         rescued_files: Vec::new(),
         rescued_symlinks: Vec::new(),
         rescued_nested_repos: Vec::new(),
+        untrusted_pr: false,
     };
     write_json_atomic(&snap_dir.join("manifest.json"), &manifest, 0o600).unwrap();
 
@@ -1305,6 +1383,7 @@ fn restore_prune_older_than_protects_quarantine_referenced_snapshots_and_deletes
             rescued_files: Vec::new(),
             rescued_symlinks: Vec::new(),
             rescued_nested_repos: Vec::new(),
+            untrusted_pr: false,
         };
         write_json_atomic(&dir.join("manifest.json"), &manifest, 0o600).unwrap();
     }

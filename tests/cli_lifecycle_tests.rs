@@ -2444,6 +2444,7 @@ fn uninstall_refuses_active_quarantine_protects_symlinks_matches_manifest_id_and
         rescued_files: vec!["keep.txt".to_string()],
         rescued_symlinks: Vec::new(),
         rescued_nested_repos: Vec::new(),
+        untrusted_pr: false,
     };
     write_json_atomic(&alias_snap_dir.join("manifest.json"), &prot_manifest, 0o600).unwrap();
     fs::write(

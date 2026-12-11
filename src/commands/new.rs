@@ -189,6 +189,7 @@ pub fn exec(
             start_sha: head_oid.clone(),
             start_trusted: is_full_trust,
             last_unmerged_sha: (!head_on_baseline).then(|| head_oid.clone()),
+            untrusted_pr: matches!(trust_state, TrustState::UntrustedPr { .. }),
         };
         write_json_atomic(&wt_gitdir.join("grove-start.json"), &start_marker, 0o600)?;
 

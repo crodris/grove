@@ -7600,6 +7600,9 @@ fn run_hydrate_with_io_inner(
         ));
     }
 
+    // Recorded before `--trust` can turn the state into FullTrust, so a confirmed PR stays flagged.
+    let evaluated_untrusted_pr = matches!(trust_state, TrustState::UntrustedPr { .. });
+
     // Interactive TTY `--trust` confirmation & `grove-trusted.json` receipt writing (§6.4).
     let mut reanchored_start_on_trust = false;
     if opts.trust {
@@ -7642,6 +7645,7 @@ fn run_hydrate_with_io_inner(
         &head_oid,
         &baseline,
         matches!(trust_state, TrustState::FullTrust { .. }),
+        evaluated_untrusted_pr,
         reanchored_start_on_trust,
     )?;
 
@@ -8754,6 +8758,7 @@ fn update_start_marker(
     head_oid: &str,
     baseline: &ResolvedBaseline,
     is_full_trust: bool,
+    is_untrusted_pr: bool,
     force_reanchor: bool,
 ) -> Result<(), GroveError> {
     let branch_out = git.run(
@@ -8780,10 +8785,13 @@ fn update_start_marker(
     let path = gitdir.join("grove-start.json");
     let existing = read_json_optional::<StartMarker>(&path)?;
 
+    let was_untrusted_pr = existing.as_ref().is_some_and(|m| m.untrusted_pr);
     let mut changed = true;
     let updated = match existing {
         Some(mut marker) if !force_reanchor && marker.branch == current_branch => {
-            if !head_on_baseline && marker.last_unmerged_sha.as_deref() != Some(head_oid) {
+            if is_untrusted_pr && !marker.untrusted_pr {
+                marker.untrusted_pr = true;
+            } else if !head_on_baseline && marker.last_unmerged_sha.as_deref() != Some(head_oid) {
                 marker.last_unmerged_sha = Some(head_oid.to_string());
             } else {
                 changed = false;
@@ -8796,6 +8804,7 @@ fn update_start_marker(
             start_sha: head_oid.to_string(),
             start_trusted: is_full_trust,
             last_unmerged_sha: (!head_on_baseline).then(|| head_oid.to_string()),
+            untrusted_pr: was_untrusted_pr || is_untrusted_pr,
         },
     };
 

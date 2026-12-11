@@ -4,8 +4,9 @@ use crate::commands::new::{
     default_worktrees_dir, resolve_worktree_gitdir, sanitize_branch_slug, uses_git_lfs,
 };
 use crate::config::{
-    read_json, CliOverrides, EffectiveConfig, GroveHome, QuarantineMode, QuarantinePhase,
-    QuarantineRecord, RescuedSymlink, SavedManifest, UserConfig,
+    read_json, write_json_atomic, CliOverrides, EffectiveConfig, GroveHome, QuarantineMode,
+    QuarantinePhase, QuarantineRecord, RescuedSymlink, SavedManifest, StartMarker, UserConfig,
+    STATE_SCHEMA_VERSION,
 };
 use crate::env_sync::is_secret_path;
 use crate::exit::GroveError;
@@ -1419,6 +1420,21 @@ fn materialize_fresh_recovery_worktree(
 
     let canon_wt = canonicalize_best_effort(&dest_wt_raw);
     let dest_gitdir = resolve_worktree_gitdir(&canon_wt)?;
+    if manifest.untrusted_pr {
+        // Reapply the sticky PR flag before trust is evaluated for the restored commit.
+        write_json_atomic(
+            &dest_gitdir.join("grove-start.json"),
+            &StartMarker {
+                version: STATE_SCHEMA_VERSION,
+                branch: opts.branch.clone(),
+                start_sha: head_sha.to_string(),
+                start_trusted: false,
+                last_unmerged_sha: None,
+                untrusted_pr: true,
+            },
+            0o600,
+        )?;
+    }
     let full_trust = evaluate_target_full_trust(
         git,
         common_dir,

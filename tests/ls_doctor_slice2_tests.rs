@@ -86,6 +86,7 @@ fn create_saved_snapshot(
         rescued_files: vec!["notes.txt".to_string()],
         rescued_symlinks: Vec::new(),
         rescued_nested_repos: Vec::new(),
+        untrusted_pr: false,
     };
     write_json_atomic(&snap_dir.join("manifest.json"), &manifest, 0o600)
         .expect("write SavedManifest");

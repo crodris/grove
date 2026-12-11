@@ -1258,6 +1258,7 @@ mod tests {
             rescued_files: Vec::new(),
             rescued_symlinks: Vec::new(),
             rescued_nested_repos: Vec::new(),
+            untrusted_pr: false,
         };
         write_json_atomic(&snap_dir.join("manifest.json"), &manifest, 0o600)
             .expect("write manifest");

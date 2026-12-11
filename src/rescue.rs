@@ -3,8 +3,8 @@ use crate::classifier::{
     ClassifiedIgnored, FlaggedEditsReport, PrivateTempDir,
 };
 use crate::config::{
-    write_json_atomic, CleanupConfig, GroveHome, RescuedNestedRepo, RescuedSymlink, SavedManifest,
-    STATE_SCHEMA_VERSION,
+    read_json_optional, write_json_atomic, CleanupConfig, GroveHome, RescuedNestedRepo,
+    RescuedSymlink, SavedManifest, StartMarker, STATE_SCHEMA_VERSION,
 };
 use crate::env_sync::is_secret_path;
 use crate::exit::GroveError;
@@ -531,6 +531,8 @@ where
         rescued_files,
         rescued_symlinks,
         rescued_nested_repos,
+        untrusted_pr: read_json_optional::<StartMarker>(&active_gitdir.join("grove-start.json"))?
+            .is_some_and(|marker| marker.untrusted_pr),
     };
 
     let manifest_path = staging_dir.join("manifest.json");

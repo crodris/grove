@@ -136,11 +136,18 @@ pub fn evaluate_trust(ctx: &TrustContext) -> Result<TrustState, GroveError> {
     // -----------------------------------------------------------------------
     // 1. UNTRUSTED_PR (wins unless exact `pr_confirmed` receipt)
     // -----------------------------------------------------------------------
+    // A worktree that first evaluated as an untrusted PR stays one: pushing the fork commit to a
+    // trusted remote must not grant trust. Only a matching `pr_confirmed` receipt overrides it.
+    let sticky_untrusted_pr =
+        read_json_optional::<StartMarker>(&ctx.gitdir.join("grove-start.json"))?
+            .is_some_and(|marker| marker.untrusted_pr);
     let exempt_from_untrusted_pr = is_ancestor_of_baseline
-        || (ctx.trust_config.remote_branches && is_ancestor_of_trusted_remote);
+        || (!sticky_untrusted_pr
+            && ctx.trust_config.remote_branches
+            && is_ancestor_of_trusted_remote);
 
     if !exempt_from_untrusted_pr {
-        if let Some(pr_reason) = detect_untrusted_pr(
+        let pr_signal = detect_untrusted_pr(
             ctx,
             &head_oid,
             current_branch.as_deref(),
@@ -148,7 +155,11 @@ pub fn evaluate_trust(ctx: &TrustContext) -> Result<TrustState, GroveError> {
             &trusted_remotes,
             &trusted_remote_oids,
             &mut evaluator,
-        )? {
+        )?;
+        if let Some(pr_reason) = pr_signal.or_else(|| {
+            sticky_untrusted_pr
+                .then(|| "worktree was first checked out as an untrusted PR".to_string())
+        }) {
             if let Some(ref receipt) = matching_receipt {
                 if receipt.pr_confirmed {
                     return Ok(TrustState::FullTrust {
@@ -650,6 +661,32 @@ fn refspec_matches(pattern: &str, refname: &str) -> bool {
     }
 }
 
+/// Escapes text a repository author controls (branch names, branch config values, file names)
+/// before it reaches a prompt, a terminal, or agent context: control, whitespace, and
+/// bidi/format characters become `\u{..}` escapes, and the result is capped at `max_chars`.
+pub fn escape_untrusted_text(raw: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (i, ch) in raw.chars().enumerate() {
+        if i == max_chars {
+            out.push_str("...");
+            break;
+        }
+        let is_format = matches!(
+            ch,
+            '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}'
+        );
+        if ch.is_control() || is_format || (ch.is_whitespace() && ch != ' ') {
+            out.extend(ch.escape_unicode());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Cap for repository-controlled names embedded in trust reasons.
+const REASON_NAME_MAX_CHARS: usize = 64;
+
 fn detect_untrusted_pr(
     ctx: &TrustContext,
     head_oid: &str,
@@ -666,6 +703,8 @@ fn detect_untrusted_pr(
             &ctx.common_dir,
             &format!("branch.{branch}.github-pr-owner-number"),
         )? {
+            let branch = escape_untrusted_text(branch, REASON_NAME_MAX_CHARS);
+            let val = escape_untrusted_text(&val, REASON_NAME_MAX_CHARS);
             return Ok(Some(format!(
                 "branch.{branch}.github-pr-owner-number is set ({val})"
             )));
@@ -678,6 +717,8 @@ fn detect_untrusted_pr(
             &format!("branch.{branch}.remote"),
         )? {
             if remote != "." && !trusted_remotes.contains(&remote) {
+                let branch = escape_untrusted_text(branch, REASON_NAME_MAX_CHARS);
+                let remote = escape_untrusted_text(&remote, REASON_NAME_MAX_CHARS);
                 return Ok(Some(format!(
                     "branch.{branch}.remote ({remote}) is not in trusted_remotes"
                 )));
@@ -689,6 +730,8 @@ fn detect_untrusted_pr(
             git_config_get(&ctx.git, &ctx.common_dir, &format!("branch.{branch}.merge"))?
         {
             if !merge_ref.starts_with("refs/heads/") {
+                let branch = escape_untrusted_text(branch, REASON_NAME_MAX_CHARS);
+                let merge_ref = escape_untrusted_text(&merge_ref, REASON_NAME_MAX_CHARS);
                 return Ok(Some(format!(
                     "branch.{branch}.merge ({merge_ref}) is outside refs/heads/*"
                 )));

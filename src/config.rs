@@ -1202,6 +1202,11 @@ pub struct StartMarker {
     pub start_trusted: bool,
     #[serde(default)]
     pub last_unmerged_sha: Option<String>,
+    /// Sticky PR-origin flag, set when the worktree first evaluates as an untrusted PR.
+    /// Keeps the worktree untrusted after the PR signals vanish (pruned PR ref, local commit on
+    /// top); only a matching `pr_confirmed` receipt overrides it.
+    #[serde(default)]
+    pub untrusted_pr: bool,
 }
 
 /// `<gitdir>/grove-hydrated.json` (§5.2).
@@ -1385,6 +1390,9 @@ pub struct SavedManifest {
     pub rescued_symlinks: Vec<RescuedSymlink>,
     #[serde(default)]
     pub rescued_nested_repos: Vec<RescuedNestedRepo>,
+    /// The saved worktree carried the sticky untrusted-PR flag; restore reapplies it.
+    #[serde(default)]
+    pub untrusted_pr: bool,
 }
 
 /// `$GROVE_HOME/sync-throttle-<repo-id>.json` (§5.2, §6.1).
@@ -1638,6 +1646,7 @@ mod tests {
                 bundle: "nested/sub-mod.bundle".to_string(),
                 remote_url: Some("https://github.com/org/sub.git".to_string()),
             }],
+            untrusted_pr: false,
         };
         let mp = tmp.path().join("manifest.json");
         write_json_atomic(&mp, &manifest, 0o600).expect("write SavedManifest");
@@ -1804,6 +1813,7 @@ mod tests {
             rescued_files: vec![chunk; entry_count],
             rescued_symlinks: Vec::new(),
             rescued_nested_repos: Vec::new(),
+            untrusted_pr: false,
         };
 
         // Case 1: target does not exist -> rejected and target is not created.
