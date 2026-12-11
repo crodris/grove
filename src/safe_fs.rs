@@ -153,7 +153,7 @@ impl SafeRoot {
         is_secret: bool,
     ) -> Result<WriteOutcome, GroveError> {
         let (outcome, sync_err) =
-            self.write_atomic_noreplace_reporting_sync(rel, bytes, mode, is_secret)?;
+            self.write_atomic_noreplace_reporting_sync(rel, bytes, mode, is_secret, &[])?;
         if let Some(err) = sync_err {
             return Err(err.into());
         }
@@ -165,17 +165,21 @@ impl SafeRoot {
     ///
     /// When `WriteOutcome::Created` is returned with `Some(err)`, the file has already been
     /// published on disk and only the parent-directory `fsync` failed.
+    ///
+    /// Missing parent directories are created with `parent_dir_modes[i]` for the i-th parent
+    /// component, or `0o755` when the slice is shorter (subject to `umask`).
     pub fn write_atomic_noreplace_reporting_sync(
         &self,
         rel: &Path,
         bytes: &[u8],
         mode: u32,
         is_secret: bool,
+        parent_dir_modes: &[u32],
     ) -> Result<(WriteOutcome, Option<io::Error>), GroveError> {
         let effective_mode = validate_write_mode(mode, is_secret)?;
         let components = validate_non_empty_rel_path(rel)?;
         let (parents, leaf) = split_parent_leaf(&components);
-        let parent_fd = self.ensure_parent_dirs(parents, rel)?;
+        let parent_fd = self.ensure_parent_dirs(parents, rel, parent_dir_modes)?;
         let leaf_cstr = os_str_to_cstr(leaf)?;
 
         let (tmp_cstr, mut guard) =
@@ -243,7 +247,7 @@ impl SafeRoot {
         let effective_mode = validate_write_mode(mode, is_secret)?;
         let components = validate_non_empty_rel_path(rel)?;
         let (parents, leaf) = split_parent_leaf(&components);
-        let parent_fd = self.ensure_parent_dirs(parents, rel)?;
+        let parent_fd = self.ensure_parent_dirs(parents, rel, &[])?;
         let leaf_cstr = os_str_to_cstr(leaf)?;
 
         match lstat_at(parent_fd.as_raw_fd(), &leaf_cstr) {
@@ -305,7 +309,7 @@ impl SafeRoot {
         let effective_mode = validate_write_mode(mode, is_secret)?;
         let components = validate_non_empty_rel_path(dst_rel)?;
         let (parents, leaf) = split_parent_leaf(&components);
-        let parent_fd = self.ensure_parent_dirs(parents, dst_rel)?;
+        let parent_fd = self.ensure_parent_dirs(parents, dst_rel, &[])?;
         let leaf_cstr = os_str_to_cstr(leaf)?;
 
         match lstat_at(parent_fd.as_raw_fd(), &leaf_cstr) {
@@ -358,7 +362,7 @@ impl SafeRoot {
         let effective_mode = validate_write_mode(mode, is_secret)?;
         let components = validate_non_empty_rel_path(dst_rel)?;
         let (parents, leaf) = split_parent_leaf(&components);
-        let parent_fd = self.ensure_parent_dirs(parents, dst_rel)?;
+        let parent_fd = self.ensure_parent_dirs(parents, dst_rel, &[])?;
         let leaf_cstr = os_str_to_cstr(leaf)?;
 
         match lstat_at(parent_fd.as_raw_fd(), &leaf_cstr) {
@@ -630,7 +634,7 @@ impl SafeRoot {
 
         let dst_comps = validate_non_empty_rel_path(dst_rel)?;
         let (dst_parents, dst_leaf) = split_parent_leaf(&dst_comps);
-        let dst_parent_fd = self.ensure_parent_dirs(dst_parents, dst_rel)?;
+        let dst_parent_fd = self.ensure_parent_dirs(dst_parents, dst_rel, &[])?;
         let dst_leaf_cstr = os_str_to_cstr(dst_leaf)?;
 
         match lstat_at(dst_parent_fd.as_raw_fd(), &dst_leaf_cstr) {
@@ -1018,16 +1022,24 @@ impl SafeRoot {
         &self,
         parents: &[OsString],
         full_rel: &Path,
+        dir_modes: &[u32],
     ) -> Result<OwnedFd, GroveError> {
         let mut cur_fd = dup_cloexec(self.dir_fd.as_raw_fd())?;
-        for comp in parents {
+        for (idx, comp) in parents.iter().enumerate() {
+            let dir_mode = dir_modes.get(idx).copied().unwrap_or(0o755);
             let c_comp = os_str_to_cstr(comp)?;
             match self.open_child_dir(cur_fd.as_raw_fd(), &c_comp, false, full_rel) {
                 Ok(next_fd) => {
                     cur_fd = next_fd;
                 }
                 Err(GroveError::Io(err)) if err.kind() == io::ErrorKind::NotFound => {
-                    let rc = unsafe { libc::mkdirat(cur_fd.as_raw_fd(), c_comp.as_ptr(), 0o755) };
+                    let rc = unsafe {
+                        libc::mkdirat(
+                            cur_fd.as_raw_fd(),
+                            c_comp.as_ptr(),
+                            dir_mode as libc::mode_t,
+                        )
+                    };
                     if rc < 0 {
                         let mk_err = io::Error::last_os_error();
                         if mk_err.kind() != io::ErrorKind::AlreadyExists {

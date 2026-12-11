@@ -19,6 +19,9 @@ pub mod safe_fs;
 pub mod sync;
 pub mod trust;
 
+#[cfg(test)]
+mod test_util;
+
 use crate::cli::{Cli, Command};
 use crate::exit::{ExitCode, GroveError};
 use clap::Parser;

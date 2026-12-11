@@ -811,9 +811,25 @@ fn worktree_lock_remains_valid_across_gitdir_prune_and_reconstruction() {
     // Simulate external `git worktree prune` removing `<gitdir>`, plus a sibling dir so
     // the reconstructed `<gitdir>` gets a fresh inode.
     fs::remove_dir_all(&gd1).expect("simulate external git worktree prune");
-    fs::create_dir_all(gd1.parent().unwrap().join("inode-bump")).expect("create inode bump");
-    reconstruct_gitdir_from_admin_backup(&aq.record).expect("reconstruct gitdir");
-    let new_ino = fs::metadata(&gd1).expect("stat reconstructed gd1").ino();
+    // Filesystems such as ext4 reuse a freed inode number at once, so create siblings and
+    // reconstruct again until the gitdir really has a new inode.
+    let mut new_ino = orig_ino;
+    for round in 0..16 {
+        for n in 0..16 {
+            fs::create_dir_all(
+                gd1.parent()
+                    .unwrap()
+                    .join(format!("inode-bump-{round}-{n}")),
+            )
+            .expect("create inode bump");
+        }
+        reconstruct_gitdir_from_admin_backup(&aq.record).expect("reconstruct gitdir");
+        new_ino = fs::metadata(&gd1).expect("stat reconstructed gd1").ino();
+        if new_ino != orig_ino {
+            break;
+        }
+        fs::remove_dir_all(&gd1).expect("retry with a fresh inode");
+    }
     assert_ne!(
         new_ino, orig_ino,
         "reconstructed gitdir must have new inode"
@@ -1092,9 +1108,21 @@ fn sole_worktree_lock_survives_removing_and_recreating_entire_worktrees_dir() {
     );
 
     // Recreate `.git/worktrees` and `only-wt` with fresh inodes on both dirs.
-    fs::create_dir_all(repo.common_dir().join("inode-bump")).expect("bump parent inode");
-    fs::create_dir_all(&worktrees_dir).expect("recreate .git/worktrees");
-    fs::create_dir_all(worktrees_dir.join("inode-bump-leaf")).expect("bump leaf inode");
+    // Filesystems such as ext4 reuse a freed inode number at once, so keep creating directories
+    // until the recreated `.git/worktrees` really has a new inode.
+    for n in 0..64 {
+        fs::create_dir_all(repo.common_dir().join(format!("inode-bump-{n}")))
+            .expect("bump parent inode");
+        fs::create_dir_all(&worktrees_dir).expect("recreate .git/worktrees");
+        if fs::metadata(&worktrees_dir).unwrap().ino() != orig_worktrees_ino {
+            break;
+        }
+        fs::remove_dir(&worktrees_dir).expect("retry with a fresh inode");
+    }
+    for n in 0..64 {
+        fs::create_dir_all(worktrees_dir.join(format!("inode-bump-leaf-{n}")))
+            .expect("bump leaf inode");
+    }
     reconstruct_gitdir_from_admin_backup(&aq.record).expect("reconstruct only_gd");
     assert_ne!(
         fs::metadata(&worktrees_dir).unwrap().ino(),

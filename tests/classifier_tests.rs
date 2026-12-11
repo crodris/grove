@@ -1622,19 +1622,17 @@ fn detect_flagged_edits_declines_oversized_gitattributes_via_batch_check() {
     ]);
 
     // Wrap the real `git` binary to log every invocation and prove `cat-file --batch` is NOT invoked.
-    let real_git = GitRunner::new().git_bin().to_path_buf();
+    let real_git = GitRunner::new().git_bin().expect("safe git").to_path_buf();
     let log_path = repo.root.join("git-invocations.log");
     let wrapper_path = repo.root.join("git-wrapper.sh");
-    fs::write(
+    support::write_executable_script(
         &wrapper_path,
-        format!(
+        &format!(
             "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexec '{}' \"$@\"\n",
             log_path.display(),
             real_git.display(),
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&wrapper_path, fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let wrapped_git = GitRunner::with_binary(&wrapper_path);
     let rep = detect_flagged_edits_with_trust(&wrapped_git, &gitdir, &wt, true)
@@ -1862,15 +1860,13 @@ fn detect_flagged_edits_attr_preflight_never_fetches_missing_promisor_gitattribu
 
     let upload_pack_sentinel = root.join("attr-preflight-upload-pack-ran");
     let upload_pack_wrapper = root.join("trap-upload-pack.sh");
-    fs::write(
+    support::write_executable_script(
         &upload_pack_wrapper,
-        format!(
+        &format!(
             "#!/bin/sh\ntouch '{}'\nexec git-upload-pack \"$@\"\n",
             upload_pack_sentinel.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&upload_pack_wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     git_ok(
         &clone,
         &[

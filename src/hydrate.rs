@@ -536,6 +536,244 @@ impl HydrateOutcome {
     }
 }
 
+/// Refuses to continue when the worktree's HEAD no longer matches the commit that trust approved.
+fn ensure_head_unchanged(
+    git: &GitRunner,
+    gitdir: &Path,
+    approved_oid: &str,
+) -> Result<(), GroveError> {
+    if resolve_head_oid_pretrust(git, gitdir)?.as_deref() != Some(approved_oid) {
+        return Err(GroveError::TrustRefusal(format!(
+            "HEAD changed concurrently during hydration; trust was evaluated for {approved_oid}"
+        )));
+    }
+    Ok(())
+}
+
+/// Whether `state` came from a PR signal, including a previously Full-Trust worktree that
+/// reports the same signal as `BlockedTrustDowngrade`.
+fn trust_state_observed_untrusted_pr(state: &TrustState) -> bool {
+    match state {
+        TrustState::UntrustedPr { .. } => true,
+        TrustState::BlockedTrustDowngrade { reason } => reason.contains("untrusted PR"),
+        _ => false,
+    }
+}
+
+/// Persists the sticky `untrusted_pr` flag on a path that returns before the regular
+/// start-marker update (a file-checkout skip, an in-progress-operation skip, a primary
+/// checkout). Without it, a PR commit pushed to a trusted remote branch after the PR ref is
+/// pruned would evaluate as `FullTrust`. Takes `worktree.lock` like the regular update, and
+/// does nothing for any state that did not observe a PR, so ordinary unverified checkouts stay
+/// unflagged.
+fn record_observed_untrusted_pr(
+    grove_home: Option<&Path>,
+    git: &GitRunner,
+    common_dir: &Path,
+    gitdir: &Path,
+    head_oid: &str,
+    baseline: &ResolvedBaseline,
+    state: &TrustState,
+) -> Result<(), GroveError> {
+    if !trust_state_observed_untrusted_pr(state) {
+        return Ok(());
+    }
+    // A stopped rebase or bisect leaves HEAD detached at commits that no ref reaches yet, which
+    // evaluate as an untrusted PR even on the developer's own branch. That transient state must
+    // not become permanent. A regular hydrate records the flag once the operation is over.
+    if detects_detaching_git_op(gitdir) && head_is_detached(git, gitdir)? {
+        return Ok(());
+    }
+    let home = match grove_home {
+        Some(path) => GroveHome::ensure_initialized_at(path.to_path_buf())?,
+        None => GroveHome::ensure_initialized()?,
+    };
+    let locks = LockManager::from_home(&home);
+    let _wt_lock =
+        locks.acquire_worktree_path(gitdir, Some(Instant::now() + SKIP_PATH_MARKER_LOCK_WAIT))?;
+    update_start_marker(
+        git, common_dir, gitdir, head_oid, baseline, false, true, false,
+    )
+}
+
+/// Whether a rebase or bisect is in progress, the operations that detach HEAD at commits no ref
+/// reaches yet. A merge, cherry-pick, revert, or squash in progress does not make a detached HEAD
+/// transient, so those never exempt a PR evaluation.
+fn detects_detaching_git_op(gitdir: &Path) -> bool {
+    ["rebase-merge", "rebase-apply", "BISECT_LOG", "BISECT_START"]
+        .iter()
+        .any(|marker| fs::symlink_metadata(gitdir.join(marker)).is_ok())
+}
+
+/// Whether `<gitdir>`'s HEAD is detached (not a symbolic ref). `git symbolic-ref --quiet` exits
+/// 1 for a detached HEAD and 128 for an error, which must not read as detached.
+fn head_is_detached(git: &GitRunner, gitdir: &Path) -> Result<bool, GroveError> {
+    let out = git.run(
+        GitMode::PreTrust,
+        gitdir,
+        &[
+            OsStr::new("--no-replace-objects"),
+            OsStr::new("--git-dir"),
+            gitdir.as_os_str(),
+            OsStr::new("symbolic-ref"),
+            OsStr::new("--quiet"),
+            OsStr::new("HEAD"),
+        ],
+    )?;
+    match out.status.code() {
+        Some(0) => Ok(false),
+        Some(1) => Ok(true),
+        _ => Err(GroveError::Operational(format!(
+            "cannot inspect HEAD of {} (status={})",
+            gitdir.display(),
+            out.status
+        ))),
+    }
+}
+
+/// How long a skip path waits for `worktree.lock` to record PR provenance.
+const SKIP_PATH_MARKER_LOCK_WAIT: Duration = Duration::from_secs(5);
+
+/// Outcome for a hydration skip on a file checkout or during an in-progress Git operation.
+///
+/// The saved `post-checkout.grove-orig` hook often runs worktree content (pre-commit, husky),
+/// so the hook caller chains it only when HEAD evaluates as `FullTrust` here. When no saved
+/// hook exists nothing can chain, so the outcome is Full Trust when the evaluation, which also
+/// records PR provenance, succeeds. Any evaluation failure counts as untrusted.
+#[allow(clippy::too_many_arguments)]
+fn pass_through_skip_outcome(
+    grove_home: Option<&Path>,
+    user_config: &UserConfig,
+    repo_id: &str,
+    enrollment: &crate::config::RepoEnrollment,
+    target_dir: &Path,
+    common_dir: PathBuf,
+    gitdir: PathBuf,
+    warning: Option<String>,
+) -> HydrateOutcome {
+    let effective =
+        EffectiveConfig::merge(user_config, Some(repo_id), None, &CliOverrides::default());
+    let has_saved_hook =
+        fs::symlink_metadata(common_dir.join("hooks/post-checkout.grove-orig")).is_ok();
+    // The full hydrate path refuses a changed baseline remote before it evaluates trust, and
+    // `hooks.chain_untrusted_orig` does not apply there. Do the same here: a changed pin never
+    // chains the saved hook, so the outcome carries no config for the caller to read the
+    // override from. A failed pin check counts as a changed pin.
+    let pin_change = if has_saved_hook {
+        match check_remote_url_pin(&GitRunner::new(), &common_dir, enrollment) {
+            Ok(RemotePinStatus::Changed { expected, actual }) => Some(format!(
+                "baseline remote URL changed from `{expected}` to `{}`",
+                actual.as_deref().unwrap_or("<none>")
+            )),
+            Ok(_) => None,
+            Err(err) => Some(format!("could not check the baseline remote URL: {err}")),
+        }
+    } else {
+        None
+    };
+    // Why the outcome is `Unverified` because something failed, so the hook caller can print it.
+    let mut diagnostic = pin_change.clone();
+    let trust_state = if let Some(reason) = pin_change.clone() {
+        TrustState::Unverified { reason }
+    } else if has_saved_hook {
+        match evaluate_pass_through_trust(
+            grove_home,
+            user_config,
+            repo_id,
+            enrollment,
+            target_dir,
+            &common_dir,
+            &gitdir,
+            &effective,
+        ) {
+            Ok(state) => state,
+            Err(err) => {
+                let reason = format!("could not evaluate trust: {err}");
+                diagnostic = Some(reason.clone());
+                TrustState::Unverified { reason }
+            }
+        }
+    } else {
+        // Nothing can chain, so the outcome stays Full Trust. The evaluation still records PR
+        // provenance, or a PR commit later pushed to a trusted remote branch would lose it. A
+        // failed evaluation or write is reported as `Unverified`, like the saved-hook branch,
+        // instead of passing silently.
+        match evaluate_pass_through_trust(
+            grove_home,
+            user_config,
+            repo_id,
+            enrollment,
+            target_dir,
+            &common_dir,
+            &gitdir,
+            &effective,
+        ) {
+            Ok(_) => TrustState::FullTrust {
+                source: FullTrustSource::BaselineAncestor,
+            },
+            Err(err) => {
+                let reason = format!("could not evaluate trust: {err}");
+                diagnostic = Some(reason.clone());
+                TrustState::Unverified { reason }
+            }
+        }
+    };
+    let mut out = HydrateOutcome::pass_through(trust_state, Some(common_dir));
+    out.gitdir = Some(gitdir);
+    out.repo_id = Some(repo_id.to_string());
+    if pin_change.is_none() {
+        out.effective_config = Some(effective);
+    }
+    out.warnings.extend(diagnostic);
+    out.warnings.extend(warning);
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_pass_through_trust(
+    grove_home: Option<&Path>,
+    user_config: &UserConfig,
+    repo_id: &str,
+    enrollment: &crate::config::RepoEnrollment,
+    target_dir: &Path,
+    common_dir: &Path,
+    gitdir: &Path,
+    effective: &EffectiveConfig,
+) -> Result<TrustState, GroveError> {
+    let git = GitRunner::new();
+    let worktree_path = resolve_worktree_root(&git, GitMode::PreTrust, target_dir)?;
+    let baseline = resolve_baseline(&git, common_dir, enrollment.default_branch.as_deref())?;
+    let Some(head_oid) = resolve_head_oid_pretrust(&git, gitdir)? else {
+        return Ok(TrustState::Unverified {
+            reason: "unborn HEAD".to_string(),
+        });
+    };
+    let hashes =
+        compute_trust_hashes_for_head(&git, gitdir, &worktree_path, user_config, Some(repo_id))
+            .ok();
+    let state = evaluate_trust(&TrustContext {
+        git: git.clone(),
+        enrolled: true,
+        common_dir: common_dir.to_path_buf(),
+        worktree_path,
+        gitdir: gitdir.to_path_buf(),
+        trust_config: effective.trust.clone(),
+        baseline: baseline.clone(),
+        target_head_oid: Some(head_oid.clone()),
+        current_manifest_hash: hashes.as_ref().map(|h| h.manifest_hash.clone()),
+        current_grove_toml_hash: hashes.as_ref().and_then(|h| h.grove_toml_hash.clone()),
+        current_worktreeinclude_hash: hashes.as_ref().and_then(|h| h.worktreeinclude_hash.clone()),
+    })?;
+    // A failed write returns an error, which the caller turns into `Unverified`. Like
+    // `UntrustedPr`, that state chains the saved hook only when `hooks.chain_untrusted_orig` is
+    // set and the baseline remote pin is unchanged.
+    record_observed_untrusted_pr(
+        grove_home, &git, common_dir, gitdir, &head_oid, &baseline, &state,
+    )
+    .map_err(|err| GroveError::Operational(format!("could not record PR provenance: {err}")))?;
+    Ok(state)
+}
+
 // ---------------------------------------------------------------------------
 // Platform-Native `started_at_os` & Process-Group Control (§5.2, §6.3)
 // ---------------------------------------------------------------------------
@@ -702,6 +940,7 @@ fn lookup_process_identity(pid: u32) -> ProcessLookup {
 #[cfg(any(target_os = "linux", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct LinuxProcStat {
+    /// Process group id, or `0` when the kernel reports none (`-1` on a dead `X` task).
     pgid: u32,
     started_at_os: String,
     is_zombie_state: bool,
@@ -722,7 +961,9 @@ fn parse_linux_proc_stat_bytes(stat: &[u8]) -> Option<LinuxProcStat> {
     //   parts[17] -> field 20 (num_threads)
     //   parts[19] -> field 22 (starttime)
     let state = *parts.first()?;
-    let pgid = parts.get(2)?.parse::<u32>().ok()?;
+    // A task in its final exit (`state X`) reports `pgrp -1`. Map it to 0, which never matches a
+    // real group, so one dying process cannot fail an enumeration of all of `/proc`.
+    let pgid = u32::try_from(parts.get(2)?.parse::<i32>().ok()?).unwrap_or(0);
     let num_threads = parts.get(17)?.parse::<u32>().ok()?;
     let starttime = *parts.get(19)?;
     if starttime.is_empty() || !starttime.bytes().all(|b| b.is_ascii_digit()) {
@@ -5865,6 +6106,10 @@ fn combine_post_install_errors(
     }
 }
 
+/// Re-checks that HEAD still matches the commit trust approved. Runs between the steps of an
+/// installer that executes worktree content more than once (`bundle check`, then `bundle install`).
+type HeadGuard<'a> = &'a dyn Fn() -> Result<(), GroveError>;
+
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn run_ecosystem_install(
@@ -5890,6 +6135,7 @@ fn run_ecosystem_install(
         recorded_installed_paths,
         &[],
         &[],
+        &|| Ok(()),
     )
 }
 
@@ -5906,6 +6152,7 @@ fn run_ecosystem_install_with_context(
     recorded_installed_paths: Option<&[String]>,
     pre_install_tracked_extras: &[PathBuf],
     same_root_npm_peers: &[SameRootNpmPeer],
+    head_guard: HeadGuard<'_>,
 ) -> Result<EcosystemInstallResult, GroveError> {
     let mut default_writer =
         |path: &Path, record: &ActiveInstallRecord| write_json_atomic(path, record, 0o600);
@@ -5925,6 +6172,7 @@ fn run_ecosystem_install_with_context(
         recorded_installed_paths,
         pre_install_tracked_extras,
         same_root_npm_peers,
+        head_guard,
         &mut default_writer,
         &mut default_persist,
     )
@@ -5960,6 +6208,7 @@ fn run_ecosystem_install_with_active_writer(
         recorded_installed_paths,
         &[],
         &[],
+        &|| Ok(()),
         write_active_record,
         &mut default_persist,
     )
@@ -5992,6 +6241,7 @@ fn run_ecosystem_install_with_hooks(
         recorded_installed_paths,
         &[],
         &[],
+        &|| Ok(()),
         write_active_record,
         on_helpers_detected,
     )
@@ -6010,6 +6260,7 @@ fn run_ecosystem_install_inner(
     recorded_installed_paths: Option<&[String]>,
     pre_install_tracked_extras: &[PathBuf],
     same_root_npm_peers: &[SameRootNpmPeer],
+    head_guard: HeadGuard<'_>,
     write_active_record: &mut ActiveRecordWriter<'_>,
     on_helpers_detected: &mut HelpersDetectedCallback<'_>,
 ) -> Result<EcosystemInstallResult, GroveError> {
@@ -6083,7 +6334,11 @@ fn run_ecosystem_install_inner(
                 });
             }
             InstallOutcome::HelpersSurvived => unreachable!(),
-            InstallOutcome::Failed(_) => {}
+            InstallOutcome::Failed(_) => {
+                // `bundle check` ran the Gemfile of the approved commit. Do not run
+                // `bundle install` on whatever commit HEAD moved to meanwhile.
+                head_guard()?;
+            }
         }
     }
 
@@ -7111,6 +7366,7 @@ pub struct HydrateRunOverrides<'a> {
     pub path_env: Option<&'a OsStr>,
     pub before_npm_workspace_resolve: Option<&'a mut dyn FnMut(&mut Instant)>,
     pub after_install: Option<&'a mut dyn FnMut(&mut Instant)>,
+    pub after_trust_evaluation: Option<&'a mut dyn FnMut(&mut Instant)>,
 }
 
 /// Testable entrypoint for [`run_hydrate`] accepting explicit TTY state and I/O streams
@@ -7268,6 +7524,9 @@ fn run_hydrate_with_io_inner(
             );
             if hook_mode {
                 let mut out = HydrateOutcome::pass_through(TrustState::Unenrolled, Some(actual));
+                // A moved repository is a refusal, not a plain unenrolled pass-through: do not
+                // chain the saved hook from a path that no longer matches the enrollment.
+                out.is_pass_through_skip = false;
                 out.warnings.push(msg);
                 return Ok(out);
             }
@@ -7291,32 +7550,33 @@ fn run_hydrate_with_io_inner(
     // Fast `--git-post-checkout` `flag == "0"` (file checkout) pass-through skip (§6.1, §6.3).
     if let Some((_, _, ref flag)) = opts.git_post_checkout {
         if flag == "0" {
-            let mut out = HydrateOutcome::pass_through(
-                TrustState::FullTrust {
-                    source: FullTrustSource::BaselineAncestor,
-                },
-                Some(common_dir),
-            );
-            out.gitdir = Some(gitdir);
-            out.repo_id = Some(repo_id);
-            return Ok(out);
+            return Ok(pass_through_skip_outcome(
+                overrides.as_ref().and_then(|o| o.grove_home),
+                &user_config,
+                &repo_id,
+                &enrollment,
+                &target_dir,
+                common_dir,
+                gitdir,
+                None,
+            ));
         }
     }
 
     // Fast skip during any in-progress Git operation (§6.3).
     if let Some(op) = detect_in_progress_git_op(&gitdir) {
-        let mut out = HydrateOutcome::pass_through(
-            TrustState::FullTrust {
-                source: FullTrustSource::BaselineAncestor,
-            },
-            Some(common_dir),
-        );
-        out.gitdir = Some(gitdir);
-        out.repo_id = Some(repo_id);
-        out.warnings.push(format!(
-            "skipping hydration during in-progress Git operation ({op})"
+        return Ok(pass_through_skip_outcome(
+            overrides.as_ref().and_then(|o| o.grove_home),
+            &user_config,
+            &repo_id,
+            &enrollment,
+            &target_dir,
+            common_dir,
+            gitdir,
+            Some(format!(
+                "skipping hydration during in-progress Git operation ({op})"
+            )),
         ));
-        return Ok(out);
     }
 
     let git = GitRunner::new();
@@ -7434,13 +7694,28 @@ fn run_hydrate_with_io_inner(
             gitdir: gitdir.clone(),
             trust_config: prelim_effective.trust.clone(),
             baseline: baseline.clone(),
-            target_head_oid: Some(head_oid),
+            target_head_oid: Some(head_oid.clone()),
             current_manifest_hash: hashes.as_ref().map(|h| h.manifest_hash.clone()),
             current_grove_toml_hash: hashes.as_ref().and_then(|h| h.grove_toml_hash.clone()),
             current_worktreeinclude_hash: hashes
                 .as_ref()
                 .and_then(|h| h.worktreeinclude_hash.clone()),
         })?;
+
+        // Recorded before the tracked config loads, so a config parse error cannot skip it.
+        // The flag is sticky like a linked worktree's. A primary has no `--trust` receipt path, so
+        // clear it by deleting `<gitdir>/grove-start.json` once the PR commit is gone.
+        if let Err(err) = record_observed_untrusted_pr(
+            overrides.as_ref().and_then(|o| o.grove_home),
+            &git,
+            &common_dir,
+            &gitdir,
+            &head_oid,
+            &baseline,
+            &trust_state,
+        ) {
+            warnings.push(format!("could not record PR provenance: {err}"));
+        }
 
         let tracked =
             load_tracked_grove_toml(&git, &gitdir, &worktree_path, &trust_state, &baseline)?;
@@ -7590,7 +7865,33 @@ fn run_hydrate_with_io_inner(
         current_worktreeinclude_hash: hashes_opt.and_then(|h| h.worktreeinclude_hash.clone()),
     })?;
 
+    // Recorded before `--trust` can turn the state into FullTrust, so a confirmed PR stays flagged.
+    // A previously Full-Trust worktree reports the same PR signal as `BlockedTrustDowngrade`.
+    let evaluated_untrusted_pr = trust_state_observed_untrusted_pr(&trust_state);
+
+    if let Some(hook) = overrides
+        .as_mut()
+        .and_then(|o| o.after_trust_evaluation.as_deref_mut())
+    {
+        hook(&mut deadline);
+    }
     if Instant::now() >= deadline {
+        // The observation is kept even though the run stops here, or a PR commit later pushed to a
+        // trusted remote branch would read as Full Trust. `worktree.lock` is already held.
+        if evaluated_untrusted_pr {
+            if let Err(err) = update_start_marker(
+                &git,
+                &common_dir,
+                &gitdir,
+                &head_oid,
+                &baseline,
+                false,
+                true,
+                false,
+            ) {
+                warnings.push(format!("could not record PR provenance: {err}"));
+            }
+        }
         return Ok(make_timed_out(
             trust_state,
             None,
@@ -7603,14 +7904,40 @@ fn run_hydrate_with_io_inner(
     // Interactive TTY `--trust` confirmation & `grove-trusted.json` receipt writing (§6.4).
     let mut reanchored_start_on_trust = false;
     if opts.trust {
-        let confirmed = prompt_tty_trust(&trust_state, is_tty, input, output)?;
-        if !confirmed {
+        // A refusal, a decline, or a failure before the receipt exists must not forget what was
+        // observed: keep the PR flag, but write no receipt and do not re-anchor the start marker.
+        let persist_observed_pr = || -> Result<(), GroveError> {
+            if evaluated_untrusted_pr {
+                update_start_marker(
+                    &git,
+                    &common_dir,
+                    &gitdir,
+                    &head_oid,
+                    &baseline,
+                    false,
+                    true,
+                    false,
+                )?;
+            }
+            Ok(())
+        };
+        let prompt = prompt_tty_trust(&trust_state, is_tty, input, output);
+        if !matches!(prompt, Ok(true)) {
+            persist_observed_pr()?;
+        }
+        if !prompt? {
             return Err(GroveError::TrustRefusal(
                 "trust confirmation declined".to_string(),
             ));
         }
         if !matches!(trust_state, TrustState::FullTrust { .. }) {
-            let hashes = hashes_res?;
+            let hashes = match hashes_res {
+                Ok(hashes) => hashes,
+                Err(err) => {
+                    persist_observed_pr()?;
+                    return Err(err);
+                }
+            };
             let pr_confirmed = matches!(
                 trust_state,
                 TrustState::UntrustedPr { .. } | TrustState::BlockedTrustDowngrade { .. }
@@ -7623,7 +7950,11 @@ fn run_hydrate_with_io_inner(
                 grove_toml_hash: hashes.grove_toml_hash.clone(),
                 worktreeinclude_hash: hashes.worktreeinclude_hash.clone(),
             };
-            write_json_atomic(&gitdir.join("grove-trusted.json"), &receipt, 0o600)?;
+            if let Err(err) = write_json_atomic(&gitdir.join("grove-trusted.json"), &receipt, 0o600)
+            {
+                persist_observed_pr()?;
+                return Err(err);
+            }
 
             if matches!(trust_state, TrustState::Unverified { .. }) {
                 reanchored_start_on_trust = true;
@@ -7642,6 +7973,7 @@ fn run_hydrate_with_io_inner(
         &head_oid,
         &baseline,
         matches!(trust_state, TrustState::FullTrust { .. }),
+        evaluated_untrusted_pr,
         reanchored_start_on_trust,
     )?;
 
@@ -8206,6 +8538,9 @@ fn run_hydrate_with_io_inner(
         if marker.ecosystem_hashes.remove(&key).is_some() {
             write_json_atomic(&marker_path, &marker, 0o600)?;
         }
+        // Trust was evaluated for `head_oid` only. A checkout from another terminal does not take
+        // `worktree.lock`, so refuse to run an installer on any other commit.
+        ensure_head_unchanged(&git, &gitdir, &head_oid)?;
         let install_res = run_ecosystem_install_with_context(
             target,
             &detected,
@@ -8218,6 +8553,7 @@ fn run_hydrate_with_io_inner(
             recorded_paths.as_deref(),
             &pre_install_tracked_extras,
             &same_root_npm_peers,
+            &|| ensure_head_unchanged(&git, &gitdir, &head_oid),
         )?;
 
         // If a successful npm install committed a backup (or cleared workspace `node_modules`),
@@ -8335,6 +8671,13 @@ fn run_hydrate_with_io_inner(
             hook(&mut deadline);
         }
 
+        // The last installer has no later pre-check, so compare HEAD again before any outcome is
+        // recorded and the approved trust state is returned. A failed, timed out, or interrupted
+        // installer can run after a checkout too. `HelpersSurvived` already aborts the run with
+        // its own error that keeps the recovery state.
+        if !matches!(install_res.outcome, InstallOutcome::HelpersSurvived) {
+            ensure_head_unchanged(&git, &gitdir, &head_oid)?;
+        }
         match install_res.outcome {
             InstallOutcome::Success => {
                 if let Some(sig) = SignalTrapGuard::take_signal() {
@@ -8747,6 +9090,7 @@ pub(crate) fn verify_worktree_identity_locked(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn update_start_marker(
     git: &GitRunner,
     common_dir: &Path,
@@ -8754,6 +9098,7 @@ fn update_start_marker(
     head_oid: &str,
     baseline: &ResolvedBaseline,
     is_full_trust: bool,
+    is_untrusted_pr: bool,
     force_reanchor: bool,
 ) -> Result<(), GroveError> {
     let branch_out = git.run(
@@ -8780,13 +9125,18 @@ fn update_start_marker(
     let path = gitdir.join("grove-start.json");
     let existing = read_json_optional::<StartMarker>(&path)?;
 
+    let was_untrusted_pr = existing.as_ref().is_some_and(|m| m.untrusted_pr);
     let mut changed = true;
     let updated = match existing {
         Some(mut marker) if !force_reanchor && marker.branch == current_branch => {
+            changed = false;
+            if is_untrusted_pr && !marker.untrusted_pr {
+                marker.untrusted_pr = true;
+                changed = true;
+            }
             if !head_on_baseline && marker.last_unmerged_sha.as_deref() != Some(head_oid) {
                 marker.last_unmerged_sha = Some(head_oid.to_string());
-            } else {
-                changed = false;
+                changed = true;
             }
             marker
         }
@@ -8796,6 +9146,7 @@ fn update_start_marker(
             start_sha: head_oid.to_string(),
             start_trusted: is_full_trust,
             last_unmerged_sha: (!head_on_baseline).then(|| head_oid.to_string()),
+            untrusted_pr: was_untrusted_pr || is_untrusted_pr,
         },
     };
 
@@ -9281,8 +9632,6 @@ mod tests {
 
     #[test]
     fn resolve_npm_workspaces_fails_closed_when_located_map_workspaces_errors() {
-        use std::os::unix::fs::PermissionsExt;
-
         let tool_env = SanitizedToolEnv {
             path: std::env::var_os("PATH").unwrap_or_else(|| OsString::from("/usr/bin:/bin")),
             normalized_roots: Vec::new(),
@@ -9312,8 +9661,7 @@ mod tests {
         let mw_dir = prefix.join("lib/node_modules/npm/node_modules/@npmcli/map-workspaces");
         fs::create_dir_all(npm_bin.parent().unwrap()).unwrap();
         fs::create_dir_all(&mw_dir).unwrap();
-        fs::write(&npm_bin, "#!/bin/sh\nexit 0\n").unwrap();
-        fs::set_permissions(&npm_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_util::write_executable_script(&npm_bin, "#!/bin/sh\nexit 0\n");
         fs::write(
             mw_dir.join("package.json"),
             r#"{"name":"@npmcli/map-workspaces","main":"index.js"}"#,
@@ -9424,6 +9772,19 @@ mod tests {
                 started_at_os: "123456".to_string(),
                 is_zombie_state: true,
                 num_threads: 1,
+            })
+        );
+
+        // A task caught in its final exit (`state X`) has `pgrp -1`. Captured from a real kernel
+        // while enumerating `/proc` under process churn; it used to fail the whole enumeration.
+        let dying = b"926853 (true) X 0 -1 -1 0 -1 4227076 0 0 0 0 0 0 0 0 20 0 0 0 7196981 0 0 0 0 0 0 0 0 0 0 0 0 1 0 0 17 9 0 0 0 0 0 0 0 0 0 0 0 0 0\n";
+        assert_eq!(
+            parse_linux_proc_stat_bytes(dying),
+            Some(LinuxProcStat {
+                pgid: 0,
+                started_at_os: "7196981".to_string(),
+                is_zombie_state: true,
+                num_threads: 0,
             })
         );
 
@@ -10203,8 +10564,6 @@ mod tests {
 
     #[test]
     fn run_ecosystem_install_preserves_npm_backup_when_active_write_fails_with_held_lock() {
-        use std::os::unix::fs::PermissionsExt;
-
         struct PidKillGuard {
             pid: Option<u32>,
             pid_file: PathBuf,
@@ -10242,8 +10601,7 @@ mod tests {
             close_fds_trigger.display(),
             closed_fds_ready.display()
         );
-        fs::write(&fake_npm_detached, detached_script).unwrap();
-        fs::set_permissions(&fake_npm_detached, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_util::write_executable_script(&fake_npm_detached, &detached_script);
 
         let target = DetectedEcosystem {
             dir_key: ".".to_string(),
@@ -10429,15 +10787,13 @@ mod tests {
         //    and the npm backup IS restored cleanly.
         let invoked_marker = tmp.path().join("pre-spawn-npm-invoked.txt");
         let fake_npm_never = tmp.path().join("fake-npm-never");
-        fs::write(
+        crate::test_util::write_executable_script(
             &fake_npm_never,
-            format!(
+            &format!(
                 "#!/bin/sh\necho invoked > '{}'\nexit 0\n",
                 invoked_marker.display()
             ),
-        )
-        .unwrap();
-        fs::set_permissions(&fake_npm_never, fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let mut failing_pre_spawn_writer =
             |_path: &Path, record: &ActiveInstallRecord| -> Result<(), GroveError> {
@@ -10486,8 +10842,7 @@ mod tests {
         //    (PGID exited AND lock is free), the pre_spawn sentinel and lock are unlinked and
         //    the npm backup IS restored cleanly.
         let fake_npm_clean = tmp.path().join("fake-npm-clean");
-        fs::write(&fake_npm_clean, "#!/bin/sh\n/bin/sleep 30\n").unwrap();
-        fs::set_permissions(&fake_npm_clean, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_util::write_executable_script(&fake_npm_clean, "#!/bin/sh\n/bin/sleep 30\n");
 
         let mut failing_post_spawn_clean =
             |path: &Path, record: &ActiveInstallRecord| -> Result<(), GroveError> {
@@ -10640,8 +10995,7 @@ mod tests {
             helper_close_gate.display(),
             helper_closed_marker.display(),
         );
-        fs::write(&fake_npm, script).unwrap();
-        fs::set_permissions(&fake_npm, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_util::write_executable_script(&fake_npm, &script);
 
         let tool_env = SanitizedToolEnv {
             path: OsString::from("/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"),
@@ -10786,8 +11140,6 @@ mod tests {
 
     #[test]
     fn resolve_npm_workspaces_node_resolver_accepts_utf8_bom_manifest() {
-        use std::os::unix::fs::PermissionsExt;
-
         let tool_env = SanitizedToolEnv {
             path: std::env::var_os("PATH").unwrap_or_else(|| OsString::from("/usr/bin:/bin")),
             normalized_roots: Vec::new(),
@@ -10815,8 +11167,7 @@ mod tests {
         let mw_dir = prefix.join("lib/node_modules/npm/node_modules/@npmcli/map-workspaces");
         fs::create_dir_all(npm_bin.parent().unwrap()).unwrap();
         fs::create_dir_all(&mw_dir).unwrap();
-        fs::write(&npm_bin, "#!/bin/sh\nexit 0\n").unwrap();
-        fs::set_permissions(&npm_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_util::write_executable_script(&npm_bin, "#!/bin/sh\nexit 0\n");
         fs::write(
             mw_dir.join("package.json"),
             r#"{"name":"@npmcli/map-workspaces","main":"index.js"}"#,
@@ -10872,8 +11223,6 @@ mod tests {
 
     #[test]
     fn npm_workspace_resolution_and_install_respect_expired_and_short_deadlines() {
-        use std::os::unix::fs::PermissionsExt;
-
         let tool_env = SanitizedToolEnv {
             path: std::env::var_os("PATH").unwrap_or_else(|| OsString::from("/usr/bin:/bin")),
             normalized_roots: Vec::new(),
@@ -10907,15 +11256,13 @@ mod tests {
         let mw_dir = prefix.join("lib/node_modules/npm/node_modules/@npmcli/map-workspaces");
         fs::create_dir_all(npm_bin.parent().unwrap()).unwrap();
         fs::create_dir_all(&mw_dir).unwrap();
-        fs::write(
+        crate::test_util::write_executable_script(
             &npm_bin,
-            format!(
+            &format!(
                 "#!/bin/sh\necho invoked > '{}'\nexit 0\n",
                 npm_invoked.display()
             ),
-        )
-        .unwrap();
-        fs::set_permissions(&npm_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        );
         fs::write(
             mw_dir.join("package.json"),
             r#"{"name":"@npmcli/map-workspaces","main":"index.js"}"#,
@@ -11306,8 +11653,7 @@ mod tests {
             wt = wt.display(),
             marker = ui_partial_marker.display()
         );
-        fs::write(&fake_npm_ui, ui_script).unwrap();
-        fs::set_permissions(&fake_npm_ui, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_util::write_executable_script(&fake_npm_ui, &ui_script);
 
         let ui_res = run_ecosystem_install(
             &ui_target,
@@ -11367,8 +11713,7 @@ mod tests {
             wt = wt.display(),
             marker = standalone_partial_marker.display()
         );
-        fs::write(&fake_npm_standalone, standalone_script).unwrap();
-        fs::set_permissions(&fake_npm_standalone, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_util::write_executable_script(&fake_npm_standalone, &standalone_script);
 
         let standalone_res = run_ecosystem_install(
             &standalone_target,
@@ -11428,15 +11773,13 @@ mod tests {
 
         let invoked = tmp.path().join("ext-npm-invoked.txt");
         let fake_npm_ext = tmp.path().join("fake-npm-ext");
-        fs::write(
+        crate::test_util::write_executable_script(
             &fake_npm_ext,
-            format!(
+            &format!(
                 "#!/bin/sh\necho invoked > '{}'\nexit 0\n",
                 invoked.display()
             ),
-        )
-        .unwrap();
-        fs::set_permissions(&fake_npm_ext, fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let ext_target = DetectedEcosystem {
             dir_key: ".".to_string(),
@@ -11497,8 +11840,7 @@ mod tests {
             gate_file.display(),
             sentinel_path.display()
         );
-        fs::write(&transient_cmd, transient_script).unwrap();
-        fs::set_permissions(&transient_cmd, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_util::write_executable_script(&transient_cmd, &transient_script);
 
         let sp_clone = sentinel_path.clone();
         let mut transient_writer =
@@ -11559,8 +11901,7 @@ mod tests {
         //    completion retry fails and returns the cleanup error separately alongside the
         //    successful `Exited` outcome so callers can still commit backups first.
         let persistent_cmd = tmp.path().join("persistent-cmd");
-        fs::write(&persistent_cmd, "#!/bin/sh\nexit 0\n").unwrap();
-        fs::set_permissions(&persistent_cmd, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_util::write_executable_script(&persistent_cmd, "#!/bin/sh\nexit 0\n");
 
         let sp_clone2 = sentinel_path.clone();
         let mut persistent_writer =
@@ -11674,8 +12015,7 @@ mod tests {
             "#!/bin/sh\nset -e\necho run >> '{}'\nmkdir -p node_modules\ncp package-lock.json node_modules/ver.txt\nexit 0\n",
             npm_runs.display()
         );
-        fs::write(&fake_npm, npm_script).unwrap();
-        fs::set_permissions(&fake_npm, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_util::write_executable_script(&fake_npm, &npm_script);
 
         let mut cfg = UserConfig::default();
         cfg.repos.insert(
@@ -11718,6 +12058,7 @@ mod tests {
                 path_env: Some(test_path.as_os_str()),
                 before_npm_workspace_resolve: None,
                 after_install: None,
+                after_trust_evaluation: None,
             }),
         )
         .expect("initial hydrate on rev A");
@@ -11755,6 +12096,7 @@ mod tests {
                 path_env: Some(test_path.as_os_str()),
                 before_npm_workspace_resolve: None,
                 after_install: Some(&mut expire_after_install),
+                after_trust_evaluation: None,
             }),
         )
         .expect("hydrate on rev B timing out after install");
@@ -11801,6 +12143,7 @@ mod tests {
                 path_env: Some(test_path.as_os_str()),
                 before_npm_workspace_resolve: None,
                 after_install: None,
+                after_trust_evaluation: None,
             }),
         )
         .expect("re-hydrate on rev A after invalidated marker");
@@ -11973,15 +12316,13 @@ mod tests {
 
         let invoked = tmp.path().join("space-npm-invoked.txt");
         let fake_npm = tmp.path().join("fake-npm-space");
-        fs::write(
+        crate::test_util::write_executable_script(
             &fake_npm,
-            format!(
+            &format!(
                 "#!/bin/sh\necho invoked > '{}'\nexit 0\n",
                 invoked.display()
             ),
-        )
-        .unwrap();
-        fs::set_permissions(&fake_npm, fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let tool_env = SanitizedToolEnv {
             path: OsString::from("/usr/bin:/bin"),
@@ -12082,8 +12423,7 @@ mod tests {
             wt = wt.display(),
             marker = partial_marker.display()
         );
-        fs::write(&fake_npm, script).unwrap();
-        fs::set_permissions(&fake_npm, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_util::write_executable_script(&fake_npm, &script);
 
         let target = DetectedEcosystem {
             dir_key: "apps/group/ui".to_string(),
@@ -12159,12 +12499,7 @@ mod tests {
         // 1. Successful `npm ci` + persistent sentinel unlink failure -> MUST commit new deps
         //    (NOT roll back to old deps) AND still report the sentinel cleanup error!
         let fake_npm_ok = tmp.path().join("fake-npm-ok");
-        fs::write(
-            &fake_npm_ok,
-            "#!/bin/sh\nset -e\nmkdir -p node_modules\necho new-deps > node_modules/state.txt\nexit 0\n",
-        )
-        .unwrap();
-        fs::set_permissions(&fake_npm_ok, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_util::write_executable_script(&fake_npm_ok, "#!/bin/sh\nset -e\nmkdir -p node_modules\necho new-deps > node_modules/state.txt\nexit 0\n");
 
         let sentinel_path = gitdir.join(ACTIVE_INSTALL_PRE_SPAWN_SENTINEL);
         let sp_ok = sentinel_path.clone();
@@ -12213,12 +12548,10 @@ mod tests {
         // 2. Failed `npm ci` + persistent sentinel unlink failure -> MUST restore previous deps
         //    AND still report the sentinel cleanup error!
         let fake_npm_fail = tmp.path().join("fake-npm-fail");
-        fs::write(
+        crate::test_util::write_executable_script(
             &fake_npm_fail,
             "#!/bin/sh\nmkdir -p node_modules\necho broken-deps > node_modules/state.txt\nexit 1\n",
-        )
-        .unwrap();
-        fs::set_permissions(&fake_npm_fail, fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let sp_fail = sentinel_path.clone();
         let mut writer_fail =
@@ -12524,29 +12857,19 @@ mod tests {
 
         let canon_wt = canonicalize_best_effort(&wt);
         let fake_node = bin_dir.join("node");
-        fs::write(
-            &fake_node,
-            format!(
+        crate::test_util::write_executable_script(&fake_node, &format!(
                 "#!/bin/sh\nif [ \"$5\" = '{}' ]; then\n  printf '%s\\n' '[\"packages/ui\"]'\nelse\n  printf '[]\\n'\nfi\n",
                 canon_wt.display()
-            ),
-        )
-        .unwrap();
-        fs::set_permissions(&fake_node, fs::Permissions::from_mode(0o755)).unwrap();
+            ));
 
         let npm_started = tmp.path().join("npm-started.txt");
         let backed_up_marker = tmp.path().join("ui-backed-up.txt");
         let fake_npm = bin_dir.join("npm");
-        fs::write(
-            &fake_npm,
-            format!(
+        crate::test_util::write_executable_script(&fake_npm, &format!(
                 "#!/bin/sh\necho started >> '{}'\nif [ ! -e node_modules ] && [ ! -e packages/ui/node_modules ]; then\n  echo ok > '{}'\nfi\nmkdir -p node_modules packages/ui/node_modules\necho clobbered > packages/ui/node_modules/keep.txt\nexit 1\n",
                 npm_started.display(),
                 backed_up_marker.display(),
-            ),
-        )
-        .unwrap();
-        fs::set_permissions(&fake_npm, fs::Permissions::from_mode(0o755)).unwrap();
+            ));
 
         let tool_env = SanitizedToolEnv {
             path: OsString::from(format!("{}:/usr/bin:/bin", bin_dir.display())),
@@ -12673,12 +12996,7 @@ mod tests {
         // 1. npm exits 0 + spawns a helper + persist_surviving_helpers fails, BUT Grove
         //    terminates the helper cleanly -> MUST commit new_deps BEFORE returning the error!
         let fake_npm_ok = tmp.path().join("fake-npm-helper-ok");
-        fs::write(
-            &fake_npm_ok,
-            "#!/bin/sh\nset -e\nmkdir -p node_modules\necho new-deps > node_modules/state.txt\n/bin/sleep 30 &\nexit 0\n",
-        )
-        .unwrap();
-        fs::set_permissions(&fake_npm_ok, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_util::write_executable_script(&fake_npm_ok, "#!/bin/sh\nset -e\nmkdir -p node_modules\necho new-deps > node_modules/state.txt\n/bin/sleep 30 &\nexit 0\n");
 
         let observed_ok = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let mut guard_ok = HelperGuard {
@@ -12748,12 +13066,7 @@ mod tests {
         // 2. npm exits 1 + spawns a helper + persist_surviving_helpers fails, AND Grove
         //    terminates the helper cleanly -> MUST restore previous deps BEFORE returning error!
         let fake_npm_fail = tmp.path().join("fake-npm-helper-fail");
-        fs::write(
-            &fake_npm_fail,
-            "#!/bin/sh\nmkdir -p node_modules\necho broken-deps > node_modules/state.txt\n/bin/sleep 30 &\nexit 1\n",
-        )
-        .unwrap();
-        fs::set_permissions(&fake_npm_fail, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_util::write_executable_script(&fake_npm_fail, "#!/bin/sh\nmkdir -p node_modules\necho broken-deps > node_modules/state.txt\n/bin/sleep 30 &\nexit 1\n");
 
         let observed_fail = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let mut guard_fail = HelperGuard {
@@ -12810,5 +13123,112 @@ mod tests {
             "failed npm ci MUST restore previous deps before returning helper persistence error"
         );
         assert!(!gitdir.join("grove-npm-backup.json").exists());
+    }
+
+    fn git_in(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.com")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.com")
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn committed_repo() -> (TempDir, PathBuf, String) {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        git_in(&repo, &["init", "-b", "main"]);
+        fs::write(repo.join("package-lock.json"), "{\"rev\":\"A\"}\n").unwrap();
+        git_in(&repo, &["add", "."]);
+        git_in(&repo, &["commit", "-m", "A"]);
+        let head = git_in(&repo, &["rev-parse", "HEAD"]);
+        (tmp, repo, head)
+    }
+
+    /// `symbolic-ref` exits 1 for a detached HEAD and 128 on an error, which must not read as detached.
+    #[test]
+    fn head_is_detached_separates_detached_from_an_inspection_error() {
+        let (tmp, repo, head) = committed_repo();
+        let git = GitRunner::new();
+        let gitdir = repo.join(".git");
+        assert!(!head_is_detached(&git, &gitdir).unwrap());
+        git_in(&repo, &["checkout", "--detach", &head]);
+        assert!(head_is_detached(&git, &gitdir).unwrap());
+        // A corrupt config makes git exit 128, which is an inspection error, not a detached HEAD.
+        git_in(&repo, &["checkout", "main"]);
+        fs::write(gitdir.join("config"), "[core\n").unwrap();
+        assert!(head_is_detached(&git, &gitdir).is_err());
+        let _ = &tmp;
+    }
+
+    /// Marking the PR flag on an existing marker must also refresh a stale `last_unmerged_sha`.
+    #[test]
+    fn update_start_marker_updates_both_fields_in_one_write() {
+        let (_tmp, repo, _a) = committed_repo();
+        let git = GitRunner::new();
+        let gitdir = repo.join(".git");
+        let baseline_oid = git_in(&repo, &["rev-parse", "HEAD"]);
+        let baseline = ResolvedBaseline {
+            ref_name: "refs/heads/main".to_string(),
+            branch_name: "main".to_string(),
+            remote_name: None,
+            oid: baseline_oid,
+        };
+        git_in(&repo, &["checkout", "-b", "feat"]);
+        fs::write(repo.join("a.txt"), "a\n").unwrap();
+        git_in(&repo, &["add", "."]);
+        git_in(&repo, &["commit", "-m", "unmerged A"]);
+        let unmerged_a = git_in(&repo, &["rev-parse", "HEAD"]);
+        update_start_marker(
+            &git,
+            &gitdir,
+            &gitdir,
+            &unmerged_a,
+            &baseline,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        let first: StartMarker = read_json(&gitdir.join("grove-start.json")).unwrap();
+        assert!(!first.untrusted_pr);
+        assert_eq!(
+            first.last_unmerged_sha.as_deref(),
+            Some(unmerged_a.as_str())
+        );
+
+        fs::write(repo.join("b.txt"), "b\n").unwrap();
+        git_in(&repo, &["add", "."]);
+        git_in(&repo, &["commit", "-m", "unmerged B"]);
+        let unmerged_b = git_in(&repo, &["rev-parse", "HEAD"]);
+        update_start_marker(
+            &git,
+            &gitdir,
+            &gitdir,
+            &unmerged_b,
+            &baseline,
+            false,
+            true,
+            false,
+        )
+        .unwrap();
+        let second: StartMarker = read_json(&gitdir.join("grove-start.json")).unwrap();
+        assert!(second.untrusted_pr);
+        assert_eq!(
+            second.last_unmerged_sha.as_deref(),
+            Some(unmerged_b.as_str()),
+            "the PR flag write must refresh the stale unmerged sha too"
+        );
     }
 }

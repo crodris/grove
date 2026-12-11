@@ -464,6 +464,7 @@ fn versioned_state_json_roundtrip_and_version_rejection() {
         start_sha: "abc123".into(),
         start_trusted: true,
         last_unmerged_sha: None,
+        untrusted_pr: false,
     };
     let start_path = tmp.path().join("grove-start.json");
     write_json_atomic(&start_path, &start, 0o600).expect("write start");

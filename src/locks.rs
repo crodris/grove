@@ -1019,8 +1019,20 @@ mod tests {
         );
 
         // Recreate `.git/worktrees` and `only-wt` with brand-new inodes.
-        fs::create_dir_all(common_dir.join("inode-bump")).expect("bump inode");
-        fs::create_dir_all(&worktrees_dir).expect("recreate worktrees dir");
+        // Filesystems such as ext4 reuse a freed inode number at once, so keep creating
+        // directories until the recreated `.git/worktrees` really has a new inode.
+        for n in 0..64 {
+            fs::create_dir_all(common_dir.join(format!("inode-bump-{n}"))).expect("bump inode");
+            fs::create_dir_all(&worktrees_dir).expect("recreate worktrees dir");
+            if fs::metadata(&worktrees_dir)
+                .expect("stat recreated worktrees")
+                .ino()
+                != orig_worktrees_ino
+            {
+                break;
+            }
+            fs::remove_dir(&worktrees_dir).expect("retry with a fresh inode");
+        }
         let new_worktrees_ino = fs::metadata(&worktrees_dir)
             .expect("stat recreated worktrees")
             .ino();
@@ -1028,7 +1040,10 @@ mod tests {
             new_worktrees_ino, orig_worktrees_ino,
             "recreated worktrees dir must have a fresh inode"
         );
-        fs::create_dir_all(worktrees_dir.join("inode-bump-leaf")).expect("bump leaf inode");
+        for n in 0..64 {
+            fs::create_dir_all(worktrees_dir.join(format!("inode-bump-leaf-{n}")))
+                .expect("bump leaf inode");
+        }
         fs::create_dir_all(&only_wt).expect("recreate only-wt");
 
         assert_eq!(

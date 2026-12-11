@@ -224,8 +224,7 @@ fn post_checkout_chaining_runs_orig_on_full_trust_and_passthrough_but_blocks_unt
     fs::create_dir_all(&hooks_dir).expect("hooks dir");
     let hook_path = hooks_dir.join("post-checkout");
     let orig_script = format!("#!/bin/sh\necho \"$1 $2 $3\" >> '{}'\n", marker.display());
-    fs::write(&hook_path, &orig_script).expect("write prior post-checkout");
-    fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755)).expect("chmod hook");
+    support::write_executable_script(&hook_path, &orig_script);
 
     grove_cmd(&home_dir, &grove_home, &repo.path)
         .args(["init", "--yes"])
@@ -254,8 +253,7 @@ fn post_checkout_chaining_runs_orig_on_full_trust_and_passthrough_but_blocks_unt
         "post-checkout.grove-orig must remain untouched"
     );
     // Restore grove wrapper for the chaining checks.
-    fs::write(&hook_path, &saved_wrapper).unwrap();
-    fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755)).unwrap();
+    support::write_executable_script(&hook_path, &saved_wrapper);
 
     // 1. Full-Trust linked worktree branch checkout (flag=1) -> orig runs!
     let wt_trusted = repo.add_worktree("wt-trusted", "feat/trusted");
@@ -320,6 +318,47 @@ fn post_checkout_chaining_runs_orig_on_full_trust_and_passthrough_but_blocks_unt
     assert!(
         !marker.exists(),
         "post-checkout.grove-orig MUST NOT run on UntrustedPr when chain_untrusted_orig = false"
+    );
+
+    // 3b. File checkout (flag=0) and in-progress Git ops on the untrusted PR worktree are
+    // pass-through skips for hydration, but must NOT chain the saved hook either.
+    grove_cmd(&home_dir, &grove_home, &wt_pr_review)
+        .args([
+            "--grove-v2",
+            "hydrate",
+            "--quiet",
+            "--git-post-checkout",
+            &pr_oid,
+            &pr_oid,
+            "0",
+        ])
+        .assert()
+        .success();
+    assert!(
+        !marker.exists(),
+        "post-checkout.grove-orig MUST NOT run on a flag=0 file checkout in an untrusted PR worktree"
+    );
+    let pr_gitdir = PathBuf::from(git_ok(
+        &wt_pr_review,
+        &["rev-parse", "--path-format=absolute", "--git-dir"],
+    ));
+    fs::write(pr_gitdir.join("MERGE_HEAD"), format!("{pr_oid}\n")).unwrap();
+    grove_cmd(&home_dir, &grove_home, &wt_pr_review)
+        .args([
+            "--grove-v2",
+            "hydrate",
+            "--quiet",
+            "--git-post-checkout",
+            zeros,
+            &pr_oid,
+            "1",
+        ])
+        .assert()
+        .success();
+    fs::remove_file(pr_gitdir.join("MERGE_HEAD")).unwrap();
+    assert!(
+        !marker.exists(),
+        "post-checkout.grove-orig MUST NOT run during an in-progress Git op in an untrusted PR worktree"
     );
 
     // 4. Enable `hooks.chain_untrusted_orig = true` -> orig runs on UntrustedPr.
@@ -403,21 +442,17 @@ fn grove_new_on_untrusted_pr_disables_hooks_and_filters_and_exits_zero() {
     let githooks_dir = repo.path.join(".githooks");
     fs::create_dir_all(&githooks_dir).unwrap();
     let evil_hook = githooks_dir.join("post-checkout");
-    fs::write(
+    support::write_executable_script(
         &evil_hook,
-        format!("#!/bin/sh\ntouch '{}'\n", hook_marker.display()),
-    )
-    .unwrap();
-    fs::set_permissions(&evil_hook, fs::Permissions::from_mode(0o755)).unwrap();
+        &format!("#!/bin/sh\ntouch '{}'\n", hook_marker.display()),
+    );
     repo.git(&["config", "core.hooksPath", ".githooks"]);
 
     let evil_filter = repo.root.join("evil-smudge.sh");
-    fs::write(
+    support::write_executable_script(
         &evil_filter,
-        format!("#!/bin/sh\ntouch '{}'\ncat\n", filter_marker.display()),
-    )
-    .unwrap();
-    fs::set_permissions(&evil_filter, fs::Permissions::from_mode(0o755)).unwrap();
+        &format!("#!/bin/sh\ntouch '{}'\ncat\n", filter_marker.display()),
+    );
     repo.git(&[
         "config",
         "filter.evil.smudge",
@@ -764,6 +799,62 @@ fn doctor_scan_is_strictly_readonly_and_detects_husky_nextjs_vite_and_blocked_en
     );
 }
 
+/// Repo-controlled file names reach doctor's output; a name holding a newline or ANSI escape
+/// must be printed escaped so it cannot forge extra report lines or drive the terminal.
+#[test]
+fn doctor_scan_escapes_control_characters_in_repo_controlled_paths() {
+    let repo = TestRepo::new_with_origin("main");
+    let home_tmp = TempDir::new().expect("home temp");
+    let home_dir = canonical(home_tmp.path());
+    let grove_home = home_dir.join(".grove");
+    repo.commit_file(".gitignore", ".env*\n", "ignore env");
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+
+    let name = ".env.x\n  COPY: forged\x1b[2J";
+    fs::write(repo.path.join(name), "A=1\n").unwrap();
+    // Denylist reason, lifecycle finding, and nested-worktree warning paths.
+    fs::write(repo.path.join(".env.prod.\x1b[31m"), "A=1\n").unwrap();
+    let pkg_dir = repo.path.join("pkg\n  Lifecycle script: forged\x1b[32m");
+    fs::create_dir_all(&pkg_dir).unwrap();
+    fs::write(
+        pkg_dir.join("package.json"),
+        "{\"scripts\":{\"postinstall\":\"echo hi\"}}\n",
+    )
+    .unwrap();
+    let nested_wt = repo.path.join("nested\n  WARNING: forged\x1b[33m");
+    git_ok(
+        &repo.path,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat/nested-ctrl",
+            nested_wt.to_str().unwrap(),
+        ],
+    );
+
+    let out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["doctor", "--scan"])
+        .output()
+        .expect("run doctor --scan");
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !stdout.contains('\x1b')
+            && !stdout.contains("\n  COPY: forged")
+            && !stdout.contains("\n  Lifecycle script: forged")
+            && !stdout.contains("\n  WARNING: forged"),
+        "doctor output must escape control characters in file names; got:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("\\u{a}") && stdout.contains("\\u{1b}"),
+        "expected escaped newline and ESC in doctor output; got:\n{stdout}"
+    );
+}
+
 #[test]
 fn uninstall_restores_orig_hook_only_with_sentinel_and_removes_enrollment() {
     let repo = TestRepo::new_with_origin("main");
@@ -776,8 +867,7 @@ fn uninstall_restores_orig_hook_only_with_sentinel_and_removes_enrollment() {
     fs::create_dir_all(&hooks_dir).unwrap();
     let hook_path = hooks_dir.join("post-checkout");
     let orig_hook = "#!/bin/sh\necho original-user-hook\n";
-    fs::write(&hook_path, orig_hook).unwrap();
-    fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755)).unwrap();
+    support::write_executable_script(&hook_path, orig_hook);
 
     // Symlinked ~/.claude/settings.json with existing user hook.
     let dotfiles = home_dir.join("dotfiles");
@@ -1313,12 +1403,10 @@ fn moved_repo_preserves_repo_id_and_relative_symlink_hook_chains_and_restores() 
     fs::create_dir_all(&hooks_dir).unwrap();
     let marker = repo.root.join("symlink-hook-marker");
     let real_hook = hooks_dir.join("real-hook.sh");
-    fs::write(
+    support::write_executable_script(
         &real_hook,
-        format!("#!/bin/sh\necho ok > '{}'\n", marker.display()),
-    )
-    .unwrap();
-    fs::set_permissions(&real_hook, fs::Permissions::from_mode(0o755)).unwrap();
+        &format!("#!/bin/sh\necho ok > '{}'\n", marker.display()),
+    );
     let hook_link = hooks_dir.join("post-checkout");
     symlink("real-hook.sh", &hook_link).unwrap();
 
@@ -1408,8 +1496,7 @@ fn grove_new_redirects_chained_orig_hook_stdout_to_stderr() {
     let hooks_dir = repo.common_dir().join("hooks");
     fs::create_dir_all(&hooks_dir).unwrap();
     let hook_path = hooks_dir.join("post-checkout");
-    fs::write(&hook_path, "#!/bin/sh\necho NOISY_ORIG_HOOK_STDOUT\n").unwrap();
-    fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755)).unwrap();
+    support::write_executable_script(&hook_path, "#!/bin/sh\necho NOISY_ORIG_HOOK_STDOUT\n");
 
     grove_cmd(&home_dir, &grove_home, &repo.path)
         .args(["init", "--yes"])
@@ -1561,15 +1648,13 @@ fn grove_new_disables_fsmonitor_and_submodule_recurse_on_untrusted_pr() {
     // Configure an executable `core.fsmonitor` hook command and `submodule.recurse = true`.
     let fsmon_marker = repo.root.join("evil-fsmonitor-ran");
     let fsmon_script = repo.root.join("evil-fsmonitor.sh");
-    fs::write(
+    support::write_executable_script(
         &fsmon_script,
-        format!(
+        &format!(
             "#!/bin/sh\ntouch '{}'\nprintf '\\0'\n",
             fsmon_marker.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&fsmon_script, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     repo.git(&["config", "core.fsmonitor", fsmon_script.to_str().unwrap()]);
     repo.git(&["config", "submodule.recurse", "true"]);
 
@@ -1809,8 +1894,7 @@ fn git_post_checkout_preserves_exact_orig_exit_code_quietly() {
     let hooks_dir = repo.common_dir().join("hooks");
     fs::create_dir_all(&hooks_dir).unwrap();
     let hook_path = hooks_dir.join("post-checkout");
-    fs::write(&hook_path, "#!/bin/sh\nexit 42\n").unwrap();
-    fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755)).unwrap();
+    support::write_executable_script(&hook_path, "#!/bin/sh\nexit 42\n");
 
     grove_cmd(&home_dir, &grove_home, &repo.path)
         .args(["init", "--yes"])
@@ -2069,7 +2153,7 @@ fn init_and_global_uninstall_preserve_real_binary_installed_at_launcher_path() {
 
     let src_bin = assert_cmd::cargo::cargo_bin("grove");
     let dst_bin = grove_home.join("bin/grove");
-    fs::copy(&src_bin, &dst_bin).expect("copy grove binary to $GROVE_HOME/bin/grove");
+    support::copy_executable(&src_bin, &dst_bin);
     fs::set_permissions(&dst_bin, fs::Permissions::from_mode(0o700)).unwrap();
     let orig_len = fs::metadata(&dst_bin).unwrap().len();
 
@@ -2444,6 +2528,7 @@ fn uninstall_refuses_active_quarantine_protects_symlinks_matches_manifest_id_and
         rescued_files: vec!["keep.txt".to_string()],
         rescued_symlinks: Vec::new(),
         rescued_nested_repos: Vec::new(),
+        untrusted_pr: false,
     };
     write_json_atomic(&alias_snap_dir.join("manifest.json"), &prot_manifest, 0o600).unwrap();
     fs::write(
@@ -2994,5 +3079,210 @@ fn uninstall_global_with_repo_flags_in_cwd_runs_repo_and_global_cleanup() {
     assert!(
         !grove_home.join("bin/grove").exists(),
         "global launcher must also be removed"
+    );
+}
+
+/// The saved post-checkout hook chains for a repository with no Grove enrollment id, but not
+/// when Gate 0 refuses the repository (forged id file, moved enrollment).
+#[test]
+fn post_checkout_chaining_runs_orig_when_unenrolled_but_not_when_gate0_refuses() {
+    let repo = TestRepo::new_with_origin("main");
+    let home_tmp = TempDir::new().expect("home temp");
+    let home_dir = canonical(home_tmp.path());
+    let grove_home = home_dir.join(".grove");
+    let marker = repo.root.join("orig-hook-marker.log");
+
+    let hooks_dir = repo.common_dir().join("hooks");
+    fs::create_dir_all(&hooks_dir).expect("hooks dir");
+    let hook_path = hooks_dir.join("post-checkout");
+    support::write_executable_script(
+        &hook_path,
+        &format!("#!/bin/sh\necho \"$1 $2 $3\" >> '{}'\n", marker.display()),
+    );
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+
+    let head = repo.head_oid();
+    let zeros = "0000000000000000000000000000000000000000";
+    let run_hook = || {
+        grove_cmd(&home_dir, &grove_home, &repo.path)
+            .args([
+                "--grove-v2",
+                "hydrate",
+                "--quiet",
+                "--git-post-checkout",
+                zeros,
+                &head,
+                "1",
+            ])
+            .assert()
+            .success();
+    };
+
+    // Moved enrollment (config points at another path): Gate 0 refuses, saved hook stays quiet.
+    let config_path = grove_home.join("config.toml");
+    let saved_config = fs::read_to_string(&config_path).unwrap();
+    let id_path = repo.common_dir().join("grove/id");
+    let saved_id = fs::read_to_string(&id_path).unwrap();
+    let moved = saved_config.replace(
+        &repo.common_dir().display().to_string(),
+        &repo.root.join("elsewhere/.git").display().to_string(),
+    );
+    assert_ne!(
+        moved, saved_config,
+        "config must name the repo's common dir"
+    );
+    fs::write(&config_path, moved).unwrap();
+    run_hook();
+    assert!(
+        !marker.exists(),
+        "moved enrollment must not chain the saved hook"
+    );
+    fs::write(&config_path, &saved_config).unwrap();
+
+    // Forged id (symlink): Gate 0 refuses, saved hook stays quiet.
+    fs::remove_file(&id_path).unwrap();
+    symlink(repo.root.join("elsewhere-id"), &id_path).unwrap();
+    run_hook();
+    assert!(
+        !marker.exists(),
+        "forged grove/id must not chain the saved hook"
+    );
+    fs::remove_file(&id_path).unwrap();
+
+    // No id file at all: plain unenrolled pass-through, saved hook chains.
+    run_hook();
+    let logged = fs::read_to_string(&marker).expect("unenrolled pass-through chains");
+    assert!(logged.contains(&format!("{zeros} {head} 1")));
+    fs::write(&id_path, saved_id).unwrap();
+}
+
+/// A file checkout (flag 0) skips hydration but may still chain the saved hook. A changed baseline
+/// remote URL must stop that chain, as it stops the full hydrate path.
+#[test]
+fn post_checkout_flag_zero_does_not_chain_saved_hook_when_remote_url_changed() {
+    let repo = TestRepo::new_with_origin("main");
+    let home_tmp = TempDir::new().expect("home temp");
+    let home_dir = canonical(home_tmp.path());
+    let grove_home = home_dir.join(".grove");
+    let marker = repo.root.join("orig-hook-marker.log");
+
+    let hooks_dir = repo.common_dir().join("hooks");
+    fs::create_dir_all(&hooks_dir).expect("hooks dir");
+    let hook_path = hooks_dir.join("post-checkout");
+    support::write_executable_script(
+        &hook_path,
+        &format!("#!/bin/sh\necho \"$1 $2 $3\" >> '{}'\n", marker.display()),
+    );
+    // Enroll against a normalizable URL so the enrollment carries a remote pin.
+    let pinned_url = "https://github.com/example/pinned.git";
+    repo.git(&["remote", "set-url", "origin", pinned_url]);
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+
+    let head = repo.head_oid();
+    let run_hook_with_flag = |flag: &str| {
+        grove_cmd(&home_dir, &grove_home, &repo.path)
+            .args([
+                "--grove-v2",
+                "hydrate",
+                "--quiet",
+                "--git-post-checkout",
+                &head,
+                &head,
+                flag,
+            ])
+            .assert()
+            .success();
+    };
+
+    let run_hook = || run_hook_with_flag("0");
+    repo.git(&[
+        "remote",
+        "set-url",
+        "origin",
+        "https://example.invalid/other.git",
+    ]);
+    run_hook();
+    assert!(
+        !marker.exists(),
+        "a changed remote URL must not chain the saved hook"
+    );
+
+    // `hooks.chain_untrusted_orig = true` must not override a changed pin, on either skip path.
+    let mut cfg = UserConfig::load(&grove_home.join("config.toml")).unwrap();
+    for entry in cfg.repos.values_mut() {
+        entry.hooks.chain_untrusted_orig = Some(true);
+    }
+    cfg.save_atomic(&grove_home.join("config.toml")).unwrap();
+    run_hook();
+    assert!(
+        !marker.exists(),
+        "chain_untrusted_orig must not chain the hook after a changed remote URL (flag 0)"
+    );
+    fs::write(repo.common_dir().join("MERGE_HEAD"), format!("{head}\n")).unwrap();
+    run_hook_with_flag("1");
+    fs::remove_file(repo.common_dir().join("MERGE_HEAD")).unwrap();
+    assert!(
+        !marker.exists(),
+        "chain_untrusted_orig must not chain the hook after a changed remote URL (in-progress op)"
+    );
+
+    repo.git(&["remote", "set-url", "origin", pinned_url]);
+    run_hook();
+    assert!(
+        marker.exists(),
+        "with the pinned URL restored the saved hook chains"
+    );
+}
+
+/// `grove new <branch> <base>` must resolve `<base>` against the enrolled repository, not the
+/// repository git discovers from the caller's cwd (a bare repo planted inside an untrusted tree).
+#[test]
+fn new_resolves_base_ref_against_enrolled_repo_not_cwd_discovery() {
+    let repo = TestRepo::new_with_origin("main");
+    let home_tmp = TempDir::new().expect("home temp");
+    let home_dir = canonical(home_tmp.path());
+    let grove_home = home_dir.join(".grove");
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+
+    // A bare repository inside the checkout, holding a branch the enrolled repo does not have.
+    let planted = repo.path.join("planted.git");
+    git_ok(
+        &repo.path,
+        &["init", "--bare", "-b", "main", planted.to_str().unwrap()],
+    );
+    let seed = repo.root.join("planted-seed");
+    git_ok(
+        &repo.root,
+        &["clone", planted.to_str().unwrap(), seed.to_str().unwrap()],
+    );
+    git_ok(&seed, &["config", "user.name", "T"]);
+    git_ok(&seed, &["config", "user.email", "t@example.com"]);
+    git_ok(&seed, &["commit", "--allow-empty", "-m", "planted"]);
+    git_ok(&seed, &["push", "origin", "HEAD:refs/heads/attacker-base"]);
+
+    // `evil/` has no `.git`, so Gate 0 walks up to the enrolled checkout, but git's own cwd
+    // discovery treats it as a gitdir whose `commondir` is the planted bare repo.
+    let evil = repo.path.join("evil");
+    fs::create_dir_all(&evil).unwrap();
+    fs::write(evil.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(evil.join("commondir"), format!("{}\n", planted.display())).unwrap();
+
+    let out = grove_cmd(&home_dir, &grove_home, &evil)
+        .args(["new", "feat/from-planted", "attacker-base"])
+        .output()
+        .expect("grove new");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && stderr.contains("does not resolve to a commit"),
+        "base ref must resolve against the enrolled repo only, stderr={stderr}"
     );
 }

@@ -16,7 +16,6 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
@@ -466,15 +465,10 @@ fn slice2_end_to_end_acceptance_gate() {
     let pnpm_log = repo.root.join("pnpm-invocations.log");
     fs::create_dir_all(&tool_bin).expect("create tool-bin");
     let pnpm_shim = tool_bin.join("pnpm");
-    fs::write(
-        &pnpm_shim,
-        format!(
+    support::write_executable_script(&pnpm_shim, &format!(
             "#!/bin/sh\nset -eu\nprintf '%s|%s\\n' \"$PWD\" \"$*\" >> '{}'\nmkdir -p node_modules apps/web/node_modules\ntouch node_modules/.modules.yaml\n",
             pnpm_log.display()
-        ),
-    )
-    .expect("write pnpm shim");
-    fs::set_permissions(&pnpm_shim, fs::Permissions::from_mode(0o755)).expect("chmod pnpm shim");
+        ));
 
     // -------------------------------------------------------------------------
     // Setup realistic disposable pnpm monorepo fixture
@@ -591,9 +585,7 @@ VITE_API_URL = "http://localhost:{{PORT}}"
     fs::create_dir_all(&husky_dir).expect("create .husky/_");
     let husky_post_checkout = husky_dir.join("post-checkout");
     let husky_script = "#!/bin/sh\n# husky v9 post-checkout hook\nexit 0\n";
-    fs::write(&husky_post_checkout, husky_script).expect("write husky post-checkout");
-    fs::set_permissions(&husky_post_checkout, fs::Permissions::from_mode(0o755))
-        .expect("chmod husky post-checkout");
+    support::write_executable_script(&husky_post_checkout, husky_script);
     repo.git(&["config", "core.hooksPath", ".husky/_"]);
 
     // Prepare BOTH untrusted fork PR variants on `origin`:
@@ -1390,6 +1382,7 @@ fn slice2_background_sync_throttle_and_quarantine_recovery_cli() {
         rescued_files: vec!["keep.txt".to_string()],
         rescued_symlinks: Vec::new(),
         rescued_nested_repos: Vec::new(),
+        untrusted_pr: false,
     };
     write_json_atomic(&snap_dir.join("manifest.json"), &manifest, 0o600).expect("write manifest");
 

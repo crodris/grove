@@ -134,13 +134,22 @@ pub fn evaluate_trust(ctx: &TrustContext) -> Result<TrustState, GroveError> {
         LazyLineageEvaluator::new(ctx, &head_oid, &trusted_remote_oids, raw_receipt.as_ref());
 
     // -----------------------------------------------------------------------
-    // 1. UNTRUSTED_PR (wins unless exact `pr_confirmed` receipt)
+    // 1. UNTRUSTED_PR (wins unless HEAD is a baseline ancestor or an exact `pr_confirmed` receipt)
     // -----------------------------------------------------------------------
+    // A worktree that first evaluated as an untrusted PR stays one: pushing the fork commit to a
+    // trusted remote must not grant trust. Two things override the sticky flag: HEAD being an
+    // ancestor of the baseline, and a matching `pr_confirmed` receipt. Ancestry of a trusted
+    // remote branch does not.
+    let sticky_untrusted_pr =
+        read_json_optional::<StartMarker>(&ctx.gitdir.join("grove-start.json"))?
+            .is_some_and(|marker| marker.untrusted_pr);
     let exempt_from_untrusted_pr = is_ancestor_of_baseline
-        || (ctx.trust_config.remote_branches && is_ancestor_of_trusted_remote);
+        || (!sticky_untrusted_pr
+            && ctx.trust_config.remote_branches
+            && is_ancestor_of_trusted_remote);
 
     if !exempt_from_untrusted_pr {
-        if let Some(pr_reason) = detect_untrusted_pr(
+        let pr_signal = detect_untrusted_pr(
             ctx,
             &head_oid,
             current_branch.as_deref(),
@@ -148,7 +157,11 @@ pub fn evaluate_trust(ctx: &TrustContext) -> Result<TrustState, GroveError> {
             &trusted_remotes,
             &trusted_remote_oids,
             &mut evaluator,
-        )? {
+        )?;
+        if let Some(pr_reason) = pr_signal.or_else(|| {
+            sticky_untrusted_pr
+                .then(|| "worktree was first checked out as an untrusted PR".to_string())
+        }) {
             if let Some(ref receipt) = matching_receipt {
                 if receipt.pr_confirmed {
                     return Ok(TrustState::FullTrust {
@@ -650,6 +663,41 @@ fn refspec_matches(pattern: &str, refname: &str) -> bool {
     }
 }
 
+/// Escapes text a repository author controls (branch names, branch config values, file names)
+/// before it reaches a prompt, a terminal, or agent context: control, whitespace, and
+/// bidi/format characters become `\u{..}` escapes, and the result is capped at `max_chars`.
+pub fn escape_untrusted_text(raw: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (i, ch) in raw.chars().enumerate() {
+        if i == max_chars {
+            out.push_str("...");
+            break;
+        }
+        let is_format = matches!(
+            ch,
+            '\u{ad}'
+                | '\u{34f}'
+                | '\u{61c}'
+                | '\u{180e}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'..='\u{2069}'
+                | '\u{feff}'
+                | '\u{fff9}'..='\u{fffb}'
+                | '\u{e0000}'..='\u{e007f}'
+        );
+        if ch.is_control() || is_format || (ch.is_whitespace() && ch != ' ') {
+            out.extend(ch.escape_unicode());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Cap for repository-controlled names embedded in trust reasons.
+const REASON_NAME_MAX_CHARS: usize = 64;
+
 fn detect_untrusted_pr(
     ctx: &TrustContext,
     head_oid: &str,
@@ -666,6 +714,8 @@ fn detect_untrusted_pr(
             &ctx.common_dir,
             &format!("branch.{branch}.github-pr-owner-number"),
         )? {
+            let branch = escape_untrusted_text(branch, REASON_NAME_MAX_CHARS);
+            let val = escape_untrusted_text(&val, REASON_NAME_MAX_CHARS);
             return Ok(Some(format!(
                 "branch.{branch}.github-pr-owner-number is set ({val})"
             )));
@@ -678,6 +728,8 @@ fn detect_untrusted_pr(
             &format!("branch.{branch}.remote"),
         )? {
             if remote != "." && !trusted_remotes.contains(&remote) {
+                let branch = escape_untrusted_text(branch, REASON_NAME_MAX_CHARS);
+                let remote = escape_untrusted_text(&remote, REASON_NAME_MAX_CHARS);
                 return Ok(Some(format!(
                     "branch.{branch}.remote ({remote}) is not in trusted_remotes"
                 )));
@@ -689,6 +741,8 @@ fn detect_untrusted_pr(
             git_config_get(&ctx.git, &ctx.common_dir, &format!("branch.{branch}.merge"))?
         {
             if !merge_ref.starts_with("refs/heads/") {
+                let branch = escape_untrusted_text(branch, REASON_NAME_MAX_CHARS);
+                let merge_ref = escape_untrusted_text(&merge_ref, REASON_NAME_MAX_CHARS);
                 return Ok(Some(format!(
                     "branch.{branch}.merge ({merge_ref}) is outside refs/heads/*"
                 )));
@@ -801,6 +855,11 @@ struct ReflogTransition {
 struct RebaseSegmentAnchor {
     pre_rebase_tip: String,
     onto_oid: String,
+    /// `refs/heads/<name>` from `(finish): returning to refs/heads/<name>`; `None` when the
+    /// rebase returned to a detached HEAD, which cannot be tied to a branch reflog.
+    returned_to: Option<String>,
+    /// OID of the HEAD `rebase (finish)` entry that closed the segment.
+    finish_oid: String,
 }
 
 #[derive(Debug, Clone)]
@@ -1355,6 +1414,8 @@ fn build_lineage_index(
     let mut head_rebase_segments_by_oid: HashMap<String, Vec<RebaseSegmentAnchor>> = HashMap::new();
     let mut broken_head_rebase_tips: HashSet<String> = HashSet::new();
     let mut branch_rebase_finishes: Vec<BranchRebaseFinish> = Vec::new();
+    // (branch ref, rebase finish OID) -> tips the branch pointed at before that finish.
+    let mut branch_pre_finish_tips: HashMap<(String, String), HashSet<String>> = HashMap::new();
     let mut direct_anchors: HashSet<String> = HashSet::new();
 
     direct_anchors.insert(ctx.baseline.oid.clone());
@@ -1404,7 +1465,29 @@ fn build_lineage_index(
             &broken_head_rebase_tips,
             &mut branch_rebase_finishes,
         );
+        for (idx, (new_oid, msg)) in entries.iter().enumerate() {
+            if idx > 0 && is_rebase_finish_msg(msg) {
+                branch_pre_finish_tips
+                    .entry((branch_ref.clone(), new_oid.clone()))
+                    .or_default()
+                    .insert(entries[idx - 1].0.clone());
+            }
+        }
     }
+
+    // `git rebase <upstream> <branch>` run from a trusted HEAD leaves the trusted HEAD tip right
+    // before `rebase (start)` in the HEAD reflog, not the tip of the rebased branch. Keep a HEAD
+    // segment only when the rebased branch's own reflog names the same pre-rebase tip.
+    head_rebase_segments_by_oid.retain(|_, anchors| {
+        anchors.retain(|a| {
+            a.returned_to.as_ref().is_some_and(|branch_ref| {
+                branch_pre_finish_tips
+                    .get(&(branch_ref.clone(), a.finish_oid.clone()))
+                    .is_some_and(|tips| tips.len() == 1 && tips.contains(&a.pre_rebase_tip))
+            })
+        });
+        !anchors.is_empty()
+    });
 
     // Pre-index shared branch rebase finishes by OID via `--ancestry-path` once per finish
     // so Rule 5a (ii) performs O(1) lookups without per-commit subprocess fanout, tracking
@@ -1690,6 +1773,8 @@ fn record_head_rebase_segments(
                     let anchor = RebaseSegmentAnchor {
                         pre_rebase_tip: seg.pre_rebase_tip.clone(),
                         onto_oid: seg.onto_oid.clone(),
+                        returned_to: parse_finish_returning_ref(msg),
+                        finish_oid: oid.clone(),
                     };
                     for produced in &seg.oids {
                         segments_by_oid
@@ -1784,6 +1869,13 @@ fn is_rebase_step_msg(msg: &str) -> bool {
     ]
     .iter()
     .any(|step| has_rebase_marker(msg, step))
+}
+
+/// Parses the branch from a HEAD reflog `<rebase|pull> (finish): returning to refs/heads/<name>`.
+fn parse_finish_returning_ref(msg: &str) -> Option<String> {
+    let (_, rest) = msg.split_once(" (finish): returning to ")?;
+    let name = rest.trim();
+    name.starts_with("refs/heads/").then(|| name.to_string())
 }
 
 fn parse_rebase_finish_onto(msg: &str) -> Option<String> {
