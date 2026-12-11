@@ -673,7 +673,16 @@ pub fn escape_untrusted_text(raw: &str, max_chars: usize) -> String {
         }
         let is_format = matches!(
             ch,
-            '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}'
+            '\u{ad}'
+                | '\u{34f}'
+                | '\u{61c}'
+                | '\u{180e}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'..='\u{2069}'
+                | '\u{feff}'
+                | '\u{fff9}'..='\u{fffb}'
+                | '\u{e0000}'..='\u{e007f}'
         );
         if ch.is_control() || is_format || (ch.is_whitespace() && ch != ' ') {
             out.extend(ch.escape_unicode());

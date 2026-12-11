@@ -1862,6 +1862,156 @@ fn restore_apply_in_place_with_nested_updates_existing_nested_repo_head_and_over
     assert!(!hook_sentinel.exists());
 }
 
+/// A nested repository's own config must not start a program (`core.sshCommand` through a
+/// promisor lazy fetch) when `grove rm` checks it, nor redirect `restore --with-nested` writes
+/// outside the destination through `core.worktree`.
+#[test]
+fn nested_repo_config_cannot_run_programs_or_redirect_restore_writes() {
+    let (_tmp, home_dir, grove_home, home, _locks) = init_env();
+    let repo = TestRepo::new_with_origin("main");
+    repo.commit_file(".gitignore", "nested-repo/\n", "ignore nested repo");
+    repo.git(&["push", "origin", "main"]);
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+    let git = GitRunner::new();
+
+    // 1. Plain-text nested `.git` whose config runs `core.sshCommand` on a lazy fetch.
+    let new_out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["new", "feat/planted"])
+        .output()
+        .expect("grove new planted");
+    assert!(new_out.status.success());
+    let wt_planted = canonical(Path::new(String::from_utf8_lossy(&new_out.stdout).trim()));
+    let marker = repo.root.join("ssh-command-ran");
+    let planted_git = wt_planted.join("vendor/x/.git");
+    fs::create_dir_all(planted_git.join("refs/heads")).unwrap();
+    fs::create_dir_all(planted_git.join("objects/info")).unwrap();
+    fs::write(planted_git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(
+        planted_git.join("refs/heads/main"),
+        "1111111111111111111111111111111111111111\n",
+    )
+    .unwrap();
+    fs::write(planted_git.join("objects/info/alternates"), "").unwrap();
+    fs::write(
+        planted_git.join("config"),
+        format!(
+            "[core]\n\trepositoryformatversion = 1\n\tbare = false\n\tsshCommand = touch '{}'; false\n[extensions]\n\tpartialClone = origin\n[remote \"origin\"]\n\turl = ssh://dummy.invalid/x\n\tpromisor = true\n\tpartialclonefilter = blob:none\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    fs::write(wt_planted.join("vendor/x/README"), "planted\n").unwrap();
+    let _ = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["rm", "feat/planted"])
+        .output()
+        .expect("grove rm planted");
+    assert!(
+        !marker.exists(),
+        "nested repo core.sshCommand must never run during grove rm"
+    );
+
+    // 2. Nested repo whose `core.worktree` points outside the restore destination.
+    let nested_seed = repo.root.join("nested-seed.git");
+    git_ok(
+        &repo.root,
+        &[
+            "init",
+            "--bare",
+            "-b",
+            "main",
+            nested_seed.to_str().unwrap(),
+        ],
+    );
+    let nested_tmp = repo.root.join("nested-work");
+    git_ok(
+        &repo.root,
+        &[
+            "clone",
+            nested_seed.to_str().unwrap(),
+            nested_tmp.to_str().unwrap(),
+        ],
+    );
+    git_ok(&nested_tmp, &["config", "user.name", "Test"]);
+    git_ok(&nested_tmp, &["config", "user.email", "test@example.com"]);
+    fs::write(nested_tmp.join("tracked.txt"), "v1\n").unwrap();
+    git_ok(&nested_tmp, &["add", "tracked.txt"]);
+    git_ok(&nested_tmp, &["commit", "-m", "nested c1"]);
+    git_ok(&nested_tmp, &["push", "origin", "main"]);
+
+    let src_out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["new", "feat/nested-src2"])
+        .output()
+        .expect("grove new src");
+    assert!(src_out.status.success());
+    let wt_src = canonical(Path::new(String::from_utf8_lossy(&src_out.stdout).trim()));
+    let src_nested = wt_src.join("nested-repo");
+    git_ok(
+        &wt_src,
+        &[
+            "clone",
+            nested_seed.to_str().unwrap(),
+            src_nested.to_str().unwrap(),
+        ],
+    );
+    git_ok(&src_nested, &["config", "user.name", "Test"]);
+    git_ok(&src_nested, &["config", "user.email", "test@example.com"]);
+    fs::write(src_nested.join("tracked.txt"), "v2\n").unwrap();
+    git_ok(&src_nested, &["add", "tracked.txt"]);
+    git_ok(&src_nested, &["commit", "-m", "nested unpushed c2"]);
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["rm", "feat/nested-src2"])
+        .assert()
+        .success();
+    let snaps = list_snapshots(&home, &git, Some(&repo.path), None, false, None).unwrap();
+    let snap_id = snaps
+        .iter()
+        .find(|s| !s.manifest.rescued_nested_repos.is_empty())
+        .expect("snapshot with nested repo")
+        .manifest
+        .snapshot_id
+        .clone();
+
+    let dst_out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["new", "feat/nested-dst2"])
+        .output()
+        .expect("grove new dst");
+    assert!(dst_out.status.success());
+    let wt_dst = canonical(Path::new(String::from_utf8_lossy(&dst_out.stdout).trim()));
+    let dst_nested = wt_dst.join("nested-repo");
+    git_ok(
+        &wt_dst,
+        &[
+            "clone",
+            nested_seed.to_str().unwrap(),
+            dst_nested.to_str().unwrap(),
+        ],
+    );
+    let outside = repo.root.join("outside-dir");
+    fs::create_dir_all(&outside).unwrap();
+    git_ok(
+        &dst_nested,
+        &["config", "core.worktree", outside.to_str().unwrap()],
+    );
+    let _ = grove_cmd(&home_dir, &grove_home, &wt_dst)
+        .args([
+            "restore",
+            "--apply",
+            &snap_id,
+            "--in-place",
+            "--with-nested",
+        ])
+        .output()
+        .expect("grove restore");
+    assert_eq!(
+        fs::read_dir(&outside).unwrap().count(),
+        0,
+        "restore --with-nested must not write through the nested core.worktree"
+    );
+}
+
 #[test]
 fn nested_repo_never_runs_clean_or_smudge_filters_during_rm_or_restore_with_nested() {
     let (_tmp, home_dir, grove_home, home, _locks) = init_env();

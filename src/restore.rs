@@ -4,9 +4,9 @@ use crate::commands::new::{
     default_worktrees_dir, resolve_worktree_gitdir, sanitize_branch_slug, uses_git_lfs,
 };
 use crate::config::{
-    read_json, write_json_atomic, CliOverrides, EffectiveConfig, GroveHome, QuarantineMode,
-    QuarantinePhase, QuarantineRecord, RescuedSymlink, SavedManifest, StartMarker, UserConfig,
-    STATE_SCHEMA_VERSION,
+    read_json, read_json_optional, write_json_atomic, CliOverrides, EffectiveConfig, GroveHome,
+    QuarantineMode, QuarantinePhase, QuarantineRecord, RescuedSymlink, SavedManifest, StartMarker,
+    UserConfig, STATE_SCHEMA_VERSION,
 };
 use crate::env_sync::is_secret_path;
 use crate::exit::GroveError;
@@ -316,6 +316,14 @@ pub(crate) fn apply_snapshot_with_report(
     .ok();
 
     if let Some((ref target_wt, ref target_gitdir)) = target_inplace_ctx {
+        // PR content is about to land in this worktree, so it carries the sticky PR flag too.
+        if manifest.untrusted_pr {
+            mark_untrusted_pr(
+                target_gitdir,
+                manifest.branch.clone(),
+                manifest.head_sha.as_deref(),
+            )?;
+        }
         let outer_full_trust = evaluate_target_full_trust(
             git,
             &common_dir,
@@ -1224,8 +1232,32 @@ fn prepare_inplace_target_head(
         baseline,
         Some(head_sha.as_str()),
     );
-    run_reset_hard_safely(git, target_wt, head_sha, full_trust)?;
+    run_reset_hard_safely(git, target_wt, head_sha, full_trust, None)?;
     Ok(())
+}
+
+/// Sets the sticky untrusted-PR flag in `<gitdir>/grove-start.json`, creating the marker when absent.
+fn mark_untrusted_pr(
+    gitdir: &Path,
+    branch: Option<String>,
+    head_sha: Option<&str>,
+) -> Result<(), GroveError> {
+    let path = gitdir.join("grove-start.json");
+    let marker = match read_json_optional::<StartMarker>(&path)? {
+        Some(mut marker) => {
+            marker.untrusted_pr = true;
+            marker
+        }
+        None => StartMarker {
+            version: STATE_SCHEMA_VERSION,
+            branch,
+            start_sha: head_sha.unwrap_or_default().to_string(),
+            start_trusted: false,
+            last_unmerged_sha: None,
+            untrusted_pr: true,
+        },
+    };
+    write_json_atomic(&path, &marker, 0o600)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1422,18 +1454,7 @@ fn materialize_fresh_recovery_worktree(
     let dest_gitdir = resolve_worktree_gitdir(&canon_wt)?;
     if manifest.untrusted_pr {
         // Reapply the sticky PR flag before trust is evaluated for the restored commit.
-        write_json_atomic(
-            &dest_gitdir.join("grove-start.json"),
-            &StartMarker {
-                version: STATE_SCHEMA_VERSION,
-                branch: opts.branch.clone(),
-                start_sha: head_sha.to_string(),
-                start_trusted: false,
-                last_unmerged_sha: None,
-                untrusted_pr: true,
-            },
-            0o600,
-        )?;
+        mark_untrusted_pr(&dest_gitdir, opts.branch.clone(), Some(head_sha))?;
     }
     let full_trust = evaluate_target_full_trust(
         git,
@@ -1446,7 +1467,7 @@ fn materialize_fresh_recovery_worktree(
         Some(head_sha),
     );
 
-    run_reset_hard_safely(git, &canon_wt, "HEAD", full_trust)?;
+    run_reset_hard_safely(git, &canon_wt, "HEAD", full_trust, None)?;
 
     if full_trust && uses_git_lfs(&canon_wt) {
         let _ = git.run_strs(
@@ -1492,13 +1513,19 @@ fn evaluate_target_full_trust(
     matches!(state, Ok(TrustState::FullTrust { .. }))
 }
 
+/// `nested_gitdir` pins git to a nested repository's gitdir and work tree (see
+/// [`GitRunner::nested_repo_args`]); `None` runs git with the work tree's own discovery.
 fn run_reset_hard_safely(
     git: &GitRunner,
     wt: &Path,
     rev: &str,
     full_trust: bool,
+    nested_gitdir: Option<&Path>,
 ) -> Result<(), GroveError> {
-    let mut args: Vec<OsString> = vec![
+    let mut args: Vec<OsString> = nested_gitdir
+        .map(|gitdir| GitRunner::nested_repo_args(gitdir, wt))
+        .unwrap_or_default();
+    args.extend([
         OsString::from("--no-replace-objects"),
         OsString::from("-c"),
         OsString::from("core.hooksPath=/dev/null"),
@@ -1506,7 +1533,7 @@ fn run_reset_hard_safely(
         OsString::from("core.fsmonitor=false"),
         OsString::from("-c"),
         OsString::from("submodule.recurse=false"),
-    ];
+    ]);
     if !full_trust {
         for fa in git.disable_all_filter_args(wt)? {
             args.push(OsString::from(fa));
@@ -2187,37 +2214,45 @@ fn restore_nested_repos_before_files(
                         false,
                     )?;
                 }
-                git.run_checked(
-                    GitMode::Mutating,
-                    &nested_abs,
-                    &[
-                        OsStr::new("-c"),
-                        OsStr::new("core.hooksPath=/dev/null"),
-                        OsStr::new("-c"),
-                        OsStr::new("core.fsmonitor=false"),
-                        OsStr::new("-c"),
-                        OsStr::new("transfer.fsckObjects=false"),
-                        OsStr::new("bundle"),
-                        OsStr::new("unbundle"),
-                        bundle_path.as_os_str(),
-                    ],
-                )?;
+                // Pin git to the nested gitdir and work tree so the nested config's
+                // `core.worktree` cannot redirect `reset --hard` outside the destination.
+                let mut unbundle_args = GitRunner::nested_repo_args(&nested_gitdir, &nested_abs);
+                unbundle_args.extend(
+                    [
+                        "-c",
+                        "core.hooksPath=/dev/null",
+                        "-c",
+                        "core.fsmonitor=false",
+                        "-c",
+                        "transfer.fsckObjects=false",
+                        "bundle",
+                        "unbundle",
+                    ]
+                    .map(OsString::from),
+                );
+                unbundle_args.push(bundle_path.as_os_str().to_os_string());
+                let unbundle_refs: Vec<&OsStr> =
+                    unbundle_args.iter().map(OsString::as_os_str).collect();
+                git.run_checked(GitMode::Mutating, &nested_abs, &unbundle_refs)?;
                 if let Some(bundle_head) = read_bundle_head_oid(git, &bundle_path)? {
-                    git.run_checked(
-                        GitMode::Mutating,
-                        &nested_abs,
-                        &[
-                            OsStr::new("-c"),
-                            OsStr::new("core.hooksPath=/dev/null"),
-                            OsStr::new("-c"),
-                            OsStr::new("core.fsmonitor=false"),
-                            OsStr::new("update-ref"),
-                            OsStr::new("--no-deref"),
-                            OsStr::new("HEAD"),
-                            OsStr::new(&bundle_head),
-                        ],
-                    )?;
-                    run_reset_hard_safely(git, &nested_abs, "HEAD", false)?;
+                    let mut update_args = GitRunner::nested_repo_args(&nested_gitdir, &nested_abs);
+                    update_args.extend(
+                        [
+                            "-c",
+                            "core.hooksPath=/dev/null",
+                            "-c",
+                            "core.fsmonitor=false",
+                            "update-ref",
+                            "--no-deref",
+                            "HEAD",
+                        ]
+                        .map(OsString::from),
+                    );
+                    update_args.push(OsString::from(&bundle_head));
+                    let update_refs: Vec<&OsStr> =
+                        update_args.iter().map(OsString::as_os_str).collect();
+                    git.run_checked(GitMode::Mutating, &nested_abs, &update_refs)?;
+                    run_reset_hard_safely(git, &nested_abs, "HEAD", false, Some(&nested_gitdir))?;
                 }
                 continue;
             }
@@ -2292,7 +2327,7 @@ fn restore_nested_repos_before_files(
                 }
             }
 
-            run_reset_hard_safely(git, &nested_abs, "HEAD", false)?;
+            run_reset_hard_safely(git, &nested_abs, "HEAD", false, None)?;
 
             if let Some(ref url) = nested.remote_url {
                 let _ = git.run_checked(

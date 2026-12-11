@@ -2968,22 +2968,20 @@ pub(crate) fn ensure_nested_repo_clean(
     sub_wt: &Path,
     rel_display: &str,
 ) -> Result<(), GroveError> {
-    let status_out = git.run_checked(
-        GitMode::PreTrust,
-        sub_wt,
-        &[
-            OsStr::new("--git-dir"),
-            sub_gitdir.as_os_str(),
-            OsStr::new("--work-tree"),
-            sub_wt.as_os_str(),
-            OsStr::new("-c"),
-            OsStr::new("status.showUntrackedFiles=all"),
-            OsStr::new("status"),
-            OsStr::new("--porcelain=v1"),
-            OsStr::new("-z"),
-            OsStr::new("--untracked-files=all"),
-        ],
-    )?;
+    let mut status_args = GitRunner::nested_repo_args(sub_gitdir, sub_wt);
+    status_args.extend(
+        [
+            "-c",
+            "status.showUntrackedFiles=all",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+        ]
+        .map(OsString::from),
+    );
+    let status_refs: Vec<&OsStr> = status_args.iter().map(OsString::as_os_str).collect();
+    let status_out = git.run_checked(GitMode::PreTrust, sub_wt, &status_refs)?;
     if !status_out.stdout.is_empty() {
         return Err(GroveError::SafetyRefusal(format!(
             "refusing rescue: nested repository `{rel_display}` has uncommitted or untracked changes"

@@ -1015,3 +1015,32 @@ fn gate0_rejects_forged_commondir_in_dot_git_dir_and_attacker_gitdir() {
         "symlinked worktree admin dir must return ForgedBacklink"
     );
 }
+
+/// Repository config must not select the program git runs for signature display, and the
+/// read-only and pre-trust modes must not start a promisor lazy fetch.
+#[test]
+fn readonly_and_pretrust_modes_override_program_selecting_config() {
+    use grove::git::GitMode;
+    use std::ffi::OsStr;
+
+    let repo = support::TestRepo::new_local("main");
+    repo.git(&["config", "gpg.program", "./evil.sh"]);
+    repo.git(&["config", "log.showSignature", "true"]);
+    let git = grove::git::GitRunner::new();
+    for mode in [GitMode::ReadOnly, GitMode::PreTrust] {
+        for (key, expected) in [("gpg.program", "false"), ("log.showSignature", "false")] {
+            let out = git
+                .run(
+                    mode,
+                    &repo.path,
+                    &[OsStr::new("config"), OsStr::new("--get"), OsStr::new(key)],
+                )
+                .unwrap();
+            assert_eq!(
+                out.stdout_lossy().trim(),
+                expected,
+                "{mode:?} must override repository `{key}`"
+            );
+        }
+    }
+}

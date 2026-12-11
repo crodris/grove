@@ -11,6 +11,21 @@ use std::process::{Command, ExitStatus, Stdio};
 /// Minimum supported Git version required by Grove v2 (§4.1).
 pub const MIN_GIT_VERSION: (u32, u32, u32) = (2, 38, 0);
 
+/// `-c` overrides that stop repository config from selecting a program git runs while showing
+/// signatures or reading alternates. Applied to every read-only and pre-trust invocation.
+const NO_CONFIG_PROGRAM_ARGS: [&str; 10] = [
+    "-c",
+    "log.showSignature=false",
+    "-c",
+    "gpg.program=false",
+    "-c",
+    "gpg.ssh.program=false",
+    "-c",
+    "gpg.x509.program=false",
+    "-c",
+    "core.alternateRefsCommand=",
+];
+
 /// Execution safety profile for [`GitRunner::run`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GitMode {
@@ -140,6 +155,22 @@ impl GitRunner {
         Ok((major, minor, patch))
     }
 
+    /// Arguments that pin git to a nested repository inside a worktree and keep that repository's
+    /// own config from selecting a program to run (`core.sshCommand`, signature programs) or
+    /// redirecting writes (`core.worktree`, overridden by the explicit `--work-tree`).
+    pub fn nested_repo_args(nested_gitdir: &Path, nested_wt: &Path) -> Vec<OsString> {
+        let mut args = vec![
+            OsString::from("--git-dir"),
+            nested_gitdir.as_os_str().to_os_string(),
+            OsString::from("--work-tree"),
+            nested_wt.as_os_str().to_os_string(),
+            OsString::from("-c"),
+            OsString::from("core.sshCommand=false"),
+        ];
+        args.extend(NO_CONFIG_PROGRAM_ARGS.iter().map(OsString::from));
+        args
+    }
+
     fn build_command(
         &self,
         mode: GitMode,
@@ -153,12 +184,16 @@ impl GitRunner {
         match mode {
             GitMode::ReadOnly => {
                 cmd.env("GIT_OPTIONAL_LOCKS", "0");
+                cmd.env("GIT_NO_LAZY_FETCH", "1");
                 cmd.args(["--no-optional-locks", "-c", "core.fsmonitor=false"]);
+                cmd.args(NO_CONFIG_PROGRAM_ARGS);
             }
             GitMode::PreTrust => {
                 let filter_args = self.disable_all_filter_args(cwd)?;
                 cmd.env_remove("GIT_EXTERNAL_DIFF");
                 cmd.env("GIT_OPTIONAL_LOCKS", "0");
+                cmd.env("GIT_NO_LAZY_FETCH", "1");
+                cmd.args(NO_CONFIG_PROGRAM_ARGS);
                 cmd.args([
                     "--no-optional-locks",
                     "-c",

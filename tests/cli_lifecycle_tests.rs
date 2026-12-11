@@ -2997,3 +2997,50 @@ fn uninstall_global_with_repo_flags_in_cwd_runs_repo_and_global_cleanup() {
         "global launcher must also be removed"
     );
 }
+
+/// `grove new <branch> <base>` must resolve `<base>` against the enrolled repository, not the
+/// repository git discovers from the caller's cwd (a bare repo planted inside an untrusted tree).
+#[test]
+fn new_resolves_base_ref_against_enrolled_repo_not_cwd_discovery() {
+    let repo = TestRepo::new_with_origin("main");
+    let home_tmp = TempDir::new().expect("home temp");
+    let home_dir = canonical(home_tmp.path());
+    let grove_home = home_dir.join(".grove");
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+
+    // A bare repository inside the checkout, holding a branch the enrolled repo does not have.
+    let planted = repo.path.join("planted.git");
+    git_ok(
+        &repo.path,
+        &["init", "--bare", "-b", "main", planted.to_str().unwrap()],
+    );
+    let seed = repo.root.join("planted-seed");
+    git_ok(
+        &repo.root,
+        &["clone", planted.to_str().unwrap(), seed.to_str().unwrap()],
+    );
+    git_ok(&seed, &["config", "user.name", "T"]);
+    git_ok(&seed, &["config", "user.email", "t@example.com"]);
+    git_ok(&seed, &["commit", "--allow-empty", "-m", "planted"]);
+    git_ok(&seed, &["push", "origin", "HEAD:refs/heads/attacker-base"]);
+
+    // `evil/` has no `.git`, so Gate 0 walks up to the enrolled checkout, but git's own cwd
+    // discovery treats it as a gitdir whose `commondir` is the planted bare repo.
+    let evil = repo.path.join("evil");
+    fs::create_dir_all(&evil).unwrap();
+    fs::write(evil.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(evil.join("commondir"), format!("{}\n", planted.display())).unwrap();
+
+    let out = grove_cmd(&home_dir, &grove_home, &evil)
+        .args(["new", "feat/from-planted", "attacker-base"])
+        .output()
+        .expect("grove new");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && stderr.contains("does not resolve to a commit"),
+        "base ref must resolve against the enrolled repo only, stderr={stderr}"
+    );
+}
