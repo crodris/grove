@@ -49,10 +49,10 @@ pub fn is_pid_start_alive(pid: u32, expected_start_id: &str) -> bool {
 /// or executable path under canonicalized `target_dir` (§6.6).
 ///
 /// Ignores `self` PID, other-UID processes (including root daemons), `ENOENT`/`ESRCH` exit races,
-/// `git fsmonitor--daemon`, and same-UID processes the kernel hides by ptrace rules grove can
-/// verify (extra capabilities or non-dumpable, for example WSL2's `systemd --user` and
-/// `(sd-pam)`). Fails safe with [`ProcScanResult::SameUidPermissionDenied`] when inspecting any other same-UID
-/// process returns `EPERM`/`EACCES`.
+/// `git fsmonitor--daemon`, and live same-UID processes whose `EPERM`/`EACCES` the kernel's ptrace
+/// rules explain and grove can verify (extra capabilities or non-dumpable, for example WSL2's
+/// `systemd --user` and `(sd-pam)`). Fails safe with [`ProcScanResult::SameUidPermissionDenied`]
+/// when inspecting any other same-UID process returns `EPERM`/`EACCES`.
 pub fn scan_open_processes_under(target_dir: &Path) -> ProcScanResult {
     let canonical_target = match canonicalize_target_dir(target_dir) {
         Ok(path) => path,
@@ -959,8 +959,9 @@ fn read_linux_caps(status_path: &Path) -> Option<LinuxCaps> {
     })
 }
 
-/// True when the kernel's `ptrace_may_access` rules deny a same-UID reader the links under
-/// `/proc/<pid>` (`exe`, `cwd`, `fd`), for a reason grove can verify without reading them:
+/// True when the kernel's `ptrace_may_access` rules would deny a same-UID reader the links under
+/// `/proc/<pid>` (`exe`, `cwd`, `fd`), for a reason grove can verify from `status`. Call it only
+/// after a real denial, since a process can hold such capabilities and still be readable:
 /// - the process holds permitted capabilities the scanner lacks (WSL2's `systemd --user` has
 ///   `CAP_WAKE_ALARM`), or
 /// - the process is non-dumpable (it changed credentials, like `(sd-pam)`), which makes the kernel
@@ -1446,12 +1447,39 @@ fn handle_linux_leader_fd_outcome(
     }
 }
 
+/// Inspects one `/proc/<pid>` entry. A permission denial on a live same-UID process is forgiven
+/// only when [`linux_kernel_hides_process`] proves the kernel caused it, and never before the
+/// denial happened: a same-UID process in a child user namespace shows capabilities the scanner
+/// lacks yet stays readable, so it must still be inspected. A zombie or exiting leader is
+/// excluded too, since the kernel gives its `/proc` files to root and its worker threads must
+/// still be read.
 #[cfg(any(target_os = "linux", test))]
 fn inspect_linux_proc_dir(
     proc_dir: &Path,
     pid: u32,
     euid: u32,
     own_caps: Option<&LinuxCaps>,
+    canonical_target: &Path,
+    collector: &mut ScanCollector,
+) {
+    let denied_before = collector.permission_denied.clone();
+    inspect_same_uid_linux_process(proc_dir, pid, euid, canonical_target, collector);
+    if collector.permission_denied != denied_before
+        && matches!(
+            read_linux_stat_state(&proc_dir.join("stat")),
+            LinuxStatRead::Live
+        )
+        && linux_kernel_hides_process(own_caps, proc_dir, euid)
+    {
+        collector.permission_denied = denied_before;
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn inspect_same_uid_linux_process(
+    proc_dir: &Path,
+    pid: u32,
+    euid: u32,
     canonical_target: &Path,
     collector: &mut ScanCollector,
 ) {
@@ -1472,12 +1500,6 @@ fn inspect_linux_proc_dir(
     if meta.uid() != euid {
         return;
     }
-    // The kernel denies every link read in this process, so it can be neither inspected nor
-    // shown to use the target. Skipping it is what lets removal work on WSL2.
-    if linux_kernel_hides_process(own_caps, proc_dir, euid) {
-        return;
-    }
-
     let target = LinuxScanTarget {
         proc_dir,
         pid,
@@ -2043,6 +2065,7 @@ mod tests {
         fs::create_dir_all(&fd_dir).expect("fd_dir");
         fs::write(pid_dir.join("cmdline"), b"systemd\0--user\0").expect("cmdline");
         fs::write(pid_dir.join("status"), target_caps).expect("target status");
+        fs::write(pid_dir.join("stat"), "500 (systemd) S 1 500 500\n").expect("stat");
         symlink("/bin/sleep", pid_dir.join("exe")).expect("exe");
         symlink("/", pid_dir.join("cwd")).expect("cwd");
         fs::set_permissions(&fd_dir, fs::Permissions::from_mode(0o000)).expect("chmod 000");
@@ -2100,6 +2123,66 @@ mod tests {
                 "self={self_caps:?} target={target_caps:?}: got {res:?}"
             );
         }
+    }
+
+    // A same-UID process in a child user namespace (`unshare -Ur`, rootless containers) shows
+    // capabilities the scanner lacks, yet the kernel lets the scanner read it. With no denial there
+    // is nothing to forgive, so its cwd inside the target must still be reported.
+    #[test]
+    fn synthetic_linux_proc_root_still_reports_readable_process_holding_caps_we_lack() {
+        let euid: u32 = unsafe { libc::geteuid() };
+        let temp = TempDir::new().expect("tempdir");
+        let (proc_root, canonical_target, restore) = proc_root_with_unreadable_process(
+            &temp,
+            "CapPrm:\t0000000000000000\nCapEff:\t0000000000000000\n",
+            "CapPrm:\t000001ffffffffff\nCapEff:\t000001ffffffffff\n",
+        );
+        fs::set_permissions(&restore.0, fs::Permissions::from_mode(0o755))
+            .expect("make fd readable");
+        fs::remove_file(proc_root.join("500/cwd")).expect("remove cwd");
+        symlink(&canonical_target, proc_root.join("500/cwd")).expect("cwd in target");
+        assert!(
+            matches!(
+                scan_linux_proc_root(&proc_root, euid, 100, &canonical_target),
+                ProcScanResult::Busy(_)
+            ),
+            "a readable process must be inspected even when it holds capabilities we lack"
+        );
+    }
+
+    // The kernel hands `/proc/<pid>/*` of a zombie or exiting leader to root, which looks like the
+    // non-dumpable case. A denial under a zombie leader must not be forgiven, because its live
+    // worker threads may still hold the target.
+    #[test]
+    fn synthetic_linux_proc_root_does_not_forgive_denial_under_zombie_leader() {
+        let euid: u32 = unsafe { libc::geteuid() };
+        if euid == 0 {
+            return;
+        }
+        let temp = TempDir::new().expect("tempdir");
+        let (proc_root, canonical_target, restore) = proc_root_with_unreadable_process(
+            &temp,
+            "CapPrm:\t0000000000000000\nCapEff:\t0000000000000000\n",
+            "CapPrm:\t0000000800000000\nCapEff:\t0000000800000000\n",
+        );
+        let pid_dir = proc_root.join("500");
+        fs::write(pid_dir.join("stat"), "500 (systemd) Z 1 500 500\n").expect("zombie stat");
+        fs::create_dir_all(pid_dir.join("task/501")).expect("worker task");
+        fs::write(pid_dir.join("task/501/stat"), "501 (worker) S 1 500 500\n")
+            .expect("worker stat");
+        fs::write(pid_dir.join("task/501/cmdline"), b"worker\0").expect("worker cmdline");
+        symlink("/bin/sleep", pid_dir.join("task/501/exe")).expect("worker exe");
+        symlink("/", pid_dir.join("task/501/cwd")).expect("worker cwd");
+        let worker_fd = pid_dir.join("task/501/fd");
+        fs::create_dir_all(&worker_fd).expect("worker fd");
+        fs::set_permissions(&worker_fd, fs::Permissions::from_mode(0o000)).expect("chmod 000");
+        let _worker_restore = ChmodRestore(worker_fd);
+        drop(restore);
+        let res = scan_linux_proc_root(&proc_root, euid, 100, &canonical_target);
+        assert!(
+            matches!(res, ProcScanResult::SameUidPermissionDenied(_)),
+            "got {res:?}"
+        );
     }
 
     #[test]
