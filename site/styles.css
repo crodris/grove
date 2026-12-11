@@ -983,7 +983,7 @@ p code {
   margin-top: 14px;
 }
 
-/* Disclosures grow open instead of snapping; older browsers snap as before. */
+/* Disclosures grow open. Without interpolate-size they fade in and snap shut; without ::details-content they snap as before. */
 .cmd-disclosure::details-content,
 .config-disclosure::details-content {
   block-size: 0;
