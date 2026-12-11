@@ -62,6 +62,11 @@
   --gutter: clamp(18px, 4vw, 40px);
   --font-sans: "Bricolage Grotesque", ui-sans-serif, system-ui, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  /* Entrance offsets; reduced motion sets them to 0 so only the fades remain. */
+  --rise-y: 8px;
+  --term-y: 3px;
+  interpolate-size: allow-keywords;
 }
 
 :root[data-theme="dark"] {
@@ -117,11 +122,13 @@
   }
 
   :root:not([data-theme="light"]) .theme-toggle .icon-sun {
-    display: block;
+    opacity: 1;
+    transform: none;
   }
 
   :root:not([data-theme="light"]) .theme-toggle .icon-moon {
-    display: none;
+    opacity: 0;
+    transform: rotate(-90deg) scale(0.5);
   }
 }
 
@@ -269,9 +276,6 @@ p code {
 
 .theme-toggle {
   appearance: none;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
   width: 34px;
   height: 34px;
   padding: 0;
@@ -281,6 +285,13 @@ p code {
   color: var(--ink);
   cursor: pointer;
   transition: background-color 140ms ease, border-color 140ms ease, transform 100ms ease;
+  display: inline-grid;
+  place-items: center;
+}
+
+.theme-toggle svg {
+  grid-area: 1 / 1;
+  transition: opacity 200ms var(--ease-out), transform 200ms var(--ease-out);
 }
 
 /* Without JavaScript nothing sets data-theme and the toggle has no handler, so hide it. */
@@ -297,19 +308,18 @@ p code {
 }
 
 .theme-toggle .icon-sun {
-  display: none;
-}
-
-.theme-toggle .icon-moon {
-  display: block;
+  opacity: 0;
+  transform: rotate(-90deg) scale(0.5);
 }
 
 :root[data-theme="dark"] .theme-toggle .icon-sun {
-  display: block;
+  opacity: 1;
+  transform: none;
 }
 
 :root[data-theme="dark"] .theme-toggle .icon-moon {
-  display: none;
+  opacity: 0;
+  transform: rotate(-90deg) scale(0.5);
 }
 
 /* Hero */
@@ -409,6 +419,28 @@ p code {
   transform: translateY(1px);
 }
 
+.copy-icons {
+  display: inline-grid;
+}
+
+.copy-icons svg {
+  grid-area: 1 / 1;
+  transition: opacity 160ms var(--ease-out), transform 160ms var(--ease-out), filter 160ms var(--ease-out);
+}
+
+.copy-btn .icon-check,
+.copy-btn[data-copied="true"] .icon-copy {
+  opacity: 0;
+  transform: scale(0.6);
+  filter: blur(2px);
+}
+
+.copy-btn[data-copied="true"] .icon-check {
+  opacity: 1;
+  transform: none;
+  filter: none;
+}
+
 .copy-btn[data-copied="true"] {
   background-color: var(--accent);
   color: var(--copy-ink);
@@ -431,6 +463,38 @@ p code {
 
 .hero-meta a:hover {
   color: var(--accent-hover);
+}
+
+/* Hero entrance: one staggered rise on first view, CSS only. */
+@keyframes rise {
+  from {
+    opacity: 0;
+    transform: translateY(var(--rise-y));
+  }
+}
+
+.hero-copy h1,
+.hero-lead,
+.install-box,
+.hero-meta,
+.stage {
+  animation: rise 480ms var(--ease-out) both;
+}
+
+.hero-lead {
+  animation-delay: 50ms;
+}
+
+.install-box {
+  animation-delay: 100ms;
+}
+
+.stage {
+  animation-delay: 120ms;
+}
+
+.hero-meta {
+  animation-delay: 150ms;
 }
 
 /* Signature interactive terminal + Grove bus diagram */
@@ -531,9 +595,24 @@ p code {
   overflow-x: auto;
 }
 
+@keyframes term-in {
+  from {
+    opacity: 0;
+    transform: translateY(var(--term-y));
+  }
+}
+
+/* script.js sets --i per line so each scene prints top to bottom. */
 .term-line {
   display: block;
   white-space: pre;
+  animation: term-in 180ms var(--ease-out) both;
+  animation-delay: calc(var(--i, 0) * 40ms);
+}
+
+/* On first load, wait for the hero entrance before printing. */
+.terminal[data-intro] .term-line {
+  animation-delay: calc(400ms + var(--i, 0) * 40ms);
 }
 
 .t-cmd {
@@ -904,6 +983,22 @@ p code {
   margin-top: 14px;
 }
 
+/* Disclosures grow open instead of snapping; older browsers snap as before. */
+.cmd-disclosure::details-content,
+.config-disclosure::details-content {
+  block-size: 0;
+  opacity: 0;
+  overflow: clip;
+  transition: block-size 240ms var(--ease-out), opacity 240ms var(--ease-out),
+    content-visibility 240ms allow-discrete;
+}
+
+.cmd-disclosure[open]::details-content,
+.config-disclosure[open]::details-content {
+  block-size: auto;
+  opacity: 1;
+}
+
 /* Footer */
 .site-footer {
   padding-block: 36px 48px;
@@ -1062,15 +1157,30 @@ p code {
   }
 }
 
+/* Reduced motion keeps the opacity fades and drops every movement. */
 @media (prefers-reduced-motion: reduce) {
   html {
     scroll-behavior: auto;
   }
 
-  *,
-  *::before,
-  *::after {
-    transition-duration: 0.01ms !important;
-    animation-duration: 0.01ms !important;
+  :root {
+    --rise-y: 0px;
+    --term-y: 0px;
+  }
+
+  .theme-toggle svg,
+  .copy-icons svg {
+    transform: none !important;
+    filter: none !important;
+  }
+
+  .theme-toggle:active,
+  .copy-btn:active {
+    transform: none;
+  }
+
+  .cmd-disclosure::details-content,
+  .config-disclosure::details-content {
+    transition-property: opacity, content-visibility;
   }
 }
