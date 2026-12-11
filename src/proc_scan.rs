@@ -238,6 +238,8 @@ impl ScanCollector {
         }
     }
 
+    // Only the Linux scanner (and tests) report read failures, so macOS builds would flag it as dead code.
+    #[cfg(any(target_os = "linux", test))]
     fn record_failure(&mut self, msg: String) {
         if self.failure.is_none() {
             self.failure = Some(msg);
