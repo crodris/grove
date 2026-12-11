@@ -496,7 +496,8 @@ p code {
 
 /* Extra line-height and bottom padding keep the descender of the "g" clear of the tagline. */
 .wordmark {
-  margin: -14px 0 0;
+  /* Yellowtail has no capitals, so the line box leaves empty space above the letters. */
+  margin: -0.3em 0 0;
   font-family: var(--font-script);
   font-size: clamp(88px, 13vw, 150px);
   font-weight: 400;
