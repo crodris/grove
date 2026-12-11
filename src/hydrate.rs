@@ -7362,6 +7362,9 @@ fn run_hydrate_with_io_inner(
             );
             if hook_mode {
                 let mut out = HydrateOutcome::pass_through(TrustState::Unenrolled, Some(actual));
+                // A moved repository is a refusal, not a plain unenrolled pass-through: do not
+                // chain the saved hook from a path that no longer matches the enrollment.
+                out.is_pass_through_skip = false;
                 out.warnings.push(msg);
                 return Ok(out);
             }
