@@ -2012,6 +2012,56 @@ fn nested_repo_config_cannot_run_programs_or_redirect_restore_writes() {
     );
 }
 
+/// Files written under a gitlink directory that holds no repository are invisible to git, so
+/// `grove rm` must still rescue them instead of deleting them with no snapshot.
+#[test]
+fn rm_rescues_files_under_uninitialized_gitlink_directory() {
+    let (_tmp, home_dir, grove_home, home, _locks) = init_env();
+    let repo = TestRepo::new_with_origin("main");
+    let head = repo.head_oid();
+    repo.git(&[
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        &format!("160000,{head},notes"),
+    ]);
+    repo.git(&["commit", "-m", "add gitlink without .gitmodules"]);
+    repo.git(&["push", "origin", "main"]);
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+
+    let new_out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["new", "feat/gitlink"])
+        .output()
+        .expect("grove new");
+    assert!(
+        new_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&new_out.stderr)
+    );
+    let wt = canonical(Path::new(String::from_utf8_lossy(&new_out.stdout).trim()));
+    assert!(wt.join("notes").is_dir(), "checkout creates an empty gitlink dir");
+    fs::write(wt.join("notes/todo.txt"), "do not lose me\n").unwrap();
+
+    let rm_out = grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["rm", "feat/gitlink"])
+        .output()
+        .expect("grove rm");
+    let rm_ok = rm_out.status.success();
+    let git = GitRunner::new();
+    let snaps = list_snapshots(&home, &git, Some(&repo.path), None, false, None).unwrap();
+    let rescued = snaps
+        .iter()
+        .any(|s| s.manifest.rescued_files.iter().any(|f| f == "notes/todo.txt"));
+    assert!(
+        rescued || (!rm_ok && wt.join("notes/todo.txt").exists()),
+        "grove rm must rescue or refuse, not delete: ok={rm_ok}, stderr={}",
+        String::from_utf8_lossy(&rm_out.stderr)
+    );
+}
+
 #[test]
 fn nested_repo_never_runs_clean_or_smudge_filters_during_rm_or_restore_with_nested() {
     let (_tmp, home_dir, grove_home, home, _locks) = init_env();
