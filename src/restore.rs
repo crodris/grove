@@ -1547,7 +1547,12 @@ fn run_reset_hard_safely(
     args.push(OsString::from("--hard"));
     args.push(OsString::from(rev));
     let refs: Vec<&OsStr> = args.iter().map(OsString::as_os_str).collect();
-    git.run_checked(GitMode::Mutating, wt, &refs)?;
+    if nested_gitdir.is_some() {
+        git.without_transports()
+            .run_checked(GitMode::Mutating, wt, &refs)?;
+    } else {
+        git.run_checked(GitMode::Mutating, wt, &refs)?;
+    }
     Ok(())
 }
 
@@ -2237,7 +2242,11 @@ fn restore_nested_repos_before_files(
                 unbundle_args.push(bundle_path.as_os_str().to_os_string());
                 let unbundle_refs: Vec<&OsStr> =
                     unbundle_args.iter().map(OsString::as_os_str).collect();
-                git.run_checked(GitMode::Mutating, &nested_abs, &unbundle_refs)?;
+                git.without_transports().run_checked(
+                    GitMode::Mutating,
+                    &nested_abs,
+                    &unbundle_refs,
+                )?;
                 if let Some(bundle_head) = read_bundle_head_oid(git, &bundle_path)? {
                     let mut update_args = GitRunner::nested_repo_args(&nested_gitdir, &nested_abs);
                     update_args.extend(
@@ -2255,7 +2264,11 @@ fn restore_nested_repos_before_files(
                     update_args.push(OsString::from(&bundle_head));
                     let update_refs: Vec<&OsStr> =
                         update_args.iter().map(OsString::as_os_str).collect();
-                    git.run_checked(GitMode::Mutating, &nested_abs, &update_refs)?;
+                    git.without_transports().run_checked(
+                        GitMode::Mutating,
+                        &nested_abs,
+                        &update_refs,
+                    )?;
                     run_reset_hard_safely(git, &nested_abs, "HEAD", false, Some(&nested_gitdir))?;
                 }
                 continue;

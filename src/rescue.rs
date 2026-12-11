@@ -2981,7 +2981,9 @@ pub(crate) fn ensure_nested_repo_clean(
         .map(OsString::from),
     );
     let status_refs: Vec<&OsStr> = status_args.iter().map(OsString::as_os_str).collect();
-    let status_out = git.run_checked(GitMode::PreTrust, sub_wt, &status_refs)?;
+    let status_out =
+        git.without_transports()
+            .run_checked(GitMode::PreTrust, sub_wt, &status_refs)?;
     if !status_out.stdout.is_empty() {
         return Err(GroveError::SafetyRefusal(format!(
             "refusing rescue: nested repository `{rel_display}` has uncommitted or untracked changes"

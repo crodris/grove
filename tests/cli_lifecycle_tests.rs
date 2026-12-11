@@ -3202,7 +3202,7 @@ fn post_checkout_flag_zero_does_not_chain_saved_hook_when_remote_url_changed() {
         .success();
 
     let head = repo.head_oid();
-    let run_hook = || {
+    let run_hook_with_flag = |flag: &str| {
         grove_cmd(&home_dir, &grove_home, &repo.path)
             .args([
                 "--grove-v2",
@@ -3211,12 +3211,13 @@ fn post_checkout_flag_zero_does_not_chain_saved_hook_when_remote_url_changed() {
                 "--git-post-checkout",
                 &head,
                 &head,
-                "0",
+                flag,
             ])
             .assert()
             .success();
     };
 
+    let run_hook = || run_hook_with_flag("0");
     repo.git(&[
         "remote",
         "set-url",
@@ -3227,6 +3228,25 @@ fn post_checkout_flag_zero_does_not_chain_saved_hook_when_remote_url_changed() {
     assert!(
         !marker.exists(),
         "a changed remote URL must not chain the saved hook"
+    );
+
+    // `hooks.chain_untrusted_orig = true` must not override a changed pin, on either skip path.
+    let mut cfg = UserConfig::load(&grove_home.join("config.toml")).unwrap();
+    for entry in cfg.repos.values_mut() {
+        entry.hooks.chain_untrusted_orig = Some(true);
+    }
+    cfg.save_atomic(&grove_home.join("config.toml")).unwrap();
+    run_hook();
+    assert!(
+        !marker.exists(),
+        "chain_untrusted_orig must not chain the hook after a changed remote URL (flag 0)"
+    );
+    fs::write(repo.common_dir().join("MERGE_HEAD"), format!("{head}\n")).unwrap();
+    run_hook_with_flag("1");
+    fs::remove_file(repo.common_dir().join("MERGE_HEAD")).unwrap();
+    assert!(
+        !marker.exists(),
+        "chain_untrusted_orig must not chain the hook after a changed remote URL (in-progress op)"
     );
 
     repo.git(&["remote", "set-url", "origin", pinned_url]);

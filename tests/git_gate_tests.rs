@@ -1016,6 +1016,50 @@ fn gate0_rejects_forged_commondir_in_dot_git_dir_and_attacker_gitdir() {
     );
 }
 
+/// A nested repository's config can allow any transport name, including a custom
+/// `git-remote-<name>` helper. A runner from `without_transports` must start none of them.
+#[test]
+fn without_transports_blocks_custom_remote_helper_allowed_by_config() {
+    use grove::git::GitMode;
+    use std::ffi::OsStr;
+
+    let repo = support::TestRepo::new_local("main");
+    let tmp = TempDir::new().unwrap();
+    let exec_dir = tmp.path().join("exec");
+    fs::create_dir_all(&exec_dir).unwrap();
+    let ran = tmp.path().join("helper-ran");
+    let helper = exec_dir.join("git-remote-frog");
+    fs::write(
+        &helper,
+        format!("#!/bin/sh\ntouch '{}'\nexit 1\n", ran.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+    let exec_arg = format!("--exec-path={}", exec_dir.display());
+    let args = [
+        OsStr::new(exec_arg.as_str()),
+        OsStr::new("-c"),
+        OsStr::new("protocol.frog.allow=always"),
+        OsStr::new("ls-remote"),
+        OsStr::new("frog::x"),
+    ];
+
+    // Control: the plain runner starts the helper, so the test can see it.
+    let plain = grove::git::GitRunner::new();
+    let _ = plain.run(GitMode::Mutating, &repo.path, &args).unwrap();
+    assert!(ran.exists(), "control run must start the helper");
+    fs::remove_file(&ran).unwrap();
+
+    let blocked = plain.without_transports();
+    let out = blocked.run(GitMode::Mutating, &repo.path, &args).unwrap();
+    assert!(!ran.exists(), "the helper must not start");
+    assert!(
+        out.stderr_lossy().contains("not allowed"),
+        "stderr: {}",
+        out.stderr_lossy()
+    );
+}
+
 /// Repository config must not select the program git runs for signature display, and the
 /// read-only and pre-trust modes must not start a promisor lazy fetch.
 #[test]

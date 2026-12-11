@@ -70,6 +70,8 @@ impl GitOutput {
 #[derive(Debug, Clone)]
 pub struct GitRunner {
     git_bin: PathBuf,
+    /// Sets `GIT_ALLOW_PROTOCOL=` for every child, so no transport or remote helper starts.
+    block_transports: bool,
 }
 
 impl Default for GitRunner {
@@ -82,12 +84,27 @@ impl GitRunner {
     pub fn new() -> Self {
         Self {
             git_bin: resolve_safe_git_binary(),
+            block_transports: false,
         }
     }
 
     pub fn with_binary(git_bin: impl Into<PathBuf>) -> Self {
         Self {
             git_bin: git_bin.into(),
+            block_transports: false,
+        }
+    }
+
+    /// Returns a runner whose children cannot start any transport or remote helper.
+    ///
+    /// A nested repository's own config can set `protocol.<name>.allow=always` for any name,
+    /// including a custom `git-remote-<name>` helper, and that outranks `-c protocol.allow`.
+    /// An empty `GIT_ALLOW_PROTOCOL` allows nothing and overrides that config, so use this
+    /// runner for every git call that runs inside a nested repository.
+    pub fn without_transports(&self) -> Self {
+        Self {
+            git_bin: self.git_bin.clone(),
+            block_transports: true,
         }
     }
 
@@ -158,6 +175,8 @@ impl GitRunner {
     /// Arguments that pin git to a nested repository inside a worktree and keep that repository's
     /// own config from selecting a program to run (`core.sshCommand`, signature programs) or
     /// redirecting writes (`core.worktree`, overridden by the explicit `--work-tree`).
+    /// Run these arguments with [`GitRunner::without_transports`], since transports are blocked
+    /// through the environment, not through arguments.
     pub fn nested_repo_args(nested_gitdir: &Path, nested_wt: &Path) -> Vec<OsString> {
         let mut args = vec![
             OsString::from("--git-dir"),
@@ -166,17 +185,7 @@ impl GitRunner {
             nested_wt.as_os_str().to_os_string(),
             OsString::from("-c"),
             OsString::from("core.sshCommand=false"),
-            // Mutating nested calls (reset --hard) must not lazy-fetch from a planted promisor.
-            OsString::from("-c"),
-            OsString::from("protocol.allow=never"),
         ];
-        // `protocol.allow` is only the default: nested repo config can set `protocol.<name>.allow`
-        // (for example `ext` to run a program), and that per-name value wins. Command-line `-c`
-        // outranks repo config, so pin every transport explicitly.
-        for name in NESTED_PROTOCOLS {
-            args.push(OsString::from("-c"));
-            args.push(OsString::from(format!("protocol.{name}.allow=never")));
-        }
         args.extend(NO_CONFIG_PROGRAM_ARGS.iter().map(OsString::from));
         args
     }
@@ -190,6 +199,9 @@ impl GitRunner {
         let mut cmd = Command::new(&self.git_bin);
         scrub_git_command_env(&mut cmd);
         cmd.current_dir(cwd);
+        if self.block_transports {
+            cmd.env("GIT_ALLOW_PROTOCOL", "");
+        }
 
         match mode {
             GitMode::ReadOnly => {
@@ -1196,8 +1208,8 @@ fn resolve_safe_git_binary() -> PathBuf {
     resolve_safe_git_binary_from(std::env::var_os("PATH").as_deref())
 }
 
-/// Transports a nested repository's config could re-enable with `protocol.<name>.allow`.
-const NESTED_PROTOCOLS: [&str; 8] = ["ext", "file", "ftp", "ftps", "git", "http", "https", "ssh"];
+/// Path that never exists. Spawning it fails, so no safe `git` means no git call.
+const NO_SAFE_GIT: &str = "/nonexistent/grove-no-safe-git";
 
 /// Fixed install directories for `git`. A `PATH` entry here is accepted even when an ancestor is a
 /// repository, since Homebrew keeps its prefix (`/opt/homebrew`) under git.
@@ -1242,7 +1254,9 @@ fn resolve_git_binary_with(path_var: Option<&OsStr>, system_dirs: &[&str]) -> Pa
             }
         }
     }
-    PathBuf::from("git")
+    // No safe candidate: fail closed. A bare `git` would make `Command` search the unchanged
+    // PATH and run the repository-controlled binary this function just rejected.
+    PathBuf::from(NO_SAFE_GIT)
 }
 
 fn spawn_with_stdin(mut cmd: Command, stdin_bytes: &[u8]) -> Result<GitOutput, GroveError> {
@@ -1297,15 +1311,6 @@ mod tests {
             "--git-dir /g",
             "--work-tree /w",
             "core.sshCommand=false",
-            "protocol.allow=never",
-            "protocol.ext.allow=never",
-            "protocol.file.allow=never",
-            "protocol.ftp.allow=never",
-            "protocol.ftps.allow=never",
-            "protocol.git.allow=never",
-            "protocol.http.allow=never",
-            "protocol.https.allow=never",
-            "protocol.ssh.allow=never",
             "gpg.program=false",
         ] {
             assert!(joined.contains(needle), "missing {needle} in {joined}");
@@ -1337,6 +1342,26 @@ mod tests {
         assert_eq!(
             resolved, planted,
             "a listed system dir inside a repo is trusted"
+        );
+    }
+
+    #[test]
+    fn git_binary_resolution_fails_closed_when_only_repo_candidates_exist() {
+        use std::os::unix::fs::PermissionsExt;
+        let repo = TempDir::new().expect("tempdir");
+        fs::create_dir_all(repo.path().join(".git")).unwrap();
+        let bin = repo.path().join("tools");
+        fs::create_dir_all(&bin).unwrap();
+        let planted = bin.join("git");
+        fs::write(&planted, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&planted, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let path = std::env::join_paths([bin.as_path()]).unwrap();
+        let resolved = resolve_git_binary_with(Some(path.as_os_str()), &[]);
+        assert_eq!(
+            resolved,
+            Path::new(NO_SAFE_GIT),
+            "with no safe git the runner must not fall back to a PATH lookup"
         );
     }
 

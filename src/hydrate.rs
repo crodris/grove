@@ -569,7 +569,25 @@ fn pass_through_skip_outcome(
         EffectiveConfig::merge(user_config, Some(repo_id), None, &CliOverrides::default());
     let has_saved_hook =
         fs::symlink_metadata(common_dir.join("hooks/post-checkout.grove-orig")).is_ok();
-    let trust_state = if has_saved_hook {
+    // The full hydrate path refuses a changed baseline remote before it evaluates trust, and
+    // `hooks.chain_untrusted_orig` does not apply there. Do the same here: a changed pin never
+    // chains the saved hook, so the outcome carries no config for the caller to read the
+    // override from. A failed pin check counts as a changed pin.
+    let pin_change = if has_saved_hook {
+        match check_remote_url_pin(&GitRunner::new(), &common_dir, enrollment) {
+            Ok(RemotePinStatus::Changed { expected, actual }) => Some(format!(
+                "baseline remote URL changed from `{expected}` to `{}`",
+                actual.as_deref().unwrap_or("<none>")
+            )),
+            Ok(_) => None,
+            Err(err) => Some(format!("could not check the baseline remote URL: {err}")),
+        }
+    } else {
+        None
+    };
+    let trust_state = if let Some(reason) = pin_change.clone() {
+        TrustState::Unverified { reason }
+    } else if has_saved_hook {
         evaluate_pass_through_trust(
             user_config,
             repo_id,
@@ -590,7 +608,9 @@ fn pass_through_skip_outcome(
     let mut out = HydrateOutcome::pass_through(trust_state, Some(common_dir));
     out.gitdir = Some(gitdir);
     out.repo_id = Some(repo_id.to_string());
-    out.effective_config = Some(effective);
+    if pin_change.is_none() {
+        out.effective_config = Some(effective);
+    }
     out.warnings.extend(warning);
     out
 }
@@ -605,18 +625,6 @@ fn evaluate_pass_through_trust(
     effective: &EffectiveConfig,
 ) -> Result<TrustState, GroveError> {
     let git = GitRunner::new();
-    // The full hydrate path refuses a changed baseline remote before it evaluates trust, so a
-    // chained hook sees the same answer here: a changed pin never reaches FullTrust.
-    if let RemotePinStatus::Changed { expected, actual } =
-        check_remote_url_pin(&git, common_dir, enrollment)?
-    {
-        return Ok(TrustState::Unverified {
-            reason: format!(
-                "baseline remote URL changed from `{expected}` to `{}`",
-                actual.as_deref().unwrap_or("<none>")
-            ),
-        });
-    }
     let worktree_path = resolve_worktree_root(&git, GitMode::PreTrust, target_dir)?;
     let baseline = resolve_baseline(&git, common_dir, enrollment.default_branch.as_deref())?;
     let Some(head_oid) = resolve_head_oid_pretrust(&git, gitdir)? else {
