@@ -531,7 +531,7 @@ fn git_runner_scrubs_contaminated_git_env_vars_on_child_process() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("OPT=0\n"), "stdout: {stdout}");
     assert!(
-        stdout.contains("ARGS=--no-optional-locks -c core.fsmonitor=false status --porcelain\n"),
+        stdout.contains("ARGS=--no-optional-locks -c core.fsmonitor=false -c log.showSignature=false -c gpg.program=false -c gpg.ssh.program=false -c gpg.x509.program=false -c core.alternateRefsCommand= status --porcelain\n"),
         "stdout: {stdout}"
     );
 }

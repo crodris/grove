@@ -574,15 +574,17 @@ pub fn run_doctor_to_writer(
                 DenylistVerdict::BlockedImmutable(reason) => {
                     writeln!(
                         out,
-                        "  BLOCKED (denylist, immutable): {} — {reason}",
-                        esc_path(rel)
+                        "  BLOCKED (denylist, immutable): {} — {}",
+                        esc_path(rel),
+                        esc(&reason)
                     )?;
                 }
                 DenylistVerdict::BlockedOverridable(reason) => {
                     writeln!(
                         out,
-                        "  BLOCKED (denylist, overridable): {} — {reason}",
-                        esc_path(rel)
+                        "  BLOCKED (denylist, overridable): {} — {}",
+                        esc_path(rel),
+                        esc(&reason)
                     )?;
                 }
                 DenylistVerdict::Allowed => {
