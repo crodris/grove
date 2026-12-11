@@ -807,6 +807,74 @@ fn restore_apply_reapplies_sticky_untrusted_pr_flag() {
     );
 }
 
+/// An unborn-HEAD recovery worktree must keep the sticky untrusted-PR flag from the snapshot.
+#[test]
+fn restore_apply_reapplies_sticky_untrusted_pr_flag_on_unborn_head() {
+    let (_tmp, home_dir, grove_home, home, locks) = init_env();
+    let repo = TestRepo::new_with_origin("main");
+    let git = GitRunner::new();
+    repo.commit_file(".gitignore", "orphan-notes.db\n", "gitignore");
+    repo.git(&["push", "origin", "main"]);
+    grove_cmd(&home_dir, &grove_home, &repo.path)
+        .args(["init", "--yes"])
+        .assert()
+        .success();
+
+    let wt = repo.add_worktree("wt-unborn-pr", "feat/unborn-pr-tmp");
+    git_ok(&wt, &["checkout", "--orphan", "feat/unborn-pr"]);
+    git_ok(&wt, &["rm", "-rf", "."]);
+    fs::write(repo.common_dir().join("info/exclude"), "orphan-notes.db\n").unwrap();
+    fs::write(wt.join("orphan-notes.db"), b"unborn-db-payload").unwrap();
+    let gitdir = find_worktree_gitdir(&git, &repo.path, &wt);
+    fs::write(
+        gitdir.join("grove-start.json"),
+        r#"{"version":1,"branch":null,"start_sha":"","start_trusted":false,"untrusted_pr":true}"#,
+    )
+    .unwrap();
+
+    let rm_out = run_rm(
+        &home,
+        &locks,
+        &git,
+        &repo.path,
+        &RmOptions {
+            target: wt.to_string_lossy().into_owned(),
+            force: false,
+            allow_large_rescue: false,
+            skip_special_files: false,
+        },
+    )
+    .expect("rm unborn PR worktree");
+    let snap_id = rm_out.snapshot_id.expect("snapshot id");
+
+    let dest = repo.root.join("restored-unborn-pr");
+    apply_snapshot(
+        &home,
+        &locks,
+        &git,
+        &repo.path,
+        &RestoreApplyOptions {
+            snapshot_id: snap_id,
+            repo_id: None,
+            path: Some(dest.clone()),
+            branch: None,
+            in_place: false,
+            force: false,
+            overwrite: false,
+            with_nested: false,
+        },
+    )
+    .expect("apply unborn PR snapshot");
+
+    let restored_gitdir = find_worktree_gitdir(&git, &repo.path, &dest);
+    let marker = fs::read_to_string(restored_gitdir.join("grove-start.json"))
+        .expect("restored unborn worktree must carry grove-start.json");
+    assert!(
+        marker.contains("\"untrusted_pr\": true") || marker.contains("\"untrusted_pr\":true"),
+        "sticky flag lost on unborn-HEAD restore: {marker}"
+    );
+}
+
 #[test]
 fn restore_apply_handles_unborn_head_in_place_lock_order_conflict_sidecars_and_recloned_repo() {
     let (_tmp, home_dir, grove_home, home, locks) = init_env();

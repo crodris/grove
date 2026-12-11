@@ -1388,6 +1388,10 @@ fn materialize_fresh_recovery_worktree(
             ],
         )?;
 
+        if manifest.untrusted_pr {
+            // The sticky PR flag survives an unborn-HEAD recovery worktree too.
+            mark_untrusted_pr(&dest_gitdir, opts.branch.clone(), None)?;
+        }
         return Ok((canon_wt, dest_gitdir));
     }
 
