@@ -41,6 +41,7 @@
           <span>grove</span>
         </a>
         <nav class="nav" aria-label="Primary">
+          <a href="#benchmark">Benchmark</a>
           <a href="#start">Commands</a>
           <a href="#workflow">Features</a>
           <a href="#harnesses">Harnesses</a>
@@ -88,65 +89,67 @@
 
     <main id="top">
       <section class="hero">
-        <div class="wrap hero-grid">
-          <div class="hero-copy">
-            <h1>Git worktrees that stay ready for parallel agents.</h1>
-            <p class="hero-lead">
-              Run <code>grove init --yes</code> once. Grove adds Git hooks and an agent skill to
-              your repo. Each new worktree then gets its dependencies, its <code>.env</code>
-              files, and its own port.
-            </p>
+        <div class="wrap hero-center">
+          <button id="mark-replay" class="mark-btn" type="button" aria-label="grove logo: replay the animation">
+            <svg viewBox="0 0 128 128" fill="none" aria-hidden="true" focusable="false"><rect class="tile" width="128" height="128" rx="28" fill="#11241c" /><rect class="bus" x="11" y="96" width="106" height="8" rx="4" fill="#f4f2ea" /><rect class="trunk" style="--d: 520ms" x="27" y="70" width="8" height="30" fill="#f4f2ea" /><rect class="trunk" style="--d: 640ms" x="60" y="62" width="8" height="38" fill="#f4f2ea" /><rect class="trunk" style="--d: 760ms" x="93" y="76" width="8" height="24" fill="#f4f2ea" /><circle class="node" style="--d: 380ms" cx="31" cy="100" r="9" fill="#f4f2ea" /><circle class="node" style="--d: 460ms" cx="64" cy="100" r="9" fill="#f4f2ea" /><circle class="node" style="--d: 540ms" cx="97" cy="100" r="9" fill="#f4f2ea" /><path class="crown" style="--d: 720ms" d="M28.8 34.5Q31 27 33.2 34.5L43.4 69.2Q44.5 73 40.5 73H21.5Q17.5 73 18.6 69.2Z" fill="#32b67a" /><path class="crown" style="--d: 860ms" d="M61.6 23.3Q64 15 66.4 23.3L77.3 60.9Q78.5 65 74.2 65H53.8Q49.5 65 50.7 60.9Z" fill="#32b67a" /><path class="crown" style="--d: 1000ms" d="M94.8 45.7Q97 39 99.2 45.7L108.7 75.1Q110 79 105.9 79H88.1Q84 79 85.3 75.1Z" fill="#32b67a" /></svg>
+          </button>
+          <h1 class="wordmark">grove</h1>
+          <p class="tagline">git worktrees your agents can actually run</p>
+          <p class="hero-lead">
+            Run <code>grove init --yes</code> once. Grove adds Git hooks and an agent skill to
+            your repo. Each new worktree then gets its dependencies, its <code>.env</code>
+            files, and its own port.
+          </p>
 
-            <div class="install-box">
-              <div id="install-code" class="install-code">
-                <span class="install-prompt" aria-hidden="true">$</span
-                ><code>cargo install <span class="nowrap">--git</span> https://github.com/crodris/grove <span class="nowrap">--locked</span></code>
-              </div>
-              <button
-                id="copy-install"
-                class="copy-btn"
-                type="button"
-                data-copied="false"
-              >
-                <span class="copy-icons" aria-hidden="true">
-                  <svg
-                    class="icon-copy"
-                    width="15"
-                    height="15"
-                    viewBox="0 0 16 16"
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-width="1.6"
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                  >
-                    <rect x="5.5" y="5.5" width="8" height="8" rx="1.5" />
-                    <path d="M10.5 5.5V3.5A1.5 1.5 0 0 0 9 2H3.5A1.5 1.5 0 0 0 2 3.5V9a1.5 1.5 0 0 0 1.5 1.5h2" />
-                  </svg>
-                  <svg
-                    class="icon-check"
-                    width="15"
-                    height="15"
-                    viewBox="0 0 16 16"
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-width="1.8"
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                  >
-                    <path d="M3 8.5l3.2 3L13 4.5" />
-                  </svg>
-                </span>
-                <span id="copy-label">Copy</span>
-              </button>
+          <div class="install-box">
+            <div id="install-code" class="install-code">
+              <span class="install-prompt" aria-hidden="true">$</span
+              ><code>cargo install <span class="nowrap">--git</span> https://github.com/crodris/grove <span class="nowrap">--locked</span></code>
             </div>
-            <span id="copy-status" class="sr-only" role="status" aria-live="polite"></span>
+            <button
+              id="copy-install"
+              class="copy-btn"
+              type="button"
+              data-copied="false"
+            >
+              <span class="copy-icons" aria-hidden="true">
+                <svg
+                  class="icon-copy"
+                  width="15"
+                  height="15"
+                  viewBox="0 0 16 16"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.6"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                >
+                  <rect x="5.5" y="5.5" width="8" height="8" rx="1.5" />
+                  <path d="M10.5 5.5V3.5A1.5 1.5 0 0 0 9 2H3.5A1.5 1.5 0 0 0 2 3.5V9a1.5 1.5 0 0 0 1.5 1.5h2" />
+                </svg>
+                <svg
+                  class="icon-check"
+                  width="15"
+                  height="15"
+                  viewBox="0 0 16 16"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.8"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                >
+                  <path d="M3 8.5l3.2 3L13 4.5" />
+                </svg>
+              </span>
+              <span id="copy-label">Copy</span>
+            </button>
+          </div>
+          <span id="copy-status" class="sr-only" role="status" aria-live="polite"></span>
 
-            <div class="hero-meta">
-              <span>Installs <code>grove</code> and <code>git grove</code></span>
-              <span>macOS and Linux · Git 2.38+</span>
-              <a href="https://github.com/crodris/grove#setup">Read the docs</a>
-            </div>
+          <div class="hero-meta">
+            <span>Installs <code>grove</code> and <code>git grove</code></span>
+            <span>macOS and Linux · Git 2.38+</span>
+            <a href="https://github.com/crodris/grove#setup">Read the docs</a>
           </div>
 
           <div class="stage" role="region" aria-label="Example Grove CLI sessions">
@@ -235,6 +238,79 @@
               <span class="term-line t-cmd"><span class="t-prompt">$</span>grove run -- pnpm dev</span>
               <span class="term-line t-path">Ready on http://localhost:3001</span>
             </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Numbers in this section come from bench/results/2026-12-10-macos.json and 2026-12-10-linux.json.
+           "6 of 9" is the plain-worktree wrong-target count, and it holds for both apps on both platforms. -->
+      <section id="benchmark" class="section bench">
+        <div class="wrap">
+          <div class="callout">
+            <p class="callout-big">6 of 9</p>
+            <div class="callout-text">
+              <p>
+                Plain worktrees answered with <b>another agent's app</b> at the URL the agent
+                expected. Next.js and Vite move to the next free port when theirs is taken.
+              </p>
+              <p>With grove, 0 of 9 did. Each worktree gets its own <code>PORT</code>.</p>
+            </div>
+          </div>
+
+          <div class="bench-head">
+            <h2>Measured against plain <code>git worktree</code>.</h2>
+            <p>
+              Three agents start a dev server in three worktrees at the same time, for three
+              rounds. That is nine runs per tool, one dot each. A green dot worked. An empty ring
+              did not.
+            </p>
+          </div>
+
+          <div class="bench-controls">
+            <div class="switch" role="group" aria-label="Platform">
+              <button type="button" data-os="mac" aria-pressed="true">macOS</button>
+              <button type="button" data-os="linux" aria-pressed="false">Linux</button>
+            </div>
+            <div class="switch" role="group" aria-label="App">
+              <button type="button" data-app="next" aria-pressed="true">Next.js</button>
+              <button type="button" data-app="vite" aria-pressed="false">Vite</button>
+            </div>
+          </div>
+          <span id="bench-status" class="sr-only" role="status" aria-live="polite"></span>
+
+          <div id="bench-body" class="bench-body">
+            <p class="bench-fallback">
+              The results table needs JavaScript. The raw numbers are in
+              <a href="https://github.com/crodris/grove/tree/main/bench">bench/ on GitHub</a>.
+            </p>
+          </div>
+
+          <div class="bench-method">
+            <p data-platform="mac">
+              macOS run: Apple M4 (Mac16,13), 10 cores, 32 GiB, macOS 27.2.1, APFS. Node 26.3.0,
+              pnpm 12.11.2, Git 2.50.0.
+            </p>
+            <p data-platform="linux">
+              Linux run: AMD Ryzen 7 7800X3D, 15.6 GiB, Ubuntu 24.04.1 on WSL2, ext4. Node 26.14.0,
+              pnpm 12.11.2, Git 2.43.0.
+            </p>
+            <p>
+              Both runs used grove at commit <code>3a02d75</code> and a warm pnpm store. Next.js is
+              <code>examples/hello-world</code> and Vite is <code>template-react-ts</code>, each at
+              a pinned upstream commit. Plain worktrees ran <code>pnpm dev</code> with no setup.
+              When the install and the <code>.env.local</code> copy were done by hand, 3 of 9 still
+              opened their own app. pnpm 12 installs missing dependencies on its own, so plain
+              worktrees did not fail for lack of them.
+            </p>
+            <p data-app="vite">
+              The grove runs for Vite use <code>grove run -- pnpm dev</code> with the flags
+              <code>--port {{PORT}} --strictPort</code>, because Vite does not read
+              <code>PORT</code>. Without the flags, 0 of 9 worktrees opened their own app.
+            </p>
+            <p>
+              Each platform is one machine and nine runs per result. Raw results, fixtures, and the
+              harness are in <a href="https://github.com/crodris/grove/tree/main/bench">bench/ on GitHub</a>.
+            </p>
           </div>
         </div>
       </section>
