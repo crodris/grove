@@ -49,8 +49,10 @@ pub fn is_pid_start_alive(pid: u32, expected_start_id: &str) -> bool {
 /// or executable path under canonicalized `target_dir` (§6.6).
 ///
 /// Ignores `self` PID, other-UID processes (including root daemons), `ENOENT`/`ESRCH` exit races,
-/// and `git fsmonitor--daemon`. Fails safe with [`ProcScanResult::SameUidPermissionDenied`] when
-/// inspecting a same-UID process returns `EPERM`/`EACCES`.
+/// `git fsmonitor--daemon`, and same-UID processes the kernel hides by ptrace rules grove can
+/// verify (extra capabilities or non-dumpable, for example WSL2's `systemd --user` and
+/// `(sd-pam)`). Fails safe with [`ProcScanResult::SameUidPermissionDenied`] when inspecting any other same-UID
+/// process returns `EPERM`/`EACCES`.
 pub fn scan_open_processes_under(target_dir: &Path) -> ProcScanResult {
     let canonical_target = match canonicalize_target_dir(target_dir) {
         Ok(path) => path,
@@ -932,6 +934,64 @@ fn parse_linux_cmdline_args(cmdline: &[u8]) -> Vec<&[u8]> {
     args
 }
 
+/// Permitted and effective capability masks from a `/proc/<pid>/status` file.
+#[cfg(any(target_os = "linux", test))]
+struct LinuxCaps {
+    permitted: u64,
+    effective: u64,
+}
+
+#[cfg(any(target_os = "linux", test))]
+const LINUX_CAP_SYS_PTRACE: u64 = 1 << 19;
+
+#[cfg(any(target_os = "linux", test))]
+fn read_linux_caps(status_path: &Path) -> Option<LinuxCaps> {
+    let bytes = fs::read(status_path).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    let field = |key: &str| {
+        text.lines()
+            .find_map(|line| line.strip_prefix(key))
+            .and_then(|hex| u64::from_str_radix(hex.trim(), 16).ok())
+    };
+    Some(LinuxCaps {
+        permitted: field("CapPrm:")?,
+        effective: field("CapEff:")?,
+    })
+}
+
+/// True when the kernel's `ptrace_may_access` rules deny a same-UID reader the links under
+/// `/proc/<pid>` (`exe`, `cwd`, `fd`), for a reason grove can verify without reading them:
+/// - the process holds permitted capabilities the scanner lacks (WSL2's `systemd --user` has
+///   `CAP_WAKE_ALARM`), or
+/// - the process is non-dumpable (it changed credentials, like `(sd-pam)`), which makes the kernel
+///   give its `/proc/<pid>/*` files to root instead of the process owner.
+///
+/// A scanner holding `CAP_SYS_PTRACE` bypasses both rules, so it never skips. When the scanner's
+/// capabilities or the process's `status` cannot be read, this returns false and the scan keeps
+/// failing closed.
+#[cfg(any(target_os = "linux", test))]
+fn linux_kernel_hides_process(own: Option<&LinuxCaps>, proc_dir: &Path, euid: u32) -> bool {
+    let Some(own) = own else { return false };
+    if own.effective & LINUX_CAP_SYS_PTRACE != 0 {
+        return false;
+    }
+    let status_path = proc_dir.join("status");
+    let status_owner = fs::metadata(&status_path).ok().map(|meta| meta.uid());
+    ptrace_read_denied_by_kernel_rules(own, read_linux_caps(&status_path), status_owner, euid)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn ptrace_read_denied_by_kernel_rules(
+    own: &LinuxCaps,
+    target: Option<LinuxCaps>,
+    status_owner: Option<u32>,
+    euid: u32,
+) -> bool {
+    let non_dumpable = status_owner.is_some_and(|uid| uid != euid);
+    let holds_caps_we_lack = target.is_some_and(|caps| caps.permitted & !own.permitted != 0);
+    non_dumpable || holds_caps_we_lack
+}
+
 #[cfg(any(target_os = "linux", test))]
 fn confirm_same_uid_linux(proc_dir: &Path, euid: u32) -> bool {
     match fs::metadata(proc_dir) {
@@ -1391,6 +1451,7 @@ fn inspect_linux_proc_dir(
     proc_dir: &Path,
     pid: u32,
     euid: u32,
+    own_caps: Option<&LinuxCaps>,
     canonical_target: &Path,
     collector: &mut ScanCollector,
 ) {
@@ -1409,6 +1470,11 @@ fn inspect_linux_proc_dir(
         }
     };
     if meta.uid() != euid {
+        return;
+    }
+    // The kernel denies every link read in this process, so it can be neither inspected nor
+    // shown to use the target. Skipping it is what lets removal work on WSL2.
+    if linux_kernel_hides_process(own_caps, proc_dir, euid) {
         return;
     }
 
@@ -1591,6 +1657,7 @@ fn scan_linux_proc_root(
         }
     };
 
+    let own_caps = read_linux_caps(&proc_root.join("self/status"));
     let mut collector = ScanCollector::default();
     for entry_res in entries {
         let entry = match entry_res {
@@ -1623,7 +1690,14 @@ fn scan_linux_proc_root(
             continue;
         }
 
-        inspect_linux_proc_dir(&entry.path(), pid, euid, canonical_target, &mut collector);
+        inspect_linux_proc_dir(
+            &entry.path(),
+            pid,
+            euid,
+            own_caps.as_ref(),
+            canonical_target,
+            &mut collector,
+        );
     }
 
     collector.finish()
@@ -1918,6 +1992,114 @@ mod tests {
             matches!(res, ProcScanResult::SameUidPermissionDenied(_)),
             "expected SameUidPermissionDenied, got {res:?}"
         );
+    }
+
+    #[test]
+    fn ptrace_denial_rules_cover_extra_caps_and_non_dumpable_only() {
+        let own = LinuxCaps {
+            permitted: 0,
+            effective: 0,
+        };
+        let caps = |permitted| LinuxCaps {
+            permitted,
+            effective: permitted,
+        };
+        // Non-dumpable: the kernel gives the process's status file to root, not to euid 1000.
+        assert!(ptrace_read_denied_by_kernel_rules(
+            &own,
+            Some(caps(0)),
+            Some(0),
+            1000
+        ));
+        // Dumpable, no extra caps: a denial has some other cause, so it must not be explained away.
+        assert!(!ptrace_read_denied_by_kernel_rules(
+            &own,
+            Some(caps(0)),
+            Some(1000),
+            1000
+        ));
+        // Unreadable status: nothing is proven.
+        assert!(!ptrace_read_denied_by_kernel_rules(&own, None, None, 1000));
+    }
+
+    /// Builds a synthetic `/proc` with one same-UID process (pid 500) whose `fd` directory is
+    /// unreadable, which makes the scan report `SameUidPermissionDenied` unless the process is
+    /// skipped. `/proc/self/status` and pid 500's `status` carry the given capability masks.
+    fn proc_root_with_unreadable_process(
+        temp: &TempDir,
+        self_caps: &str,
+        target_caps: &str,
+    ) -> (PathBuf, PathBuf, ChmodRestore) {
+        let proc_root = temp.path().join("proc");
+        let target = temp.path().join("wt");
+        fs::create_dir_all(&target).expect("target");
+        let canonical_target = fs::canonicalize(&target).expect("canonical target");
+
+        fs::create_dir_all(proc_root.join("self")).expect("self dir");
+        fs::write(proc_root.join("self/status"), self_caps).expect("self status");
+
+        let pid_dir = proc_root.join("500");
+        let fd_dir = pid_dir.join("fd");
+        fs::create_dir_all(&fd_dir).expect("fd_dir");
+        fs::write(pid_dir.join("cmdline"), b"systemd\0--user\0").expect("cmdline");
+        fs::write(pid_dir.join("status"), target_caps).expect("target status");
+        symlink("/bin/sleep", pid_dir.join("exe")).expect("exe");
+        symlink("/", pid_dir.join("cwd")).expect("cwd");
+        fs::set_permissions(&fd_dir, fs::Permissions::from_mode(0o000)).expect("chmod 000");
+        (proc_root, canonical_target, ChmodRestore(fd_dir))
+    }
+
+    // WSL2's `systemd --user` holds CAP_WAKE_ALARM, so the kernel refuses `/proc/<pid>/{exe,cwd,fd}`
+    // to a same-UID reader without that capability. Such a process is skipped, not treated as
+    // unverifiable, only when its permitted caps are provably not a subset of ours.
+    #[test]
+    fn synthetic_linux_proc_root_skips_same_uid_process_holding_caps_we_lack() {
+        let euid: u32 = unsafe { libc::geteuid() };
+        if euid == 0 {
+            return;
+        }
+        let temp = TempDir::new().expect("tempdir");
+        let (proc_root, canonical_target, _restore) = proc_root_with_unreadable_process(
+            &temp,
+            "CapPrm:\t0000000000000000\nCapEff:\t0000000000000000\n",
+            "CapPrm:\t0000000800000000\nCapEff:\t0000000800000000\n",
+        );
+        assert_eq!(
+            scan_linux_proc_root(&proc_root, euid, 100, &canonical_target),
+            ProcScanResult::Clear
+        );
+    }
+
+    #[test]
+    fn synthetic_linux_proc_root_still_refuses_unreadable_process_when_caps_do_not_explain_it() {
+        let euid: u32 = unsafe { libc::geteuid() };
+        if euid == 0 {
+            return;
+        }
+        let cases = [
+            // Target caps are a subset of ours: the denial has another cause.
+            (
+                "CapPrm:\t0000000800000000\nCapEff:\t0000000000000000\n",
+                "CapPrm:\t0000000800000000\nCapEff:\t0000000800000000\n",
+            ),
+            // We hold CAP_SYS_PTRACE (bit 19), so caps cannot explain the denial.
+            (
+                "CapPrm:\t0000000000080000\nCapEff:\t0000000000080000\n",
+                "CapPrm:\t0000000800000000\nCapEff:\t0000000800000000\n",
+            ),
+            // Unreadable or malformed status: cannot prove anything, so fail closed.
+            ("", "garbage"),
+        ];
+        for (self_caps, target_caps) in cases {
+            let temp = TempDir::new().expect("tempdir");
+            let (proc_root, canonical_target, _restore) =
+                proc_root_with_unreadable_process(&temp, self_caps, target_caps);
+            let res = scan_linux_proc_root(&proc_root, euid, 100, &canonical_target);
+            assert!(
+                matches!(res, ProcScanResult::SameUidPermissionDenied(_)),
+                "self={self_caps:?} target={target_caps:?}: got {res:?}"
+            );
+        }
     }
 
     #[test]
