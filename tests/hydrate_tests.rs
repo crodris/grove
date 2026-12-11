@@ -683,6 +683,71 @@ fn hydrate_refuses_remaining_installers_when_head_moves_during_install() {
     );
 }
 
+/// The last installer has no later installer whose pre-check would catch a moved HEAD, so hydrate
+/// must compare HEAD again after it returns, or it publishes success for the wrong commit.
+#[test]
+fn hydrate_refuses_success_when_head_moves_during_the_final_installer() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(".gitignore", "node_modules/\n", "add gitignore");
+    repo.commit_file(
+        "pnpm-lock.yaml",
+        "lockfileVersion: '9.0'\n",
+        "add pnpm lockfile",
+    );
+    repo.commit_file(
+        "package.json",
+        "{\"name\":\"final-race\"}\n",
+        "add package.json",
+    );
+
+    let wt = repo.add_worktree("wt-final-race", "feat/final-race");
+    git_ok(&wt, &["commit", "--allow-empty", "-m", "other"]);
+    git_ok(&wt, &["branch", "other-head"]);
+    git_ok(&wt, &["reset", "--hard", "HEAD~1"]);
+
+    let fake_bin = home_tmp.path().join("bin-final-race");
+    // The only installer switches HEAD to another commit, as a checkout from another terminal would.
+    write_executable(
+        &fake_bin,
+        "pnpm",
+        "#!/bin/sh\ngit symbolic-ref HEAD refs/heads/other-head || exit 1\nmkdir -p node_modules\nexit 0\n",
+    );
+    enroll_repo(
+        &home,
+        &repo,
+        "final-race-repo-0001",
+        vec![fake_bin.clone()],
+        HydrateConfigPatch::default(),
+    );
+    let new_path = base_path_with(&fake_bin);
+    let _env = EnvGuard::set(&[
+        ("GROVE_HOME", Some(home.root.as_os_str())),
+        ("PATH", Some(&new_path)),
+        ("CI", None),
+    ]);
+
+    let res = run_hydrate(&HydrateOptions {
+        target_path: Some(wt.clone()),
+        global_repo: None,
+        quiet: true,
+        git_post_checkout: None,
+        session_start: false,
+        trust: false,
+        allow_dirty: false,
+    });
+    assert!(
+        matches!(res, Err(GroveError::TrustRefusal(_))),
+        "expected a trust refusal after HEAD moved during the final installer, got {res:?}"
+    );
+    assert_eq!(
+        git_ok(&wt, &["symbolic-ref", "HEAD"]),
+        "refs/heads/other-head",
+        "the installer must have moved HEAD, or the refusal came from somewhere else"
+    );
+}
+
 /// `bundle check` runs the Gemfile of the approved commit. If HEAD moves during it, the
 /// following `bundle install` must not run on the new commit.
 #[test]
@@ -4818,6 +4883,7 @@ fn npm_ci_workspace_resolution_timeout_reports_hydrate_timed_out_outcome() {
             path_env: Some(new_path.as_os_str()),
             before_npm_workspace_resolve: Some(&mut tighten_deadline_for_workspace_resolve),
             after_install: None,
+            after_trust_evaluation: None,
         },
     )
     .expect(
@@ -6907,6 +6973,7 @@ fn hook_dead_quarantine_rollback_respects_hydration_budget_and_recovers_when_unl
                 path_env: None,
                 before_npm_workspace_resolve: None,
                 after_install: None,
+                after_trust_evaluation: None,
             },
         )
     };
@@ -7272,9 +7339,11 @@ fn primary_checkout_records_the_pr_flag_before_a_bad_baseline_config_fails() {
         .args(["hydrate"])
         .output()
         .expect("run grove hydrate");
+    // An untrusted-PR primary exits 10 on its own, so a different failure code shows the config
+    // error is what ended the run, which is the case where the flag could be lost.
     assert!(
-        !out.status.success(),
-        "the unparseable config must still fail the run, stderr={}",
+        !out.status.success() && out.status.code() != Some(10),
+        "the unparseable config must fail the run with its own error, stderr={}",
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(
@@ -7282,6 +7351,72 @@ fn primary_checkout_records_the_pr_flag_before_a_bad_baseline_config_fails() {
         Some(true),
         "the PR flag must be stored before the config error, stderr={}",
         String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// A linked worktree whose deadline expires right after trust evaluation returns early, and it
+/// must still record the PR flag it observed, or a later hydrate reads the commit as trusted.
+#[test]
+fn deadline_after_trust_evaluation_still_records_the_untrusted_pr_flag() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_with_origin("main");
+    repo.commit_file(".gitignore", ".env\n", "gitignore");
+    repo.git(&["push", "origin", "main"]);
+    let wt = repo.add_worktree("wt-deadline", "pr-deadline");
+    fs::write(wt.join("pr.txt"), "external pr change\n").expect("write pr file");
+    git_ok(&wt, &["add", "pr.txt"]);
+    git_ok(&wt, &["commit", "-m", "external pr commit"]);
+    git_ok(
+        &wt,
+        &[
+            "config",
+            "branch.pr-deadline.github-pr-owner-number",
+            "evil:7",
+        ],
+    );
+    let gitdir = worktree_gitdir(&wt);
+    assert_eq!(recorded_untrusted_pr(&gitdir), None, "no marker yet");
+    let fake_bin = home_tmp.path().join("bin-deadline");
+    fs::create_dir_all(&fake_bin).expect("create fake bin");
+    enroll_repo(
+        &home,
+        &repo,
+        "deadline-repo-0001",
+        vec![fake_bin.clone()],
+        HydrateConfigPatch::default(),
+    );
+    let new_path = base_path_with(&fake_bin);
+    let mut expire_deadline = |deadline: &mut Instant| *deadline = Instant::now();
+    let mut input = std::io::Cursor::new(Vec::<u8>::new());
+    let mut output = Vec::<u8>::new();
+    let outcome = run_hydrate_with_overrides(
+        &HydrateOptions {
+            target_path: Some(wt.clone()),
+            global_repo: None,
+            quiet: true,
+            git_post_checkout: None,
+            session_start: false,
+            trust: false,
+            allow_dirty: false,
+        },
+        false,
+        &mut input,
+        &mut output,
+        HydrateRunOverrides {
+            grove_home: Some(home.root.as_path()),
+            path_env: Some(new_path.as_os_str()),
+            before_npm_workspace_resolve: None,
+            after_install: None,
+            after_trust_evaluation: Some(&mut expire_deadline),
+        },
+    )
+    .expect("a deadline expiry returns an outcome");
+    assert!(outcome.timed_out, "the run must stop on the deadline");
+    assert_eq!(
+        recorded_untrusted_pr(&gitdir),
+        Some(true),
+        "the PR flag observed before the deadline must be recorded"
     );
 }
 
@@ -7555,12 +7690,11 @@ fn trust_confirmation_that_fails_before_the_receipt_keeps_the_untrusted_pr_flag(
     );
 }
 
-/// With no saved hook, a skip path that cannot record PR provenance must say so through an
-/// `Unverified` outcome instead of reporting Full Trust. A read-only gitdir lets the trust
-/// classification succeed and fails only the provenance write. A marker path that is a directory
-/// fails the classification itself, which must report a different reason.
-#[test]
-fn skip_path_without_a_saved_hook_reports_a_failed_provenance_write() {
+/// Runs the no-saved-hook skip path on an untrusted PR commit after `prepare` breaks something
+/// under the worktree's gitdir, and returns the `Unverified` reason it reports. `prepare` returns
+/// false when it cannot break anything (a privileged runner ignores file modes), and the helper
+/// then returns `None`.
+fn no_hook_skip_path_reason(name: &str, prepare: impl FnOnce(&Path) -> bool) -> Option<String> {
     use std::os::unix::fs::PermissionsExt;
 
     /// Restores the gitdir's mode so the temp dir can be removed even when an assertion fails.
@@ -7576,7 +7710,8 @@ fn skip_path_without_a_saved_hook_reports_a_failed_provenance_write() {
     let repo = TestRepo::new_with_origin("main");
     repo.commit_file(".gitignore", ".env\n", "gitignore");
     repo.git(&["push", "origin", "main"]);
-    let wt = repo.add_worktree("wt-no-hook-fail", "pr-no-hook-fail");
+    let branch = format!("pr-{name}");
+    let wt = repo.add_worktree(&format!("wt-{name}"), &branch);
     fs::write(wt.join("pr.txt"), "external pr change\n").expect("write pr file");
     git_ok(&wt, &["add", "pr.txt"]);
     git_ok(&wt, &["commit", "-m", "external pr commit"]);
@@ -7584,17 +7719,17 @@ fn skip_path_without_a_saved_hook_reports_a_failed_provenance_write() {
         &wt,
         &[
             "config",
-            "branch.pr-no-hook-fail.github-pr-owner-number",
+            &format!("branch.{branch}.github-pr-owner-number"),
             "evil:7",
         ],
     );
     let gitdir = worktree_gitdir(&wt);
-    let fake_bin = home_tmp.path().join("bin-no-hook-fail");
+    let fake_bin = home_tmp.path().join(format!("bin-{name}"));
     fs::create_dir_all(&fake_bin).expect("create fake bin");
     enroll_repo(
         &home,
         &repo,
-        "no-hook-fail-repo-0001",
+        &format!("{name}-repo-0001"),
         vec![fake_bin.clone()],
         HydrateConfigPatch::default(),
     );
@@ -7603,49 +7738,65 @@ fn skip_path_without_a_saved_hook_reports_a_failed_provenance_write() {
         ("GROVE_HOME", Some(home.root.as_os_str())),
         ("PATH", Some(&new_path)),
     ]);
-    let head = git_ok(&wt, &["rev-parse", "HEAD"]);
-    let hook = || {
-        let mut input = std::io::Cursor::new(Vec::new());
-        let mut output = Vec::new();
-        run_hydrate_with_io(
-            &HydrateOptions {
-                target_path: Some(wt.clone()),
-                global_repo: None,
-                quiet: true,
-                git_post_checkout: Some((head.clone(), head.clone(), "0".to_string())),
-                session_start: false,
-                trust: false,
-                allow_dirty: false,
-            },
-            false,
-            &mut input,
-            &mut output,
-        )
-        .expect("hook mode never errors")
-    };
-    let unverified_reason = |out: grove::hydrate::HydrateOutcome| match out.trust_state {
-        TrustState::Unverified { reason } => reason,
-        other => panic!("a failed evaluation must not read as trusted, got {other:?}"),
-    };
-
-    // Classification succeeds, so only the provenance write can fail.
     let _restore = RestoreMode(gitdir.clone());
-    fs::set_permissions(&gitdir, fs::Permissions::from_mode(0o555)).expect("make gitdir read-only");
-    if fs::File::create(gitdir.join("write-probe")).is_ok() {
-        // Running as root: the mode does not block the write, so this path cannot be reached.
-        let _ = fs::remove_file(gitdir.join("write-probe"));
-        return;
+    if !prepare(&gitdir) {
+        return None;
     }
-    let reason = unverified_reason(hook());
+    let head = git_ok(&wt, &["rev-parse", "HEAD"]);
+    let mut input = std::io::Cursor::new(Vec::new());
+    let mut output = Vec::new();
+    let out = run_hydrate_with_io(
+        &HydrateOptions {
+            target_path: Some(wt.clone()),
+            global_repo: None,
+            quiet: true,
+            git_post_checkout: Some((head.clone(), head, "0".to_string())),
+            session_start: false,
+            trust: false,
+            allow_dirty: false,
+        },
+        false,
+        &mut input,
+        &mut output,
+    )
+    .expect("hook mode never errors");
+    match out.trust_state {
+        TrustState::Unverified { reason } => Some(reason),
+        other => panic!("a failed evaluation must not read as trusted, got {other:?}"),
+    }
+}
+
+/// With no saved hook, a skip path that cannot record PR provenance must say so through an
+/// `Unverified` outcome instead of reporting Full Trust. A read-only gitdir lets the trust
+/// classification succeed and fails only the provenance write.
+#[test]
+fn skip_path_without_a_saved_hook_reports_a_failed_provenance_write() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let reason = no_hook_skip_path_reason("no-hook-write-fail", |gitdir| {
+        fs::set_permissions(gitdir, fs::Permissions::from_mode(0o555))
+            .expect("make gitdir read-only");
+        // A privileged runner ignores the mode, so the write cannot be made to fail there.
+        let writable = fs::File::create(gitdir.join("write-probe")).is_ok();
+        let _ = fs::remove_file(gitdir.join("write-probe"));
+        !writable
+    });
+    let Some(reason) = reason else { return };
     assert!(
         reason.contains("could not record PR provenance"),
         "expected the provenance write failure, got: {reason}"
     );
-    fs::set_permissions(&gitdir, fs::Permissions::from_mode(0o755)).expect("restore gitdir");
+}
 
-    // A directory where the marker belongs fails the classification, before any write.
-    fs::create_dir(gitdir.join("grove-start.json")).expect("block the marker path");
-    let reason = unverified_reason(hook());
+/// A marker path that is a directory fails the trust classification itself, before any write, and
+/// that must not read as a failed provenance write.
+#[test]
+fn skip_path_without_a_saved_hook_reports_a_failed_classification_apart_from_a_failed_write() {
+    let reason = no_hook_skip_path_reason("no-hook-classify-fail", |gitdir| {
+        fs::create_dir(gitdir.join("grove-start.json")).expect("block the marker path");
+        true
+    })
+    .expect("blocking the marker path works for every user");
     assert!(
         reason.contains("could not evaluate trust")
             && !reason.contains("could not record PR provenance"),

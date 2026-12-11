@@ -7354,6 +7354,7 @@ pub struct HydrateRunOverrides<'a> {
     pub path_env: Option<&'a OsStr>,
     pub before_npm_workspace_resolve: Option<&'a mut dyn FnMut(&mut Instant)>,
     pub after_install: Option<&'a mut dyn FnMut(&mut Instant)>,
+    pub after_trust_evaluation: Option<&'a mut dyn FnMut(&mut Instant)>,
 }
 
 /// Testable entrypoint for [`run_hydrate`] accepting explicit TTY state and I/O streams
@@ -7852,7 +7853,33 @@ fn run_hydrate_with_io_inner(
         current_worktreeinclude_hash: hashes_opt.and_then(|h| h.worktreeinclude_hash.clone()),
     })?;
 
+    // Recorded before `--trust` can turn the state into FullTrust, so a confirmed PR stays flagged.
+    // A previously Full-Trust worktree reports the same PR signal as `BlockedTrustDowngrade`.
+    let evaluated_untrusted_pr = trust_state_observed_untrusted_pr(&trust_state);
+
+    if let Some(hook) = overrides
+        .as_mut()
+        .and_then(|o| o.after_trust_evaluation.as_deref_mut())
+    {
+        hook(&mut deadline);
+    }
     if Instant::now() >= deadline {
+        // The observation is kept even though the run stops here, or a PR commit later pushed to a
+        // trusted remote branch would read as Full Trust. `worktree.lock` is already held.
+        if evaluated_untrusted_pr {
+            if let Err(err) = update_start_marker(
+                &git,
+                &common_dir,
+                &gitdir,
+                &head_oid,
+                &baseline,
+                false,
+                true,
+                false,
+            ) {
+                warnings.push(format!("could not record PR provenance: {err}"));
+            }
+        }
         return Ok(make_timed_out(
             trust_state,
             None,
@@ -7861,10 +7888,6 @@ fn run_hydrate_with_io_inner(
             "after trust evaluation",
         ));
     }
-
-    // Recorded before `--trust` can turn the state into FullTrust, so a confirmed PR stays flagged.
-    // A previously Full-Trust worktree reports the same PR signal as `BlockedTrustDowngrade`.
-    let evaluated_untrusted_pr = trust_state_observed_untrusted_pr(&trust_state);
 
     // Interactive TTY `--trust` confirmation & `grove-trusted.json` receipt writing (§6.4).
     let mut reanchored_start_on_trust = false;
@@ -8519,8 +8542,7 @@ fn run_hydrate_with_io_inner(
             &pre_install_tracked_extras,
             &same_root_npm_peers,
             &|| ensure_head_unchanged(&git, &gitdir, &head_oid),
-        );
-        let install_res = install_res?;
+        )?;
 
         // If a successful npm install committed a backup (or cleared workspace `node_modules`),
         // immediately synchronize in-memory `marker.ecosystem_hashes` with `commit()`'s on-disk
@@ -8639,6 +8661,9 @@ fn run_hydrate_with_io_inner(
 
         match install_res.outcome {
             InstallOutcome::Success => {
+                // The last installer has no later pre-check, so compare HEAD again before the
+                // fingerprint is published and the approved trust state is returned.
+                ensure_head_unchanged(&git, &gitdir, &head_oid)?;
                 if let Some(sig) = SignalTrapGuard::take_signal() {
                     timed_out = true;
                     warnings.push(format!(
@@ -12028,6 +12053,7 @@ mod tests {
                 path_env: Some(test_path.as_os_str()),
                 before_npm_workspace_resolve: None,
                 after_install: None,
+                after_trust_evaluation: None,
             }),
         )
         .expect("initial hydrate on rev A");
@@ -12065,6 +12091,7 @@ mod tests {
                 path_env: Some(test_path.as_os_str()),
                 before_npm_workspace_resolve: None,
                 after_install: Some(&mut expire_after_install),
+                after_trust_evaluation: None,
             }),
         )
         .expect("hydrate on rev B timing out after install");
@@ -12111,6 +12138,7 @@ mod tests {
                 path_env: Some(test_path.as_os_str()),
                 before_npm_workspace_resolve: None,
                 after_install: None,
+                after_trust_evaluation: None,
             }),
         )
         .expect("re-hydrate on rev A after invalidated marker");
