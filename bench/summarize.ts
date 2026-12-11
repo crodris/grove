@@ -112,5 +112,7 @@ for (const c of doc.cleanup) {
 }
 out();
 
+// Refuse other extensions, since replace() would return the input path and overwrite the raw results.
+if (!path.endsWith(".json")) throw new Error(`expected a .json results file, got ${path}`);
 writeFileSync(path.replace(/\.json$/, ".md"), lines.join("\n") + "\n");
 console.log(lines.join("\n"));

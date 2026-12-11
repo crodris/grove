@@ -68,6 +68,7 @@ Raw values are in the JSON `points` array.
 - **ready**: the worktree's own marker (`public/grove-bench-marker.txt`, content = a unique id) returned HTTP 200 from a dev server, at the expected URL or at any localhost port the dev command printed.
   `readySeconds` runs from the start of worktree creation to the first such response.
   Timeout 180 s, measured from creation start.
+  In grove scenarios the `grove ports --json` call runs inside that window, so it counts against grove.
 - **expectedServes**: after all three worktrees in a round finish, what answers at the URL the worktree expects.
   Expected port is the `PORT` grove assigned (read from `grove ports --json`), else the framework default (3000 for Next, 5173 for Vite).
   Values: `own`, `nothing`, or `other:<id>`.
@@ -109,7 +110,7 @@ Grove: `grove rm`, then `grove restore --apply <id>`, then compare the restored 
 - Next and Vite both move to another port when the default is busy, so in scenarios 1 and 2 a worktree is usually reachable at a printed URL but not at the default one.
   That is what `wrongTarget` and `defaultPortServes` measure.
 - Three simultaneous installs and servers compete for the same CPU, as they would for three agents.
-- This is one machine and one filesystem (APFS), 3 rounds.
+- Each platform is one machine and one filesystem (APFS on macOS, ext4 on Linux), 3 rounds.
   Nine points per cell do not support tail claims.
 - `time to ready` counts worktree creation, setup, and server start.
   It does not count the one-time `grove init --yes`.
@@ -140,6 +141,9 @@ That run could not measure cleanup, because `grove rm` refused every removal on 
 PR 14 fixed that, and this run replaces the first one.
 In its cleanup table `grove rm` exits 0 for both fixtures and `grove restore --apply` brings back the untracked file and the uncommitted edit.
 The gitignored `.env.local` is not restored, which the harness records as `gitignoredEnvLocalRestored: false`.
+
+In both result files the home directory name is replaced with `user` and the local network address with `<lan-ip>`, so the dev-server log tails carry no personal paths.
+No measured value was changed.
 
 ## Layout
 

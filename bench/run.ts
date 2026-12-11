@@ -402,6 +402,8 @@ async function cleanupCheck(fx: Fixture, origin: string) {
       wt = join(dir, "main-worktrees", branch);
       sh(["git", "worktree", "add", "-q", "-b", branch, wt], { cwd: main, env });
     }
+    // A failed `grove new` prints no path, and join("", ...) would write into the process cwd.
+    if (!wt || !existsSync(wt)) throw new Error(`cleanup ${kind}: no worktree at "${wt}"`);
     writeFileSync(join(wt, "untracked-note.txt"), NOTE);
     writeFileSync(join(wt, "README.md"), readFileSync(join(wt, "README.md"), "utf8") + EDIT);
     const diffBefore = sh(["git", "diff", "--stat"], { cwd: wt, env }).trim();
@@ -439,6 +441,8 @@ async function cleanupCheck(fx: Fixture, origin: string) {
           result.uncommittedEditRestored = editBack;
           result.gitignoredEnvLocalRestored = existsSync(join(restored, ".env.local"));
           result.filesLost = !(noteBack && editBack);
+        } else {
+          result.filesLost = true;
         }
       } else {
         result.filesLost = true;

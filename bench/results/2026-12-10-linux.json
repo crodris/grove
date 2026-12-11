@@ -34,8 +34,8 @@
       "grove",
       "grove-port-flag"
     ],
-    "workDir": "/home/crod/code/grove-bench-run/target/bench-work",
-    "sharedPnpmStore": "/home/crod/code/grove-bench-run/target/bench-work/pnpm-store"
+    "workDir": "/home/user/code/grove-bench-run/target/bench-work",
+    "sharedPnpmStore": "/home/user/code/grove-bench-run/target/bench-work/pnpm-store"
   },
   "fixtures": [
     {
@@ -69,7 +69,7 @@
       "step": "grove init --yes",
       "ms": 90.99311599999783,
       "code": 0,
-      "stderrTail": "ecycle scripts detected.\n\n[Worktree Sprawl & Recovery Disk Usage]\n  Worktrees (1 total): t3=0, claude=0, cursor=0, codex=0, fathom=0, grove=0, manual=1\n  Saved snapshots (/home/crod/code/grove-bench-run/target/bench-work/runs/next-hello/grove/r1/home/.grove-home/saved): 0 snapshot(s), 0 B (0 bytes)\n"
+      "stderrTail": "ecycle scripts detected.\n\n[Worktree Sprawl & Recovery Disk Usage]\n  Worktrees (1 total): t3=0, claude=0, cursor=0, codex=0, fathom=0, grove=0, manual=1\n  Saved snapshots (/home/user/code/grove-bench-run/target/bench-work/runs/next-hello/grove/r1/home/.grove-home/saved): 0 snapshot(s), 0 B (0 bytes)\n"
     },
     {
       "fixture": "next-hello",
@@ -78,7 +78,7 @@
       "step": "grove init --yes",
       "ms": 154.16136100000222,
       "code": 0,
-      "stderrTail": "ecycle scripts detected.\n\n[Worktree Sprawl & Recovery Disk Usage]\n  Worktrees (1 total): t3=0, claude=0, cursor=0, codex=0, fathom=0, grove=0, manual=1\n  Saved snapshots (/home/crod/code/grove-bench-run/target/bench-work/runs/next-hello/grove/r2/home/.grove-home/saved): 0 snapshot(s), 0 B (0 bytes)\n"
+      "stderrTail": "ecycle scripts detected.\n\n[Worktree Sprawl & Recovery Disk Usage]\n  Worktrees (1 total): t3=0, claude=0, cursor=0, codex=0, fathom=0, grove=0, manual=1\n  Saved snapshots (/home/user/code/grove-bench-run/target/bench-work/runs/next-hello/grove/r2/home/.grove-home/saved): 0 snapshot(s), 0 B (0 bytes)\n"
     },
     {
       "fixture": "next-hello",
@@ -87,7 +87,7 @@
       "step": "grove init --yes",
       "ms": 117.05438900000445,
       "code": 0,
-      "stderrTail": "ecycle scripts detected.\n\n[Worktree Sprawl & Recovery Disk Usage]\n  Worktrees (1 total): t3=0, claude=0, cursor=0, codex=0, fathom=0, grove=0, manual=1\n  Saved snapshots (/home/crod/code/grove-bench-run/target/bench-work/runs/next-hello/grove/r3/home/.grove-home/saved): 0 snapshot(s), 0 B (0 bytes)\n"
+      "stderrTail": "ecycle scripts detected.\n\n[Worktree Sprawl & Recovery Disk Usage]\n  Worktrees (1 total): t3=0, claude=0, cursor=0, codex=0, fathom=0, grove=0, manual=1\n  Saved snapshots (/home/user/code/grove-bench-run/target/bench-work/runs/next-hello/grove/r3/home/.grove-home/saved): 0 snapshot(s), 0 B (0 bytes)\n"
     },
     {
       "fixture": "vite-react-ts",
@@ -96,7 +96,7 @@
       "step": "grove init --yes",
       "ms": 83.82485299999826,
       "code": 0,
-      "stderrTail": "cle scripts detected.\n\n[Worktree Sprawl & Recovery Disk Usage]\n  Worktrees (1 total): t3=0, claude=0, cursor=0, codex=0, fathom=0, grove=0, manual=1\n  Saved snapshots (/home/crod/code/grove-bench-run/target/bench-work/runs/vite-react-ts/grove/r1/home/.grove-home/saved): 0 snapshot(s), 0 B (0 bytes)\n"
+      "stderrTail": "cle scripts detected.\n\n[Worktree Sprawl & Recovery Disk Usage]\n  Worktrees (1 total): t3=0, claude=0, cursor=0, codex=0, fathom=0, grove=0, manual=1\n  Saved snapshots (/home/user/code/grove-bench-run/target/bench-work/runs/vite-react-ts/grove/r1/home/.grove-home/saved): 0 snapshot(s), 0 B (0 bytes)\n"
     },
     {
       "fixture": "vite-react-ts",
@@ -105,7 +105,7 @@
       "step": "grove init --yes",
       "ms": 83.68196500001068,
       "code": 0,
-      "stderrTail": "s detected.\n\n[Worktree Sprawl & Recovery Disk Usage]\n  Worktrees (1 total): t3=0, claude=0, cursor=0, codex=0, fathom=0, grove=0, manual=1\n  Saved snapshots (/home/crod/code/grove-bench-run/target/bench-work/runs/vite-react-ts/grove-port-flag/r1/home/.grove-home/saved): 0 snapshot(s), 0 B (0 bytes)\n"
+      "stderrTail": "s detected.\n\n[Worktree Sprawl & Recovery Disk Usage]\n  Worktrees (1 total): t3=0, claude=0, cursor=0, codex=0, fathom=0, grove=0, manual=1\n  Saved snapshots (/home/user/code/grove-bench-run/target/bench-work/runs/vite-react-ts/grove-port-flag/r1/home/.grove-home/saved): 0 snapshot(s), 0 B (0 bytes)\n"
     },
     {
       "fixture": "vite-react-ts",
@@ -114,7 +114,7 @@
       "step": "grove init --yes",
       "ms": 83.25238900000113,
       "code": 0,
-      "stderrTail": "cle scripts detected.\n\n[Worktree Sprawl & Recovery Disk Usage]\n  Worktrees (1 total): t3=0, claude=0, cursor=0, codex=0, fathom=0, grove=0, manual=1\n  Saved snapshots (/home/crod/code/grove-bench-run/target/bench-work/runs/vite-react-ts/grove/r2/home/.grove-home/saved): 0 snapshot(s), 0 B (0 bytes)\n"
+      "stderrTail": "cle scripts detected.\n\n[Worktree Sprawl & Recovery Disk Usage]\n  Worktrees (1 total): t3=0, claude=0, cursor=0, codex=0, fathom=0, grove=0, manual=1\n  Saved snapshots (/home/user/code/grove-bench-run/target/bench-work/runs/vite-react-ts/grove/r2/home/.grove-home/saved): 0 snapshot(s), 0 B (0 bytes)\n"
     },
     {
       "fixture": "vite-react-ts",
@@ -123,7 +123,7 @@
       "step": "grove init --yes",
       "ms": 89.69264500000281,
       "code": 0,
-      "stderrTail": "s detected.\n\n[Worktree Sprawl & Recovery Disk Usage]\n  Worktrees (1 total): t3=0, claude=0, cursor=0, codex=0, fathom=0, grove=0, manual=1\n  Saved snapshots (/home/crod/code/grove-bench-run/target/bench-work/runs/vite-react-ts/grove-port-flag/r2/home/.grove-home/saved): 0 snapshot(s), 0 B (0 bytes)\n"
+      "stderrTail": "s detected.\n\n[Worktree Sprawl & Recovery Disk Usage]\n  Worktrees (1 total): t3=0, claude=0, cursor=0, codex=0, fathom=0, grove=0, manual=1\n  Saved snapshots (/home/user/code/grove-bench-run/target/bench-work/runs/vite-react-ts/grove-port-flag/r2/home/.grove-home/saved): 0 snapshot(s), 0 B (0 bytes)\n"
     },
     {
       "fixture": "vite-react-ts",
@@ -132,7 +132,7 @@
       "step": "grove init --yes",
       "ms": 88.07083900000725,
       "code": 0,
-      "stderrTail": "cle scripts detected.\n\n[Worktree Sprawl & Recovery Disk Usage]\n  Worktrees (1 total): t3=0, claude=0, cursor=0, codex=0, fathom=0, grove=0, manual=1\n  Saved snapshots (/home/crod/code/grove-bench-run/target/bench-work/runs/vite-react-ts/grove/r3/home/.grove-home/saved): 0 snapshot(s), 0 B (0 bytes)\n"
+      "stderrTail": "cle scripts detected.\n\n[Worktree Sprawl & Recovery Disk Usage]\n  Worktrees (1 total): t3=0, claude=0, cursor=0, codex=0, fathom=0, grove=0, manual=1\n  Saved snapshots (/home/user/code/grove-bench-run/target/bench-work/runs/vite-react-ts/grove/r3/home/.grove-home/saved): 0 snapshot(s), 0 B (0 bytes)\n"
     },
     {
       "fixture": "vite-react-ts",
@@ -141,7 +141,7 @@
       "step": "grove init --yes",
       "ms": 83.72309800000221,
       "code": 0,
-      "stderrTail": "s detected.\n\n[Worktree Sprawl & Recovery Disk Usage]\n  Worktrees (1 total): t3=0, claude=0, cursor=0, codex=0, fathom=0, grove=0, manual=1\n  Saved snapshots (/home/crod/code/grove-bench-run/target/bench-work/runs/vite-react-ts/grove-port-flag/r3/home/.grove-home/saved): 0 snapshot(s), 0 B (0 bytes)\n"
+      "stderrTail": "s detected.\n\n[Worktree Sprawl & Recovery Disk Usage]\n  Worktrees (1 total): t3=0, claude=0, cursor=0, codex=0, fathom=0, grove=0, manual=1\n  Saved snapshots (/home/user/code/grove-bench-run/target/bench-work/runs/vite-react-ts/grove-port-flag/r3/home/.grove-home/saved): 0 snapshot(s), 0 B (0 bytes)\n"
     }
   ],
   "points": [
@@ -152,7 +152,7 @@
       "index": 0,
       "id": "next-hello-plain-r1-wt0",
       "branch": "bench-plain-r1-wt0",
-      "path": "/home/crod/code/grove-bench-run/target/bench-work/runs/next-hello/plain/r1/main-worktrees/bench-plain-r1-wt0",
+      "path": "/home/user/code/grove-bench-run/target/bench-work/runs/next-hello/plain/r1/main-worktrees/bench-plain-r1-wt0",
       "steps": [
         {
           "name": "git worktree add",
@@ -178,7 +178,7 @@
       "defaultPortServes": "other:next-hello-plain-r1-wt1",
       "failureReason": null,
       "devExit": null,
-      "logTail": "  Content-addressable store is at: /home/crod/code/grove-bench-run/target/bench-work/pnpm-store/v11\n  Virtual store is at:             node_modules/.pnpm\n✓ Lockfile passes supply-chain policies (76 entries in 3.4s)\nLockfile is up to date, resolution step is skipped\nPackages: +33\n+++++++++++++++++++++++++++++++++\nProgress: resolved 33, reused 33, downloaded 0, added 33, done\n\ndependencies:\n+ next 16.5.1\n+ react 18.3.1\n+ react-dom 18.3.1\n\ndevDependencies:\n+ @types/node 20.10.8\n+ @types/react 18.2.47\n+ @types/react-dom 18.2.18\n+ typescript 5.9.3\n\nDone in 3.4s using pnpm v12.11.2\n$ next dev --turbopack\n⚠ Port 3000 is in use by an unknown process, using available port 3001 instead.\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3001\n- Network:       http://10.255.255.254:3001\n✓ Ready in 246ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 29ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
+      "logTail": "  Content-addressable store is at: /home/user/code/grove-bench-run/target/bench-work/pnpm-store/v11\n  Virtual store is at:             node_modules/.pnpm\n✓ Lockfile passes supply-chain policies (76 entries in 3.4s)\nLockfile is up to date, resolution step is skipped\nPackages: +33\n+++++++++++++++++++++++++++++++++\nProgress: resolved 33, reused 33, downloaded 0, added 33, done\n\ndependencies:\n+ next 16.5.1\n+ react 18.3.1\n+ react-dom 18.3.1\n\ndevDependencies:\n+ @types/node 20.10.8\n+ @types/react 18.2.47\n+ @types/react-dom 18.2.18\n+ typescript 5.9.3\n\nDone in 3.4s using pnpm v12.11.2\n$ next dev --turbopack\n⚠ Port 3000 is in use by an unknown process, using available port 3001 instead.\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3001\n- Network:       http://10.255.255.254:3001\n✓ Ready in 246ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 29ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
     },
     {
       "fixture": "next-hello",
@@ -187,7 +187,7 @@
       "index": 1,
       "id": "next-hello-plain-r1-wt1",
       "branch": "bench-plain-r1-wt1",
-      "path": "/home/crod/code/grove-bench-run/target/bench-work/runs/next-hello/plain/r1/main-worktrees/bench-plain-r1-wt1",
+      "path": "/home/user/code/grove-bench-run/target/bench-work/runs/next-hello/plain/r1/main-worktrees/bench-plain-r1-wt1",
       "steps": [
         {
           "name": "git worktree add",
@@ -213,7 +213,7 @@
       "defaultPortServes": "own",
       "failureReason": null,
       "devExit": null,
-      "logTail": "ckages are hard linked from the content-addressable store to the virtual store.\n  Content-addressable store is at: /home/crod/code/grove-bench-run/target/bench-work/pnpm-store/v11\n  Virtual store is at:             node_modules/.pnpm\n✓ Lockfile passes supply-chain policies (76 entries in 2.9s)\nLockfile is up to date, resolution step is skipped\nPackages: +33\n+++++++++++++++++++++++++++++++++\nProgress: resolved 33, reused 33, downloaded 0, added 33, done\n\ndependencies:\n+ next 16.5.1\n+ react 18.3.1\n+ react-dom 18.3.1\n\ndevDependencies:\n+ @types/node 20.10.8\n+ @types/react 18.2.47\n+ @types/react-dom 18.2.18\n+ typescript 5.9.3\n\nDone in 2.9s using pnpm v12.11.2\n$ next dev --turbopack\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3000\n- Network:       http://10.255.255.254:3000\n✓ Ready in 176ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 33ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
+      "logTail": "ckages are hard linked from the content-addressable store to the virtual store.\n  Content-addressable store is at: /home/user/code/grove-bench-run/target/bench-work/pnpm-store/v11\n  Virtual store is at:             node_modules/.pnpm\n✓ Lockfile passes supply-chain policies (76 entries in 2.9s)\nLockfile is up to date, resolution step is skipped\nPackages: +33\n+++++++++++++++++++++++++++++++++\nProgress: resolved 33, reused 33, downloaded 0, added 33, done\n\ndependencies:\n+ next 16.5.1\n+ react 18.3.1\n+ react-dom 18.3.1\n\ndevDependencies:\n+ @types/node 20.10.8\n+ @types/react 18.2.47\n+ @types/react-dom 18.2.18\n+ typescript 5.9.3\n\nDone in 2.9s using pnpm v12.11.2\n$ next dev --turbopack\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3000\n- Network:       http://10.255.255.254:3000\n✓ Ready in 176ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 33ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
     },
     {
       "fixture": "next-hello",
@@ -222,7 +222,7 @@
       "index": 2,
       "id": "next-hello-plain-r1-wt2",
       "branch": "bench-plain-r1-wt2",
-      "path": "/home/crod/code/grove-bench-run/target/bench-work/runs/next-hello/plain/r1/main-worktrees/bench-plain-r1-wt2",
+      "path": "/home/user/code/grove-bench-run/target/bench-work/runs/next-hello/plain/r1/main-worktrees/bench-plain-r1-wt2",
       "steps": [
         {
           "name": "git worktree add",
@@ -248,7 +248,7 @@
       "defaultPortServes": "other:next-hello-plain-r1-wt1",
       "failureReason": null,
       "devExit": null,
-      "logTail": "  Content-addressable store is at: /home/crod/code/grove-bench-run/target/bench-work/pnpm-store/v11\n  Virtual store is at:             node_modules/.pnpm\n✓ Lockfile passes supply-chain policies (76 entries in 3.4s)\nLockfile is up to date, resolution step is skipped\nPackages: +33\n+++++++++++++++++++++++++++++++++\nProgress: resolved 33, reused 33, downloaded 0, added 33, done\n\ndependencies:\n+ next 16.5.1\n+ react 18.3.1\n+ react-dom 18.3.1\n\ndevDependencies:\n+ @types/node 20.10.8\n+ @types/react 18.2.47\n+ @types/react-dom 18.2.18\n+ typescript 5.9.3\n\nDone in 3.5s using pnpm v12.11.2\n$ next dev --turbopack\n⚠ Port 3000 is in use by an unknown process, using available port 3002 instead.\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3002\n- Network:       http://10.255.255.254:3002\n✓ Ready in 209ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 29ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
+      "logTail": "  Content-addressable store is at: /home/user/code/grove-bench-run/target/bench-work/pnpm-store/v11\n  Virtual store is at:             node_modules/.pnpm\n✓ Lockfile passes supply-chain policies (76 entries in 3.4s)\nLockfile is up to date, resolution step is skipped\nPackages: +33\n+++++++++++++++++++++++++++++++++\nProgress: resolved 33, reused 33, downloaded 0, added 33, done\n\ndependencies:\n+ next 16.5.1\n+ react 18.3.1\n+ react-dom 18.3.1\n\ndevDependencies:\n+ @types/node 20.10.8\n+ @types/react 18.2.47\n+ @types/react-dom 18.2.18\n+ typescript 5.9.3\n\nDone in 3.5s using pnpm v12.11.2\n$ next dev --turbopack\n⚠ Port 3000 is in use by an unknown process, using available port 3002 instead.\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3002\n- Network:       http://10.255.255.254:3002\n✓ Ready in 209ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 29ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
     },
     {
       "fixture": "next-hello",
@@ -257,7 +257,7 @@
       "index": 0,
       "id": "next-hello-manual-r1-wt0",
       "branch": "bench-manual-r1-wt0",
-      "path": "/home/crod/code/grove-bench-run/target/bench-work/runs/next-hello/manual/r1/main-worktrees/bench-manual-r1-wt0",
+      "path": "/home/user/code/grove-bench-run/target/bench-work/runs/next-hello/manual/r1/main-worktrees/bench-manual-r1-wt0",
       "steps": [
         {
           "name": "git worktree add",
@@ -302,7 +302,7 @@
       "index": 1,
       "id": "next-hello-manual-r1-wt1",
       "branch": "bench-manual-r1-wt1",
-      "path": "/home/crod/code/grove-bench-run/target/bench-work/runs/next-hello/manual/r1/main-worktrees/bench-manual-r1-wt1",
+      "path": "/home/user/code/grove-bench-run/target/bench-work/runs/next-hello/manual/r1/main-worktrees/bench-manual-r1-wt1",
       "steps": [
         {
           "name": "git worktree add",
@@ -347,7 +347,7 @@
       "index": 2,
       "id": "next-hello-manual-r1-wt2",
       "branch": "bench-manual-r1-wt2",
-      "path": "/home/crod/code/grove-bench-run/target/bench-work/runs/next-hello/manual/r1/main-worktrees/bench-manual-r1-wt2",
+      "path": "/home/user/code/grove-bench-run/target/bench-work/runs/next-hello/manual/r1/main-worktrees/bench-manual-r1-wt2",
       "steps": [
         {
           "name": "git worktree add",
@@ -392,7 +392,7 @@
       "index": 0,
       "id": "next-hello-grove-r1-wt0",
       "branch": "bench-grove-r1-wt0",
-      "path": "/home/crod/code/grove-bench-run/target/bench-work/runs/next-hello/grove/r1/main-worktrees/bench-grove-r1-wt0",
+      "path": "/home/user/code/grove-bench-run/target/bench-work/runs/next-hello/grove/r1/main-worktrees/bench-grove-r1-wt0",
       "steps": [
         {
           "name": "grove new",
@@ -427,7 +427,7 @@
       "index": 1,
       "id": "next-hello-grove-r1-wt1",
       "branch": "bench-grove-r1-wt1",
-      "path": "/home/crod/code/grove-bench-run/target/bench-work/runs/next-hello/grove/r1/main-worktrees/bench-grove-r1-wt1",
+      "path": "/home/user/code/grove-bench-run/target/bench-work/runs/next-hello/grove/r1/main-worktrees/bench-grove-r1-wt1",
       "steps": [
         {
           "name": "grove new",
@@ -462,7 +462,7 @@
       "index": 2,
       "id": "next-hello-grove-r1-wt2",
       "branch": "bench-grove-r1-wt2",
-      "path": "/home/crod/code/grove-bench-run/target/bench-work/runs/next-hello/grove/r1/main-worktrees/bench-grove-r1-wt2",
+      "path": "/home/user/code/grove-bench-run/target/bench-work/runs/next-hello/grove/r1/main-worktrees/bench-grove-r1-wt2",
       "steps": [
         {
           "name": "grove new",
@@ -497,7 +497,7 @@
       "index": 0,
       "id": "next-hello-manual-r2-wt0",
       "branch": "bench-manual-r2-wt0",
-      "path": "/home/crod/code/grove-bench-run/target/bench-work/runs/next-hello/manual/r2/main-worktrees/bench-manual-r2-wt0",
+      "path": "/home/user/code/grove-bench-run/target/bench-work/runs/next-hello/manual/r2/main-worktrees/bench-manual-r2-wt0",
       "steps": [
         {
           "name": "git worktree add",
@@ -542,7 +542,7 @@
       "index": 1,
       "id": "next-hello-manual-r2-wt1",
       "branch": "bench-manual-r2-wt1",
-      "path": "/home/crod/code/grove-bench-run/target/bench-work/runs/next-hello/manual/r2/main-worktrees/bench-manual-r2-wt1",
+      "path": "/home/user/code/grove-bench-run/target/bench-work/runs/next-hello/manual/r2/main-worktrees/bench-manual-r2-wt1",
       "steps": [
         {
           "name": "git worktree add",
@@ -587,7 +587,7 @@
       "index": 2,
       "id": "next-hello-manual-r2-wt2",
       "branch": "bench-manual-r2-wt2",
-      "path": "/home/crod/code/grove-bench-run/target/bench-work/runs/next-hello/manual/r2/main-worktrees/bench-manual-r2-wt2",
+      "path": "/home/user/code/grove-bench-run/target/bench-work/runs/next-hello/manual/r2/main-worktrees/bench-manual-r2-wt2",
       "steps": [
         {
           "name": "git worktree add",
@@ -632,7 +632,7 @@
       "index": 0,
       "id": "next-hello-grove-r2-wt0",
       "branch": "bench-grove-r2-wt0",
-      "path": "/home/crod/code/grove-bench-run/target/bench-work/runs/next-hello/grove/r2/main-worktrees/bench-grove-r2-wt0",
+      "path": "/home/user/code/grove-bench-run/target/bench-work/runs/next-hello/grove/r2/main-worktrees/bench-grove-r2-wt0",
       "steps": [
         {
           "name": "grove new",
@@ -667,7 +667,7 @@
       "index": 1,
       "id": "next-hello-grove-r2-wt1",
       "branch": "bench-grove-r2-wt1",
-      "path": "/home/crod/code/grove-bench-run/target/bench-work/runs/next-hello/grove/r2/main-worktrees/bench-grove-r2-wt1",
+      "path": "/home/user/code/grove-bench-run/target/bench-work/runs/next-hello/grove/r2/main-worktrees/bench-grove-r2-wt1",
       "steps": [
         {
           "name": "grove new",
@@ -702,7 +702,7 @@
       "index": 2,
       "id": "next-hello-grove-r2-wt2",
       "branch": "bench-grove-r2-wt2",
-      "path": "/home/crod/code/grove-bench-run/target/bench-work/runs/next-hello/grove/r2/main-worktrees/bench-grove-r2-wt2",
+      "path": "/home/user/code/grove-bench-run/target/bench-work/runs/next-hello/grove/r2/main-worktrees/bench-grove-r2-wt2",
       "steps": [
         {
           "name": "grove new",
@@ -737,7 +737,7 @@
       "index": 0,
       "id": "next-hello-plain-r2-wt0",
       "branch": "bench-plain-r2-wt0",
-      "path": "/home/crod/code/grove-bench-run/target/bench-work/runs/next-hello/plain/r2/main-worktrees/bench-plain-r2-wt0",
+      "path": "/home/user/code/grove-bench-run/target/bench-work/runs/next-hello/plain/r2/main-worktrees/bench-plain-r2-wt0",
       "steps": [
         {
           "name": "git worktree add",
@@ -763,7 +763,7 @@
       "defaultPortServes": "other:next-hello-plain-r2-wt2",
       "failureReason": null,
       "devExit": null,
-      "logTail": "  Content-addressable store is at: /home/crod/code/grove-bench-run/target/bench-work/pnpm-store/v11\n  Virtual store is at:             node_modules/.pnpm\n✓ Lockfile passes supply-chain policies (76 entries in 3.4s)\nLockfile is up to date, resolution step is skipped\nPackages: +33\n+++++++++++++++++++++++++++++++++\nProgress: resolved 33, reused 33, downloaded 0, added 33, done\n\ndependencies:\n+ next 16.5.1\n+ react 18.3.1\n+ react-dom 18.3.1\n\ndevDependencies:\n+ @types/node 20.10.8\n+ @types/react 18.2.47\n+ @types/react-dom 18.2.18\n+ typescript 5.9.3\n\nDone in 3.4s using pnpm v12.11.2\n$ next dev --turbopack\n⚠ Port 3000 is in use by an unknown process, using available port 3001 instead.\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3001\n- Network:       http://10.255.255.254:3001\n✓ Ready in 282ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 28ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
+      "logTail": "  Content-addressable store is at: /home/user/code/grove-bench-run/target/bench-work/pnpm-store/v11\n  Virtual store is at:             node_modules/.pnpm\n✓ Lockfile passes supply-chain policies (76 entries in 3.4s)\nLockfile is up to date, resolution step is skipped\nPackages: +33\n+++++++++++++++++++++++++++++++++\nProgress: resolved 33, reused 33, downloaded 0, added 33, done\n\ndependencies:\n+ next 16.5.1\n+ react 18.3.1\n+ react-dom 18.3.1\n\ndevDependencies:\n+ @types/node 20.10.8\n+ @types/react 18.2.47\n+ @types/react-dom 18.2.18\n+ typescript 5.9.3\n\nDone in 3.4s using pnpm v12.11.2\n$ next dev --turbopack\n⚠ Port 3000 is in use by an unknown process, using available port 3001 instead.\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3001\n- Network:       http://10.255.255.254:3001\n✓ Ready in 282ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 28ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
     },
     {
       "fixture": "next-hello",
@@ -772,7 +772,7 @@
       "index": 1,
       "id": "next-hello-plain-r2-wt1",
       "branch": "bench-plain-r2-wt1",
-      "path": "/home/crod/code/grove-bench-run/target/bench-work/runs/next-hello/plain/r2/main-worktrees/bench-plain-r2-wt1",
+      "path": "/home/user/code/grove-bench-run/target/bench-work/runs/next-hello/plain/r2/main-worktrees/bench-plain-r2-wt1",
       "steps": [
         {
           "name": "git worktree add",
@@ -798,7 +798,7 @@
       "defaultPortServes": "other:next-hello-plain-r2-wt2",
       "failureReason": null,
       "devExit": null,
-      "logTail": "  Content-addressable store is at: /home/crod/code/grove-bench-run/target/bench-work/pnpm-store/v11\n  Virtual store is at:             node_modules/.pnpm\n✓ Lockfile passes supply-chain policies (76 entries in 3.4s)\nLockfile is up to date, resolution step is skipped\nPackages: +33\n+++++++++++++++++++++++++++++++++\nProgress: resolved 33, reused 33, downloaded 0, added 33, done\n\ndependencies:\n+ next 16.5.1\n+ react 18.3.1\n+ react-dom 18.3.1\n\ndevDependencies:\n+ @types/node 20.10.8\n+ @types/react 18.2.47\n+ @types/react-dom 18.2.18\n+ typescript 5.9.3\n\nDone in 3.4s using pnpm v12.11.2\n$ next dev --turbopack\n⚠ Port 3000 is in use by an unknown process, using available port 3002 instead.\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3002\n- Network:       http://10.255.255.254:3002\n✓ Ready in 265ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 28ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
+      "logTail": "  Content-addressable store is at: /home/user/code/grove-bench-run/target/bench-work/pnpm-store/v11\n  Virtual store is at:             node_modules/.pnpm\n✓ Lockfile passes supply-chain policies (76 entries in 3.4s)\nLockfile is up to date, resolution step is skipped\nPackages: +33\n+++++++++++++++++++++++++++++++++\nProgress: resolved 33, reused 33, downloaded 0, added 33, done\n\ndependencies:\n+ next 16.5.1\n+ react 18.3.1\n+ react-dom 18.3.1\n\ndevDependencies:\n+ @types/node 20.10.8\n+ @types/react 18.2.47\n+ @types/react-dom 18.2.18\n+ typescript 5.9.3\n\nDone in 3.4s using pnpm v12.11.2\n$ next dev --turbopack\n⚠ Port 3000 is in use by an unknown process, using available port 3002 instead.\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3002\n- Network:       http://10.255.255.254:3002\n✓ Ready in 265ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 28ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
     },
     {
       "fixture": "next-hello",
@@ -807,7 +807,7 @@
       "index": 2,
       "id": "next-hello-plain-r2-wt2",
       "branch": "bench-plain-r2-wt2",
-      "path": "/home/crod/code/grove-bench-run/target/bench-work/runs/next-hello/plain/r2/main-worktrees/bench-plain-r2-wt2",
+      "path": "/home/user/code/grove-bench-run/target/bench-work/runs/next-hello/plain/r2/main-worktrees/bench-plain-r2-wt2",
       "steps": [
         {
           "name": "git worktree add",
@@ -833,7 +833,7 @@
       "defaultPortServes": "own",
       "failureReason": null,
       "devExit": null,
-      "logTail": "ckages are hard linked from the content-addressable store to the virtual store.\n  Content-addressable store is at: /home/crod/code/grove-bench-run/target/bench-work/pnpm-store/v11\n  Virtual store is at:             node_modules/.pnpm\n✓ Lockfile passes supply-chain policies (76 entries in 3.2s)\nLockfile is up to date, resolution step is skipped\nPackages: +33\n+++++++++++++++++++++++++++++++++\nProgress: resolved 33, reused 33, downloaded 0, added 33, done\n\ndependencies:\n+ next 16.5.1\n+ react 18.3.1\n+ react-dom 18.3.1\n\ndevDependencies:\n+ @types/node 20.10.8\n+ @types/react 18.2.47\n+ @types/react-dom 18.2.18\n+ typescript 5.9.3\n\nDone in 3.2s using pnpm v12.11.2\n$ next dev --turbopack\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3000\n- Network:       http://10.255.255.254:3000\n✓ Ready in 173ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 34ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
+      "logTail": "ckages are hard linked from the content-addressable store to the virtual store.\n  Content-addressable store is at: /home/user/code/grove-bench-run/target/bench-work/pnpm-store/v11\n  Virtual store is at:             node_modules/.pnpm\n✓ Lockfile passes supply-chain policies (76 entries in 3.2s)\nLockfile is up to date, resolution step is skipped\nPackages: +33\n+++++++++++++++++++++++++++++++++\nProgress: resolved 33, reused 33, downloaded 0, added 33, done\n\ndependencies:\n+ next 16.5.1\n+ react 18.3.1\n+ react-dom 18.3.1\n\ndevDependencies:\n+ @types/node 20.10.8\n+ @types/react 18.2.47\n+ @types/react-dom 18.2.18\n+ typescript 5.9.3\n\nDone in 3.2s using pnpm v12.11.2\n$ next dev --turbopack\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3000\n- Network:       http://10.255.255.254:3000\n✓ Ready in 173ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 34ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
     },
     {
       "fixture": "next-hello",
@@ -842,7 +842,7 @@
       "index": 0,
       "id": "next-hello-grove-r3-wt0",
       "branch": "bench-grove-r3-wt0",
-      "path": "/home/crod/code/grove-bench-run/target/bench-work/runs/next-hello/grove/r3/main-worktrees/bench-grove-r3-wt0",
+      "path": "/home/user/code/grove-bench-run/target/bench-work/runs/next-hello/grove/r3/main-worktrees/bench-grove-r3-wt0",
       "steps": [
         {
           "name": "grove new",
@@ -877,7 +877,7 @@
       "index": 1,
       "id": "next-hello-grove-r3-wt1",
       "branch": "bench-grove-r3-wt1",
-      "path": "/home/crod/code/grove-bench-run/target/bench-work/runs/next-hello/grove/r3/main-worktrees/bench-grove-r3-wt1",
+      "path": "/home/user/code/grove-bench-run/target/bench-work/runs/next-hello/grove/r3/main-worktrees/bench-grove-r3-wt1",
       "steps": [
         {
           "name": "grove new",
@@ -912,7 +912,7 @@
       "index": 2,
       "id": "next-hello-grove-r3-wt2",
       "branch": "bench-grove-r3-wt2",
-      "path": "/home/crod/code/grove-bench-run/target/bench-work/runs/next-hello/grove/r3/main-worktrees/bench-grove-r3-wt2",
+      "path": "/home/user/code/grove-bench-run/target/bench-work/runs/next-hello/grove/r3/main-worktrees/bench-grove-r3-wt2",
       "steps": [
         {
           "name": "grove new",
@@ -947,7 +947,7 @@
       "index": 0,
       "id": "next-hello-plain-r3-wt0",
       "branch": "bench-plain-r3-wt0",
-      "path": "/home/crod/code/grove-bench-run/target/bench-work/runs/next-hello/plain/r3/main-worktrees/bench-plain-r3-wt0",
+      "path": "/home/user/code/grove-bench-run/target/bench-work/runs/next-hello/plain/r3/main-worktrees/bench-plain-r3-wt0",
       "steps": [
         {
           "name": "git worktree add",
@@ -973,7 +973,7 @@
       "defaultPortServes": "other:next-hello-plain-r3-wt2",
       "failureReason": null,
       "devExit": null,
-      "logTail": "  Content-addressable store is at: /home/crod/code/grove-bench-run/target/bench-work/pnpm-store/v11\n  Virtual store is at:             node_modules/.pnpm\n✓ Lockfile passes supply-chain policies (76 entries in 3.6s)\nLockfile is up to date, resolution step is skipped\nPackages: +33\n+++++++++++++++++++++++++++++++++\nProgress: resolved 33, reused 33, downloaded 0, added 33, done\n\ndependencies:\n+ next 16.5.1\n+ react 18.3.1\n+ react-dom 18.3.1\n\ndevDependencies:\n+ @types/node 20.10.8\n+ @types/react 18.2.47\n+ @types/react-dom 18.2.18\n+ typescript 5.9.3\n\nDone in 3.6s using pnpm v12.11.2\n$ next dev --turbopack\n⚠ Port 3000 is in use by an unknown process, using available port 3002 instead.\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3002\n- Network:       http://10.255.255.254:3002\n✓ Ready in 182ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 36ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
+      "logTail": "  Content-addressable store is at: /home/user/code/grove-bench-run/target/bench-work/pnpm-store/v11\n  Virtual store is at:             node_modules/.pnpm\n✓ Lockfile passes supply-chain policies (76 entries in 3.6s)\nLockfile is up to date, resolution step is skipped\nPackages: +33\n+++++++++++++++++++++++++++++++++\nProgress: resolved 33, reused 33, downloaded 0, added 33, done\n\ndependencies:\n+ next 16.5.1\n+ react 18.3.1\n+ react-dom 18.3.1\n\ndevDependencies:\n+ @types/node 20.10.8\n+ @types/react 18.2.47\n+ @types/react-dom 18.2.18\n+ typescript 5.9.3\n\nDone in 3.6s using pnpm v12.11.2\n$ next dev --turbopack\n⚠ Port 3000 is in use by an unknown process, using available port 3002 instead.\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3002\n- Network:       http://10.255.255.254:3002\n✓ Ready in 182ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 36ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
     },
     {
       "fixture": "next-hello",
@@ -982,7 +982,7 @@
       "index": 1,
       "id": "next-hello-plain-r3-wt1",
       "branch": "bench-plain-r3-wt1",
-      "path": "/home/crod/code/grove-bench-run/target/bench-work/runs/next-hello/plain/r3/main-worktrees/bench-plain-r3-wt1",
+      "path": "/home/user/code/grove-bench-run/target/bench-work/runs/next-hello/plain/r3/main-worktrees/bench-plain-r3-wt1",
       "steps": [
         {
           "name": "git worktree add",
@@ -1008,7 +1008,7 @@
       "defaultPortServes": "other:next-hello-plain-r3-wt2",
       "failureReason": null,
       "devExit": null,
-      "logTail": "  Content-addressable store is at: /home/crod/code/grove-bench-run/target/bench-work/pnpm-store/v11\n  Virtual store is at:             node_modules/.pnpm\n✓ Lockfile passes supply-chain policies (76 entries in 3.5s)\nLockfile is up to date, resolution step is skipped\nPackages: +33\n+++++++++++++++++++++++++++++++++\nProgress: resolved 33, reused 33, downloaded 0, added 33, done\n\ndependencies:\n+ next 16.5.1\n+ react 18.3.1\n+ react-dom 18.3.1\n\ndevDependencies:\n+ @types/node 20.10.8\n+ @types/react 18.2.47\n+ @types/react-dom 18.2.18\n+ typescript 5.9.3\n\nDone in 3.6s using pnpm v12.11.2\n$ next dev --turbopack\n⚠ Port 3000 is in use by an unknown process, using available port 3001 instead.\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3001\n- Network:       http://10.255.255.254:3001\n✓ Ready in 230ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 36ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
+      "logTail": "  Content-addressable store is at: /home/user/code/grove-bench-run/target/bench-work/pnpm-store/v11\n  Virtual store is at:             node_modules/.pnpm\n✓ Lockfile passes supply-chain policies (76 entries in 3.5s)\nLockfile is up to date, resolution step is skipped\nPackages: +33\n+++++++++++++++++++++++++++++++++\nProgress: resolved 33, reused 33, downloaded 0, added 33, done\n\ndependencies:\n+ next 16.5.1\n+ react 18.3.1\n+ react-dom 18.3.1\n\ndevDependencies:\n+ @types/node 20.10.8\n+ @types/react 18.2.47\n+ @types/react-dom 18.2.18\n+ typescript 5.9.3\n\nDone in 3.6s using pnpm v12.11.2\n$ next dev --turbopack\n⚠ Port 3000 is in use by an unknown process, using available port 3001 instead.\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3001\n- Network:       http://10.255.255.254:3001\n✓ Ready in 230ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 36ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
     },
     {
       "fixture": "next-hello",
@@ -1017,7 +1017,7 @@
       "index": 2,
       "id": "next-hello-plain-r3-wt2",
       "branch": "bench-plain-r3-wt2",
-      "path": "/home/crod/code/grove-bench-run/target/bench-work/runs/next-hello/plain/r3/main-worktrees/bench-plain-r3-wt2",
+      "path": "/home/user/code/grove-bench-run/target/bench-work/runs/next-hello/plain/r3/main-worktrees/bench-plain-r3-wt2",
       "steps": [
         {
           "name": "git worktree add",
@@ -1043,7 +1043,7 @@
       "defaultPortServes": "own",
       "failureReason": null,
       "devExit": null,
-      "logTail": "ckages are hard linked from the content-addressable store to the virtual store.\n  Content-addressable store is at: /home/crod/code/grove-bench-run/target/bench-work/pnpm-store/v11\n  Virtual store is at:             node_modules/.pnpm\n✓ Lockfile passes supply-chain policies (76 entries in 3.4s)\nLockfile is up to date, resolution step is skipped\nPackages: +33\n+++++++++++++++++++++++++++++++++\nProgress: resolved 33, reused 33, downloaded 0, added 33, done\n\ndependencies:\n+ next 16.5.1\n+ react 18.3.1\n+ react-dom 18.3.1\n\ndevDependencies:\n+ @types/node 20.10.8\n+ @types/react 18.2.47\n+ @types/react-dom 18.2.18\n+ typescript 5.9.3\n\nDone in 3.4s using pnpm v12.11.2\n$ next dev --turbopack\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3000\n- Network:       http://10.255.255.254:3000\n✓ Ready in 167ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 34ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
+      "logTail": "ckages are hard linked from the content-addressable store to the virtual store.\n  Content-addressable store is at: /home/user/code/grove-bench-run/target/bench-work/pnpm-store/v11\n  Virtual store is at:             node_modules/.pnpm\n✓ Lockfile passes supply-chain policies (76 entries in 3.4s)\nLockfile is up to date, resolution step is skipped\nPackages: +33\n+++++++++++++++++++++++++++++++++\nProgress: resolved 33, reused 33, downloaded 0, added 33, done\n\ndependencies:\n+ next 16.5.1\n+ react 18.3.1\n+ react-dom 18.3.1\n\ndevDependencies:\n+ @types/node 20.10.8\n+ @types/react 18.2.47\n+ @types/react-dom 18.2.18\n+ typescript 5.9.3\n\nDone in 3.4s using pnpm v12.11.2\n$ next dev --turbopack\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3000\n- Network:       http://10.255.255.254:3000\n✓ Ready in 167ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 34ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
     },
     {
       "fixture": "next-hello",
@@ -1052,7 +1052,7 @@
       "index": 0,
       "id": "next-hello-manual-r3-wt0",
       "branch": "bench-manual-r3-wt0",
-      "path": "/home/crod/code/grove-bench-run/target/bench-work/runs/next-hello/manual/r3/main-worktrees/bench-manual-r3-wt0",
+      "path": "/home/user/code/grove-bench-run/target/bench-work/runs/next-hello/manual/r3/main-worktrees/bench-manual-r3-wt0",
       "steps": [
         {
           "name": "git worktree add",
@@ -1097,7 +1097,7 @@
       "index": 1,
       "id": "next-hello-manual-r3-wt1",
       "branch": "bench-manual-r3-wt1",
-      "path": "/home/crod/code/grove-bench-run/target/bench-work/runs/next-hello/manual/r3/main-worktrees/bench-manual-r3-wt1",
+      "path": "/home/user/code/grove-bench-run/target/bench-work/runs/next-hello/manual/r3/main-worktrees/bench-manual-r3-wt1",
       "steps": [
         {
           "name": "git worktree add",
@@ -1142,7 +1142,7 @@
       "index": 2,
       "id": "next-hello-manual-r3-wt2",
       "branch": "bench-manual-r3-wt2",
-      "path": "/home/crod/code/grove-bench-run/target/bench-work/runs/next-hello/manual/r3/main-worktrees/bench-manual-r3-wt2",
+      "path": "/home/user/code/grove-bench-run/target/bench-work/runs/next-hello/manual/r3/main-worktrees/bench-manual-r3-wt2",
       "steps": [
         {
           "name": "git worktree add",
@@ -1187,7 +1187,7 @@
       "index": 0,
       "id": "vite-react-ts-plain-r1-wt0",
       "branch": "bench-plain-r1-wt0",
-      "path": "/home/crod/code/grove-bench-run/target/bench-work/runs/vite-react-ts/plain/r1/main-worktrees/bench-plain-r1-wt0",
+      "path": "/home/user/code/grove-bench-run/target/bench-work/runs/vite-react-ts/plain/r1/main-worktrees/bench-plain-r1-wt0",
       "steps": [
         {
           "name": "git worktree add",
@@ -1213,7 +1213,7 @@
       "defaultPortServes": "other:vite-react-ts-plain-r1-wt1",
       "failureReason": null,
       "devExit": null,
-      "logTail": "? Verifying lockfile against supply-chain policies (92 entries)...\nPackages are hard linked from the content-addressable store to the virtual store.\n  Content-addressable store is at: /home/crod/code/grove-bench-run/target/bench-work/pnpm-store/v11\n  Virtual store is at:             node_modules/.pnpm\n✓ Lockfile passes supply-chain policies (92 entries in 1.7s)\nLockfile is up to date, resolution step is skipped\nPackages: +28\n++++++++++++++++++++++++++++\nProgress: resolved 28, reused 28, downloaded 0, added 28, done\n\ndependencies:\n+ react 19.3.1\n+ react-dom 19.3.1\n\ndevDependencies:\n+ @types/node 26.6.11\n+ @types/react 19.3.3\n+ @types/react-dom 19.3.0\n+ @vitejs/plugin-react 6.3.1\n+ oxlint 1.97.0\n+ typescript 7.0.2\n+ vite 8.4.2\n\nDone in 1.7s using pnpm v12.11.2\n$ vite\nPort 5173 is in use, trying another one...\nPort 5174 is in use, trying another one...\n\n  VITE v8.4.2  ready in 142 ms\n\n  ➜  Local:   http://localhost:5175/\n  ➜  Network: use --host to expose\n"
+      "logTail": "? Verifying lockfile against supply-chain policies (92 entries)...\nPackages are hard linked from the content-addressable store to the virtual store.\n  Content-addressable store is at: /home/user/code/grove-bench-run/target/bench-work/pnpm-store/v11\n  Virtual store is at:             node_modules/.pnpm\n✓ Lockfile passes supply-chain policies (92 entries in 1.7s)\nLockfile is up to date, resolution step is skipped\nPackages: +28\n++++++++++++++++++++++++++++\nProgress: resolved 28, reused 28, downloaded 0, added 28, done\n\ndependencies:\n+ react 19.3.1\n+ react-dom 19.3.1\n\ndevDependencies:\n+ @types/node 26.6.11\n+ @types/react 19.3.3\n+ @types/react-dom 19.3.0\n+ @vitejs/plugin-react 6.3.1\n+ oxlint 1.97.0\n+ typescript 7.0.2\n+ vite 8.4.2\n\nDone in 1.7s using pnpm v12.11.2\n$ vite\nPort 5173 is in use, trying another one...\nPort 5174 is in use, trying another one...\n\n  VITE v8.4.2  ready in 142 ms\n\n  ➜  Local:   http://localhost:5175/\n  ➜  Network: use --host to expose\n"
     },
     {
       "fixture": "vite-react-ts",
@@ -1222,7 +1222,7 @@
       "index": 1,
       "id": "vite-react-ts-plain-r1-wt1",
       "branch": "bench-plain-r1-wt1",
-      "path": "/home/crod/code/grove-bench-run/target/bench-work/runs/vite-react-ts/plain/r1/main-worktrees/bench-plain-r1-wt1",
+      "path": "/home/user/code/grove-bench-run/target/bench-work/runs/vite-react-ts/plain/r1/main-worktrees/bench-plain-r1-wt1",
       "steps": [
         {
           "name": "git worktree add",
@@ -1248,7 +1248,7 @@
       "defaultPortServes": "own",
       "failureReason": null,
       "devExit": null,
-      "logTail": "? Verifying lockfile against supply-chain policies (92 entries)...\nPackages are hard linked from the content-addressable store to the virtual store.\n  Content-addressable store is at: /home/crod/code/grove-bench-run/target/bench-work/pnpm-store/v11\n  Virtual store is at:             node_modules/.pnpm\n✓ Lockfile passes supply-chain policies (92 entries in 1.6s)\nLockfile is up to date, resolution step is skipped\nPackages: +28\n++++++++++++++++++++++++++++\nProgress: resolved 28, reused 28, downloaded 0, added 28, done\n\ndependencies:\n+ react 19.3.1\n+ react-dom 19.3.1\n\ndevDependencies:\n+ @types/node 26.6.11\n+ @types/react 19.3.3\n+ @types/react-dom 19.3.0\n+ @vitejs/plugin-react 6.3.1\n+ oxlint 1.97.0\n+ typescript 7.0.2\n+ vite 8.4.2\n\nDone in 1.6s using pnpm v12.11.2\n$ vite\n\n  VITE v8.4.2  ready in 143 ms\n\n  ➜  Local:   http://localhost:5173/\n  ➜  Network: use --host to expose\n"
+      "logTail": "? Verifying lockfile against supply-chain policies (92 entries)...\nPackages are hard linked from the content-addressable store to the virtual store.\n  Content-addressable store is at: /home/user/code/grove-bench-run/target/bench-work/pnpm-store/v11\n  Virtual store is at:             node_modules/.pnpm\n✓ Lockfile passes supply-chain policies (92 entries in 1.6s)\nLockfile is up to date, resolution step is skipped\nPackages: +28\n++++++++++++++++++++++++++++\nProgress: resolved 28, reused 28, downloaded 0, added 28, done\n\ndependencies:\n+ react 19.3.1\n+ react-dom 19.3.1\n\ndevDependencies:\n+ @types/node 26.6.11\n+ @types/react 19.3.3\n+ @types/react-dom 19.3.0\n+ @vitejs/plugin-react 6.3.1\n+ oxlint 1.97.0\n+ typescript 7.0.2\n+ vite 8.4.2\n\nDone in 1.6s using pnpm v12.11.2\n$ vite\n\n  VITE v8.4.2  ready in 143 ms\n\n  ➜  Local:   http://localhost:5173/\n  ➜  Network: use --host to expose\n"
     },
     {
       "fixture": "vite-react-ts",
@@ -1257,7 +1257,7 @@
       "index": 2,
       "id": "vite-react-ts-plain-r1-wt2",
       "branch": "bench-plain-r1-wt2",
-      "path": "/home/crod/code/grove-bench-run/target/bench-work/runs/vite-react-ts/plain/r1/main-worktrees/bench-plain-r1-wt2",
+      "path": "/home/user/code/grove-bench-run/target/bench-work/runs/vite-react-ts/plain/r1/main-worktrees/bench-plain-r1-wt2",
       "steps": [
         {
           "name": "git worktree add",
@@ -1283,7 +1283,7 @@
       "defaultPortServes": "other:vite-react-ts-plain-r1-wt1",
       "failureReason": null,
       "devExit": null,
-      "logTail": "? Verifying lockfile against supply-chain policies (92 entries)...\nPackages are hard linked from the content-addressable store to the virtual store.\n  Content-addressable store is at: /home/crod/code/grove-bench-run/target/bench-work/pnpm-store/v11\n  Virtual store is at:             node_modules/.pnpm\n✓ Lockfile passes supply-chain policies (92 entries in 1.7s)\nLockfile is up to date, resolution step is skipped\nPackages: +28\n++++++++++++++++++++++++++++\nProgress: resolved 28, reused 28, downloaded 0, added 28, done\n\ndependencies:\n+ react 19.3.1\n+ react-dom 19.3.1\n\ndevDependencies:\n+ @types/node 26.6.11\n+ @types/react 19.3.3\n+ @types/react-dom 19.3.0\n+ @vitejs/plugin-react 6.3.1\n+ oxlint 1.97.0\n+ typescript 7.0.2\n+ vite 8.4.2\n\nDone in 1.7s using pnpm v12.11.2\n$ vite\nPort 5173 is in use, trying another one...\n\n  VITE v8.4.2  ready in 136 ms\n\n  ➜  Local:   http://localhost:5174/\n  ➜  Network: use --host to expose\n"
+      "logTail": "? Verifying lockfile against supply-chain policies (92 entries)...\nPackages are hard linked from the content-addressable store to the virtual store.\n  Content-addressable store is at: /home/user/code/grove-bench-run/target/bench-work/pnpm-store/v11\n  Virtual store is at:             node_modules/.pnpm\n✓ Lockfile passes supply-chain policies (92 entries in 1.7s)\nLockfile is up to date, resolution step is skipped\nPackages: +28\n++++++++++++++++++++++++++++\nProgress: resolved 28, reused 28, downloaded 0, added 28, done\n\ndependencies:\n+ react 19.3.1\n+ react-dom 19.3.1\n\ndevDependencies:\n+ @types/node 26.6.11\n+ @types/react 19.3.3\n+ @types/react-dom 19.3.0\n+ @vitejs/plugin-react 6.3.1\n+ oxlint 1.97.0\n+ typescript 7.0.2\n+ vite 8.4.2\n\nDone in 1.7s using pnpm v12.11.2\n$ vite\nPort 5173 is in use, trying another one...\n\n  VITE v8.4.2  ready in 136 ms\n\n  ➜  Local:   http://localhost:5174/\n  ➜  Network: use --host to expose\n"
     },
     {
       "fixture": "vite-react-ts",
@@ -1292,7 +1292,7 @@
       "index": 0,
       "id": "vite-react-ts-manual-r1-wt0",
       "branch": "bench-manual-r1-wt0",
-      "path": "/home/crod/code/grove-bench-run/target/bench-work/runs/vite-react-ts/manual/r1/main-worktrees/bench-manual-r1-wt0",
+      "path": "/home/user/code/grove-bench-run/target/bench-work/runs/vite-react-ts/manual/r1/main-worktrees/bench-manual-r1-wt0",
       "steps": [
         {
           "name": "git worktree add",
@@ -1337,7 +1337,7 @@
       "index": 1,
       "id": "vite-react-ts-manual-r1-wt1",
       "branch": "bench-manual-r1-wt1",
-      "path": "/home/crod/code/grove-bench-run/target/bench-work/runs/vite-react-ts/manual/r1/main-worktrees/bench-manual-r1-wt1",
+      "path": "/home/user/code/grove-bench-run/target/bench-work/runs/vite-react-ts/manual/r1/main-worktrees/bench-manual-r1-wt1",
       "steps": [
         {
           "name": "git worktree add",
@@ -1382,7 +1382,7 @@
       "index": 2,
       "id": "vite-react-ts-manual-r1-wt2",
       "branch": "bench-manual-r1-wt2",
-      "path": "/home/crod/code/grove-bench-run/target/bench-work/runs/vite-react-ts/manual/r1/main-worktrees/bench-manual-r1-wt2",
+      "path": "/home/user/code/grove-bench-run/target/bench-work/runs/vite-react-ts/manual/r1/main-worktrees/bench-manual-r1-wt2",
       "steps": [
         {
           "name": "git worktree add",
@@ -1427,7 +1427,7 @@
       "index": 0,
       "id": "vite-react-ts-grove-r1-wt0",
       "branch": "bench-grove-r1-wt0",
-      "path": "/home/crod/code/grove-bench-run/target/bench-work/runs/vite-react-ts/grove/r1/main-worktrees/bench-grove-r1-wt0",
+      "path": "/home/user/code/grove-bench-run/target/bench-work/runs/vite-react-ts/grove/r1/main-worktrees/bench-grove-r1-wt0",
       "steps": [
         {
           "name": "grove new",
@@ -1462,7 +1462,7 @@
       "index": 1,
       "id": "vite-react-ts-grove-r1-wt1",
       "branch": "bench-grove-r1-wt1",
-      "path": "/home/crod/code/grove-bench-run/target/bench-work/runs/vite-react-ts/grove/r1/main-worktrees/bench-grove-r1-wt1",
+      "path": "/home/user/code/grove-bench-run/target/bench-work/runs/vite-react-ts/grove/r1/main-worktrees/bench-grove-r1-wt1",
       "steps": [
         {
           "name": "grove new",
@@ -1497,7 +1497,7 @@
       "index": 2,
       "id": "vite-react-ts-grove-r1-wt2",
       "branch": "bench-grove-r1-wt2",
-      "path": "/home/crod/code/grove-bench-run/target/bench-work/runs/vite-react-ts/grove/r1/main-worktrees/bench-grove-r1-wt2",
+      "path": "/home/user/code/grove-bench-run/target/bench-work/runs/vite-react-ts/grove/r1/main-worktrees/bench-grove-r1-wt2",
       "steps": [
         {
           "name": "grove new",
@@ -1532,7 +1532,7 @@
       "index": 0,
       "id": "vite-react-ts-grove-port-flag-r1-wt0",
       "branch": "bench-grove-port-flag-r1-wt0",
-      "path": "/home/crod/code/grove-bench-run/target/bench-work/runs/vite-react-ts/grove-port-flag/r1/main-worktrees/bench-grove-port-flag-r1-wt0",
+      "path": "/home/user/code/grove-bench-run/target/bench-work/runs/vite-react-ts/grove-port-flag/r1/main-worktrees/bench-grove-port-flag-r1-wt0",
       "steps": [
         {
           "name": "grove new",
@@ -1567,7 +1567,7 @@
       "index": 1,
       "id": "vite-react-ts-grove-port-flag-r1-wt1",
       "branch": "bench-grove-port-flag-r1-wt1",
-      "path": "/home/crod/code/grove-bench-run/target/bench-work/runs/vite-react-ts/grove-port-flag/r1/main-worktrees/bench-grove-port-flag-r1-wt1",
+      "path": "/home/user/code/grove-bench-run/target/bench-work/runs/vite-react-ts/grove-port-flag/r1/main-worktrees/bench-grove-port-flag-r1-wt1",
       "steps": [
         {
           "name": "grove new",
@@ -1602,7 +1602,7 @@
       "index": 2,
       "id": "vite-react-ts-grove-port-flag-r1-wt2",
       "branch": "bench-grove-port-flag-r1-wt2",
-      "path": "/home/crod/code/grove-bench-run/target/bench-work/runs/vite-react-ts/grove-port-flag/r1/main-worktrees/bench-grove-port-flag-r1-wt2",
+      "path": "/home/user/code/grove-bench-run/target/bench-work/runs/vite-react-ts/grove-port-flag/r1/main-worktrees/bench-grove-port-flag-r1-wt2",
       "steps": [
         {
           "name": "grove new",
@@ -1637,7 +1637,7 @@
       "index": 0,
       "id": "vite-react-ts-manual-r2-wt0",
       "branch": "bench-manual-r2-wt0",
-      "path": "/home/crod/code/grove-bench-run/target/bench-work/runs/vite-react-ts/manual/r2/main-worktrees/bench-manual-r2-wt0",
+      "path": "/home/user/code/grove-bench-run/target/bench-work/runs/vite-react-ts/manual/r2/main-worktrees/bench-manual-r2-wt0",
       "steps": [
         {
           "name": "git worktree add",
@@ -1682,7 +1682,7 @@
       "index": 1,
       "id": "vite-react-ts-manual-r2-wt1",
       "branch": "bench-manual-r2-wt1",
-      "path": "/home/crod/code/grove-bench-run/target/bench-work/runs/vite-react-ts/manual/r2/main-worktrees/bench-manual-r2-wt1",
+      "path": "/home/user/code/grove-bench-run/target/bench-work/runs/vite-react-ts/manual/r2/main-worktrees/bench-manual-r2-wt1",
       "steps": [
         {
           "name": "git worktree add",
@@ -1727,7 +1727,7 @@
       "index": 2,
       "id": "vite-react-ts-manual-r2-wt2",
       "branch": "bench-manual-r2-wt2",
-      "path": "/home/crod/code/grove-bench-run/target/bench-work/runs/vite-react-ts/manual/r2/main-worktrees/bench-manual-r2-wt2",
+      "path": "/home/user/code/grove-bench-run/target/bench-work/runs/vite-react-ts/manual/r2/main-worktrees/bench-manual-r2-wt2",
       "steps": [
         {
           "name": "git worktree add",
@@ -1772,7 +1772,7 @@
       "index": 0,
       "id": "vite-react-ts-grove-r2-wt0",
       "branch": "bench-grove-r2-wt0",
-      "path": "/home/crod/code/grove-bench-run/target/bench-work/runs/vite-react-ts/grove/r2/main-worktrees/bench-grove-r2-wt0",
+      "path": "/home/user/code/grove-bench-run/target/bench-work/runs/vite-react-ts/grove/r2/main-worktrees/bench-grove-r2-wt0",
       "steps": [
         {
           "name": "grove new",
@@ -1807,7 +1807,7 @@
       "index": 1,
       "id": "vite-react-ts-grove-r2-wt1",
       "branch": "bench-grove-r2-wt1",
-      "path": "/home/crod/code/grove-bench-run/target/bench-work/runs/vite-react-ts/grove/r2/main-worktrees/bench-grove-r2-wt1",
+      "path": "/home/user/code/grove-bench-run/target/bench-work/runs/vite-react-ts/grove/r2/main-worktrees/bench-grove-r2-wt1",
       "steps": [
         {
           "name": "grove new",
@@ -1842,7 +1842,7 @@
       "index": 2,
       "id": "vite-react-ts-grove-r2-wt2",
       "branch": "bench-grove-r2-wt2",
-      "path": "/home/crod/code/grove-bench-run/target/bench-work/runs/vite-react-ts/grove/r2/main-worktrees/bench-grove-r2-wt2",
+      "path": "/home/user/code/grove-bench-run/target/bench-work/runs/vite-react-ts/grove/r2/main-worktrees/bench-grove-r2-wt2",
       "steps": [
         {
           "name": "grove new",
@@ -1877,7 +1877,7 @@
       "index": 0,
       "id": "vite-react-ts-grove-port-flag-r2-wt0",
       "branch": "bench-grove-port-flag-r2-wt0",
-      "path": "/home/crod/code/grove-bench-run/target/bench-work/runs/vite-react-ts/grove-port-flag/r2/main-worktrees/bench-grove-port-flag-r2-wt0",
+      "path": "/home/user/code/grove-bench-run/target/bench-work/runs/vite-react-ts/grove-port-flag/r2/main-worktrees/bench-grove-port-flag-r2-wt0",
       "steps": [
         {
           "name": "grove new",
@@ -1912,7 +1912,7 @@
       "index": 1,
       "id": "vite-react-ts-grove-port-flag-r2-wt1",
       "branch": "bench-grove-port-flag-r2-wt1",
-      "path": "/home/crod/code/grove-bench-run/target/bench-work/runs/vite-react-ts/grove-port-flag/r2/main-worktrees/bench-grove-port-flag-r2-wt1",
+      "path": "/home/user/code/grove-bench-run/target/bench-work/runs/vite-react-ts/grove-port-flag/r2/main-worktrees/bench-grove-port-flag-r2-wt1",
       "steps": [
         {
           "name": "grove new",
@@ -1947,7 +1947,7 @@
       "index": 2,
       "id": "vite-react-ts-grove-port-flag-r2-wt2",
       "branch": "bench-grove-port-flag-r2-wt2",
-      "path": "/home/crod/code/grove-bench-run/target/bench-work/runs/vite-react-ts/grove-port-flag/r2/main-worktrees/bench-grove-port-flag-r2-wt2",
+      "path": "/home/user/code/grove-bench-run/target/bench-work/runs/vite-react-ts/grove-port-flag/r2/main-worktrees/bench-grove-port-flag-r2-wt2",
       "steps": [
         {
           "name": "grove new",
@@ -1982,7 +1982,7 @@
       "index": 0,
       "id": "vite-react-ts-plain-r2-wt0",
       "branch": "bench-plain-r2-wt0",
-      "path": "/home/crod/code/grove-bench-run/target/bench-work/runs/vite-react-ts/plain/r2/main-worktrees/bench-plain-r2-wt0",
+      "path": "/home/user/code/grove-bench-run/target/bench-work/runs/vite-react-ts/plain/r2/main-worktrees/bench-plain-r2-wt0",
       "steps": [
         {
           "name": "git worktree add",
@@ -2008,7 +2008,7 @@
       "defaultPortServes": "own",
       "failureReason": null,
       "devExit": null,
-      "logTail": "? Verifying lockfile against supply-chain policies (92 entries)...\nPackages are hard linked from the content-addressable store to the virtual store.\n  Content-addressable store is at: /home/crod/code/grove-bench-run/target/bench-work/pnpm-store/v11\n  Virtual store is at:             node_modules/.pnpm\n✓ Lockfile passes supply-chain policies (92 entries in 1.7s)\nLockfile is up to date, resolution step is skipped\nPackages: +28\n++++++++++++++++++++++++++++\nProgress: resolved 28, reused 28, downloaded 0, added 28, done\n\ndependencies:\n+ react 19.3.1\n+ react-dom 19.3.1\n\ndevDependencies:\n+ @types/node 26.6.11\n+ @types/react 19.3.3\n+ @types/react-dom 19.3.0\n+ @vitejs/plugin-react 6.3.1\n+ oxlint 1.97.0\n+ typescript 7.0.2\n+ vite 8.4.2\n\nDone in 1.7s using pnpm v12.11.2\n$ vite\n\n  VITE v8.4.2  ready in 131 ms\n\n  ➜  Local:   http://localhost:5173/\n  ➜  Network: use --host to expose\n"
+      "logTail": "? Verifying lockfile against supply-chain policies (92 entries)...\nPackages are hard linked from the content-addressable store to the virtual store.\n  Content-addressable store is at: /home/user/code/grove-bench-run/target/bench-work/pnpm-store/v11\n  Virtual store is at:             node_modules/.pnpm\n✓ Lockfile passes supply-chain policies (92 entries in 1.7s)\nLockfile is up to date, resolution step is skipped\nPackages: +28\n++++++++++++++++++++++++++++\nProgress: resolved 28, reused 28, downloaded 0, added 28, done\n\ndependencies:\n+ react 19.3.1\n+ react-dom 19.3.1\n\ndevDependencies:\n+ @types/node 26.6.11\n+ @types/react 19.3.3\n+ @types/react-dom 19.3.0\n+ @vitejs/plugin-react 6.3.1\n+ oxlint 1.97.0\n+ typescript 7.0.2\n+ vite 8.4.2\n\nDone in 1.7s using pnpm v12.11.2\n$ vite\n\n  VITE v8.4.2  ready in 131 ms\n\n  ➜  Local:   http://localhost:5173/\n  ➜  Network: use --host to expose\n"
     },
     {
       "fixture": "vite-react-ts",
@@ -2017,7 +2017,7 @@
       "index": 1,
       "id": "vite-react-ts-plain-r2-wt1",
       "branch": "bench-plain-r2-wt1",
-      "path": "/home/crod/code/grove-bench-run/target/bench-work/runs/vite-react-ts/plain/r2/main-worktrees/bench-plain-r2-wt1",
+      "path": "/home/user/code/grove-bench-run/target/bench-work/runs/vite-react-ts/plain/r2/main-worktrees/bench-plain-r2-wt1",
       "steps": [
         {
           "name": "git worktree add",
@@ -2043,7 +2043,7 @@
       "defaultPortServes": "other:vite-react-ts-plain-r2-wt0",
       "failureReason": null,
       "devExit": null,
-      "logTail": "? Verifying lockfile against supply-chain policies (92 entries)...\nPackages are hard linked from the content-addressable store to the virtual store.\n  Content-addressable store is at: /home/crod/code/grove-bench-run/target/bench-work/pnpm-store/v11\n  Virtual store is at:             node_modules/.pnpm\n✓ Lockfile passes supply-chain policies (92 entries in 1.7s)\nLockfile is up to date, resolution step is skipped\nPackages: +28\n++++++++++++++++++++++++++++\nProgress: resolved 28, reused 28, downloaded 0, added 28, done\n\ndependencies:\n+ react 19.3.1\n+ react-dom 19.3.1\n\ndevDependencies:\n+ @types/node 26.6.11\n+ @types/react 19.3.3\n+ @types/react-dom 19.3.0\n+ @vitejs/plugin-react 6.3.1\n+ oxlint 1.97.0\n+ typescript 7.0.2\n+ vite 8.4.2\n\nDone in 1.8s using pnpm v12.11.2\n$ vite\nPort 5173 is in use, trying another one...\n\n  VITE v8.4.2  ready in 136 ms\n\n  ➜  Local:   http://localhost:5174/\n  ➜  Network: use --host to expose\n"
+      "logTail": "? Verifying lockfile against supply-chain policies (92 entries)...\nPackages are hard linked from the content-addressable store to the virtual store.\n  Content-addressable store is at: /home/user/code/grove-bench-run/target/bench-work/pnpm-store/v11\n  Virtual store is at:             node_modules/.pnpm\n✓ Lockfile passes supply-chain policies (92 entries in 1.7s)\nLockfile is up to date, resolution step is skipped\nPackages: +28\n++++++++++++++++++++++++++++\nProgress: resolved 28, reused 28, downloaded 0, added 28, done\n\ndependencies:\n+ react 19.3.1\n+ react-dom 19.3.1\n\ndevDependencies:\n+ @types/node 26.6.11\n+ @types/react 19.3.3\n+ @types/react-dom 19.3.0\n+ @vitejs/plugin-react 6.3.1\n+ oxlint 1.97.0\n+ typescript 7.0.2\n+ vite 8.4.2\n\nDone in 1.8s using pnpm v12.11.2\n$ vite\nPort 5173 is in use, trying another one...\n\n  VITE v8.4.2  ready in 136 ms\n\n  ➜  Local:   http://localhost:5174/\n  ➜  Network: use --host to expose\n"
     },
     {
       "fixture": "vite-react-ts",
@@ -2052,7 +2052,7 @@
       "index": 2,
       "id": "vite-react-ts-plain-r2-wt2",
       "branch": "bench-plain-r2-wt2",
-      "path": "/home/crod/code/grove-bench-run/target/bench-work/runs/vite-react-ts/plain/r2/main-worktrees/bench-plain-r2-wt2",
+      "path": "/home/user/code/grove-bench-run/target/bench-work/runs/vite-react-ts/plain/r2/main-worktrees/bench-plain-r2-wt2",
       "steps": [
         {
           "name": "git worktree add",
@@ -2078,7 +2078,7 @@
       "defaultPortServes": "other:vite-react-ts-plain-r2-wt0",
       "failureReason": null,
       "devExit": null,
-      "logTail": "? Verifying lockfile against supply-chain policies (92 entries)...\nPackages are hard linked from the content-addressable store to the virtual store.\n  Content-addressable store is at: /home/crod/code/grove-bench-run/target/bench-work/pnpm-store/v11\n  Virtual store is at:             node_modules/.pnpm\n✓ Lockfile passes supply-chain policies (92 entries in 2.7s)\nLockfile is up to date, resolution step is skipped\nPackages: +28\n++++++++++++++++++++++++++++\nProgress: resolved 28, reused 28, downloaded 0, added 28, done\n\ndependencies:\n+ react 19.3.1\n+ react-dom 19.3.1\n\ndevDependencies:\n+ @types/node 26.6.11\n+ @types/react 19.3.3\n+ @types/react-dom 19.3.0\n+ @vitejs/plugin-react 6.3.1\n+ oxlint 1.97.0\n+ typescript 7.0.2\n+ vite 8.4.2\n\nDone in 2.7s using pnpm v12.11.2\n$ vite\nPort 5173 is in use, trying another one...\nPort 5174 is in use, trying another one...\n\n  VITE v8.4.2  ready in 130 ms\n\n  ➜  Local:   http://localhost:5175/\n  ➜  Network: use --host to expose\n"
+      "logTail": "? Verifying lockfile against supply-chain policies (92 entries)...\nPackages are hard linked from the content-addressable store to the virtual store.\n  Content-addressable store is at: /home/user/code/grove-bench-run/target/bench-work/pnpm-store/v11\n  Virtual store is at:             node_modules/.pnpm\n✓ Lockfile passes supply-chain policies (92 entries in 2.7s)\nLockfile is up to date, resolution step is skipped\nPackages: +28\n++++++++++++++++++++++++++++\nProgress: resolved 28, reused 28, downloaded 0, added 28, done\n\ndependencies:\n+ react 19.3.1\n+ react-dom 19.3.1\n\ndevDependencies:\n+ @types/node 26.6.11\n+ @types/react 19.3.3\n+ @types/react-dom 19.3.0\n+ @vitejs/plugin-react 6.3.1\n+ oxlint 1.97.0\n+ typescript 7.0.2\n+ vite 8.4.2\n\nDone in 2.7s using pnpm v12.11.2\n$ vite\nPort 5173 is in use, trying another one...\nPort 5174 is in use, trying another one...\n\n  VITE v8.4.2  ready in 130 ms\n\n  ➜  Local:   http://localhost:5175/\n  ➜  Network: use --host to expose\n"
     },
     {
       "fixture": "vite-react-ts",
@@ -2087,7 +2087,7 @@
       "index": 0,
       "id": "vite-react-ts-grove-r3-wt0",
       "branch": "bench-grove-r3-wt0",
-      "path": "/home/crod/code/grove-bench-run/target/bench-work/runs/vite-react-ts/grove/r3/main-worktrees/bench-grove-r3-wt0",
+      "path": "/home/user/code/grove-bench-run/target/bench-work/runs/vite-react-ts/grove/r3/main-worktrees/bench-grove-r3-wt0",
       "steps": [
         {
           "name": "grove new",
@@ -2122,7 +2122,7 @@
       "index": 1,
       "id": "vite-react-ts-grove-r3-wt1",
       "branch": "bench-grove-r3-wt1",
-      "path": "/home/crod/code/grove-bench-run/target/bench-work/runs/vite-react-ts/grove/r3/main-worktrees/bench-grove-r3-wt1",
+      "path": "/home/user/code/grove-bench-run/target/bench-work/runs/vite-react-ts/grove/r3/main-worktrees/bench-grove-r3-wt1",
       "steps": [
         {
           "name": "grove new",
@@ -2157,7 +2157,7 @@
       "index": 2,
       "id": "vite-react-ts-grove-r3-wt2",
       "branch": "bench-grove-r3-wt2",
-      "path": "/home/crod/code/grove-bench-run/target/bench-work/runs/vite-react-ts/grove/r3/main-worktrees/bench-grove-r3-wt2",
+      "path": "/home/user/code/grove-bench-run/target/bench-work/runs/vite-react-ts/grove/r3/main-worktrees/bench-grove-r3-wt2",
       "steps": [
         {
           "name": "grove new",
@@ -2192,7 +2192,7 @@
       "index": 0,
       "id": "vite-react-ts-grove-port-flag-r3-wt0",
       "branch": "bench-grove-port-flag-r3-wt0",
-      "path": "/home/crod/code/grove-bench-run/target/bench-work/runs/vite-react-ts/grove-port-flag/r3/main-worktrees/bench-grove-port-flag-r3-wt0",
+      "path": "/home/user/code/grove-bench-run/target/bench-work/runs/vite-react-ts/grove-port-flag/r3/main-worktrees/bench-grove-port-flag-r3-wt0",
       "steps": [
         {
           "name": "grove new",
@@ -2227,7 +2227,7 @@
       "index": 1,
       "id": "vite-react-ts-grove-port-flag-r3-wt1",
       "branch": "bench-grove-port-flag-r3-wt1",
-      "path": "/home/crod/code/grove-bench-run/target/bench-work/runs/vite-react-ts/grove-port-flag/r3/main-worktrees/bench-grove-port-flag-r3-wt1",
+      "path": "/home/user/code/grove-bench-run/target/bench-work/runs/vite-react-ts/grove-port-flag/r3/main-worktrees/bench-grove-port-flag-r3-wt1",
       "steps": [
         {
           "name": "grove new",
@@ -2262,7 +2262,7 @@
       "index": 2,
       "id": "vite-react-ts-grove-port-flag-r3-wt2",
       "branch": "bench-grove-port-flag-r3-wt2",
-      "path": "/home/crod/code/grove-bench-run/target/bench-work/runs/vite-react-ts/grove-port-flag/r3/main-worktrees/bench-grove-port-flag-r3-wt2",
+      "path": "/home/user/code/grove-bench-run/target/bench-work/runs/vite-react-ts/grove-port-flag/r3/main-worktrees/bench-grove-port-flag-r3-wt2",
       "steps": [
         {
           "name": "grove new",
@@ -2297,7 +2297,7 @@
       "index": 0,
       "id": "vite-react-ts-plain-r3-wt0",
       "branch": "bench-plain-r3-wt0",
-      "path": "/home/crod/code/grove-bench-run/target/bench-work/runs/vite-react-ts/plain/r3/main-worktrees/bench-plain-r3-wt0",
+      "path": "/home/user/code/grove-bench-run/target/bench-work/runs/vite-react-ts/plain/r3/main-worktrees/bench-plain-r3-wt0",
       "steps": [
         {
           "name": "git worktree add",
@@ -2323,7 +2323,7 @@
       "defaultPortServes": "other:vite-react-ts-plain-r3-wt2",
       "failureReason": null,
       "devExit": null,
-      "logTail": "? Verifying lockfile against supply-chain policies (92 entries)...\nPackages are hard linked from the content-addressable store to the virtual store.\n  Content-addressable store is at: /home/crod/code/grove-bench-run/target/bench-work/pnpm-store/v11\n  Virtual store is at:             node_modules/.pnpm\n✓ Lockfile passes supply-chain policies (92 entries in 1.8s)\nLockfile is up to date, resolution step is skipped\nPackages: +28\n++++++++++++++++++++++++++++\nProgress: resolved 28, reused 28, downloaded 0, added 28, done\n\ndependencies:\n+ react 19.3.1\n+ react-dom 19.3.1\n\ndevDependencies:\n+ @types/node 26.6.11\n+ @types/react 19.3.3\n+ @types/react-dom 19.3.0\n+ @vitejs/plugin-react 6.3.1\n+ oxlint 1.97.0\n+ typescript 7.0.2\n+ vite 8.4.2\n\nDone in 1.8s using pnpm v12.11.2\n$ vite\nPort 5173 is in use, trying another one...\nPort 5174 is in use, trying another one...\n\n  VITE v8.4.2  ready in 137 ms\n\n  ➜  Local:   http://localhost:5175/\n  ➜  Network: use --host to expose\n"
+      "logTail": "? Verifying lockfile against supply-chain policies (92 entries)...\nPackages are hard linked from the content-addressable store to the virtual store.\n  Content-addressable store is at: /home/user/code/grove-bench-run/target/bench-work/pnpm-store/v11\n  Virtual store is at:             node_modules/.pnpm\n✓ Lockfile passes supply-chain policies (92 entries in 1.8s)\nLockfile is up to date, resolution step is skipped\nPackages: +28\n++++++++++++++++++++++++++++\nProgress: resolved 28, reused 28, downloaded 0, added 28, done\n\ndependencies:\n+ react 19.3.1\n+ react-dom 19.3.1\n\ndevDependencies:\n+ @types/node 26.6.11\n+ @types/react 19.3.3\n+ @types/react-dom 19.3.0\n+ @vitejs/plugin-react 6.3.1\n+ oxlint 1.97.0\n+ typescript 7.0.2\n+ vite 8.4.2\n\nDone in 1.8s using pnpm v12.11.2\n$ vite\nPort 5173 is in use, trying another one...\nPort 5174 is in use, trying another one...\n\n  VITE v8.4.2  ready in 137 ms\n\n  ➜  Local:   http://localhost:5175/\n  ➜  Network: use --host to expose\n"
     },
     {
       "fixture": "vite-react-ts",
@@ -2332,7 +2332,7 @@
       "index": 1,
       "id": "vite-react-ts-plain-r3-wt1",
       "branch": "bench-plain-r3-wt1",
-      "path": "/home/crod/code/grove-bench-run/target/bench-work/runs/vite-react-ts/plain/r3/main-worktrees/bench-plain-r3-wt1",
+      "path": "/home/user/code/grove-bench-run/target/bench-work/runs/vite-react-ts/plain/r3/main-worktrees/bench-plain-r3-wt1",
       "steps": [
         {
           "name": "git worktree add",
@@ -2358,7 +2358,7 @@
       "defaultPortServes": "other:vite-react-ts-plain-r3-wt2",
       "failureReason": null,
       "devExit": null,
-      "logTail": "? Verifying lockfile against supply-chain policies (92 entries)...\nPackages are hard linked from the content-addressable store to the virtual store.\n  Content-addressable store is at: /home/crod/code/grove-bench-run/target/bench-work/pnpm-store/v11\n  Virtual store is at:             node_modules/.pnpm\n✓ Lockfile passes supply-chain policies (92 entries in 1.8s)\nLockfile is up to date, resolution step is skipped\nPackages: +28\n++++++++++++++++++++++++++++\nProgress: resolved 28, reused 28, downloaded 0, added 28, done\n\ndependencies:\n+ react 19.3.1\n+ react-dom 19.3.1\n\ndevDependencies:\n+ @types/node 26.6.11\n+ @types/react 19.3.3\n+ @types/react-dom 19.3.0\n+ @vitejs/plugin-react 6.3.1\n+ oxlint 1.97.0\n+ typescript 7.0.2\n+ vite 8.4.2\n\nDone in 1.8s using pnpm v12.11.2\n$ vite\nPort 5173 is in use, trying another one...\n\n  VITE v8.4.2  ready in 130 ms\n\n  ➜  Local:   http://localhost:5174/\n  ➜  Network: use --host to expose\n"
+      "logTail": "? Verifying lockfile against supply-chain policies (92 entries)...\nPackages are hard linked from the content-addressable store to the virtual store.\n  Content-addressable store is at: /home/user/code/grove-bench-run/target/bench-work/pnpm-store/v11\n  Virtual store is at:             node_modules/.pnpm\n✓ Lockfile passes supply-chain policies (92 entries in 1.8s)\nLockfile is up to date, resolution step is skipped\nPackages: +28\n++++++++++++++++++++++++++++\nProgress: resolved 28, reused 28, downloaded 0, added 28, done\n\ndependencies:\n+ react 19.3.1\n+ react-dom 19.3.1\n\ndevDependencies:\n+ @types/node 26.6.11\n+ @types/react 19.3.3\n+ @types/react-dom 19.3.0\n+ @vitejs/plugin-react 6.3.1\n+ oxlint 1.97.0\n+ typescript 7.0.2\n+ vite 8.4.2\n\nDone in 1.8s using pnpm v12.11.2\n$ vite\nPort 5173 is in use, trying another one...\n\n  VITE v8.4.2  ready in 130 ms\n\n  ➜  Local:   http://localhost:5174/\n  ➜  Network: use --host to expose\n"
     },
     {
       "fixture": "vite-react-ts",
@@ -2367,7 +2367,7 @@
       "index": 2,
       "id": "vite-react-ts-plain-r3-wt2",
       "branch": "bench-plain-r3-wt2",
-      "path": "/home/crod/code/grove-bench-run/target/bench-work/runs/vite-react-ts/plain/r3/main-worktrees/bench-plain-r3-wt2",
+      "path": "/home/user/code/grove-bench-run/target/bench-work/runs/vite-react-ts/plain/r3/main-worktrees/bench-plain-r3-wt2",
       "steps": [
         {
           "name": "git worktree add",
@@ -2393,7 +2393,7 @@
       "defaultPortServes": "own",
       "failureReason": null,
       "devExit": null,
-      "logTail": "? Verifying lockfile against supply-chain policies (92 entries)...\nPackages are hard linked from the content-addressable store to the virtual store.\n  Content-addressable store is at: /home/crod/code/grove-bench-run/target/bench-work/pnpm-store/v11\n  Virtual store is at:             node_modules/.pnpm\n✓ Lockfile passes supply-chain policies (92 entries in 1.7s)\nLockfile is up to date, resolution step is skipped\nPackages: +28\n++++++++++++++++++++++++++++\nProgress: resolved 28, reused 28, downloaded 0, added 28, done\n\ndependencies:\n+ react 19.3.1\n+ react-dom 19.3.1\n\ndevDependencies:\n+ @types/node 26.6.11\n+ @types/react 19.3.3\n+ @types/react-dom 19.3.0\n+ @vitejs/plugin-react 6.3.1\n+ oxlint 1.97.0\n+ typescript 7.0.2\n+ vite 8.4.2\n\nDone in 1.7s using pnpm v12.11.2\n$ vite\n\n  VITE v8.4.2  ready in 139 ms\n\n  ➜  Local:   http://localhost:5173/\n  ➜  Network: use --host to expose\n"
+      "logTail": "? Verifying lockfile against supply-chain policies (92 entries)...\nPackages are hard linked from the content-addressable store to the virtual store.\n  Content-addressable store is at: /home/user/code/grove-bench-run/target/bench-work/pnpm-store/v11\n  Virtual store is at:             node_modules/.pnpm\n✓ Lockfile passes supply-chain policies (92 entries in 1.7s)\nLockfile is up to date, resolution step is skipped\nPackages: +28\n++++++++++++++++++++++++++++\nProgress: resolved 28, reused 28, downloaded 0, added 28, done\n\ndependencies:\n+ react 19.3.1\n+ react-dom 19.3.1\n\ndevDependencies:\n+ @types/node 26.6.11\n+ @types/react 19.3.3\n+ @types/react-dom 19.3.0\n+ @vitejs/plugin-react 6.3.1\n+ oxlint 1.97.0\n+ typescript 7.0.2\n+ vite 8.4.2\n\nDone in 1.7s using pnpm v12.11.2\n$ vite\n\n  VITE v8.4.2  ready in 139 ms\n\n  ➜  Local:   http://localhost:5173/\n  ➜  Network: use --host to expose\n"
     },
     {
       "fixture": "vite-react-ts",
@@ -2402,7 +2402,7 @@
       "index": 0,
       "id": "vite-react-ts-manual-r3-wt0",
       "branch": "bench-manual-r3-wt0",
-      "path": "/home/crod/code/grove-bench-run/target/bench-work/runs/vite-react-ts/manual/r3/main-worktrees/bench-manual-r3-wt0",
+      "path": "/home/user/code/grove-bench-run/target/bench-work/runs/vite-react-ts/manual/r3/main-worktrees/bench-manual-r3-wt0",
       "steps": [
         {
           "name": "git worktree add",
@@ -2447,7 +2447,7 @@
       "index": 1,
       "id": "vite-react-ts-manual-r3-wt1",
       "branch": "bench-manual-r3-wt1",
-      "path": "/home/crod/code/grove-bench-run/target/bench-work/runs/vite-react-ts/manual/r3/main-worktrees/bench-manual-r3-wt1",
+      "path": "/home/user/code/grove-bench-run/target/bench-work/runs/vite-react-ts/manual/r3/main-worktrees/bench-manual-r3-wt1",
       "steps": [
         {
           "name": "git worktree add",
@@ -2492,7 +2492,7 @@
       "index": 2,
       "id": "vite-react-ts-manual-r3-wt2",
       "branch": "bench-manual-r3-wt2",
-      "path": "/home/crod/code/grove-bench-run/target/bench-work/runs/vite-react-ts/manual/r3/main-worktrees/bench-manual-r3-wt2",
+      "path": "/home/user/code/grove-bench-run/target/bench-work/runs/vite-react-ts/manual/r3/main-worktrees/bench-manual-r3-wt2",
       "steps": [
         {
           "name": "git worktree add",
@@ -2549,12 +2549,12 @@
         "command": "grove rm",
         "exit": 0,
         "ms": 639.6554069999984,
-        "stdout": "Removed worktree /home/crod/code/grove-bench-run/target/bench-work/runs/next-hello/cleanup-grove/main-worktrees/cleanup-grove\nSaved rescue snapshot: 20261211T130628Z-2136790-ec30d1 (restore with `grove restore --apply 20261211T130628Z-2136790-ec30d1`)\n",
+        "stdout": "Removed worktree /home/user/code/grove-bench-run/target/bench-work/runs/next-hello/cleanup-grove/main-worktrees/cleanup-grove\nSaved rescue snapshot: 20261211T130628Z-2136790-ec30d1 (restore with `grove restore --apply 20261211T130628Z-2136790-ec30d1`)\n",
         "worktreeDirGone": true,
         "snapshotId": "20261211T130628Z-2136790-ec30d1",
         "restoreExit": 0,
         "restoreMs": 92.48045500000444,
-        "restoredPath": "/home/crod/code/grove-bench-run/target/bench-work/runs/next-hello/cleanup-grove/main-worktrees/cleanup-grove-restored-ec30d1",
+        "restoredPath": "/home/user/code/grove-bench-run/target/bench-work/runs/next-hello/cleanup-grove/main-worktrees/cleanup-grove-restored-ec30d1",
         "untrackedFileRestoredIdentical": true,
         "uncommittedEditRestored": true,
         "gitignoredEnvLocalRestored": false,
@@ -2578,12 +2578,12 @@
         "command": "grove rm",
         "exit": 0,
         "ms": 481.0562559999962,
-        "stdout": "Removed worktree /home/crod/code/grove-bench-run/target/bench-work/runs/vite-react-ts/cleanup-grove/main-worktrees/cleanup-grove\nSaved rescue snapshot: 20261211T130708Z-2149530-74e966 (restore with `grove restore --apply 20261211T130708Z-2149530-74e966`)\n",
+        "stdout": "Removed worktree /home/user/code/grove-bench-run/target/bench-work/runs/vite-react-ts/cleanup-grove/main-worktrees/cleanup-grove\nSaved rescue snapshot: 20261211T130708Z-2149530-74e966 (restore with `grove restore --apply 20261211T130708Z-2149530-74e966`)\n",
         "worktreeDirGone": true,
         "snapshotId": "20261211T130708Z-2149530-74e966",
         "restoreExit": 0,
         "restoreMs": 86.73854999999458,
-        "restoredPath": "/home/crod/code/grove-bench-run/target/bench-work/runs/vite-react-ts/cleanup-grove/main-worktrees/cleanup-grove-restored-74e966",
+        "restoredPath": "/home/user/code/grove-bench-run/target/bench-work/runs/vite-react-ts/cleanup-grove/main-worktrees/cleanup-grove-restored-74e966",
         "untrackedFileRestoredIdentical": true,
         "uncommittedEditRestored": true,
         "gitignoredEnvLocalRestored": false,

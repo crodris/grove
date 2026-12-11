@@ -34,8 +34,8 @@
       "grove",
       "grove-port-flag"
     ],
-    "workDir": "/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work",
-    "sharedPnpmStore": "/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/pnpm-store"
+    "workDir": "/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work",
+    "sharedPnpmStore": "/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/pnpm-store"
   },
   "fixtures": [
     {
@@ -69,7 +69,7 @@
       "step": "grove init --yes",
       "ms": 171.80645899999945,
       "code": 0,
-      "stderrTail": "  Worktrees (1 total): t3=0, claude=0, cursor=0, codex=0, fathom=0, grove=0, manual=1\n  Saved snapshots (/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/next-hello/grove/r1/home/.grove-home/saved): 0 snapshot(s), 0 B (0 bytes)\n"
+      "stderrTail": "  Worktrees (1 total): t3=0, claude=0, cursor=0, codex=0, fathom=0, grove=0, manual=1\n  Saved snapshots (/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/next-hello/grove/r1/home/.grove-home/saved): 0 snapshot(s), 0 B (0 bytes)\n"
     },
     {
       "fixture": "next-hello",
@@ -78,7 +78,7 @@
       "step": "grove init --yes",
       "ms": 155.92212499999732,
       "code": 0,
-      "stderrTail": "  Worktrees (1 total): t3=0, claude=0, cursor=0, codex=0, fathom=0, grove=0, manual=1\n  Saved snapshots (/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/next-hello/grove/r2/home/.grove-home/saved): 0 snapshot(s), 0 B (0 bytes)\n"
+      "stderrTail": "  Worktrees (1 total): t3=0, claude=0, cursor=0, codex=0, fathom=0, grove=0, manual=1\n  Saved snapshots (/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/next-hello/grove/r2/home/.grove-home/saved): 0 snapshot(s), 0 B (0 bytes)\n"
     },
     {
       "fixture": "next-hello",
@@ -87,7 +87,7 @@
       "step": "grove init --yes",
       "ms": 182.4519999999975,
       "code": 0,
-      "stderrTail": "  Worktrees (1 total): t3=0, claude=0, cursor=0, codex=0, fathom=0, grove=0, manual=1\n  Saved snapshots (/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/next-hello/grove/r3/home/.grove-home/saved): 0 snapshot(s), 0 B (0 bytes)\n"
+      "stderrTail": "  Worktrees (1 total): t3=0, claude=0, cursor=0, codex=0, fathom=0, grove=0, manual=1\n  Saved snapshots (/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/next-hello/grove/r3/home/.grove-home/saved): 0 snapshot(s), 0 B (0 bytes)\n"
     },
     {
       "fixture": "vite-react-ts",
@@ -96,7 +96,7 @@
       "step": "grove init --yes",
       "ms": 156.3523750000022,
       "code": 0,
-      "stderrTail": "orktrees (1 total): t3=0, claude=0, cursor=0, codex=0, fathom=0, grove=0, manual=1\n  Saved snapshots (/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/grove/r1/home/.grove-home/saved): 0 snapshot(s), 0 B (0 bytes)\n"
+      "stderrTail": "orktrees (1 total): t3=0, claude=0, cursor=0, codex=0, fathom=0, grove=0, manual=1\n  Saved snapshots (/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/grove/r1/home/.grove-home/saved): 0 snapshot(s), 0 B (0 bytes)\n"
     },
     {
       "fixture": "vite-react-ts",
@@ -105,7 +105,7 @@
       "step": "grove init --yes",
       "ms": 192.18504099998972,
       "code": 0,
-      "stderrTail": "1 total): t3=0, claude=0, cursor=0, codex=0, fathom=0, grove=0, manual=1\n  Saved snapshots (/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/grove-port-flag/r1/home/.grove-home/saved): 0 snapshot(s), 0 B (0 bytes)\n"
+      "stderrTail": "1 total): t3=0, claude=0, cursor=0, codex=0, fathom=0, grove=0, manual=1\n  Saved snapshots (/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/grove-port-flag/r1/home/.grove-home/saved): 0 snapshot(s), 0 B (0 bytes)\n"
     },
     {
       "fixture": "vite-react-ts",
@@ -114,7 +114,7 @@
       "step": "grove init --yes",
       "ms": 165.59724999999162,
       "code": 0,
-      "stderrTail": "orktrees (1 total): t3=0, claude=0, cursor=0, codex=0, fathom=0, grove=0, manual=1\n  Saved snapshots (/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/grove/r2/home/.grove-home/saved): 0 snapshot(s), 0 B (0 bytes)\n"
+      "stderrTail": "orktrees (1 total): t3=0, claude=0, cursor=0, codex=0, fathom=0, grove=0, manual=1\n  Saved snapshots (/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/grove/r2/home/.grove-home/saved): 0 snapshot(s), 0 B (0 bytes)\n"
     },
     {
       "fixture": "vite-react-ts",
@@ -123,7 +123,7 @@
       "step": "grove init --yes",
       "ms": 175.18154199999117,
       "code": 0,
-      "stderrTail": "1 total): t3=0, claude=0, cursor=0, codex=0, fathom=0, grove=0, manual=1\n  Saved snapshots (/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/grove-port-flag/r2/home/.grove-home/saved): 0 snapshot(s), 0 B (0 bytes)\n"
+      "stderrTail": "1 total): t3=0, claude=0, cursor=0, codex=0, fathom=0, grove=0, manual=1\n  Saved snapshots (/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/grove-port-flag/r2/home/.grove-home/saved): 0 snapshot(s), 0 B (0 bytes)\n"
     },
     {
       "fixture": "vite-react-ts",
@@ -132,7 +132,7 @@
       "step": "grove init --yes",
       "ms": 166.4558340000076,
       "code": 0,
-      "stderrTail": "orktrees (1 total): t3=0, claude=0, cursor=0, codex=0, fathom=0, grove=0, manual=1\n  Saved snapshots (/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/grove/r3/home/.grove-home/saved): 0 snapshot(s), 0 B (0 bytes)\n"
+      "stderrTail": "orktrees (1 total): t3=0, claude=0, cursor=0, codex=0, fathom=0, grove=0, manual=1\n  Saved snapshots (/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/grove/r3/home/.grove-home/saved): 0 snapshot(s), 0 B (0 bytes)\n"
     },
     {
       "fixture": "vite-react-ts",
@@ -141,7 +141,7 @@
       "step": "grove init --yes",
       "ms": 177.286208000005,
       "code": 0,
-      "stderrTail": "1 total): t3=0, claude=0, cursor=0, codex=0, fathom=0, grove=0, manual=1\n  Saved snapshots (/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/grove-port-flag/r3/home/.grove-home/saved): 0 snapshot(s), 0 B (0 bytes)\n"
+      "stderrTail": "1 total): t3=0, claude=0, cursor=0, codex=0, fathom=0, grove=0, manual=1\n  Saved snapshots (/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/grove-port-flag/r3/home/.grove-home/saved): 0 snapshot(s), 0 B (0 bytes)\n"
     }
   ],
   "points": [
@@ -152,7 +152,7 @@
       "index": 0,
       "id": "next-hello-plain-r1-wt0",
       "branch": "bench-plain-r1-wt0",
-      "path": "/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/next-hello/plain/r1/main-worktrees/bench-plain-r1-wt0",
+      "path": "/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/next-hello/plain/r1/main-worktrees/bench-plain-r1-wt0",
       "steps": [
         {
           "name": "git worktree add",
@@ -178,7 +178,7 @@
       "defaultPortServes": "other:next-hello-plain-r1-wt2",
       "failureReason": null,
       "devExit": null,
-      "logTail": "? Verifying lockfile against supply-chain policies (76 entries)...\n✓ Lockfile passes supply-chain policies (76 entries in 2.6s)\nLockfile is up to date, resolution step is skipped\nPackages: +33\n+++++++++++++++++++++++++++++++++\nProgress: resolved 33, reused 33, downloaded 0, added 33, done\n\ndependencies:\n+ next 16.5.1\n+ react 18.3.1\n+ react-dom 18.3.1\n\ndevDependencies:\n+ @types/node 20.10.8\n+ @types/react 18.2.47\n+ @types/react-dom 18.2.18\n+ typescript 5.9.3\n\nDone in 2.7s using pnpm v12.11.2\n$ next dev --turbopack\n⚠ Port 3000 is in use by process 87546, using available port 3001 instead.\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3001\n- Network:       http://192.168.86.21:3001\n✓ Ready in 374ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 874ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
+      "logTail": "? Verifying lockfile against supply-chain policies (76 entries)...\n✓ Lockfile passes supply-chain policies (76 entries in 2.6s)\nLockfile is up to date, resolution step is skipped\nPackages: +33\n+++++++++++++++++++++++++++++++++\nProgress: resolved 33, reused 33, downloaded 0, added 33, done\n\ndependencies:\n+ next 16.5.1\n+ react 18.3.1\n+ react-dom 18.3.1\n\ndevDependencies:\n+ @types/node 20.10.8\n+ @types/react 18.2.47\n+ @types/react-dom 18.2.18\n+ typescript 5.9.3\n\nDone in 2.7s using pnpm v12.11.2\n$ next dev --turbopack\n⚠ Port 3000 is in use by process 87546, using available port 3001 instead.\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3001\n- Network:       http://<lan-ip>:3001\n✓ Ready in 374ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 874ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
     },
     {
       "fixture": "next-hello",
@@ -187,7 +187,7 @@
       "index": 1,
       "id": "next-hello-plain-r1-wt1",
       "branch": "bench-plain-r1-wt1",
-      "path": "/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/next-hello/plain/r1/main-worktrees/bench-plain-r1-wt1",
+      "path": "/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/next-hello/plain/r1/main-worktrees/bench-plain-r1-wt1",
       "steps": [
         {
           "name": "git worktree add",
@@ -213,7 +213,7 @@
       "defaultPortServes": "other:next-hello-plain-r1-wt2",
       "failureReason": null,
       "devExit": null,
-      "logTail": "? Verifying lockfile against supply-chain policies (76 entries)...\n✓ Lockfile passes supply-chain policies (76 entries in 2.6s)\nLockfile is up to date, resolution step is skipped\nPackages: +33\n+++++++++++++++++++++++++++++++++\nProgress: resolved 33, reused 33, downloaded 0, added 33, done\n\ndependencies:\n+ next 16.5.1\n+ react 18.3.1\n+ react-dom 18.3.1\n\ndevDependencies:\n+ @types/node 20.10.8\n+ @types/react 18.2.47\n+ @types/react-dom 18.2.18\n+ typescript 5.9.3\n\nDone in 2.7s using pnpm v12.11.2\n$ next dev --turbopack\n⚠ Port 3000 is in use by process 87546, using available port 3002 instead.\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3002\n- Network:       http://192.168.86.21:3002\n✓ Ready in 343ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 875ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
+      "logTail": "? Verifying lockfile against supply-chain policies (76 entries)...\n✓ Lockfile passes supply-chain policies (76 entries in 2.6s)\nLockfile is up to date, resolution step is skipped\nPackages: +33\n+++++++++++++++++++++++++++++++++\nProgress: resolved 33, reused 33, downloaded 0, added 33, done\n\ndependencies:\n+ next 16.5.1\n+ react 18.3.1\n+ react-dom 18.3.1\n\ndevDependencies:\n+ @types/node 20.10.8\n+ @types/react 18.2.47\n+ @types/react-dom 18.2.18\n+ typescript 5.9.3\n\nDone in 2.7s using pnpm v12.11.2\n$ next dev --turbopack\n⚠ Port 3000 is in use by process 87546, using available port 3002 instead.\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3002\n- Network:       http://<lan-ip>:3002\n✓ Ready in 343ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 875ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
     },
     {
       "fixture": "next-hello",
@@ -222,7 +222,7 @@
       "index": 2,
       "id": "next-hello-plain-r1-wt2",
       "branch": "bench-plain-r1-wt2",
-      "path": "/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/next-hello/plain/r1/main-worktrees/bench-plain-r1-wt2",
+      "path": "/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/next-hello/plain/r1/main-worktrees/bench-plain-r1-wt2",
       "steps": [
         {
           "name": "git worktree add",
@@ -246,7 +246,7 @@
       "defaultPortServes": "own",
       "failureReason": null,
       "devExit": null,
-      "logTail": "? Verifying lockfile against supply-chain policies (76 entries)...\n✓ Lockfile passes supply-chain policies (76 entries in 2.6s)\nLockfile is up to date, resolution step is skipped\nPackages: +33\n+++++++++++++++++++++++++++++++++\nProgress: resolved 33, reused 33, downloaded 0, added 33, done\n\ndependencies:\n+ next 16.5.1\n+ react 18.3.1\n+ react-dom 18.3.1\n\ndevDependencies:\n+ @types/node 20.10.8\n+ @types/react 18.2.47\n+ @types/react-dom 18.2.18\n+ typescript 5.9.3\n\nDone in 2.7s using pnpm v12.11.2\n$ next dev --turbopack\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3000\n- Network:       http://192.168.86.21:3000\n✓ Ready in 334ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 883ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
+      "logTail": "? Verifying lockfile against supply-chain policies (76 entries)...\n✓ Lockfile passes supply-chain policies (76 entries in 2.6s)\nLockfile is up to date, resolution step is skipped\nPackages: +33\n+++++++++++++++++++++++++++++++++\nProgress: resolved 33, reused 33, downloaded 0, added 33, done\n\ndependencies:\n+ next 16.5.1\n+ react 18.3.1\n+ react-dom 18.3.1\n\ndevDependencies:\n+ @types/node 20.10.8\n+ @types/react 18.2.47\n+ @types/react-dom 18.2.18\n+ typescript 5.9.3\n\nDone in 2.7s using pnpm v12.11.2\n$ next dev --turbopack\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3000\n- Network:       http://<lan-ip>:3000\n✓ Ready in 334ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 883ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
     },
     {
       "fixture": "next-hello",
@@ -255,7 +255,7 @@
       "index": 0,
       "id": "next-hello-manual-r1-wt0",
       "branch": "bench-manual-r1-wt0",
-      "path": "/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/next-hello/manual/r1/main-worktrees/bench-manual-r1-wt0",
+      "path": "/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/next-hello/manual/r1/main-worktrees/bench-manual-r1-wt0",
       "steps": [
         {
           "name": "git worktree add",
@@ -291,7 +291,7 @@
       "defaultPortServes": "other:next-hello-manual-r1-wt1",
       "failureReason": null,
       "devExit": null,
-      "logTail": "$ next dev --turbopack\n⚠ Port 3000 is in use by process 91192, using available port 3002 instead.\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3002\n- Network:       http://192.168.86.21:3002\n- Environments: .env.local\n✓ Ready in 320ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 880ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
+      "logTail": "$ next dev --turbopack\n⚠ Port 3000 is in use by process 91192, using available port 3002 instead.\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3002\n- Network:       http://<lan-ip>:3002\n- Environments: .env.local\n✓ Ready in 320ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 880ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
     },
     {
       "fixture": "next-hello",
@@ -300,7 +300,7 @@
       "index": 1,
       "id": "next-hello-manual-r1-wt1",
       "branch": "bench-manual-r1-wt1",
-      "path": "/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/next-hello/manual/r1/main-worktrees/bench-manual-r1-wt1",
+      "path": "/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/next-hello/manual/r1/main-worktrees/bench-manual-r1-wt1",
       "steps": [
         {
           "name": "git worktree add",
@@ -336,7 +336,7 @@
       "defaultPortServes": "own",
       "failureReason": null,
       "devExit": null,
-      "logTail": "$ next dev --turbopack\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3000\n- Network:       http://192.168.86.21:3000\n- Environments: .env.local\n✓ Ready in 300ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 872ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
+      "logTail": "$ next dev --turbopack\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3000\n- Network:       http://<lan-ip>:3000\n- Environments: .env.local\n✓ Ready in 300ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 872ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
     },
     {
       "fixture": "next-hello",
@@ -345,7 +345,7 @@
       "index": 2,
       "id": "next-hello-manual-r1-wt2",
       "branch": "bench-manual-r1-wt2",
-      "path": "/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/next-hello/manual/r1/main-worktrees/bench-manual-r1-wt2",
+      "path": "/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/next-hello/manual/r1/main-worktrees/bench-manual-r1-wt2",
       "steps": [
         {
           "name": "git worktree add",
@@ -381,7 +381,7 @@
       "defaultPortServes": "other:next-hello-manual-r1-wt1",
       "failureReason": null,
       "devExit": null,
-      "logTail": "$ next dev --turbopack\n⚠ Port 3000 is in use by process 91192, using available port 3001 instead.\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3001\n- Network:       http://192.168.86.21:3001\n- Environments: .env.local\n✓ Ready in 336ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 863ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
+      "logTail": "$ next dev --turbopack\n⚠ Port 3000 is in use by process 91192, using available port 3001 instead.\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3001\n- Network:       http://<lan-ip>:3001\n- Environments: .env.local\n✓ Ready in 336ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 863ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
     },
     {
       "fixture": "next-hello",
@@ -390,7 +390,7 @@
       "index": 0,
       "id": "next-hello-grove-r1-wt0",
       "branch": "bench-grove-r1-wt0",
-      "path": "/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/next-hello/grove/r1/main-worktrees/bench-grove-r1-wt0",
+      "path": "/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/next-hello/grove/r1/main-worktrees/bench-grove-r1-wt0",
       "steps": [
         {
           "name": "grove new",
@@ -416,7 +416,7 @@
       "defaultPortServes": "nothing",
       "failureReason": null,
       "devExit": null,
-      "logTail": "$ next dev --turbopack\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3003\n- Network:       http://192.168.86.21:3003\n- Environments: .env.local\n✓ Ready in 284ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 886ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
+      "logTail": "$ next dev --turbopack\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3003\n- Network:       http://<lan-ip>:3003\n- Environments: .env.local\n✓ Ready in 284ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 886ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
     },
     {
       "fixture": "next-hello",
@@ -425,7 +425,7 @@
       "index": 1,
       "id": "next-hello-grove-r1-wt1",
       "branch": "bench-grove-r1-wt1",
-      "path": "/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/next-hello/grove/r1/main-worktrees/bench-grove-r1-wt1",
+      "path": "/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/next-hello/grove/r1/main-worktrees/bench-grove-r1-wt1",
       "steps": [
         {
           "name": "grove new",
@@ -451,7 +451,7 @@
       "defaultPortServes": "nothing",
       "failureReason": null,
       "devExit": null,
-      "logTail": "$ next dev --turbopack\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3001\n- Network:       http://192.168.86.21:3001\n- Environments: .env.local\n✓ Ready in 293ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 870ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
+      "logTail": "$ next dev --turbopack\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3001\n- Network:       http://<lan-ip>:3001\n- Environments: .env.local\n✓ Ready in 293ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 870ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
     },
     {
       "fixture": "next-hello",
@@ -460,7 +460,7 @@
       "index": 2,
       "id": "next-hello-grove-r1-wt2",
       "branch": "bench-grove-r1-wt2",
-      "path": "/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/next-hello/grove/r1/main-worktrees/bench-grove-r1-wt2",
+      "path": "/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/next-hello/grove/r1/main-worktrees/bench-grove-r1-wt2",
       "steps": [
         {
           "name": "grove new",
@@ -486,7 +486,7 @@
       "defaultPortServes": "nothing",
       "failureReason": null,
       "devExit": null,
-      "logTail": "$ next dev --turbopack\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3002\n- Network:       http://192.168.86.21:3002\n- Environments: .env.local\n✓ Ready in 290ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 874ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
+      "logTail": "$ next dev --turbopack\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3002\n- Network:       http://<lan-ip>:3002\n- Environments: .env.local\n✓ Ready in 290ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 874ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
     },
     {
       "fixture": "next-hello",
@@ -495,7 +495,7 @@
       "index": 0,
       "id": "next-hello-manual-r2-wt0",
       "branch": "bench-manual-r2-wt0",
-      "path": "/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/next-hello/manual/r2/main-worktrees/bench-manual-r2-wt0",
+      "path": "/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/next-hello/manual/r2/main-worktrees/bench-manual-r2-wt0",
       "steps": [
         {
           "name": "git worktree add",
@@ -531,7 +531,7 @@
       "defaultPortServes": "other:next-hello-manual-r2-wt1",
       "failureReason": null,
       "devExit": null,
-      "logTail": "$ next dev --turbopack\n⚠ Port 3000 is in use by process 95842, using available port 3001 instead.\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3001\n- Network:       http://192.168.86.21:3001\n- Environments: .env.local\n✓ Ready in 336ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 909ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
+      "logTail": "$ next dev --turbopack\n⚠ Port 3000 is in use by process 95842, using available port 3001 instead.\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3001\n- Network:       http://<lan-ip>:3001\n- Environments: .env.local\n✓ Ready in 336ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 909ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
     },
     {
       "fixture": "next-hello",
@@ -540,7 +540,7 @@
       "index": 1,
       "id": "next-hello-manual-r2-wt1",
       "branch": "bench-manual-r2-wt1",
-      "path": "/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/next-hello/manual/r2/main-worktrees/bench-manual-r2-wt1",
+      "path": "/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/next-hello/manual/r2/main-worktrees/bench-manual-r2-wt1",
       "steps": [
         {
           "name": "git worktree add",
@@ -576,7 +576,7 @@
       "defaultPortServes": "own",
       "failureReason": null,
       "devExit": null,
-      "logTail": "$ next dev --turbopack\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3000\n- Network:       http://192.168.86.21:3000\n- Environments: .env.local\n✓ Ready in 300ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 916ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
+      "logTail": "$ next dev --turbopack\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3000\n- Network:       http://<lan-ip>:3000\n- Environments: .env.local\n✓ Ready in 300ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 916ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
     },
     {
       "fixture": "next-hello",
@@ -585,7 +585,7 @@
       "index": 2,
       "id": "next-hello-manual-r2-wt2",
       "branch": "bench-manual-r2-wt2",
-      "path": "/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/next-hello/manual/r2/main-worktrees/bench-manual-r2-wt2",
+      "path": "/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/next-hello/manual/r2/main-worktrees/bench-manual-r2-wt2",
       "steps": [
         {
           "name": "git worktree add",
@@ -621,7 +621,7 @@
       "defaultPortServes": "other:next-hello-manual-r2-wt1",
       "failureReason": null,
       "devExit": null,
-      "logTail": "$ next dev --turbopack\n⚠ Port 3000 is in use by process 95842, using available port 3002 instead.\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3002\n- Network:       http://192.168.86.21:3002\n- Environments: .env.local\n✓ Ready in 390ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 901ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
+      "logTail": "$ next dev --turbopack\n⚠ Port 3000 is in use by process 95842, using available port 3002 instead.\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3002\n- Network:       http://<lan-ip>:3002\n- Environments: .env.local\n✓ Ready in 390ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 901ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
     },
     {
       "fixture": "next-hello",
@@ -630,7 +630,7 @@
       "index": 0,
       "id": "next-hello-grove-r2-wt0",
       "branch": "bench-grove-r2-wt0",
-      "path": "/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/next-hello/grove/r2/main-worktrees/bench-grove-r2-wt0",
+      "path": "/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/next-hello/grove/r2/main-worktrees/bench-grove-r2-wt0",
       "steps": [
         {
           "name": "grove new",
@@ -656,7 +656,7 @@
       "defaultPortServes": "nothing",
       "failureReason": null,
       "devExit": null,
-      "logTail": "$ next dev --turbopack\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3002\n- Network:       http://192.168.86.21:3002\n- Environments: .env.local\n✓ Ready in 273ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 873ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
+      "logTail": "$ next dev --turbopack\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3002\n- Network:       http://<lan-ip>:3002\n- Environments: .env.local\n✓ Ready in 273ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 873ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
     },
     {
       "fixture": "next-hello",
@@ -665,7 +665,7 @@
       "index": 1,
       "id": "next-hello-grove-r2-wt1",
       "branch": "bench-grove-r2-wt1",
-      "path": "/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/next-hello/grove/r2/main-worktrees/bench-grove-r2-wt1",
+      "path": "/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/next-hello/grove/r2/main-worktrees/bench-grove-r2-wt1",
       "steps": [
         {
           "name": "grove new",
@@ -691,7 +691,7 @@
       "defaultPortServes": "nothing",
       "failureReason": null,
       "devExit": null,
-      "logTail": "$ next dev --turbopack\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3003\n- Network:       http://192.168.86.21:3003\n- Environments: .env.local\n✓ Ready in 275ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 865ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
+      "logTail": "$ next dev --turbopack\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3003\n- Network:       http://<lan-ip>:3003\n- Environments: .env.local\n✓ Ready in 275ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 865ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
     },
     {
       "fixture": "next-hello",
@@ -700,7 +700,7 @@
       "index": 2,
       "id": "next-hello-grove-r2-wt2",
       "branch": "bench-grove-r2-wt2",
-      "path": "/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/next-hello/grove/r2/main-worktrees/bench-grove-r2-wt2",
+      "path": "/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/next-hello/grove/r2/main-worktrees/bench-grove-r2-wt2",
       "steps": [
         {
           "name": "grove new",
@@ -726,7 +726,7 @@
       "defaultPortServes": "nothing",
       "failureReason": null,
       "devExit": null,
-      "logTail": "$ next dev --turbopack\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3001\n- Network:       http://192.168.86.21:3001\n- Environments: .env.local\n✓ Ready in 274ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 871ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
+      "logTail": "$ next dev --turbopack\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3001\n- Network:       http://<lan-ip>:3001\n- Environments: .env.local\n✓ Ready in 274ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 871ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
     },
     {
       "fixture": "next-hello",
@@ -735,7 +735,7 @@
       "index": 0,
       "id": "next-hello-plain-r2-wt0",
       "branch": "bench-plain-r2-wt0",
-      "path": "/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/next-hello/plain/r2/main-worktrees/bench-plain-r2-wt0",
+      "path": "/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/next-hello/plain/r2/main-worktrees/bench-plain-r2-wt0",
       "steps": [
         {
           "name": "git worktree add",
@@ -761,7 +761,7 @@
       "defaultPortServes": "other:next-hello-plain-r2-wt2",
       "failureReason": null,
       "devExit": null,
-      "logTail": "? Verifying lockfile against supply-chain policies (76 entries)...\n✓ Lockfile passes supply-chain policies (76 entries in 3s)\nLockfile is up to date, resolution step is skipped\nPackages: +33\n+++++++++++++++++++++++++++++++++\nProgress: resolved 33, reused 33, downloaded 0, added 33, done\n\ndependencies:\n+ next 16.5.1\n+ react 18.3.1\n+ react-dom 18.3.1\n\ndevDependencies:\n+ @types/node 20.10.8\n+ @types/react 18.2.47\n+ @types/react-dom 18.2.18\n+ typescript 5.9.3\n\nDone in 3.1s using pnpm v12.11.2\n$ next dev --turbopack\n⚠ Port 3000 is in use by process 3398, using available port 3002 instead.\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3002\n- Network:       http://192.168.86.21:3002\n✓ Ready in 328ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 878ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
+      "logTail": "? Verifying lockfile against supply-chain policies (76 entries)...\n✓ Lockfile passes supply-chain policies (76 entries in 3s)\nLockfile is up to date, resolution step is skipped\nPackages: +33\n+++++++++++++++++++++++++++++++++\nProgress: resolved 33, reused 33, downloaded 0, added 33, done\n\ndependencies:\n+ next 16.5.1\n+ react 18.3.1\n+ react-dom 18.3.1\n\ndevDependencies:\n+ @types/node 20.10.8\n+ @types/react 18.2.47\n+ @types/react-dom 18.2.18\n+ typescript 5.9.3\n\nDone in 3.1s using pnpm v12.11.2\n$ next dev --turbopack\n⚠ Port 3000 is in use by process 3398, using available port 3002 instead.\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3002\n- Network:       http://<lan-ip>:3002\n✓ Ready in 328ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 878ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
     },
     {
       "fixture": "next-hello",
@@ -770,7 +770,7 @@
       "index": 1,
       "id": "next-hello-plain-r2-wt1",
       "branch": "bench-plain-r2-wt1",
-      "path": "/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/next-hello/plain/r2/main-worktrees/bench-plain-r2-wt1",
+      "path": "/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/next-hello/plain/r2/main-worktrees/bench-plain-r2-wt1",
       "steps": [
         {
           "name": "git worktree add",
@@ -796,7 +796,7 @@
       "defaultPortServes": "other:next-hello-plain-r2-wt2",
       "failureReason": null,
       "devExit": null,
-      "logTail": "? Verifying lockfile against supply-chain policies (76 entries)...\n✓ Lockfile passes supply-chain policies (76 entries in 2.9s)\nLockfile is up to date, resolution step is skipped\nPackages: +33\n+++++++++++++++++++++++++++++++++\nProgress: resolved 33, reused 33, downloaded 0, added 33, done\n\ndependencies:\n+ next 16.5.1\n+ react 18.3.1\n+ react-dom 18.3.1\n\ndevDependencies:\n+ @types/node 20.10.8\n+ @types/react 18.2.47\n+ @types/react-dom 18.2.18\n+ typescript 5.9.3\n\nDone in 3s using pnpm v12.11.2\n$ next dev --turbopack\n⚠ Port 3000 is in use by process 3398, using available port 3001 instead.\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3001\n- Network:       http://192.168.86.21:3001\n✓ Ready in 333ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 870ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
+      "logTail": "? Verifying lockfile against supply-chain policies (76 entries)...\n✓ Lockfile passes supply-chain policies (76 entries in 2.9s)\nLockfile is up to date, resolution step is skipped\nPackages: +33\n+++++++++++++++++++++++++++++++++\nProgress: resolved 33, reused 33, downloaded 0, added 33, done\n\ndependencies:\n+ next 16.5.1\n+ react 18.3.1\n+ react-dom 18.3.1\n\ndevDependencies:\n+ @types/node 20.10.8\n+ @types/react 18.2.47\n+ @types/react-dom 18.2.18\n+ typescript 5.9.3\n\nDone in 3s using pnpm v12.11.2\n$ next dev --turbopack\n⚠ Port 3000 is in use by process 3398, using available port 3001 instead.\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3001\n- Network:       http://<lan-ip>:3001\n✓ Ready in 333ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 870ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
     },
     {
       "fixture": "next-hello",
@@ -805,7 +805,7 @@
       "index": 2,
       "id": "next-hello-plain-r2-wt2",
       "branch": "bench-plain-r2-wt2",
-      "path": "/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/next-hello/plain/r2/main-worktrees/bench-plain-r2-wt2",
+      "path": "/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/next-hello/plain/r2/main-worktrees/bench-plain-r2-wt2",
       "steps": [
         {
           "name": "git worktree add",
@@ -831,7 +831,7 @@
       "defaultPortServes": "own",
       "failureReason": null,
       "devExit": null,
-      "logTail": "? Verifying lockfile against supply-chain policies (76 entries)...\n✓ Lockfile passes supply-chain policies (76 entries in 2.5s)\nLockfile is up to date, resolution step is skipped\nPackages: +33\n+++++++++++++++++++++++++++++++++\nProgress: resolved 33, reused 33, downloaded 0, added 33, done\n\ndependencies:\n+ next 16.5.1\n+ react 18.3.1\n+ react-dom 18.3.1\n\ndevDependencies:\n+ @types/node 20.10.8\n+ @types/react 18.2.47\n+ @types/react-dom 18.2.18\n+ typescript 5.9.3\n\nDone in 2.6s using pnpm v12.11.2\n$ next dev --turbopack\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3000\n- Network:       http://192.168.86.21:3000\n✓ Ready in 298ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 869ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
+      "logTail": "? Verifying lockfile against supply-chain policies (76 entries)...\n✓ Lockfile passes supply-chain policies (76 entries in 2.5s)\nLockfile is up to date, resolution step is skipped\nPackages: +33\n+++++++++++++++++++++++++++++++++\nProgress: resolved 33, reused 33, downloaded 0, added 33, done\n\ndependencies:\n+ next 16.5.1\n+ react 18.3.1\n+ react-dom 18.3.1\n\ndevDependencies:\n+ @types/node 20.10.8\n+ @types/react 18.2.47\n+ @types/react-dom 18.2.18\n+ typescript 5.9.3\n\nDone in 2.6s using pnpm v12.11.2\n$ next dev --turbopack\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3000\n- Network:       http://<lan-ip>:3000\n✓ Ready in 298ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 869ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
     },
     {
       "fixture": "next-hello",
@@ -840,7 +840,7 @@
       "index": 0,
       "id": "next-hello-grove-r3-wt0",
       "branch": "bench-grove-r3-wt0",
-      "path": "/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/next-hello/grove/r3/main-worktrees/bench-grove-r3-wt0",
+      "path": "/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/next-hello/grove/r3/main-worktrees/bench-grove-r3-wt0",
       "steps": [
         {
           "name": "grove new",
@@ -866,7 +866,7 @@
       "defaultPortServes": "nothing",
       "failureReason": null,
       "devExit": null,
-      "logTail": "$ next dev --turbopack\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3002\n- Network:       http://192.168.86.21:3002\n- Environments: .env.local\n✓ Ready in 303ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 959ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
+      "logTail": "$ next dev --turbopack\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3002\n- Network:       http://<lan-ip>:3002\n- Environments: .env.local\n✓ Ready in 303ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 959ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
     },
     {
       "fixture": "next-hello",
@@ -875,7 +875,7 @@
       "index": 1,
       "id": "next-hello-grove-r3-wt1",
       "branch": "bench-grove-r3-wt1",
-      "path": "/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/next-hello/grove/r3/main-worktrees/bench-grove-r3-wt1",
+      "path": "/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/next-hello/grove/r3/main-worktrees/bench-grove-r3-wt1",
       "steps": [
         {
           "name": "grove new",
@@ -901,7 +901,7 @@
       "defaultPortServes": "nothing",
       "failureReason": null,
       "devExit": null,
-      "logTail": "$ next dev --turbopack\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3001\n- Network:       http://192.168.86.21:3001\n- Environments: .env.local\n✓ Ready in 337ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 825ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
+      "logTail": "$ next dev --turbopack\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3001\n- Network:       http://<lan-ip>:3001\n- Environments: .env.local\n✓ Ready in 337ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 825ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
     },
     {
       "fixture": "next-hello",
@@ -910,7 +910,7 @@
       "index": 2,
       "id": "next-hello-grove-r3-wt2",
       "branch": "bench-grove-r3-wt2",
-      "path": "/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/next-hello/grove/r3/main-worktrees/bench-grove-r3-wt2",
+      "path": "/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/next-hello/grove/r3/main-worktrees/bench-grove-r3-wt2",
       "steps": [
         {
           "name": "grove new",
@@ -936,7 +936,7 @@
       "defaultPortServes": "nothing",
       "failureReason": null,
       "devExit": null,
-      "logTail": "$ next dev --turbopack\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3003\n- Network:       http://192.168.86.21:3003\n- Environments: .env.local\n✓ Ready in 337ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 827ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
+      "logTail": "$ next dev --turbopack\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3003\n- Network:       http://<lan-ip>:3003\n- Environments: .env.local\n✓ Ready in 337ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 827ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
     },
     {
       "fixture": "next-hello",
@@ -945,7 +945,7 @@
       "index": 0,
       "id": "next-hello-plain-r3-wt0",
       "branch": "bench-plain-r3-wt0",
-      "path": "/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/next-hello/plain/r3/main-worktrees/bench-plain-r3-wt0",
+      "path": "/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/next-hello/plain/r3/main-worktrees/bench-plain-r3-wt0",
       "steps": [
         {
           "name": "git worktree add",
@@ -971,7 +971,7 @@
       "defaultPortServes": "own",
       "failureReason": null,
       "devExit": null,
-      "logTail": "? Verifying lockfile against supply-chain policies (76 entries)...\n✓ Lockfile passes supply-chain policies (76 entries in 2s)\nLockfile is up to date, resolution step is skipped\nPackages: +33\n+++++++++++++++++++++++++++++++++\nProgress: resolved 33, reused 33, downloaded 0, added 33, done\n\ndependencies:\n+ next 16.5.1\n+ react 18.3.1\n+ react-dom 18.3.1\n\ndevDependencies:\n+ @types/node 20.10.8\n+ @types/react 18.2.47\n+ @types/react-dom 18.2.18\n+ typescript 5.9.3\n\nDone in 2.1s using pnpm v12.11.2\n$ next dev --turbopack\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3000\n- Network:       http://192.168.86.21:3000\n✓ Ready in 292ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 919ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
+      "logTail": "? Verifying lockfile against supply-chain policies (76 entries)...\n✓ Lockfile passes supply-chain policies (76 entries in 2s)\nLockfile is up to date, resolution step is skipped\nPackages: +33\n+++++++++++++++++++++++++++++++++\nProgress: resolved 33, reused 33, downloaded 0, added 33, done\n\ndependencies:\n+ next 16.5.1\n+ react 18.3.1\n+ react-dom 18.3.1\n\ndevDependencies:\n+ @types/node 20.10.8\n+ @types/react 18.2.47\n+ @types/react-dom 18.2.18\n+ typescript 5.9.3\n\nDone in 2.1s using pnpm v12.11.2\n$ next dev --turbopack\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3000\n- Network:       http://<lan-ip>:3000\n✓ Ready in 292ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 919ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
     },
     {
       "fixture": "next-hello",
@@ -980,7 +980,7 @@
       "index": 1,
       "id": "next-hello-plain-r3-wt1",
       "branch": "bench-plain-r3-wt1",
-      "path": "/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/next-hello/plain/r3/main-worktrees/bench-plain-r3-wt1",
+      "path": "/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/next-hello/plain/r3/main-worktrees/bench-plain-r3-wt1",
       "steps": [
         {
           "name": "git worktree add",
@@ -1006,7 +1006,7 @@
       "defaultPortServes": "other:next-hello-plain-r3-wt0",
       "failureReason": null,
       "devExit": null,
-      "logTail": "? Verifying lockfile against supply-chain policies (76 entries)...\n✓ Lockfile passes supply-chain policies (76 entries in 2.6s)\nLockfile is up to date, resolution step is skipped\nPackages: +33\n+++++++++++++++++++++++++++++++++\nProgress: resolved 33, reused 33, downloaded 0, added 33, done\n\ndependencies:\n+ next 16.5.1\n+ react 18.3.1\n+ react-dom 18.3.1\n\ndevDependencies:\n+ @types/node 20.10.8\n+ @types/react 18.2.47\n+ @types/react-dom 18.2.18\n+ typescript 5.9.3\n\nDone in 2.7s using pnpm v12.11.2\n$ next dev --turbopack\n⚠ Port 3000 is in use by process 9271, using available port 3002 instead.\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3002\n- Network:       http://192.168.86.21:3002\n✓ Ready in 308ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 875ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
+      "logTail": "? Verifying lockfile against supply-chain policies (76 entries)...\n✓ Lockfile passes supply-chain policies (76 entries in 2.6s)\nLockfile is up to date, resolution step is skipped\nPackages: +33\n+++++++++++++++++++++++++++++++++\nProgress: resolved 33, reused 33, downloaded 0, added 33, done\n\ndependencies:\n+ next 16.5.1\n+ react 18.3.1\n+ react-dom 18.3.1\n\ndevDependencies:\n+ @types/node 20.10.8\n+ @types/react 18.2.47\n+ @types/react-dom 18.2.18\n+ typescript 5.9.3\n\nDone in 2.7s using pnpm v12.11.2\n$ next dev --turbopack\n⚠ Port 3000 is in use by process 9271, using available port 3002 instead.\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3002\n- Network:       http://<lan-ip>:3002\n✓ Ready in 308ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 875ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
     },
     {
       "fixture": "next-hello",
@@ -1015,7 +1015,7 @@
       "index": 2,
       "id": "next-hello-plain-r3-wt2",
       "branch": "bench-plain-r3-wt2",
-      "path": "/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/next-hello/plain/r3/main-worktrees/bench-plain-r3-wt2",
+      "path": "/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/next-hello/plain/r3/main-worktrees/bench-plain-r3-wt2",
       "steps": [
         {
           "name": "git worktree add",
@@ -1041,7 +1041,7 @@
       "defaultPortServes": "other:next-hello-plain-r3-wt0",
       "failureReason": null,
       "devExit": null,
-      "logTail": "? Verifying lockfile against supply-chain policies (76 entries)...\n✓ Lockfile passes supply-chain policies (76 entries in 2.6s)\nLockfile is up to date, resolution step is skipped\nPackages: +33\n+++++++++++++++++++++++++++++++++\nProgress: resolved 33, reused 33, downloaded 0, added 33, done\n\ndependencies:\n+ next 16.5.1\n+ react 18.3.1\n+ react-dom 18.3.1\n\ndevDependencies:\n+ @types/node 20.10.8\n+ @types/react 18.2.47\n+ @types/react-dom 18.2.18\n+ typescript 5.9.3\n\nDone in 2.6s using pnpm v12.11.2\n$ next dev --turbopack\n⚠ Port 3000 is in use by process 9271, using available port 3001 instead.\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3001\n- Network:       http://192.168.86.21:3001\n✓ Ready in 310ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 879ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
+      "logTail": "? Verifying lockfile against supply-chain policies (76 entries)...\n✓ Lockfile passes supply-chain policies (76 entries in 2.6s)\nLockfile is up to date, resolution step is skipped\nPackages: +33\n+++++++++++++++++++++++++++++++++\nProgress: resolved 33, reused 33, downloaded 0, added 33, done\n\ndependencies:\n+ next 16.5.1\n+ react 18.3.1\n+ react-dom 18.3.1\n\ndevDependencies:\n+ @types/node 20.10.8\n+ @types/react 18.2.47\n+ @types/react-dom 18.2.18\n+ typescript 5.9.3\n\nDone in 2.6s using pnpm v12.11.2\n$ next dev --turbopack\n⚠ Port 3000 is in use by process 9271, using available port 3001 instead.\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3001\n- Network:       http://<lan-ip>:3001\n✓ Ready in 310ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 879ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
     },
     {
       "fixture": "next-hello",
@@ -1050,7 +1050,7 @@
       "index": 0,
       "id": "next-hello-manual-r3-wt0",
       "branch": "bench-manual-r3-wt0",
-      "path": "/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/next-hello/manual/r3/main-worktrees/bench-manual-r3-wt0",
+      "path": "/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/next-hello/manual/r3/main-worktrees/bench-manual-r3-wt0",
       "steps": [
         {
           "name": "git worktree add",
@@ -1086,7 +1086,7 @@
       "defaultPortServes": "own",
       "failureReason": null,
       "devExit": null,
-      "logTail": "$ next dev --turbopack\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3000\n- Network:       http://192.168.86.21:3000\n- Environments: .env.local\n✓ Ready in 270ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 889ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
+      "logTail": "$ next dev --turbopack\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3000\n- Network:       http://<lan-ip>:3000\n- Environments: .env.local\n✓ Ready in 270ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 889ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
     },
     {
       "fixture": "next-hello",
@@ -1095,7 +1095,7 @@
       "index": 1,
       "id": "next-hello-manual-r3-wt1",
       "branch": "bench-manual-r3-wt1",
-      "path": "/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/next-hello/manual/r3/main-worktrees/bench-manual-r3-wt1",
+      "path": "/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/next-hello/manual/r3/main-worktrees/bench-manual-r3-wt1",
       "steps": [
         {
           "name": "git worktree add",
@@ -1131,7 +1131,7 @@
       "defaultPortServes": "other:next-hello-manual-r3-wt0",
       "failureReason": null,
       "devExit": null,
-      "logTail": "$ next dev --turbopack\n⚠ Port 3000 is in use by process 9525, using available port 3002 instead.\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3002\n- Network:       http://192.168.86.21:3002\n- Environments: .env.local\n✓ Ready in 320ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 859ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
+      "logTail": "$ next dev --turbopack\n⚠ Port 3000 is in use by process 9525, using available port 3002 instead.\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3002\n- Network:       http://<lan-ip>:3002\n- Environments: .env.local\n✓ Ready in 320ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 859ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
     },
     {
       "fixture": "next-hello",
@@ -1140,7 +1140,7 @@
       "index": 2,
       "id": "next-hello-manual-r3-wt2",
       "branch": "bench-manual-r3-wt2",
-      "path": "/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/next-hello/manual/r3/main-worktrees/bench-manual-r3-wt2",
+      "path": "/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/next-hello/manual/r3/main-worktrees/bench-manual-r3-wt2",
       "steps": [
         {
           "name": "git worktree add",
@@ -1176,7 +1176,7 @@
       "defaultPortServes": "other:next-hello-manual-r3-wt0",
       "failureReason": null,
       "devExit": null,
-      "logTail": "$ next dev --turbopack\n⚠ Port 3000 is in use by process 9525, using available port 3001 instead.\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3001\n- Network:       http://192.168.86.21:3001\n- Environments: .env.local\n✓ Ready in 299ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 883ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
+      "logTail": "$ next dev --turbopack\n⚠ Port 3000 is in use by process 9525, using available port 3001 instead.\n▲ Next.js 16.5.1 (Turbopack)\n- Local:         http://localhost:3001\n- Network:       http://<lan-ip>:3001\n- Environments: .env.local\n✓ Ready in 299ms\n⚠ React 18 support is deprecated in Next.js 16 and will be removed in Next.js 17. Please upgrade to React 19. Learn more: https://nextjs.org/docs/messages/react-version\n✓ Running next.config.ts took 883ms\n\n  We detected TypeScript in your project and reconfigured your tsconfig.json file for you. Strict-mode is set to false by default.\n  The following mandatory changes were made to your tsconfig.json:\n\n  \t- moduleResolution was set to bundler (to match modern bundler resolution)\n\n\n✓ Generated AGENTS.md for AI agents. Set `agentRules: false` in next.config to disable.\n✓ Generated upgrade instructions in AGENTS.md. Set `experimental.agentUpgrade: false` in next.config to disable.\n"
     },
     {
       "fixture": "vite-react-ts",
@@ -1185,7 +1185,7 @@
       "index": 0,
       "id": "vite-react-ts-plain-r1-wt0",
       "branch": "bench-plain-r1-wt0",
-      "path": "/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/plain/r1/main-worktrees/bench-plain-r1-wt0",
+      "path": "/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/plain/r1/main-worktrees/bench-plain-r1-wt0",
       "steps": [
         {
           "name": "git worktree add",
@@ -1220,7 +1220,7 @@
       "index": 1,
       "id": "vite-react-ts-plain-r1-wt1",
       "branch": "bench-plain-r1-wt1",
-      "path": "/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/plain/r1/main-worktrees/bench-plain-r1-wt1",
+      "path": "/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/plain/r1/main-worktrees/bench-plain-r1-wt1",
       "steps": [
         {
           "name": "git worktree add",
@@ -1255,7 +1255,7 @@
       "index": 2,
       "id": "vite-react-ts-plain-r1-wt2",
       "branch": "bench-plain-r1-wt2",
-      "path": "/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/plain/r1/main-worktrees/bench-plain-r1-wt2",
+      "path": "/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/plain/r1/main-worktrees/bench-plain-r1-wt2",
       "steps": [
         {
           "name": "git worktree add",
@@ -1290,7 +1290,7 @@
       "index": 0,
       "id": "vite-react-ts-manual-r1-wt0",
       "branch": "bench-manual-r1-wt0",
-      "path": "/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/manual/r1/main-worktrees/bench-manual-r1-wt0",
+      "path": "/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/manual/r1/main-worktrees/bench-manual-r1-wt0",
       "steps": [
         {
           "name": "git worktree add",
@@ -1335,7 +1335,7 @@
       "index": 1,
       "id": "vite-react-ts-manual-r1-wt1",
       "branch": "bench-manual-r1-wt1",
-      "path": "/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/manual/r1/main-worktrees/bench-manual-r1-wt1",
+      "path": "/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/manual/r1/main-worktrees/bench-manual-r1-wt1",
       "steps": [
         {
           "name": "git worktree add",
@@ -1380,7 +1380,7 @@
       "index": 2,
       "id": "vite-react-ts-manual-r1-wt2",
       "branch": "bench-manual-r1-wt2",
-      "path": "/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/manual/r1/main-worktrees/bench-manual-r1-wt2",
+      "path": "/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/manual/r1/main-worktrees/bench-manual-r1-wt2",
       "steps": [
         {
           "name": "git worktree add",
@@ -1425,7 +1425,7 @@
       "index": 0,
       "id": "vite-react-ts-grove-r1-wt0",
       "branch": "bench-grove-r1-wt0",
-      "path": "/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/grove/r1/main-worktrees/bench-grove-r1-wt0",
+      "path": "/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/grove/r1/main-worktrees/bench-grove-r1-wt0",
       "steps": [
         {
           "name": "grove new",
@@ -1460,7 +1460,7 @@
       "index": 1,
       "id": "vite-react-ts-grove-r1-wt1",
       "branch": "bench-grove-r1-wt1",
-      "path": "/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/grove/r1/main-worktrees/bench-grove-r1-wt1",
+      "path": "/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/grove/r1/main-worktrees/bench-grove-r1-wt1",
       "steps": [
         {
           "name": "grove new",
@@ -1495,7 +1495,7 @@
       "index": 2,
       "id": "vite-react-ts-grove-r1-wt2",
       "branch": "bench-grove-r1-wt2",
-      "path": "/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/grove/r1/main-worktrees/bench-grove-r1-wt2",
+      "path": "/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/grove/r1/main-worktrees/bench-grove-r1-wt2",
       "steps": [
         {
           "name": "grove new",
@@ -1530,7 +1530,7 @@
       "index": 0,
       "id": "vite-react-ts-grove-port-flag-r1-wt0",
       "branch": "bench-grove-port-flag-r1-wt0",
-      "path": "/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/grove-port-flag/r1/main-worktrees/bench-grove-port-flag-r1-wt0",
+      "path": "/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/grove-port-flag/r1/main-worktrees/bench-grove-port-flag-r1-wt0",
       "steps": [
         {
           "name": "grove new",
@@ -1565,7 +1565,7 @@
       "index": 1,
       "id": "vite-react-ts-grove-port-flag-r1-wt1",
       "branch": "bench-grove-port-flag-r1-wt1",
-      "path": "/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/grove-port-flag/r1/main-worktrees/bench-grove-port-flag-r1-wt1",
+      "path": "/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/grove-port-flag/r1/main-worktrees/bench-grove-port-flag-r1-wt1",
       "steps": [
         {
           "name": "grove new",
@@ -1600,7 +1600,7 @@
       "index": 2,
       "id": "vite-react-ts-grove-port-flag-r1-wt2",
       "branch": "bench-grove-port-flag-r1-wt2",
-      "path": "/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/grove-port-flag/r1/main-worktrees/bench-grove-port-flag-r1-wt2",
+      "path": "/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/grove-port-flag/r1/main-worktrees/bench-grove-port-flag-r1-wt2",
       "steps": [
         {
           "name": "grove new",
@@ -1635,7 +1635,7 @@
       "index": 0,
       "id": "vite-react-ts-manual-r2-wt0",
       "branch": "bench-manual-r2-wt0",
-      "path": "/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/manual/r2/main-worktrees/bench-manual-r2-wt0",
+      "path": "/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/manual/r2/main-worktrees/bench-manual-r2-wt0",
       "steps": [
         {
           "name": "git worktree add",
@@ -1680,7 +1680,7 @@
       "index": 1,
       "id": "vite-react-ts-manual-r2-wt1",
       "branch": "bench-manual-r2-wt1",
-      "path": "/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/manual/r2/main-worktrees/bench-manual-r2-wt1",
+      "path": "/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/manual/r2/main-worktrees/bench-manual-r2-wt1",
       "steps": [
         {
           "name": "git worktree add",
@@ -1725,7 +1725,7 @@
       "index": 2,
       "id": "vite-react-ts-manual-r2-wt2",
       "branch": "bench-manual-r2-wt2",
-      "path": "/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/manual/r2/main-worktrees/bench-manual-r2-wt2",
+      "path": "/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/manual/r2/main-worktrees/bench-manual-r2-wt2",
       "steps": [
         {
           "name": "git worktree add",
@@ -1770,7 +1770,7 @@
       "index": 0,
       "id": "vite-react-ts-grove-r2-wt0",
       "branch": "bench-grove-r2-wt0",
-      "path": "/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/grove/r2/main-worktrees/bench-grove-r2-wt0",
+      "path": "/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/grove/r2/main-worktrees/bench-grove-r2-wt0",
       "steps": [
         {
           "name": "grove new",
@@ -1805,7 +1805,7 @@
       "index": 1,
       "id": "vite-react-ts-grove-r2-wt1",
       "branch": "bench-grove-r2-wt1",
-      "path": "/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/grove/r2/main-worktrees/bench-grove-r2-wt1",
+      "path": "/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/grove/r2/main-worktrees/bench-grove-r2-wt1",
       "steps": [
         {
           "name": "grove new",
@@ -1840,7 +1840,7 @@
       "index": 2,
       "id": "vite-react-ts-grove-r2-wt2",
       "branch": "bench-grove-r2-wt2",
-      "path": "/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/grove/r2/main-worktrees/bench-grove-r2-wt2",
+      "path": "/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/grove/r2/main-worktrees/bench-grove-r2-wt2",
       "steps": [
         {
           "name": "grove new",
@@ -1875,7 +1875,7 @@
       "index": 0,
       "id": "vite-react-ts-grove-port-flag-r2-wt0",
       "branch": "bench-grove-port-flag-r2-wt0",
-      "path": "/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/grove-port-flag/r2/main-worktrees/bench-grove-port-flag-r2-wt0",
+      "path": "/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/grove-port-flag/r2/main-worktrees/bench-grove-port-flag-r2-wt0",
       "steps": [
         {
           "name": "grove new",
@@ -1910,7 +1910,7 @@
       "index": 1,
       "id": "vite-react-ts-grove-port-flag-r2-wt1",
       "branch": "bench-grove-port-flag-r2-wt1",
-      "path": "/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/grove-port-flag/r2/main-worktrees/bench-grove-port-flag-r2-wt1",
+      "path": "/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/grove-port-flag/r2/main-worktrees/bench-grove-port-flag-r2-wt1",
       "steps": [
         {
           "name": "grove new",
@@ -1945,7 +1945,7 @@
       "index": 2,
       "id": "vite-react-ts-grove-port-flag-r2-wt2",
       "branch": "bench-grove-port-flag-r2-wt2",
-      "path": "/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/grove-port-flag/r2/main-worktrees/bench-grove-port-flag-r2-wt2",
+      "path": "/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/grove-port-flag/r2/main-worktrees/bench-grove-port-flag-r2-wt2",
       "steps": [
         {
           "name": "grove new",
@@ -1980,7 +1980,7 @@
       "index": 0,
       "id": "vite-react-ts-plain-r2-wt0",
       "branch": "bench-plain-r2-wt0",
-      "path": "/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/plain/r2/main-worktrees/bench-plain-r2-wt0",
+      "path": "/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/plain/r2/main-worktrees/bench-plain-r2-wt0",
       "steps": [
         {
           "name": "git worktree add",
@@ -2015,7 +2015,7 @@
       "index": 1,
       "id": "vite-react-ts-plain-r2-wt1",
       "branch": "bench-plain-r2-wt1",
-      "path": "/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/plain/r2/main-worktrees/bench-plain-r2-wt1",
+      "path": "/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/plain/r2/main-worktrees/bench-plain-r2-wt1",
       "steps": [
         {
           "name": "git worktree add",
@@ -2050,7 +2050,7 @@
       "index": 2,
       "id": "vite-react-ts-plain-r2-wt2",
       "branch": "bench-plain-r2-wt2",
-      "path": "/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/plain/r2/main-worktrees/bench-plain-r2-wt2",
+      "path": "/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/plain/r2/main-worktrees/bench-plain-r2-wt2",
       "steps": [
         {
           "name": "git worktree add",
@@ -2085,7 +2085,7 @@
       "index": 0,
       "id": "vite-react-ts-grove-r3-wt0",
       "branch": "bench-grove-r3-wt0",
-      "path": "/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/grove/r3/main-worktrees/bench-grove-r3-wt0",
+      "path": "/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/grove/r3/main-worktrees/bench-grove-r3-wt0",
       "steps": [
         {
           "name": "grove new",
@@ -2120,7 +2120,7 @@
       "index": 1,
       "id": "vite-react-ts-grove-r3-wt1",
       "branch": "bench-grove-r3-wt1",
-      "path": "/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/grove/r3/main-worktrees/bench-grove-r3-wt1",
+      "path": "/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/grove/r3/main-worktrees/bench-grove-r3-wt1",
       "steps": [
         {
           "name": "grove new",
@@ -2155,7 +2155,7 @@
       "index": 2,
       "id": "vite-react-ts-grove-r3-wt2",
       "branch": "bench-grove-r3-wt2",
-      "path": "/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/grove/r3/main-worktrees/bench-grove-r3-wt2",
+      "path": "/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/grove/r3/main-worktrees/bench-grove-r3-wt2",
       "steps": [
         {
           "name": "grove new",
@@ -2190,7 +2190,7 @@
       "index": 0,
       "id": "vite-react-ts-grove-port-flag-r3-wt0",
       "branch": "bench-grove-port-flag-r3-wt0",
-      "path": "/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/grove-port-flag/r3/main-worktrees/bench-grove-port-flag-r3-wt0",
+      "path": "/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/grove-port-flag/r3/main-worktrees/bench-grove-port-flag-r3-wt0",
       "steps": [
         {
           "name": "grove new",
@@ -2225,7 +2225,7 @@
       "index": 1,
       "id": "vite-react-ts-grove-port-flag-r3-wt1",
       "branch": "bench-grove-port-flag-r3-wt1",
-      "path": "/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/grove-port-flag/r3/main-worktrees/bench-grove-port-flag-r3-wt1",
+      "path": "/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/grove-port-flag/r3/main-worktrees/bench-grove-port-flag-r3-wt1",
       "steps": [
         {
           "name": "grove new",
@@ -2260,7 +2260,7 @@
       "index": 2,
       "id": "vite-react-ts-grove-port-flag-r3-wt2",
       "branch": "bench-grove-port-flag-r3-wt2",
-      "path": "/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/grove-port-flag/r3/main-worktrees/bench-grove-port-flag-r3-wt2",
+      "path": "/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/grove-port-flag/r3/main-worktrees/bench-grove-port-flag-r3-wt2",
       "steps": [
         {
           "name": "grove new",
@@ -2295,7 +2295,7 @@
       "index": 0,
       "id": "vite-react-ts-plain-r3-wt0",
       "branch": "bench-plain-r3-wt0",
-      "path": "/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/plain/r3/main-worktrees/bench-plain-r3-wt0",
+      "path": "/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/plain/r3/main-worktrees/bench-plain-r3-wt0",
       "steps": [
         {
           "name": "git worktree add",
@@ -2330,7 +2330,7 @@
       "index": 1,
       "id": "vite-react-ts-plain-r3-wt1",
       "branch": "bench-plain-r3-wt1",
-      "path": "/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/plain/r3/main-worktrees/bench-plain-r3-wt1",
+      "path": "/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/plain/r3/main-worktrees/bench-plain-r3-wt1",
       "steps": [
         {
           "name": "git worktree add",
@@ -2365,7 +2365,7 @@
       "index": 2,
       "id": "vite-react-ts-plain-r3-wt2",
       "branch": "bench-plain-r3-wt2",
-      "path": "/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/plain/r3/main-worktrees/bench-plain-r3-wt2",
+      "path": "/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/plain/r3/main-worktrees/bench-plain-r3-wt2",
       "steps": [
         {
           "name": "git worktree add",
@@ -2400,7 +2400,7 @@
       "index": 0,
       "id": "vite-react-ts-manual-r3-wt0",
       "branch": "bench-manual-r3-wt0",
-      "path": "/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/manual/r3/main-worktrees/bench-manual-r3-wt0",
+      "path": "/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/manual/r3/main-worktrees/bench-manual-r3-wt0",
       "steps": [
         {
           "name": "git worktree add",
@@ -2445,7 +2445,7 @@
       "index": 1,
       "id": "vite-react-ts-manual-r3-wt1",
       "branch": "bench-manual-r3-wt1",
-      "path": "/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/manual/r3/main-worktrees/bench-manual-r3-wt1",
+      "path": "/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/manual/r3/main-worktrees/bench-manual-r3-wt1",
       "steps": [
         {
           "name": "git worktree add",
@@ -2490,7 +2490,7 @@
       "index": 2,
       "id": "vite-react-ts-manual-r3-wt2",
       "branch": "bench-manual-r3-wt2",
-      "path": "/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/manual/r3/main-worktrees/bench-manual-r3-wt2",
+      "path": "/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/manual/r3/main-worktrees/bench-manual-r3-wt2",
       "steps": [
         {
           "name": "git worktree add",
@@ -2547,12 +2547,12 @@
         "command": "grove rm",
         "exit": 0,
         "ms": 1606.4726669999945,
-        "stdout": "Removed worktree /Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/next-hello/cleanup-grove/main-worktrees/cleanup-grove\nSaved rescue snapshot: 20261211T131201Z-9980-d9a73f (restore with `grove restore --apply 20261211T131201Z-9980-d9a73f`)\n",
+        "stdout": "Removed worktree /Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/next-hello/cleanup-grove/main-worktrees/cleanup-grove\nSaved rescue snapshot: 20261211T131201Z-9980-d9a73f (restore with `grove restore --apply 20261211T131201Z-9980-d9a73f`)\n",
         "worktreeDirGone": true,
         "snapshotId": "20261211T131201Z-9980-d9a73f",
         "restoreExit": 0,
         "restoreMs": 319.91350000000966,
-        "restoredPath": "/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/next-hello/cleanup-grove/main-worktrees/cleanup-grove-restored-d9a73f",
+        "restoredPath": "/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/next-hello/cleanup-grove/main-worktrees/cleanup-grove-restored-d9a73f",
         "untrackedFileRestoredIdentical": true,
         "uncommittedEditRestored": true,
         "gitignoredEnvLocalRestored": false,
@@ -2576,12 +2576,12 @@
         "command": "grove rm",
         "exit": 0,
         "ms": 823.2661669999943,
-        "stdout": "Removed worktree /Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/cleanup-grove/main-worktrees/cleanup-grove\nSaved rescue snapshot: 20261211T131256Z-36437-ec783c (restore with `grove restore --apply 20261211T131256Z-36437-ec783c`)\n",
+        "stdout": "Removed worktree /Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/cleanup-grove/main-worktrees/cleanup-grove\nSaved rescue snapshot: 20261211T131256Z-36437-ec783c (restore with `grove restore --apply 20261211T131256Z-36437-ec783c`)\n",
         "worktreeDirGone": true,
         "snapshotId": "20261211T131256Z-36437-ec783c",
         "restoreExit": 0,
         "restoreMs": 303.8506659999839,
-        "restoredPath": "/Users/christopherrodrigues/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/cleanup-grove/main-worktrees/cleanup-grove-restored-ec783c",
+        "restoredPath": "/Users/user/.t3/scratch/2026-12-07-https-twig-leostera-dev-i-ec04c406/grove-bench/target/bench-work/runs/vite-react-ts/cleanup-grove/main-worktrees/cleanup-grove-restored-ec783c",
         "untrackedFileRestoredIdentical": true,
         "uncommittedEditRestored": true,
         "gitignoredEnvLocalRestored": false,

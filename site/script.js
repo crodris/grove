@@ -270,7 +270,7 @@ function renderBench(os, app) {
       ),
       metric(
         "Had its .env.local",
-        "copied safely, mode 0600",
+        "copied from the main checkout",
         dotRow("git worktree", d.env[0], RUNS),
         dotRow("grove", d.env[1], RUNS)
       ),
