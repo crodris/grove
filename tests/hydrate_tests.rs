@@ -7337,3 +7337,151 @@ fn recovery_removes_only_a_dead_groves_index_lock_hold() {
         "expected a recovery note, got {notes:?}"
     );
 }
+
+/// `--trust` without a TTY is refused before any prompt. The refusal must keep the PR flag too.
+#[test]
+fn non_tty_trust_refusal_keeps_the_untrusted_pr_flag() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_with_origin("main");
+    repo.commit_file(".gitignore", ".env\n", "gitignore");
+    repo.git(&["push", "origin", "main"]);
+    let wt = repo.add_worktree("wt-non-tty", "pr-non-tty");
+    fs::write(wt.join("pr.txt"), "external pr change\n").expect("write pr file");
+    git_ok(&wt, &["add", "pr.txt"]);
+    git_ok(&wt, &["commit", "-m", "external pr commit"]);
+    git_ok(
+        &wt,
+        &[
+            "config",
+            "branch.pr-non-tty.github-pr-owner-number",
+            "evil:7",
+        ],
+    );
+    let fake_bin = home_tmp.path().join("bin-non-tty");
+    fs::create_dir_all(&fake_bin).expect("create fake bin");
+    enroll_repo(
+        &home,
+        &repo,
+        "non-tty-repo-0001",
+        vec![fake_bin.clone()],
+        HydrateConfigPatch::default(),
+    );
+    let new_path = base_path_with(&fake_bin);
+    let _env = EnvGuard::set(&[
+        ("GROVE_HOME", Some(home.root.as_os_str())),
+        ("PATH", Some(&new_path)),
+    ]);
+    let mut input = std::io::Cursor::new(b"trust\n".to_vec());
+    let mut output = Vec::new();
+    let err = run_hydrate_with_io(
+        &HydrateOptions {
+            target_path: Some(wt.clone()),
+            global_repo: None,
+            quiet: true,
+            git_post_checkout: None,
+            session_start: false,
+            trust: true,
+            allow_dirty: false,
+        },
+        false,
+        &mut input,
+        &mut output,
+    )
+    .expect_err("non-TTY --trust must refuse");
+    assert!(matches!(err, GroveError::TrustRefusal(_)), "got {err}");
+    assert_eq!(
+        recorded_untrusted_pr(&worktree_gitdir(&wt)),
+        Some(true),
+        "a non-TTY refusal must still persist the observed PR flag"
+    );
+}
+
+/// A stopped rebase leaves HEAD detached at a commit no ref reaches, which evaluates as an
+/// untrusted PR even on the developer's own branch. The skip path must not turn that transient
+/// state into the permanent flag, and must record it for the same state outside an operation.
+#[test]
+fn skip_path_does_not_flag_a_detached_head_during_an_in_progress_operation() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_with_origin("main");
+    repo.commit_file(".gitignore", ".env\n", "gitignore");
+    repo.git(&["push", "origin", "main"]);
+    write_executable(
+        &repo.common_dir().join("hooks"),
+        "post-checkout.grove-orig",
+        "#!/bin/sh\nexit 0\n",
+    );
+    let wt = repo.add_worktree("wt-rebase", "feat/rebase");
+    git_ok(&wt, &["checkout", "--detach"]);
+    // A rebase moves HEAD with a `rebase (pick)` reflog entry, which lineage does not trust until
+    // the rebase finishes.
+    let rewritten = git_ok(
+        &wt,
+        &[
+            "commit-tree",
+            "HEAD^{tree}",
+            "-p",
+            "HEAD",
+            "-m",
+            "rewritten commit",
+        ],
+    );
+    git_ok(
+        &wt,
+        &[
+            "update-ref",
+            "-m",
+            "rebase (pick): rewritten commit",
+            "HEAD",
+            &rewritten,
+        ],
+    );
+    let head = git_ok(&wt, &["rev-parse", "HEAD"]);
+    let gitdir = worktree_gitdir(&wt);
+
+    let fake_bin = home_tmp.path().join("bin-rebase");
+    fs::create_dir_all(&fake_bin).expect("create fake bin");
+    enroll_repo(
+        &home,
+        &repo,
+        "rebase-repo-0001",
+        vec![fake_bin.clone()],
+        HydrateConfigPatch::default(),
+    );
+    let new_path = base_path_with(&fake_bin);
+    let hook = || {
+        let out = AssertCommand::cargo_bin("grove")
+            .expect("grove binary")
+            .current_dir(&wt)
+            .env("GROVE_HOME", &home.root)
+            .env("PATH", &new_path)
+            .args([
+                "hydrate",
+                "--quiet",
+                "--git-post-checkout",
+                &head,
+                &head,
+                "0",
+            ])
+            .output()
+            .expect("run hook hydrate");
+        assert!(out.status.success(), "hook must exit 0");
+    };
+
+    fs::create_dir_all(gitdir.join("rebase-merge")).expect("fake stopped rebase");
+    hook();
+    assert_eq!(
+        recorded_untrusted_pr(&gitdir),
+        None,
+        "a detached HEAD mid-rebase must not become a permanent PR flag"
+    );
+
+    fs::remove_dir_all(gitdir.join("rebase-merge")).expect("finish fake rebase");
+    hook();
+    assert_eq!(
+        recorded_untrusted_pr(&gitdir),
+        Some(true),
+        "the same detached state outside an operation is an untrusted PR and is recorded"
+    );
+}

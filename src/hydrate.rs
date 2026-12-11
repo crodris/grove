@@ -659,6 +659,12 @@ fn record_observed_untrusted_pr(
     if !trust_state_observed_untrusted_pr(state) {
         return Ok(());
     }
+    // A stopped rebase or bisect leaves HEAD detached at commits that no ref reaches yet, which
+    // evaluate as an untrusted PR even on the developer's own branch. That transient state must
+    // not become permanent. A regular hydrate records the flag once the operation is over.
+    if detect_in_progress_git_op(gitdir).is_some() && head_is_detached(git, gitdir)? {
+        return Ok(());
+    }
     let home = match grove_home {
         Some(path) => GroveHome::ensure_initialized_at(path.to_path_buf())?,
         None => GroveHome::ensure_initialized()?,
@@ -669,6 +675,23 @@ fn record_observed_untrusted_pr(
     update_start_marker(
         git, common_dir, gitdir, head_oid, baseline, false, true, false,
     )
+}
+
+/// Whether `<gitdir>`'s HEAD is detached (not a symbolic ref).
+fn head_is_detached(git: &GitRunner, gitdir: &Path) -> Result<bool, GroveError> {
+    let out = git.run(
+        GitMode::PreTrust,
+        gitdir,
+        &[
+            OsStr::new("--no-replace-objects"),
+            OsStr::new("--git-dir"),
+            gitdir.as_os_str(),
+            OsStr::new("symbolic-ref"),
+            OsStr::new("--quiet"),
+            OsStr::new("HEAD"),
+        ],
+    )?;
+    Ok(!out.status.success())
 }
 
 /// How long a skip path waits for `worktree.lock` to record PR provenance.
@@ -7739,6 +7762,8 @@ fn run_hydrate_with_io_inner(
             None
         };
 
+        // The flag is sticky like a linked worktree's. A primary has no `--trust` receipt path, so
+        // clear it by deleting `<gitdir>/grove-start.json` once the PR commit is gone.
         if let Err(err) = record_observed_untrusted_pr(
             overrides.as_ref().and_then(|o| o.grove_home),
             &git,
@@ -7890,22 +7915,22 @@ fn run_hydrate_with_io_inner(
     // Interactive TTY `--trust` confirmation & `grove-trusted.json` receipt writing (§6.4).
     let mut reanchored_start_on_trust = false;
     if opts.trust {
-        let confirmed = prompt_tty_trust(&trust_state, is_tty, input, output)?;
-        if !confirmed {
-            // Declining must not forget what was observed: keep the PR flag, but write no
-            // receipt and do not re-anchor the start marker.
-            if evaluated_untrusted_pr {
-                update_start_marker(
-                    &git,
-                    &common_dir,
-                    &gitdir,
-                    &head_oid,
-                    &baseline,
-                    false,
-                    true,
-                    false,
-                )?;
-            }
+        let prompt = prompt_tty_trust(&trust_state, is_tty, input, output);
+        if !matches!(prompt, Ok(true)) && evaluated_untrusted_pr {
+            // A declined prompt or a non-TTY refusal must not forget what was observed: keep the
+            // PR flag, but write no receipt and do not re-anchor the start marker.
+            update_start_marker(
+                &git,
+                &common_dir,
+                &gitdir,
+                &head_oid,
+                &baseline,
+                false,
+                true,
+                false,
+            )?;
+        }
+        if !prompt? {
             return Err(GroveError::TrustRefusal(
                 "trust confirmation declined".to_string(),
             ));
