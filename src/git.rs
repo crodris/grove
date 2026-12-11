@@ -69,7 +69,8 @@ impl GitOutput {
 /// and hook isolation.
 #[derive(Debug, Clone)]
 pub struct GitRunner {
-    git_bin: PathBuf,
+    /// `None` when no safe `git` was found; every spawn then fails with an error.
+    git_bin: Option<PathBuf>,
     /// Sets `GIT_ALLOW_PROTOCOL=` for every child, so no transport or remote helper starts.
     block_transports: bool,
 }
@@ -90,7 +91,7 @@ impl GitRunner {
 
     pub fn with_binary(git_bin: impl Into<PathBuf>) -> Self {
         Self {
-            git_bin: git_bin.into(),
+            git_bin: Some(git_bin.into()),
             block_transports: false,
         }
     }
@@ -108,8 +109,13 @@ impl GitRunner {
         }
     }
 
-    pub fn git_bin(&self) -> &Path {
-        &self.git_bin
+    /// The `git` binary this runner spawns, or an error when no safe `git` was found.
+    pub fn git_bin(&self) -> Result<&Path, GroveError> {
+        self.git_bin.as_deref().ok_or_else(|| {
+            GroveError::Operational(
+                "no safe git binary found: every `git` on PATH lies inside a repository, and none is installed in /usr/bin, /opt/homebrew/bin, or /usr/local/bin".into(),
+            )
+        })
     }
 
     /// Verifies that the default `git` binary meets the minimum version floor (`>= 2.38.0`).
@@ -196,7 +202,7 @@ impl GitRunner {
         cwd: &Path,
         args: &[&OsStr],
     ) -> Result<Command, GroveError> {
-        let mut cmd = Command::new(&self.git_bin);
+        let mut cmd = Command::new(self.git_bin()?);
         scrub_git_command_env(&mut cmd);
         cmd.current_dir(cwd);
         if self.block_transports {
@@ -1204,22 +1210,19 @@ fn symlink_target_inside_repo(cand: &Path) -> bool {
     }
 }
 
-fn resolve_safe_git_binary() -> PathBuf {
+fn resolve_safe_git_binary() -> Option<PathBuf> {
     resolve_safe_git_binary_from(std::env::var_os("PATH").as_deref())
 }
-
-/// Path that never exists. Spawning it fails, so no safe `git` means no git call.
-const NO_SAFE_GIT: &str = "/nonexistent/grove-no-safe-git";
 
 /// Fixed install directories for `git`. A `PATH` entry here is accepted even when an ancestor is a
 /// repository, since Homebrew keeps its prefix (`/opt/homebrew`) under git.
 const SYSTEM_GIT_DIRS: [&str; 3] = ["/usr/bin", "/opt/homebrew/bin", "/usr/local/bin"];
 
-fn resolve_safe_git_binary_from(path_var: Option<&OsStr>) -> PathBuf {
+fn resolve_safe_git_binary_from(path_var: Option<&OsStr>) -> Option<PathBuf> {
     resolve_git_binary_with(path_var, &SYSTEM_GIT_DIRS)
 }
 
-fn resolve_git_binary_with(path_var: Option<&OsStr>, system_dirs: &[&str]) -> PathBuf {
+fn resolve_git_binary_with(path_var: Option<&OsStr>, system_dirs: &[&str]) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
     use std::path::Component;
     if let Some(path_var) = path_var {
@@ -1240,7 +1243,7 @@ fn resolve_git_binary_with(path_var: Option<&OsStr>, system_dirs: &[&str]) -> Pa
                     if !listed && symlink_target_inside_repo(&cand) {
                         continue;
                     }
-                    return cand;
+                    return Some(cand);
                 }
             }
         }
@@ -1250,13 +1253,13 @@ fn resolve_git_binary_with(path_var: Option<&OsStr>, system_dirs: &[&str]) -> Pa
         let p = p.as_path();
         if let Ok(meta) = fs::metadata(p) {
             if meta.is_file() && (meta.permissions().mode() & 0o111) != 0 {
-                return p.to_path_buf();
+                return Some(p.to_path_buf());
             }
         }
     }
     // No safe candidate: fail closed. A bare `git` would make `Command` search the unchanged
     // PATH and run the repository-controlled binary this function just rejected.
-    PathBuf::from(NO_SAFE_GIT)
+    None
 }
 
 fn spawn_with_stdin(mut cmd: Command, stdin_bytes: &[u8]) -> Result<GitOutput, GroveError> {
@@ -1332,7 +1335,8 @@ mod tests {
             .unwrap();
         let resolved = resolve_safe_git_binary_from(Some(path.as_os_str()));
         assert_ne!(
-            resolved, planted,
+            resolved.as_deref(),
+            Some(planted.as_path()),
             "a git inside a repository must not be used"
         );
 
@@ -1340,7 +1344,8 @@ mod tests {
         let system = bin.to_string_lossy().into_owned();
         let resolved = resolve_git_binary_with(Some(path.as_os_str()), &[system.as_str()]);
         assert_eq!(
-            resolved, planted,
+            resolved.as_deref(),
+            Some(planted.as_path()),
             "a listed system dir inside a repo is trusted"
         );
     }
@@ -1359,9 +1364,21 @@ mod tests {
         let path = std::env::join_paths([bin.as_path()]).unwrap();
         let resolved = resolve_git_binary_with(Some(path.as_os_str()), &[]);
         assert_eq!(
-            resolved,
-            Path::new(NO_SAFE_GIT),
-            "with no safe git the runner must not fall back to a PATH lookup"
+            resolved, None,
+            "with no safe git there is no binary to spawn, not a PATH lookup"
+        );
+    }
+
+    #[test]
+    fn runner_without_a_safe_git_returns_an_error_instead_of_spawning() {
+        let runner = GitRunner {
+            git_bin: None,
+            block_transports: false,
+        };
+        let res = runner.run_strs(GitMode::Mutating, Path::new("/"), &["--version"]);
+        assert!(
+            matches!(res, Err(GroveError::Operational(ref m)) if m.contains("no safe git")),
+            "expected an Operational error, got {res:?}"
         );
     }
 
@@ -1390,7 +1407,7 @@ mod tests {
         let resolved = resolve_git_binary_with(Some(path.as_os_str()), &[]);
         assert_eq!(
             resolved,
-            good_dir.join("git"),
+            Some(good_dir.join("git")),
             "a link into a repository is skipped and a link to a safe executable is kept"
         );
     }

@@ -2765,7 +2765,7 @@ fn parse_check_attr_filter_z(stdout: &[u8], non_lfs_drivers: &HashSet<String>) -
 }
 
 fn build_git_command(git: &GitRunner, mode: GitMode, cwd: &Path) -> Result<Command, GroveError> {
-    let mut cmd = Command::new(git.git_bin());
+    let mut cmd = Command::new(git.git_bin()?);
     crate::scrub_git_command_env(&mut cmd);
     cmd.current_dir(cwd);
     cmd.env("GIT_OPTIONAL_LOCKS", "0");

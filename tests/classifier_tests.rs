@@ -1622,7 +1622,7 @@ fn detect_flagged_edits_declines_oversized_gitattributes_via_batch_check() {
     ]);
 
     // Wrap the real `git` binary to log every invocation and prove `cat-file --batch` is NOT invoked.
-    let real_git = GitRunner::new().git_bin().to_path_buf();
+    let real_git = GitRunner::new().git_bin().expect("safe git").to_path_buf();
     let log_path = repo.root.join("git-invocations.log");
     let wrapper_path = repo.root.join("git-wrapper.sh");
     fs::write(
