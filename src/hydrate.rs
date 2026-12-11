@@ -536,6 +536,20 @@ impl HydrateOutcome {
     }
 }
 
+/// Refuses to continue when the worktree's HEAD no longer matches the commit that trust approved.
+fn ensure_head_unchanged(
+    git: &GitRunner,
+    gitdir: &Path,
+    approved_oid: &str,
+) -> Result<(), GroveError> {
+    if resolve_head_oid_pretrust(git, gitdir)?.as_deref() != Some(approved_oid) {
+        return Err(GroveError::TrustRefusal(format!(
+            "HEAD changed concurrently during hydration; trust was evaluated for {approved_oid}"
+        )));
+    }
+    Ok(())
+}
+
 /// Outcome for a hydration skip on a file checkout or during an in-progress Git operation.
 ///
 /// The saved `post-checkout.grove-orig` hook often runs worktree content (pre-commit, husky),
@@ -8289,6 +8303,9 @@ fn run_hydrate_with_io_inner(
         if marker.ecosystem_hashes.remove(&key).is_some() {
             write_json_atomic(&marker_path, &marker, 0o600)?;
         }
+        // Trust was evaluated for `head_oid` only. A checkout from another terminal does not take
+        // `worktree.lock`, so refuse to run an installer on any other commit.
+        ensure_head_unchanged(&git, &gitdir, &head_oid)?;
         let install_res = run_ecosystem_install_with_context(
             target,
             &detected,

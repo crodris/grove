@@ -601,6 +601,83 @@ fn hook_timeout_kills_process_group_and_exits_zero_without_writing_marker() {
     );
 }
 
+/// Trust is evaluated for one HEAD. If the worktree is switched to another commit while an
+/// installer runs, the remaining installers must not be spawned on the new commit.
+#[test]
+fn hydrate_refuses_remaining_installers_when_head_moves_during_install() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(".gitignore", "node_modules/\n.venv/\n", "add gitignore");
+    repo.commit_file(
+        "pnpm-lock.yaml",
+        "lockfileVersion: '9.0'\n",
+        "add pnpm lockfile",
+    );
+    repo.commit_file(
+        "package.json",
+        "{\"name\":\"race-test\"}\n",
+        "add package.json",
+    );
+    repo.commit_file("uv.lock", "version = 1\n", "add uv lockfile");
+    repo.commit_file(
+        "pyproject.toml",
+        "[project]\nname = \"race\"\n",
+        "add pyproject",
+    );
+
+    let wt = repo.add_worktree("wt-race", "feat/race");
+    git_ok(&wt, &["branch", "other-head"]);
+    git_ok(&wt, &["commit", "--allow-empty", "-m", "other"]);
+    git_ok(&wt, &["branch", "-f", "other-head", "HEAD"]);
+    git_ok(&wt, &["reset", "--hard", "HEAD~1"]);
+
+    let fake_bin = home_tmp.path().join("bin-race");
+    let uv_ran = home_tmp.path().join("uv-ran");
+    // The pnpm shim switches the worktree to another commit, as a second terminal could.
+    write_executable(
+        &fake_bin,
+        "pnpm",
+        "#!/bin/sh\ngit checkout -q other-head\nmkdir -p node_modules\nexit 0\n",
+    );
+    write_executable(
+        &fake_bin,
+        "uv",
+        &format!("#!/bin/sh\ntouch \"{}\"\nexit 0\n", uv_ran.display()),
+    );
+    enroll_repo(
+        &home,
+        &repo,
+        "race-repo-0001",
+        vec![fake_bin.clone()],
+        HydrateConfigPatch::default(),
+    );
+    let new_path = base_path_with(&fake_bin);
+    let _env = EnvGuard::set(&[
+        ("GROVE_HOME", Some(home.root.as_os_str())),
+        ("PATH", Some(&new_path)),
+        ("CI", None),
+    ]);
+
+    let res = run_hydrate(&HydrateOptions {
+        target_path: Some(wt.clone()),
+        global_repo: None,
+        quiet: true,
+        git_post_checkout: None,
+        session_start: false,
+        trust: false,
+        allow_dirty: false,
+    });
+    assert!(
+        matches!(res, Err(GroveError::TrustRefusal(_))),
+        "expected a trust refusal after HEAD moved, got {res:?}"
+    );
+    assert!(
+        !uv_ran.exists(),
+        "the second installer must not run after HEAD moved"
+    );
+}
+
 #[test]
 fn incremental_markers_preserve_completed_js_when_python_fails() {
     let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
