@@ -8850,6 +8850,7 @@ pub(crate) fn verify_worktree_identity_locked(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn update_start_marker(
     git: &GitRunner,
     common_dir: &Path,
