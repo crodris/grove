@@ -801,6 +801,11 @@ struct ReflogTransition {
 struct RebaseSegmentAnchor {
     pre_rebase_tip: String,
     onto_oid: String,
+    /// `refs/heads/<name>` from `(finish): returning to refs/heads/<name>`; `None` when the
+    /// rebase returned to a detached HEAD, which cannot be tied to a branch reflog.
+    returned_to: Option<String>,
+    /// OID of the HEAD `rebase (finish)` entry that closed the segment.
+    finish_oid: String,
 }
 
 #[derive(Debug, Clone)]
@@ -1355,6 +1360,8 @@ fn build_lineage_index(
     let mut head_rebase_segments_by_oid: HashMap<String, Vec<RebaseSegmentAnchor>> = HashMap::new();
     let mut broken_head_rebase_tips: HashSet<String> = HashSet::new();
     let mut branch_rebase_finishes: Vec<BranchRebaseFinish> = Vec::new();
+    // (branch ref, rebase finish OID) -> tips the branch pointed at before that finish.
+    let mut branch_pre_finish_tips: HashMap<(String, String), HashSet<String>> = HashMap::new();
     let mut direct_anchors: HashSet<String> = HashSet::new();
 
     direct_anchors.insert(ctx.baseline.oid.clone());
@@ -1404,7 +1411,29 @@ fn build_lineage_index(
             &broken_head_rebase_tips,
             &mut branch_rebase_finishes,
         );
+        for (idx, (new_oid, msg)) in entries.iter().enumerate() {
+            if idx > 0 && is_rebase_finish_msg(msg) {
+                branch_pre_finish_tips
+                    .entry((branch_ref.clone(), new_oid.clone()))
+                    .or_default()
+                    .insert(entries[idx - 1].0.clone());
+            }
+        }
     }
+
+    // `git rebase <upstream> <branch>` run from a trusted HEAD leaves the trusted HEAD tip right
+    // before `rebase (start)` in the HEAD reflog, not the tip of the rebased branch. Keep a HEAD
+    // segment only when the rebased branch's own reflog names the same pre-rebase tip.
+    head_rebase_segments_by_oid.retain(|_, anchors| {
+        anchors.retain(|a| {
+            a.returned_to.as_ref().is_some_and(|branch_ref| {
+                branch_pre_finish_tips
+                    .get(&(branch_ref.clone(), a.finish_oid.clone()))
+                    .is_some_and(|tips| tips.len() == 1 && tips.contains(&a.pre_rebase_tip))
+            })
+        });
+        !anchors.is_empty()
+    });
 
     // Pre-index shared branch rebase finishes by OID via `--ancestry-path` once per finish
     // so Rule 5a (ii) performs O(1) lookups without per-commit subprocess fanout, tracking
@@ -1690,6 +1719,8 @@ fn record_head_rebase_segments(
                     let anchor = RebaseSegmentAnchor {
                         pre_rebase_tip: seg.pre_rebase_tip.clone(),
                         onto_oid: seg.onto_oid.clone(),
+                        returned_to: parse_finish_returning_ref(msg),
+                        finish_oid: oid.clone(),
                     };
                     for produced in &seg.oids {
                         segments_by_oid
@@ -1784,6 +1815,13 @@ fn is_rebase_step_msg(msg: &str) -> bool {
     ]
     .iter()
     .any(|step| has_rebase_marker(msg, step))
+}
+
+/// Parses the branch from a HEAD reflog `<rebase|pull> (finish): returning to refs/heads/<name>`.
+fn parse_finish_returning_ref(msg: &str) -> Option<String> {
+    let (_, rest) = msg.split_once(" (finish): returning to ")?;
+    let name = rest.trim();
+    name.starts_with("refs/heads/").then(|| name.to_string())
 }
 
 fn parse_rebase_finish_onto(msg: &str) -> Option<String> {
