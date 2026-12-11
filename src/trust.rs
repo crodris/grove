@@ -134,10 +134,12 @@ pub fn evaluate_trust(ctx: &TrustContext) -> Result<TrustState, GroveError> {
         LazyLineageEvaluator::new(ctx, &head_oid, &trusted_remote_oids, raw_receipt.as_ref());
 
     // -----------------------------------------------------------------------
-    // 1. UNTRUSTED_PR (wins unless exact `pr_confirmed` receipt)
+    // 1. UNTRUSTED_PR (wins unless HEAD is a baseline ancestor or an exact `pr_confirmed` receipt)
     // -----------------------------------------------------------------------
     // A worktree that first evaluated as an untrusted PR stays one: pushing the fork commit to a
-    // trusted remote must not grant trust. Only a matching `pr_confirmed` receipt overrides it.
+    // trusted remote must not grant trust. Two things override the sticky flag: HEAD being an
+    // ancestor of the baseline, and a matching `pr_confirmed` receipt. Ancestry of a trusted
+    // remote branch does not.
     let sticky_untrusted_pr =
         read_json_optional::<StartMarker>(&ctx.gitdir.join("grove-start.json"))?
             .is_some_and(|marker| marker.untrusted_pr);
