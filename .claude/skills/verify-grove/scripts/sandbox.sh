@@ -549,7 +549,9 @@ cmd_drive() {
   local run_id commit_sha
   run_id="$(date -u +%Y%m%dT%H%M%SZ)-$$"
   if [[ -z "$ev_dir" ]]; then
-    ev_dir="${TMPDIR:-/tmp}/verify-grove-evidence/$run_id"
+    # `mktemp -d` creates a fresh 0700 directory, so another local user cannot pre-create or
+    # symlink a predictable evidence path in a shared temp dir.
+    ev_dir=$(mktemp -d "${TMPDIR:-/tmp}/verify-grove-evidence.XXXXXX")
   fi
   mkdir -p "$ev_dir"
   ev_dir=$(cd "$ev_dir" && pwd -P)
