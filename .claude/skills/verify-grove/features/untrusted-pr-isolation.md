@@ -7,7 +7,7 @@ A user checks out an untrusted fork pull request with `grove new <branch> origin
 - `pr-checkout-isolated` creates the worktree cleanly with exit code `0` and path-only stdout while skipping `.env*` secret copying and `pnpm` installation.
 - `pr-baseline-ports` allocates an isolated port slot using `<baseline>:.grove.toml` (`43000`/`44000`) instead of the untrusted PR's modified `.grove.toml` (`49000`/`50000`).
 - `pr-manual-hydrate-refused` exits `10` (`TrustRefusal`) when `grove hydrate` is run manually on an untrusted PR without TTY `--trust` approval.
-- `pr-flag-sticky` keeps exit `10` after the PR signals disappear (for example `git push origin HEAD:refs/heads/x` to a trusted remote), because `grove-start.json` records `untrusted_pr`; only a `grove hydrate --trust` receipt on a TTY overrides it for that exact head, and the exit-10 message never suggests pushing the branch.
+- `pr-flag-sticky` keeps exit `10` after the PR signals disappear (for example `git push origin HEAD:refs/heads/x` to a trusted remote), because `grove-start.json` records `untrusted_pr` (also when the `--trust` prompt is declined, and on the hook skip paths and primary checkouts); only a `grove hydrate --trust` receipt on a TTY overrides it for that exact head, and the exit-10 message never suggests pushing the branch.
 
 ## How to get to it (user POV)
 

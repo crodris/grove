@@ -536,6 +536,87 @@ impl HydrateOutcome {
     }
 }
 
+/// First line of the `<gitdir>/index.lock` that Grove holds while an installer runs. Recovery
+/// removes a lock with this prefix only when its recorded PID is gone.
+const INDEX_LOCK_HOLD_PREFIX: &str = "grove-install-hold pid=";
+
+/// Holds `<gitdir>/index.lock` while an installer reads the approved commit's manifests.
+///
+/// Every Git command that rewrites the worktree (`checkout`, `switch`, `reset --hard`, `merge`)
+/// first creates this file exclusively, so a checkout started from another terminal fails
+/// instead of swapping `package.json` or the lockfile under the installer. A HEAD comparison
+/// alone cannot give that guarantee, because a checkout can still run between the comparison
+/// and the installer reading its files. The lock is removed on drop; recovery removes one left
+/// behind by a crashed Grove (see [`remove_stale_index_lock_hold`]).
+struct IndexLockHold {
+    path: PathBuf,
+}
+
+impl IndexLockHold {
+    fn acquire(gitdir: &Path) -> Result<Self, GroveError> {
+        let path = gitdir.join("index.lock");
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)
+            .map_err(|err| {
+                if err.kind() == io::ErrorKind::AlreadyExists {
+                    GroveError::TrustRefusal(format!(
+                        "a Git operation holds {}; retry once it finishes",
+                        path.display()
+                    ))
+                } else {
+                    GroveError::Operational(format!(
+                        "cannot take {} to pin the approved commit during install: {err}",
+                        path.display()
+                    ))
+                }
+            })?;
+        // Created before it is written, so remove it again if the owner line cannot be written.
+        let hold = Self { path };
+        writeln!(file, "{INDEX_LOCK_HOLD_PREFIX}{}", std::process::id())?;
+        Ok(hold)
+    }
+}
+
+impl Drop for IndexLockHold {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Removes an `index.lock` that a crashed Grove left behind. Only a lock with Grove's owner line
+/// and a dead PID is removed, so a lock held by Git or by a live Grove stays. A lock that cannot
+/// be inspected or removed also stays: the next install then refuses with the lock's path, and the
+/// rest of recovery fails closed on an unreadable `gitdir` by itself.
+fn remove_stale_index_lock_hold(gitdir: &Path) -> Option<String> {
+    let path = gitdir.join("index.lock");
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > 256 {
+        return None;
+    }
+    let text = fs::read_to_string(&path).ok()?;
+    let pid = text
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix(INDEX_LOCK_HOLD_PREFIX))
+        .and_then(|raw| raw.trim().parse::<i32>().ok())
+        .filter(|pid| *pid > 0)?;
+    // `kill(pid, 0)` reports ESRCH only when no such process exists.
+    let gone = unsafe { libc::kill(pid, 0) } == -1
+        && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+    if !gone {
+        return None;
+    }
+    fs::remove_file(&path).ok()?;
+    Some(format!(
+        "removed {} left by a crashed installer (pid {pid})",
+        path.display()
+    ))
+}
+
 /// Refuses to continue when the worktree's HEAD no longer matches the commit that trust approved.
 fn ensure_head_unchanged(
     git: &GitRunner,
@@ -550,13 +631,58 @@ fn ensure_head_unchanged(
     Ok(())
 }
 
+/// Whether `state` came from a PR signal, including a previously Full-Trust worktree that
+/// reports the same signal as `BlockedTrustDowngrade`.
+fn trust_state_observed_untrusted_pr(state: &TrustState) -> bool {
+    match state {
+        TrustState::UntrustedPr { .. } => true,
+        TrustState::BlockedTrustDowngrade { reason } => reason.contains("untrusted PR"),
+        _ => false,
+    }
+}
+
+/// Persists the sticky `untrusted_pr` flag on a path that returns before the regular
+/// start-marker update (a file-checkout skip, an in-progress-operation skip, a primary
+/// checkout). Without it, a PR commit pushed to a trusted remote branch after the PR ref is
+/// pruned would evaluate as `FullTrust`. Takes `worktree.lock` like the regular update, and
+/// does nothing for any state that did not observe a PR, so ordinary unverified checkouts stay
+/// unflagged.
+fn record_observed_untrusted_pr(
+    grove_home: Option<&Path>,
+    git: &GitRunner,
+    common_dir: &Path,
+    gitdir: &Path,
+    head_oid: &str,
+    baseline: &ResolvedBaseline,
+    state: &TrustState,
+) -> Result<(), GroveError> {
+    if !trust_state_observed_untrusted_pr(state) {
+        return Ok(());
+    }
+    let home = match grove_home {
+        Some(path) => GroveHome::ensure_initialized_at(path.to_path_buf())?,
+        None => GroveHome::ensure_initialized()?,
+    };
+    let locks = LockManager::from_home(&home);
+    let _wt_lock =
+        locks.acquire_worktree_path(gitdir, Some(Instant::now() + SKIP_PATH_MARKER_LOCK_WAIT))?;
+    update_start_marker(
+        git, common_dir, gitdir, head_oid, baseline, false, true, false,
+    )
+}
+
+/// How long a skip path waits for `worktree.lock` to record PR provenance.
+const SKIP_PATH_MARKER_LOCK_WAIT: Duration = Duration::from_secs(5);
+
 /// Outcome for a hydration skip on a file checkout or during an in-progress Git operation.
 ///
 /// The saved `post-checkout.grove-orig` hook often runs worktree content (pre-commit, husky),
 /// so the hook caller chains it only when HEAD evaluates as `FullTrust` here. When no saved
 /// hook exists nothing can chain, so the evaluation is skipped. Any evaluation failure counts
 /// as untrusted.
+#[allow(clippy::too_many_arguments)]
 fn pass_through_skip_outcome(
+    grove_home: Option<&Path>,
     user_config: &UserConfig,
     repo_id: &str,
     enrollment: &crate::config::RepoEnrollment,
@@ -589,6 +715,7 @@ fn pass_through_skip_outcome(
         TrustState::Unverified { reason }
     } else if has_saved_hook {
         evaluate_pass_through_trust(
+            grove_home,
             user_config,
             repo_id,
             enrollment,
@@ -615,7 +742,9 @@ fn pass_through_skip_outcome(
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn evaluate_pass_through_trust(
+    grove_home: Option<&Path>,
     user_config: &UserConfig,
     repo_id: &str,
     enrollment: &crate::config::RepoEnrollment,
@@ -635,19 +764,26 @@ fn evaluate_pass_through_trust(
     let hashes =
         compute_trust_hashes_for_head(&git, gitdir, &worktree_path, user_config, Some(repo_id))
             .ok();
-    evaluate_trust(&TrustContext {
-        git,
+    let state = evaluate_trust(&TrustContext {
+        git: git.clone(),
         enrolled: true,
         common_dir: common_dir.to_path_buf(),
         worktree_path,
         gitdir: gitdir.to_path_buf(),
         trust_config: effective.trust.clone(),
-        baseline,
-        target_head_oid: Some(head_oid),
+        baseline: baseline.clone(),
+        target_head_oid: Some(head_oid.clone()),
         current_manifest_hash: hashes.as_ref().map(|h| h.manifest_hash.clone()),
         current_grove_toml_hash: hashes.as_ref().and_then(|h| h.grove_toml_hash.clone()),
         current_worktreeinclude_hash: hashes.as_ref().and_then(|h| h.worktreeinclude_hash.clone()),
-    })
+    })?;
+    // A failed write returns an error, which the caller turns into `Unverified`, so the saved hook
+    // is still not chained.
+    record_observed_untrusted_pr(
+        grove_home, &git, common_dir, gitdir, &head_oid, &baseline, &state,
+    )
+    .map_err(|err| GroveError::Operational(format!("could not record PR provenance: {err}")))?;
+    Ok(state)
 }
 
 // ---------------------------------------------------------------------------
@@ -3568,6 +3704,9 @@ pub fn recover_crashed_install(
     worktree_path: &Path,
 ) -> Result<Vec<String>, GroveError> {
     let mut notes = Vec::new();
+
+    // A crashed Grove can leave the index lock that pinned the checkout during an install.
+    notes.extend(remove_stale_index_lock_hold(gitdir));
 
     // 0. If the separate pre-spawn sentinel file is still present, a previous installer either
     //    crashed before recording its PGID or encountered an ambiguous post-spawn journal write
@@ -7423,6 +7562,7 @@ fn run_hydrate_with_io_inner(
     if let Some((_, _, ref flag)) = opts.git_post_checkout {
         if flag == "0" {
             return Ok(pass_through_skip_outcome(
+                overrides.as_ref().and_then(|o| o.grove_home),
                 &user_config,
                 &repo_id,
                 &enrollment,
@@ -7437,6 +7577,7 @@ fn run_hydrate_with_io_inner(
     // Fast skip during any in-progress Git operation (§6.3).
     if let Some(op) = detect_in_progress_git_op(&gitdir) {
         return Ok(pass_through_skip_outcome(
+            overrides.as_ref().and_then(|o| o.grove_home),
             &user_config,
             &repo_id,
             &enrollment,
@@ -7564,7 +7705,7 @@ fn run_hydrate_with_io_inner(
             gitdir: gitdir.clone(),
             trust_config: prelim_effective.trust.clone(),
             baseline: baseline.clone(),
-            target_head_oid: Some(head_oid),
+            target_head_oid: Some(head_oid.clone()),
             current_manifest_hash: hashes.as_ref().map(|h| h.manifest_hash.clone()),
             current_grove_toml_hash: hashes.as_ref().and_then(|h| h.grove_toml_hash.clone()),
             current_worktreeinclude_hash: hashes
@@ -7597,6 +7738,18 @@ fn run_hydrate_with_io_inner(
         } else {
             None
         };
+
+        if let Err(err) = record_observed_untrusted_pr(
+            overrides.as_ref().and_then(|o| o.grove_home),
+            &git,
+            &common_dir,
+            &gitdir,
+            &head_oid,
+            &baseline,
+            &trust_state,
+        ) {
+            warnings.push(format!("could not record PR provenance: {err}"));
+        }
 
         let is_pass_through_skip = matches!(trust_state, TrustState::FullTrust { .. });
         return Ok(make_outcome(
@@ -7732,17 +7885,27 @@ fn run_hydrate_with_io_inner(
 
     // Recorded before `--trust` can turn the state into FullTrust, so a confirmed PR stays flagged.
     // A previously Full-Trust worktree reports the same PR signal as `BlockedTrustDowngrade`.
-    let evaluated_untrusted_pr = match &trust_state {
-        TrustState::UntrustedPr { .. } => true,
-        TrustState::BlockedTrustDowngrade { reason } => reason.contains("untrusted PR"),
-        _ => false,
-    };
+    let evaluated_untrusted_pr = trust_state_observed_untrusted_pr(&trust_state);
 
     // Interactive TTY `--trust` confirmation & `grove-trusted.json` receipt writing (§6.4).
     let mut reanchored_start_on_trust = false;
     if opts.trust {
         let confirmed = prompt_tty_trust(&trust_state, is_tty, input, output)?;
         if !confirmed {
+            // Declining must not forget what was observed: keep the PR flag, but write no
+            // receipt and do not re-anchor the start marker.
+            if evaluated_untrusted_pr {
+                update_start_marker(
+                    &git,
+                    &common_dir,
+                    &gitdir,
+                    &head_oid,
+                    &baseline,
+                    false,
+                    true,
+                    false,
+                )?;
+            }
             return Err(GroveError::TrustRefusal(
                 "trust confirmation declined".to_string(),
             ));
@@ -8347,6 +8510,9 @@ fn run_hydrate_with_io_inner(
         }
         // Trust was evaluated for `head_oid` only. A checkout from another terminal does not take
         // `worktree.lock`, so refuse to run an installer on any other commit.
+        // The index lock pins the checkout from the HEAD comparison until the installer is done,
+        // so the installer can only read the approved commit's manifests and lockfile.
+        let index_lock = IndexLockHold::acquire(&gitdir)?;
         ensure_head_unchanged(&git, &gitdir, &head_oid)?;
         let install_res = run_ecosystem_install_with_context(
             target,
@@ -8361,7 +8527,9 @@ fn run_hydrate_with_io_inner(
             &pre_install_tracked_extras,
             &same_root_npm_peers,
             &|| ensure_head_unchanged(&git, &gitdir, &head_oid),
-        )?;
+        );
+        drop(index_lock);
+        let install_res = install_res?;
 
         // If a successful npm install committed a backup (or cleared workspace `node_modules`),
         // immediately synchronize in-memory `marker.ecosystem_hashes` with `commit()`'s on-disk

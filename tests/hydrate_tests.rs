@@ -634,11 +634,12 @@ fn hydrate_refuses_remaining_installers_when_head_moves_during_install() {
 
     let fake_bin = home_tmp.path().join("bin-race");
     let uv_ran = home_tmp.path().join("uv-ran");
-    // The pnpm shim switches the worktree to another commit, as a second terminal could.
+    // The pnpm shim switches HEAD to another commit. `git checkout` would fail on the install's
+    // index lock, so it moves HEAD directly, which keeps the HEAD guard itself under test.
     write_executable(
         &fake_bin,
         "pnpm",
-        "#!/bin/sh\ngit checkout -q other-head\nmkdir -p node_modules\nexit 0\n",
+        "#!/bin/sh\ngit symbolic-ref HEAD refs/heads/other-head\nmkdir -p node_modules\nexit 0\n",
     );
     write_executable(
         &fake_bin,
@@ -696,12 +697,13 @@ fn hydrate_refuses_bundle_install_when_head_moves_during_bundle_check() {
 
     let fake_bin = home_tmp.path().join("bin-bundle-race");
     let installed = home_tmp.path().join("bundle-installed");
-    // `bundle check` switches the worktree to another commit and reports an unsatisfied bundle.
+    // `bundle check` moves HEAD to another commit (directly, since `git checkout` would fail on
+    // the install's index lock) and reports an unsatisfied bundle.
     write_executable(
         &fake_bin,
         "bundle",
         &format!(
-            "#!/bin/sh\nif [ \"$1\" = check ]; then git checkout -q other-head; exit 1; fi\ntouch \"{}\"\nexit 0\n",
+            "#!/bin/sh\nif [ \"$1\" = check ]; then git symbolic-ref HEAD refs/heads/other-head; exit 1; fi\ntouch \"{}\"\nexit 0\n",
             installed.display()
         ),
     );
@@ -6948,5 +6950,390 @@ fn hook_dead_quarantine_rollback_respects_hydration_budget_and_recovers_when_unl
             .any(|w| w.contains("rolled back interrupted dead-PID quarantine")),
         "expected rollback warning, got: {:?}",
         out_recovered.warnings
+    );
+}
+
+/// Reads `untrusted_pr` from `<gitdir>/grove-start.json`; `None` when no marker exists.
+fn recorded_untrusted_pr(gitdir: &Path) -> Option<bool> {
+    let raw = fs::read_to_string(gitdir.join("grove-start.json")).ok()?;
+    let marker: serde_json::Value = serde_json::from_str(&raw).expect("parse grove-start.json");
+    Some(marker["untrusted_pr"].as_bool().unwrap_or(false))
+}
+
+/// Declining `--trust` on a marker-free PR checkout must still record the PR flag. Otherwise the
+/// PR commit, once pushed to a trusted remote branch with the PR signals gone, evaluates as Full Trust.
+#[test]
+fn declined_trust_prompt_keeps_the_untrusted_pr_flag() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_with_origin("main");
+    repo.commit_file(".gitignore", ".env\nnode_modules/\n", "gitignore");
+    repo.git(&["push", "origin", "main"]);
+    fs::write(repo.path.join(".env"), "API_KEY=super-secret\n").expect("write main .env");
+
+    let wt = repo.add_worktree("wt-declined", "pr-declined");
+    fs::write(wt.join("pr.txt"), "external pr change\n").expect("write pr file");
+    git_ok(&wt, &["add", "pr.txt"]);
+    git_ok(&wt, &["commit", "-m", "external pr commit"]);
+    git_ok(
+        &wt,
+        &[
+            "config",
+            "branch.pr-declined.github-pr-owner-number",
+            "evil:7",
+        ],
+    );
+    let gitdir = worktree_gitdir(&wt);
+    assert_eq!(recorded_untrusted_pr(&gitdir), None, "no marker yet");
+
+    let fake_bin = home_tmp.path().join("bin-declined");
+    fs::create_dir_all(&fake_bin).expect("create fake bin");
+    enroll_repo(
+        &home,
+        &repo,
+        "declined-repo-0001",
+        vec![fake_bin.clone()],
+        HydrateConfigPatch::default(),
+    );
+    let new_path = base_path_with(&fake_bin);
+    {
+        let _env = EnvGuard::set(&[
+            ("GROVE_HOME", Some(home.root.as_os_str())),
+            ("PATH", Some(&new_path)),
+        ]);
+        let mut input = std::io::Cursor::new(b"no\n".to_vec());
+        let mut output = Vec::new();
+        let err = run_hydrate_with_io(
+            &HydrateOptions {
+                target_path: Some(wt.clone()),
+                global_repo: None,
+                quiet: true,
+                git_post_checkout: None,
+                session_start: false,
+                trust: true,
+                allow_dirty: false,
+            },
+            true,
+            &mut input,
+            &mut output,
+        )
+        .expect_err("declined confirmation must refuse");
+        assert!(matches!(err, GroveError::TrustRefusal(_)), "got {err}");
+    }
+    assert_eq!(
+        recorded_untrusted_pr(&gitdir),
+        Some(true),
+        "a declined prompt must still persist the observed PR flag"
+    );
+    assert!(
+        !gitdir.join("grove-trusted.json").exists(),
+        "a declined prompt must not write a trust receipt"
+    );
+
+    // The PR signals disappear and the commit reaches a trusted remote branch.
+    git_ok(
+        &wt,
+        &[
+            "config",
+            "--unset",
+            "branch.pr-declined.github-pr-owner-number",
+        ],
+    );
+    git_ok(&wt, &["push", "origin", "HEAD:refs/heads/laundered"]);
+    git_ok(&wt, &["fetch", "origin"]);
+    let after = AssertCommand::cargo_bin("grove")
+        .expect("grove binary")
+        .current_dir(&wt)
+        .env("GROVE_HOME", &home.root)
+        .env("PATH", &new_path)
+        .args(["hydrate"])
+        .output()
+        .expect("run grove hydrate");
+    assert_eq!(
+        after.status.code(),
+        Some(10),
+        "declined PR flag must stay sticky, stderr={}",
+        String::from_utf8_lossy(&after.stderr)
+    );
+    assert!(!wt.join(".env").exists(), "secrets must NOT be copied");
+}
+
+/// A hook run that returns early (file checkout, or an in-progress Git operation) after it
+/// evaluates a marker-free PR checkout as untrusted must record the PR flag, or the same
+/// laundering through a trusted remote branch works.
+#[test]
+fn skip_paths_record_the_untrusted_pr_flag_they_evaluated() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_with_origin("main");
+    repo.commit_file(".gitignore", ".env\nnode_modules/\n", "gitignore");
+    repo.git(&["push", "origin", "main"]);
+    fs::write(repo.path.join(".env"), "API_KEY=super-secret\n").expect("write main .env");
+    // A saved original hook makes the skip path evaluate trust instead of assuming Full Trust.
+    let hooks_dir = repo.common_dir().join("hooks");
+    write_executable(
+        &hooks_dir,
+        "post-checkout.grove-orig",
+        "#!/bin/sh\nexit 0\n",
+    );
+
+    let fake_bin = home_tmp.path().join("bin-skip");
+    fs::create_dir_all(&fake_bin).expect("create fake bin");
+    enroll_repo(
+        &home,
+        &repo,
+        "skip-repo-0001",
+        vec![fake_bin.clone()],
+        HydrateConfigPatch::default(),
+    );
+    let new_path = base_path_with(&fake_bin);
+
+    for (label, in_progress) in [("file-checkout", false), ("in-progress-op", true)] {
+        let branch = format!("pr-skip-{label}");
+        let wt = repo.add_worktree(&format!("wt-skip-{label}"), &branch);
+        // A per-label file keeps the two commits distinct even within the same second. Equal
+        // commits would make the second one reachable from the first one's trusted remote branch.
+        fs::write(wt.join(format!("pr-{label}.txt")), "external pr change\n")
+            .expect("write pr file");
+        git_ok(&wt, &["add", "."]);
+        git_ok(
+            &wt,
+            &["commit", "-m", &format!("external pr commit {label}")],
+        );
+        let config_key = format!("branch.{branch}.github-pr-owner-number");
+        git_ok(&wt, &["config", &config_key, "evil:7"]);
+        let gitdir = worktree_gitdir(&wt);
+        let head = git_ok(&wt, &["rev-parse", "HEAD"]);
+        if in_progress {
+            fs::create_dir_all(gitdir.join("rebase-merge")).expect("fake in-progress rebase");
+        }
+        let flag = if in_progress { "1" } else { "0" };
+        let hook = AssertCommand::cargo_bin("grove")
+            .expect("grove binary")
+            .current_dir(&wt)
+            .env("GROVE_HOME", &home.root)
+            .env("PATH", &new_path)
+            .args([
+                "hydrate",
+                "--quiet",
+                "--git-post-checkout",
+                &head,
+                &head,
+                flag,
+            ])
+            .output()
+            .expect("run hook hydrate");
+        assert!(hook.status.success(), "{label}: hook must exit 0");
+        assert_eq!(
+            recorded_untrusted_pr(&gitdir),
+            Some(true),
+            "{label}: the skip path must record the PR flag it evaluated"
+        );
+
+        if in_progress {
+            fs::remove_dir_all(gitdir.join("rebase-merge")).expect("clear fake rebase");
+        }
+        git_ok(&wt, &["config", "--unset", &config_key]);
+        git_ok(
+            &wt,
+            &[
+                "push",
+                "origin",
+                &format!("HEAD:refs/heads/laundered-{label}"),
+            ],
+        );
+        git_ok(&wt, &["fetch", "origin"]);
+        let after = AssertCommand::cargo_bin("grove")
+            .expect("grove binary")
+            .current_dir(&wt)
+            .env("GROVE_HOME", &home.root)
+            .env("PATH", &new_path)
+            .args(["hydrate"])
+            .output()
+            .expect("run grove hydrate");
+        assert_eq!(
+            after.status.code(),
+            Some(10),
+            "{label}: recorded PR flag must stay sticky, stderr={}",
+            String::from_utf8_lossy(&after.stderr)
+        );
+        assert!(
+            !wt.join(".env").exists(),
+            "{label}: secrets must NOT be copied"
+        );
+    }
+}
+
+/// The primary checkout returns before the regular start-marker update, so it must record the PR
+/// flag itself, and an ordinary unverified primary must stay unflagged.
+#[test]
+fn primary_checkout_records_the_untrusted_pr_flag_it_evaluated() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_with_origin("main");
+    repo.commit_file(".gitignore", ".env\nnode_modules/\n", "gitignore");
+    repo.git(&["push", "origin", "main"]);
+    let fake_bin = home_tmp.path().join("bin-primary");
+    fs::create_dir_all(&fake_bin).expect("create fake bin");
+    enroll_repo(
+        &home,
+        &repo,
+        "primary-pr-repo-0001",
+        vec![fake_bin.clone()],
+        HydrateConfigPatch::default(),
+    );
+    let new_path = base_path_with(&fake_bin);
+    let hydrate = || {
+        AssertCommand::cargo_bin("grove")
+            .expect("grove binary")
+            .current_dir(&repo.path)
+            .env("GROVE_HOME", &home.root)
+            .env("PATH", &new_path)
+            .args(["hydrate"])
+            .output()
+            .expect("run grove hydrate")
+    };
+    let gitdir = worktree_gitdir(&repo.path);
+
+    // A primary on the baseline is Full Trust and stays unflagged.
+    assert_eq!(hydrate().status.code(), Some(0));
+    assert_eq!(recorded_untrusted_pr(&gitdir), None);
+
+    // A PR commit on the primary evaluates as an untrusted PR and records the flag.
+    repo.git(&["checkout", "-b", "pr-primary"]);
+    fs::write(repo.path.join("pr.txt"), "external pr change\n").expect("write pr file");
+    repo.git(&["add", "pr.txt"]);
+    repo.git(&["commit", "-m", "external pr commit"]);
+    repo.git(&[
+        "config",
+        "branch.pr-primary.github-pr-owner-number",
+        "evil:7",
+    ]);
+    assert_eq!(hydrate().status.code(), Some(10));
+    assert_eq!(recorded_untrusted_pr(&gitdir), Some(true));
+
+    // The PR signals disappear and the commit reaches a trusted remote branch.
+    repo.git(&[
+        "config",
+        "--unset",
+        "branch.pr-primary.github-pr-owner-number",
+    ]);
+    repo.git(&["push", "origin", "HEAD:refs/heads/laundered"]);
+    repo.git(&["fetch", "origin"]);
+    assert_eq!(
+        hydrate().status.code(),
+        Some(10),
+        "primary PR flag must stay sticky"
+    );
+}
+
+/// `npm ci` reads `package.json` and the lockfile from the worktree. A checkout from another
+/// terminal during the install must fail instead of swapping them, which a HEAD comparison before
+/// the spawn cannot guarantee. The installer runs `git checkout` itself to play that terminal.
+#[test]
+fn installer_holds_the_index_lock_so_a_concurrent_checkout_fails() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (home_tmp, home) = setup_grove_home();
+    let repo = TestRepo::new_local("main");
+    repo.commit_file(".gitignore", "node_modules/\n", "gitignore");
+    repo.commit_file("package.json", "{\"name\":\"pin\"}\n", "pkg");
+    repo.commit_file("package-lock.json", "{\"lockfileVersion\":3}\n", "pkg lock");
+    repo.git(&["checkout", "-b", "other"]);
+    repo.commit_file(
+        "package-lock.json",
+        "{\"lockfileVersion\":3,\"x\":1}\n",
+        "other lock",
+    );
+    repo.git(&["checkout", "main"]);
+
+    let wt = repo.add_worktree("wt-pin", "feat/pin");
+    let gitdir = worktree_gitdir(&wt);
+    let head_before = git_ok(&wt, &["rev-parse", "HEAD"]);
+    let report = home_tmp.path().join("checkout-report");
+    let fake_bin = home_tmp.path().join("bin-pin");
+    write_executable(
+        &fake_bin,
+        "npm",
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = ci ]; then\n  git checkout other >{r} 2>&1\n  echo \"exit=$?\" >>{r}\n  mkdir -p node_modules\nfi\nexit 0\n",
+            r = report.display()
+        ),
+    );
+    enroll_repo(
+        &home,
+        &repo,
+        "pin-repo-0001",
+        vec![fake_bin.clone()],
+        HydrateConfigPatch::default(),
+    );
+    let new_path = base_path_with(&fake_bin);
+    let out = AssertCommand::cargo_bin("grove")
+        .expect("grove binary")
+        .current_dir(&wt)
+        .env("GROVE_HOME", &home.root)
+        .env("PATH", &new_path)
+        .args(["hydrate", "--quiet"])
+        .output()
+        .expect("run grove hydrate");
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let report_text = fs::read_to_string(&report).expect("fake npm ci must have run");
+    assert!(
+        report_text.contains("index.lock") && !report_text.contains("exit=0"),
+        "a checkout during the install must fail on index.lock, got: {report_text}"
+    );
+    assert_eq!(git_ok(&wt, &["rev-parse", "HEAD"]), head_before);
+    assert_eq!(
+        fs::read_to_string(wt.join("package-lock.json")).expect("read lock"),
+        "{\"lockfileVersion\":3}\n",
+        "the installer must see the approved commit's lockfile"
+    );
+    assert!(
+        !gitdir.join("index.lock").exists(),
+        "the hold must be released once the install ends"
+    );
+}
+
+/// A crashed Grove must not leave its install hold blocking every later Git write. Recovery
+/// removes only a lock with Grove's owner line and a dead PID.
+#[test]
+fn recovery_removes_only_a_dead_groves_index_lock_hold() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = TempDir::new().expect("tempdir");
+    let wt = tmp.path().join("wt");
+    let gitdir = tmp.path().join("gitdir");
+    fs::create_dir_all(&wt).expect("create wt");
+    fs::create_dir_all(&gitdir).expect("create gitdir");
+    let lock = gitdir.join("index.lock");
+
+    let mut child = Command::new("true").spawn().expect("spawn true");
+    let dead_pid = child.id();
+    child.wait().expect("reap child");
+
+    // A lock Git holds has no owner line and stays.
+    fs::write(&lock, "").expect("write git lock");
+    recover_crashed_install(&gitdir, &wt).expect("recovery");
+    assert!(lock.exists(), "a Git-held lock must stay");
+
+    // A lock from a live Grove stays.
+    fs::write(
+        &lock,
+        format!("grove-install-hold pid={}\n", std::process::id()),
+    )
+    .expect("write live lock");
+    recover_crashed_install(&gitdir, &wt).expect("recovery");
+    assert!(lock.exists(), "a live Grove's hold must stay");
+
+    // A lock from a dead Grove goes, with a note.
+    fs::write(&lock, format!("grove-install-hold pid={dead_pid}\n")).expect("write dead lock");
+    let notes = recover_crashed_install(&gitdir, &wt).expect("recovery");
+    assert!(!lock.exists(), "a dead Grove's hold must be removed");
+    assert!(
+        notes.iter().any(|n| n.contains("index.lock")),
+        "expected a recovery note, got {notes:?}"
     );
 }
