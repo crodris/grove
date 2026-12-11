@@ -562,15 +562,20 @@ pub fn sync_local_files(params: &EnvSyncParams) -> Result<EnvSyncReport, GroveEr
             src_mode & 0o755
         };
 
-        // Created parent directories carry the source directory's mode, so a private source
-        // directory (for example `0700`) is not recreated world-readable in the worktree. The owner
-        // keeps rwx so the file write that follows can enter the new directory.
-        let parent_dir_mode = match rel.parent().filter(|p| !p.as_os_str().is_empty()) {
-            Some(parent) => source_root
-                .lstat(parent)?
-                .map_or(0o755, |entry| (entry.mode & 0o755) | 0o700),
-            None => 0o755,
-        };
+        // Created parent directories carry the mode of the matching source directory, one per
+        // ancestor, so a private source directory (for example `0700`) is not recreated
+        // world-readable in the worktree. The owner keeps rwx so the file write that follows can
+        // enter each new directory.
+        let mut parent_dir_modes = Vec::new();
+        let mut ancestor = PathBuf::new();
+        for comp in rel.parent().into_iter().flat_map(Path::components) {
+            ancestor.push(comp);
+            parent_dir_modes.push(
+                source_root
+                    .lstat(&ancestor)?
+                    .map_or(0o755, |entry| (entry.mode & 0o755) | 0o700),
+            );
+        }
 
         let src_norm_sha = normalized_sha256_hex(rel, &src_bytes);
         let rel_key = rel_path_key(rel)?;
@@ -582,7 +587,7 @@ pub fn sync_local_files(params: &EnvSyncParams) -> Result<EnvSyncReport, GroveEr
                     &src_bytes,
                     write_mode,
                     is_secret,
-                    parent_dir_mode,
+                    &parent_dir_modes,
                 )? {
                     (WriteOutcome::Created, sync_err) => {
                         sums.files.insert(

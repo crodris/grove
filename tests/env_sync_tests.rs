@@ -629,14 +629,21 @@ fn copied_parent_directories_carry_the_source_directory_mode() {
     let repo = TestRepo::new_local("main");
     repo.commit_file(
         ".gitignore",
-        ".worktreeinclude\nprivate/\nreadonly/\n",
+        ".worktreeinclude\nprivate/\nreadonly/\nouter/\n",
         "ignore private dirs",
     );
     fs::write(
         repo.path.join(".worktreeinclude"),
-        "private/notes.conf\nreadonly/notes.conf\n",
+        "private/notes.conf\nreadonly/notes.conf\nouter/inner/notes.conf\n",
     )
     .expect("write .worktreeinclude");
+    // An ancestor that is private while its child is open: the private mode must not be lost.
+    let inner = repo.path.join("outer/inner");
+    fs::create_dir_all(&inner).expect("mkdir outer/inner");
+    fs::write(inner.join("notes.conf"), "mode=dev\n").expect("write outer notes.conf");
+    fs::set_permissions(&inner, fs::Permissions::from_mode(0o755)).expect("chmod inner");
+    fs::set_permissions(repo.path.join("outer"), fs::Permissions::from_mode(0o700))
+        .expect("chmod outer");
     let readonly = repo.path.join("readonly");
     fs::create_dir_all(&readonly).expect("mkdir readonly");
     fs::write(readonly.join("notes.conf"), "mode=dev\n").expect("write readonly notes.conf");
@@ -674,6 +681,20 @@ fn copied_parent_directories_carry_the_source_directory_mode() {
         dir_mode & 0o077,
         0,
         "created parent dir mode was {dir_mode:o}"
+    );
+    // Every ancestor keeps its own source mode, not only the immediate parent.
+    assert!(report
+        .copied
+        .contains(&PathBuf::from("outer/inner/notes.conf")));
+    let outer_mode = fs::metadata(wt.join("outer"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        outer_mode & 0o077,
+        0,
+        "outer ancestor mode was {outer_mode:o}"
     );
 }
 
