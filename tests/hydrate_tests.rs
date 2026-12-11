@@ -634,8 +634,7 @@ fn hydrate_refuses_remaining_installers_when_head_moves_during_install() {
 
     let fake_bin = home_tmp.path().join("bin-race");
     let uv_ran = home_tmp.path().join("uv-ran");
-    // The pnpm shim switches HEAD to another commit. `git checkout` would fail on the install's
-    // index lock, so it moves HEAD directly, which keeps the HEAD guard itself under test.
+    // The pnpm shim switches HEAD to another commit, as a checkout from another terminal would.
     write_executable(
         &fake_bin,
         "pnpm",
@@ -702,8 +701,7 @@ fn hydrate_refuses_bundle_install_when_head_moves_during_bundle_check() {
 
     let fake_bin = home_tmp.path().join("bin-bundle-race");
     let installed = home_tmp.path().join("bundle-installed");
-    // `bundle check` moves HEAD to another commit (directly, since `git checkout` would fail on
-    // the install's index lock) and reports an unsatisfied bundle.
+    // `bundle check` moves HEAD to another commit and reports an unsatisfied bundle.
     write_executable(
         &fake_bin,
         "bundle",
@@ -7237,117 +7235,6 @@ fn primary_checkout_records_the_untrusted_pr_flag_it_evaluated() {
     );
 }
 
-/// `npm ci` reads `package.json` and the lockfile from the worktree. A checkout from another
-/// terminal during the install must fail instead of swapping them, which a HEAD comparison before
-/// the spawn cannot guarantee. The installer runs `git checkout` itself to play that terminal.
-#[test]
-fn installer_holds_the_index_lock_so_a_concurrent_checkout_fails() {
-    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-    let (home_tmp, home) = setup_grove_home();
-    let repo = TestRepo::new_local("main");
-    repo.commit_file(".gitignore", "node_modules/\n", "gitignore");
-    repo.commit_file("package.json", "{\"name\":\"pin\"}\n", "pkg");
-    repo.commit_file("package-lock.json", "{\"lockfileVersion\":3}\n", "pkg lock");
-    repo.git(&["checkout", "-b", "other"]);
-    repo.commit_file(
-        "package-lock.json",
-        "{\"lockfileVersion\":3,\"x\":1}\n",
-        "other lock",
-    );
-    repo.git(&["checkout", "main"]);
-
-    let wt = repo.add_worktree("wt-pin", "feat/pin");
-    let gitdir = worktree_gitdir(&wt);
-    let head_before = git_ok(&wt, &["rev-parse", "HEAD"]);
-    let report = home_tmp.path().join("checkout-report");
-    let fake_bin = home_tmp.path().join("bin-pin");
-    write_executable(
-        &fake_bin,
-        "npm",
-        &format!(
-            "#!/bin/sh\nif [ \"$1\" = ci ]; then\n  git checkout other >\"{r}\" 2>&1\n  echo \"exit=$?\" >>\"{r}\"\n  mkdir -p node_modules\nfi\nexit 0\n",
-            r = report.display()
-        ),
-    );
-    enroll_repo(
-        &home,
-        &repo,
-        "pin-repo-0001",
-        vec![fake_bin.clone()],
-        HydrateConfigPatch::default(),
-    );
-    let new_path = base_path_with(&fake_bin);
-    let out = AssertCommand::cargo_bin("grove")
-        .expect("grove binary")
-        .current_dir(&wt)
-        .env("GROVE_HOME", &home.root)
-        .env("PATH", &new_path)
-        .args(["hydrate", "--quiet"])
-        .output()
-        .expect("run grove hydrate");
-    assert!(
-        out.status.success(),
-        "stderr={}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-
-    let report_text = fs::read_to_string(&report).expect("fake npm ci must have run");
-    assert!(
-        report_text.contains("index.lock") && !report_text.contains("exit=0"),
-        "a checkout during the install must fail on index.lock, got: {report_text}"
-    );
-    assert_eq!(git_ok(&wt, &["rev-parse", "HEAD"]), head_before);
-    assert_eq!(
-        fs::read_to_string(wt.join("package-lock.json")).expect("read lock"),
-        "{\"lockfileVersion\":3}\n",
-        "the installer must see the approved commit's lockfile"
-    );
-    assert!(
-        !gitdir.join("index.lock").exists(),
-        "the hold must be released once the install ends"
-    );
-}
-
-/// A crashed Grove must not leave its install hold blocking every later Git write. Recovery
-/// removes only a lock with Grove's owner line and a dead PID.
-#[test]
-fn recovery_removes_only_a_dead_groves_index_lock_hold() {
-    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-    let tmp = TempDir::new().expect("tempdir");
-    let wt = tmp.path().join("wt");
-    let gitdir = tmp.path().join("gitdir");
-    fs::create_dir_all(&wt).expect("create wt");
-    fs::create_dir_all(&gitdir).expect("create gitdir");
-    let lock = gitdir.join("index.lock");
-
-    let mut child = Command::new("true").spawn().expect("spawn true");
-    let dead_pid = child.id();
-    child.wait().expect("reap child");
-
-    // A lock Git holds has no owner line and stays.
-    fs::write(&lock, "").expect("write git lock");
-    recover_crashed_install(&gitdir, &wt).expect("recovery");
-    assert!(lock.exists(), "a Git-held lock must stay");
-
-    // A lock from a live Grove stays.
-    fs::write(
-        &lock,
-        format!("grove-install-hold pid={}\n", std::process::id()),
-    )
-    .expect("write live lock");
-    recover_crashed_install(&gitdir, &wt).expect("recovery");
-    assert!(lock.exists(), "a live Grove's hold must stay");
-
-    // A lock from a dead Grove goes, with a note.
-    fs::write(&lock, format!("grove-install-hold pid={dead_pid}\n")).expect("write dead lock");
-    let notes = recover_crashed_install(&gitdir, &wt).expect("recovery");
-    assert!(!lock.exists(), "a dead Grove's hold must be removed");
-    assert!(
-        notes.iter().any(|n| n.contains("index.lock")),
-        "expected a recovery note, got {notes:?}"
-    );
-}
-
 /// `--trust` without a TTY is refused before any prompt. The refusal must keep the PR flag too.
 #[test]
 fn non_tty_trust_refusal_keeps_the_untrusted_pr_flag() {
@@ -7496,65 +7383,6 @@ fn skip_path_does_not_flag_a_detached_head_during_an_in_progress_operation() {
         recorded_untrusted_pr(&gitdir),
         Some(true),
         "the same detached state under a non-rebase operation is an untrusted PR and is recorded"
-    );
-}
-
-/// Recovery must keep a dead Grove's index hold while an installer may still be running. Removed
-/// early, the hold would unpin the checkout of an installer that outlived Grove.
-#[test]
-fn recovery_keeps_the_index_hold_while_an_installer_may_still_run() {
-    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-    let tmp = TempDir::new().expect("tempdir");
-    let wt = tmp.path().join("wt");
-    let gitdir = tmp.path().join("gitdir");
-    fs::create_dir_all(&wt).expect("create wt");
-    fs::create_dir_all(&gitdir).expect("create gitdir");
-    let lock = gitdir.join("index.lock");
-
-    let mut child = Command::new("true").spawn().expect("spawn true");
-    let dead_pid = child.id();
-    child.wait().expect("reap child");
-    fs::write(&lock, format!("grove-install-hold pid={dead_pid}\n")).expect("write dead hold");
-
-    // A pre-spawn sentinel means the installer's group cannot be proven gone.
-    let sentinel = gitdir.join("grove-active-install.pre-spawn");
-    fs::write(&sentinel, "pending\n").expect("write sentinel");
-    recover_crashed_install(&gitdir, &wt).expect_err("sentinel must fail closed");
-    assert!(
-        lock.exists(),
-        "the hold must stay while recovery fails closed"
-    );
-
-    // An installer that still holds its group lock keeps the hold too.
-    fs::remove_file(&sentinel).expect("clear sentinel");
-    let group_lock = fs::OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(gitdir.join("grove-install-group.lock"))
-        .expect("create group lock");
-    assert_eq!(
-        unsafe {
-            libc::flock(
-                std::os::unix::io::AsRawFd::as_raw_fd(&group_lock),
-                libc::LOCK_EX,
-            )
-        },
-        0
-    );
-    // `flock` locks belong to the open file description, so a second open sees the lock as held.
-    recover_crashed_install(&gitdir, &wt).expect_err("a held installer lock must fail recovery");
-    assert!(
-        lock.exists(),
-        "the hold must stay while the installer lock is held"
-    );
-
-    // Once the installer is gone, the stale hold is removed.
-    drop(group_lock);
-    recover_crashed_install(&gitdir, &wt).expect("recovery");
-    assert!(
-        !lock.exists(),
-        "a dead Grove's hold goes once the installer is gone"
     );
 }
 

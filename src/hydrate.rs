@@ -536,134 +536,6 @@ impl HydrateOutcome {
     }
 }
 
-/// First line of the `<gitdir>/index.lock` that Grove holds while an installer runs. Recovery
-/// removes a lock with this prefix only when its recorded PID is gone.
-const INDEX_LOCK_HOLD_PREFIX: &str = "grove-install-hold pid=";
-
-/// Holds `<gitdir>/index.lock` while an installer reads the approved commit's manifests.
-///
-/// Every Git command that rewrites the worktree (`checkout`, `switch`, `reset --hard`, `merge`)
-/// first creates this file exclusively, so a checkout started from another terminal fails
-/// instead of swapping `package.json` or the lockfile under the installer. A HEAD comparison
-/// alone cannot give that guarantee, because a checkout can still run between the comparison
-/// and the installer reading its files. The lock is removed on drop; recovery removes one left
-/// behind by a crashed Grove (see [`remove_stale_index_lock_hold`]). Installer scripts that write
-/// the Git index (`git add`) fail while it is held, since Git cannot take the lock either.
-#[derive(Debug)]
-struct IndexLockHold {
-    path: PathBuf,
-}
-
-impl IndexLockHold {
-    fn acquire(gitdir: &Path) -> Result<Self, GroveError> {
-        let path = gitdir.join("index.lock");
-        let staged = gitdir.join(format!("index.lock.grove-{}", std::process::id()));
-        // The owner line is written before the lock is published, so a crash can never leave an
-        // empty `index.lock` that recovery would mistake for one that Git owns. `link` fails
-        // when `index.lock` exists, which keeps the refusal when Git already holds it.
-        let _ = fs::remove_file(&staged);
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&staged)
-            .map_err(|err| {
-                GroveError::Operational(format!(
-                    "cannot stage {} to pin the approved commit during install: {err}",
-                    staged.display()
-                ))
-            })?;
-        let written = writeln!(file, "{INDEX_LOCK_HOLD_PREFIX}{}", std::process::id())
-            .and_then(|()| file.sync_all());
-        drop(file);
-        let linked = written.and_then(|()| fs::hard_link(&staged, &path));
-        let _ = fs::remove_file(&staged);
-        match linked {
-            Ok(()) => Ok(Self { path }),
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                Err(GroveError::TrustRefusal(format!(
-                    "a Git operation holds {}; retry once it finishes",
-                    path.display()
-                )))
-            }
-            Err(err) => Err(GroveError::Operational(format!(
-                "cannot take {} to pin the approved commit during install: {err}",
-                path.display()
-            ))),
-        }
-    }
-}
-
-impl Drop for IndexLockHold {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
-}
-
-/// Removes an `index.lock` that a crashed Grove left behind. Only a lock with Grove's owner line
-/// and a dead PID is removed, so a lock held by Git or by a live Grove stays. A lock that cannot
-/// be inspected or removed also stays: the next install then refuses with the lock's path, and the
-/// rest of recovery fails closed on an unreadable `gitdir` by itself.
-fn remove_stale_index_lock_hold(gitdir: &Path) -> Option<String> {
-    let path = gitdir.join("index.lock");
-    let meta = fs::symlink_metadata(&path).ok()?;
-    if !meta.is_file() || meta.len() > 256 {
-        return None;
-    }
-    let text = fs::read_to_string(&path).ok()?;
-    let pid = text
-        .lines()
-        .next()
-        .and_then(|line| line.strip_prefix(INDEX_LOCK_HOLD_PREFIX))
-        .and_then(|raw| raw.trim().parse::<i32>().ok())
-        .filter(|pid| *pid > 0)?;
-    // `kill(pid, 0)` reports ESRCH only when no such process exists.
-    let gone = unsafe { libc::kill(pid, 0) } == -1
-        && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
-    if !gone {
-        return None;
-    }
-    fs::remove_file(&path).ok()?;
-    Some(format!(
-        "removed {} left by a crashed installer (pid {pid})",
-        path.display()
-    ))
-}
-
-/// Refuses to continue when the index no longer matches the commit that trust approved.
-///
-/// `git checkout` writes the new worktree and commits the index before it updates HEAD, so
-/// holding `index.lock` after a HEAD comparison can still pin a half-finished checkout. With the
-/// lock held no checkout is mid-write: an index that equals the approved tree means the worktree
-/// files were written for it.
-fn ensure_index_matches_commit(
-    git: &GitRunner,
-    gitdir: &Path,
-    approved_oid: &str,
-) -> Result<(), GroveError> {
-    let out = git.run(
-        GitMode::PreTrust,
-        gitdir,
-        &[
-            OsStr::new("--no-replace-objects"),
-            OsStr::new("--git-dir"),
-            gitdir.as_os_str(),
-            OsStr::new("diff-index"),
-            OsStr::new("--cached"),
-            OsStr::new("--quiet"),
-            OsStr::new(approved_oid),
-            OsStr::new("--"),
-        ],
-    )?;
-    if out.status.success() {
-        return Ok(());
-    }
-    Err(GroveError::TrustRefusal(format!(
-        "the index does not match {approved_oid}, which trust approved; a checkout from another terminal may have been mid-write"
-    )))
-}
-
 /// Refuses to continue when the worktree's HEAD no longer matches the commit that trust approved.
 fn ensure_head_unchanged(
     git: &GitRunner,
@@ -3896,10 +3768,6 @@ pub fn recover_crashed_install(
             }
         }
     }
-
-    // The installer is provably gone, so an index lock that a crashed Grove left behind no longer
-    // pins anything. Removed earlier, it would unpin the checkout of an installer that outlived Grove.
-    notes.extend(remove_stale_index_lock_hold(gitdir));
 
     // 2. Recover any interrupted `grove-npm-backup.json` journal.
     let journal_path = gitdir.join("grove-npm-backup.json");
@@ -8636,15 +8504,7 @@ fn run_hydrate_with_io_inner(
         }
         // Trust was evaluated for `head_oid` only. A checkout from another terminal does not take
         // `worktree.lock`, so refuse to run an installer on any other commit.
-        // The index lock pins the checkout from the HEAD comparison until the installer is done,
-        // so the installer can only read the approved commit's manifests and lockfile.
-        let index_lock = IndexLockHold::acquire(&gitdir)?;
         ensure_head_unchanged(&git, &gitdir, &head_oid)?;
-        // `--allow-dirty` accepts staged changes, which this comparison cannot tell from a
-        // checkout that is mid-write.
-        if !opts.allow_dirty {
-            ensure_index_matches_commit(&git, &gitdir, &head_oid)?;
-        }
         let install_res = run_ecosystem_install_with_context(
             target,
             &detected,
@@ -8659,7 +8519,6 @@ fn run_hydrate_with_io_inner(
             &same_root_npm_peers,
             &|| ensure_head_unchanged(&git, &gitdir, &head_oid),
         );
-        drop(index_lock);
         let install_res = install_res?;
 
         // If a successful npm install committed a backup (or cleared workspace `node_modules`),
@@ -13291,62 +13150,6 @@ mod tests {
         git_in(&repo, &["commit", "-m", "A"]);
         let head = git_in(&repo, &["rev-parse", "HEAD"]);
         (tmp, repo, head)
-    }
-
-    /// A checkout commits the index before it moves HEAD, so a HEAD that still names the approved
-    /// commit can sit next to an index that already holds the next one.
-    #[test]
-    fn ensure_index_matches_commit_refuses_an_index_that_moved_ahead_of_head() {
-        let (_tmp, repo, approved) = committed_repo();
-        let git = GitRunner::new();
-        let gitdir = repo.join(".git");
-        ensure_index_matches_commit(&git, &gitdir, &approved).expect("clean index matches");
-
-        fs::write(repo.join("package-lock.json"), "{\"rev\":\"B\"}\n").unwrap();
-        git_in(&repo, &["add", "package-lock.json"]);
-        let err = ensure_index_matches_commit(&git, &gitdir, &approved)
-            .expect_err("a staged next commit must be refused");
-        assert!(matches!(err, GroveError::TrustRefusal(_)), "got {err}");
-    }
-
-    /// The hold is published with its owner line already in it, never as an empty file, and a lock
-    /// that Git owns is refused and left untouched.
-    #[test]
-    fn index_lock_hold_publishes_its_owner_line_and_refuses_a_git_owned_lock() {
-        let tmp = TempDir::new().unwrap();
-        let gitdir = tmp.path().to_path_buf();
-        let lock = gitdir.join("index.lock");
-
-        {
-            let _hold = IndexLockHold::acquire(&gitdir).expect("acquire");
-            assert_eq!(
-                fs::read_to_string(&lock).unwrap(),
-                format!("{INDEX_LOCK_HOLD_PREFIX}{}\n", std::process::id())
-            );
-            let leftovers: Vec<_> = fs::read_dir(&gitdir)
-                .unwrap()
-                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-                .filter(|n| n.starts_with("index.lock.grove-"))
-                .collect();
-            assert!(
-                leftovers.is_empty(),
-                "staged file left behind: {leftovers:?}"
-            );
-            assert!(matches!(
-                IndexLockHold::acquire(&gitdir),
-                Err(GroveError::TrustRefusal(_))
-            ));
-        }
-        assert!(!lock.exists(), "drop must release the hold");
-
-        fs::write(&lock, "").unwrap();
-        let err = IndexLockHold::acquire(&gitdir).expect_err("Git-owned lock must be refused");
-        assert!(matches!(err, GroveError::TrustRefusal(_)), "got {err}");
-        assert_eq!(
-            fs::read_to_string(&lock).unwrap(),
-            "",
-            "Git's lock must stay as it was"
-        );
     }
 
     /// `symbolic-ref` exits 1 for a detached HEAD and 128 on an error, which must not read as detached.
