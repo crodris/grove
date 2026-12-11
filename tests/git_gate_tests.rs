@@ -8,10 +8,23 @@ use grove::git::{
 use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
 use std::thread;
 use std::time::Duration;
 use support::{BareTestRepo, ReadOnlyGuard, TestRepo};
 use tempfile::TempDir;
+
+/// Path to a fake `git` script checked in under `tests/fixtures`.
+///
+/// Tests used to write these scripts at run time and then execute them. While a test thread holds
+/// the writable fd, another test thread that forks gives the child a copy of it until the child
+/// execs, and the first thread's `exec` then fails with `ETXTBSY` ("Text file busy"). A checked-in
+/// script is never opened for writing, so the race cannot happen.
+fn fixture(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name)
+}
 
 #[test]
 fn list_worktrees_handles_prunable_and_bare_repos_without_enoent() {
@@ -404,12 +417,7 @@ fn check_min_version_validates_floor_and_parses_variants() {
     );
 
     // Fake older git binary must fail with Operational error and upgrade hint
-    let tmp = TempDir::new().unwrap();
-    let fake_git = tmp.path().join("fake-git");
-    fs::write(&fake_git, "#!/bin/sh\necho 'git version 2.37.9'\n").unwrap();
-    fs::set_permissions(&fake_git, fs::Permissions::from_mode(0o755)).unwrap();
-
-    let err = GitRunner::with_binary(&fake_git)
+    let err = GitRunner::with_binary(fixture("old-git"))
         .check_version()
         .unwrap_err();
     match err {
@@ -495,38 +503,18 @@ fn validate_branch_name_rejects_leading_dash_and_invalid_refs() {
 
 #[test]
 fn git_runner_scrubs_contaminated_git_env_vars_on_child_process() {
-    // Use a tiny shell script pretending to be `git` that dumps GIT_* env vars to stdout,
-    // verifying GitRunner strips SCRUBBED_GIT_ENV_VARS without mutating this test process's env.
-    // To verify env_remove actually removes inherited vars, we run a small helper subprocess?
-    // Even simpler: check that GitMode::ReadOnly sets GIT_OPTIONAL_LOCKS=0 and passes
-    // --no-optional-locks -c core.fsmonitor=false.
+    // `fixtures/echo-git` is a tiny shell script pretending to be `git`. It prints
+    // GIT_OPTIONAL_LOCKS and its arguments, so this checks that GitMode::ReadOnly sets
+    // GIT_OPTIONAL_LOCKS=0 and passes --no-optional-locks -c core.fsmonitor=false.
     let tmp = TempDir::new().unwrap();
-    let fake_git = tmp.path().join("echo-git");
-    fs::write(
-        &fake_git,
-        "#!/bin/sh\nprintf 'OPT=%s\\n' \"$GIT_OPTIONAL_LOCKS\"\nprintf 'ARGS=%s\\n' \"$*\"\n",
-    )
-    .unwrap();
-    fs::set_permissions(&fake_git, fs::Permissions::from_mode(0o755)).unwrap();
-
-    let runner = GitRunner::with_binary(&fake_git);
-    let mut attempts = 0;
-    let out = loop {
-        match runner.run(
+    let runner = GitRunner::with_binary(fixture("echo-git"));
+    let out = runner
+        .run(
             GitMode::ReadOnly,
             tmp.path(),
             &[OsStr::new("status"), OsStr::new("--porcelain")],
-        ) {
-            Ok(out) => break out,
-            Err(grove::exit::GroveError::Io(ref err))
-                if err.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 10 =>
-            {
-                attempts += 1;
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-            Err(err) => panic!("unexpected git runner error: {err:?}"),
-        }
-    };
+        )
+        .unwrap();
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("OPT=0\n"), "stdout: {stdout}");
@@ -540,18 +528,9 @@ fn git_runner_scrubs_contaminated_git_env_vars_on_child_process() {
 fn disable_all_filter_args_handles_clean_repo_with_no_custom_filters() {
     // Ensure exit code 1 from `git config --get-regexp` (no matches) is treated as empty, not error.
     let repo = TestRepo::new_local("main");
-    let tmp = TempDir::new().unwrap();
-    // Wrap real git with GIT_CONFIG_GLOBAL=/dev/null and GIT_CONFIG_NOSYSTEM=1 so even if host has LFS,
-    // `git config --get-regexp` returns exit code 1 (no matches).
-    let clean_git = tmp.path().join("clean-git");
-    fs::write(
-        &clean_git,
-        "#!/bin/sh\nGIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 exec git \"$@\"\n",
-    )
-    .unwrap();
-    fs::set_permissions(&clean_git, fs::Permissions::from_mode(0o755)).unwrap();
-
-    let runner = GitRunner::with_binary(&clean_git);
+    // `fixtures/clean-git` wraps real git with GIT_CONFIG_GLOBAL=/dev/null and GIT_CONFIG_NOSYSTEM=1 so even
+    // if the host has LFS, `git config --get-regexp` returns exit code 1 (no matches).
+    let runner = GitRunner::with_binary(fixture("clean-git"));
     let args = runner
         .disable_all_filter_args(&repo.path)
         .expect("exit 1 (no matches) must succeed with baseline LFS + attributes disables");
